@@ -13,6 +13,8 @@ import { AutopodError } from '@autopod/shared';
 import type Database from 'better-sqlite3';
 import pino from 'pino';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
+import { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
 import type { ContainerManager, StreamingExecResult } from '../interfaces/container-manager.js';
 import type { EventBus } from '../pods/event-bus.js';
 import type { PodRepository } from '../pods/pod-repository.js';
@@ -1614,12 +1616,53 @@ describe('CodexRuntime', () => {
     });
 
     it.each([
+      'runtime-config',
+      'wrapper-staging',
+      'unknown',
+    ] as const)('preserves positive Codex sandbox non-dispatch separately from unknown dispatch (%s)', async (boundary) => {
+      const handle = createMockHandle();
+      const cm = createMockContainerManager(handle);
+      const runtime = new CodexRuntime(logger, cm, createMockPodRepo());
+      const cause = new SandboxInfrastructureError(403, { requestId: 'synthetic' });
+      if (boundary === 'runtime-config') vi.mocked(cm.writeFile).mockRejectedValueOnce(cause);
+      if (boundary === 'wrapper-staging') {
+        handle.exitCode = Promise.reject(new ExecNotDispatchedError(boundary, cause));
+        void handle.exitCode.catch(() => {});
+        (handle.stdout as PassThrough).end();
+      }
+      if (boundary === 'unknown') vi.mocked(cm.execStreaming).mockRejectedValueOnce(cause);
+      const run = runtime
+        .spawn({
+          podId: 'pod-1',
+          containerId: 'container-123',
+          task: 'Finish',
+          model: 'gpt-6.1-sol',
+          workDir: '/workspace',
+          executionTarget: 'sandbox',
+        })
+        [Symbol.asyncIterator]();
+      try {
+        await expect(run.next()).rejects.toMatchObject(
+          boundary === 'unknown'
+            ? { code: 'EXEC_EXIT_UNVERIFIED' }
+            : { name: 'CodexSandboxStartRefusal', boundary, statusCode: 403 },
+        );
+        expect(cm.execStreaming).toHaveBeenCalledTimes(boundary === 'runtime-config' ? 0 : 1);
+        expect(handle.kill).not.toHaveBeenCalled();
+      } finally {
+        handle.stdout.destroy();
+        handle.stderr.destroy();
+      }
+    });
+
+    it.each([
       'stale',
       'absent',
       'lagged',
       'resumed',
       'failed',
       'timed-out',
+      'timed-out-without-exit',
       'missing-final',
     ] as const)('refreshes native sandbox proof before stdout completion (%s)', async (mode) => {
       const root = await mkdtemp(join(tmpdir(), 'codex-sandbox-final-'));
@@ -1629,6 +1672,9 @@ describe('CodexRuntime', () => {
       process.env.AUTOPOD_CODEX_SANDBOX_FINAL_USAGE_TIMEOUT_MS = '150';
       const session = 'native-sandbox-session';
       const handle = createMockHandle();
+      if (mode === 'timed-out-without-exit') handle.exitCode = new Promise(() => {});
+      if (mode.startsWith('timed-out'))
+        vi.mocked(handle.kill).mockRejectedValue(new Error('Exec stop unavailable'));
       const cm = createMockContainerManager(handle);
       const runtime = new CodexRuntime(
         logger,
@@ -1684,7 +1730,7 @@ describe('CodexRuntime', () => {
         async (_id, _path, _host, _excludes, options) => {
           snapshots++;
           if (mode === 'failed') throw new Error('Sandbox files unavailable');
-          if (mode === 'timed-out') return new Promise<void>(() => {});
+          if (mode.startsWith('timed-out')) return new Promise<void>(() => {});
           options?.assertCurrent?.();
           if (mode === 'resumed' && snapshots === 1) {
             await writeSnapshot(oldRows);
@@ -1733,11 +1779,19 @@ describe('CodexRuntime', () => {
         );
         (handle as unknown as { finish(): void }).finish();
         const events = await withTimeout(result, 2000);
-        if (mode === 'failed' || mode === 'timed-out' || mode === 'missing-final') {
+        if (mode === 'failed' || mode.startsWith('timed-out') || mode === 'missing-final') {
           expect(events.some((e) => e.type === 'complete')).toBe(false);
           expect(events).toContainEqual(
             expect.objectContaining({ type: 'error', fatal: true, usageIncomplete: true }),
           );
+          if (mode.startsWith('timed-out')) {
+            const refusal = events.find((e) => e.type === 'error' && e.codexFinalProofRefusal);
+            expect(refusal).toMatchObject({ codexFinalProofRefusal: 'timeout' });
+            expect((refusal as AgentErrorEvent).executionTermination).toBe(
+              mode === 'timed-out-without-exit' ? 'unverified' : undefined,
+            );
+            expect(handle.kill).toHaveBeenCalledTimes(mode === 'timed-out-without-exit' ? 1 : 0);
+          }
         } else {
           expect(events.filter((e) => e.type === 'complete')).toHaveLength(1);
           expect(events.find((e) => e.type === 'complete')).toMatchObject({
@@ -2664,6 +2718,7 @@ describe('CodexRuntime', () => {
               type: 'error',
               fatal: true,
               message: expect.stringContaining('could not be terminated safely'),
+              executionTermination: 'unverified',
             }),
           ]),
         );

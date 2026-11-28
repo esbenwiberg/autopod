@@ -4,6 +4,8 @@ import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify, TextDecoder } from 'node:util';
+import { AutopodError } from '@autopod/shared';
+import { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
 import type { ContainerManager } from '../interfaces/container-manager.js';
 import type { WorkspaceFingerprint } from '../pods/workspace-checkpoint-controller.js';
 import { inspectAdoptionGit, safeAdoptionGit } from './source-adoption-git.js';
@@ -247,6 +249,9 @@ async function inspectUnpublishedRewrite(input: {
   }
 }
 
+export const CHECKPOINT_CAPTURE_UNVERIFIED = 'CHECKPOINT_CAPTURE_UNVERIFIED';
+export const CHECKPOINT_CAPTURE_NOT_DISPATCHED = 'CHECKPOINT_CAPTURE_NOT_DISPATCHED';
+
 function empty(sequence: number, message: string, phase = 'capture'): WorkspaceCheckpointResult {
   return {
     sequence,
@@ -330,39 +335,68 @@ export async function checkpointSandboxWorkspace(
   const remoteMeta = `${remoteBundle}.meta`;
   try {
     const capture = await owned(() =>
-      cm.execInContainer(
-        containerId,
-        [
-          'sh',
-          '-ceu',
+      cm
+        .execInContainer(
+          containerId,
           [
-            'cd /workspace',
-            'head=$(git rev-parse HEAD)',
-            'tree=$(git rev-parse HEAD^{tree})',
-            'idx=$(mktemp /tmp/autopod-index.XXXXXX)',
-            'trap "rm -f $idx" EXIT',
-            'GIT_INDEX_FILE=$idx git read-tree HEAD',
-            // The index is daemon-owned: this never changes the agent index or HEAD.
-            'GIT_INDEX_FILE=$idx git -c core.hooksPath=/dev/null add -A -- .',
-            'snapshot_tree=$(GIT_INDEX_FILE=$idx git write-tree)',
-            // Rework captures the stopped sandbox again before replacing it. Reuse
-            // identical source/tree snapshots: a timestamp-only sibling would rewind
-            // a branch that was already published and make its next push non-fast-forward.
-            `snapshot=$(git rev-parse --verify ${checkpointRef}^{commit} 2>/dev/null || true)`,
-            // Clean work needs a custody ref, not a new commit. Keep the
-            // sandbox, review packet and host worktree on the exact same HEAD.
-            'if [ "$snapshot_tree" = "$tree" ]; then snapshot=$head; ' +
-              'elif [ -z "$snapshot" ] || [ "$(git rev-list --parents -n 1 "$snapshot" 2>/dev/null || true)" != "$snapshot $head" ] || [ "$(git rev-parse "$snapshot^{tree}" 2>/dev/null || true)" != "$snapshot_tree" ]; then ' +
-              "snapshot=$(printf 'autopod sandbox checkpoint\\n' | GIT_AUTHOR_NAME=Autopod GIT_AUTHOR_EMAIL=autopod@localhost GIT_COMMITTER_NAME=Autopod GIT_COMMITTER_EMAIL=autopod@localhost git commit-tree $snapshot_tree -p $head); fi",
-            `git update-ref ${checkpointRef} "$snapshot"`,
-            // Bundles must advertise a named ref; a raw commit ID produces an empty bundle.
-            `git bundle create ${remoteBundle} ${checkpointRef}`,
-            `printf '%s\\n%s\\n%s\\n%s\\n' "$head" "$tree" "$snapshot" "$snapshot_tree" > ${remoteMeta}`,
-          ].join('; '),
-        ],
-        { timeout: 120_000, assertCurrent },
-      ),
+            'sh',
+            '-ceu',
+            [
+              'cd /workspace',
+              'head=$(git rev-parse HEAD)',
+              'tree=$(git rev-parse HEAD^{tree})',
+              'idx=$(mktemp /tmp/autopod-index.XXXXXX)',
+              'trap "rm -f $idx" EXIT',
+              'GIT_INDEX_FILE=$idx git read-tree HEAD',
+              // The index is daemon-owned: this never changes the agent index or HEAD.
+              'GIT_INDEX_FILE=$idx git -c core.hooksPath=/dev/null add -A -- .',
+              'snapshot_tree=$(GIT_INDEX_FILE=$idx git write-tree)',
+              // Rework captures the stopped sandbox again before replacing it. Reuse
+              // identical source/tree snapshots: a timestamp-only sibling would rewind
+              // a branch that was already published and make its next push non-fast-forward.
+              `snapshot=$(git rev-parse --verify ${checkpointRef}^{commit} 2>/dev/null || true)`,
+              // Clean work needs a custody ref, not a new commit. Keep the
+              // sandbox, review packet and host worktree on the exact same HEAD.
+              'if [ "$snapshot_tree" = "$tree" ]; then snapshot=$head; ' +
+                'elif [ -z "$snapshot" ] || [ "$(git rev-list --parents -n 1 "$snapshot" 2>/dev/null || true)" != "$snapshot $head" ] || [ "$(git rev-parse "$snapshot^{tree}" 2>/dev/null || true)" != "$snapshot_tree" ]; then ' +
+                "snapshot=$(printf 'autopod sandbox checkpoint\\n' | GIT_AUTHOR_NAME=Autopod GIT_AUTHOR_EMAIL=autopod@localhost GIT_COMMITTER_NAME=Autopod GIT_COMMITTER_EMAIL=autopod@localhost git commit-tree $snapshot_tree -p $head); fi",
+              `git update-ref ${checkpointRef} "$snapshot"`,
+              // Bundles must advertise a named ref; a raw commit ID produces an empty bundle.
+              `git bundle create ${remoteBundle} ${checkpointRef}`,
+              `printf '%s\\n%s\\n%s\\n%s\\n' "$head" "$tree" "$snapshot" "$snapshot_tree" > ${remoteMeta}`,
+            ].join('; '),
+          ],
+          { timeout: 120_000, assertCurrent },
+        )
+        .catch((error: unknown) => {
+          if (error instanceof AutopodError && error.code === 'STALE_VALIDATION_EXECUTION')
+            throw error;
+          // Only Azure's explicit rejection-before-processing responses are
+          // known not to have dispatched this guest mutation.
+          if (
+            (error instanceof SandboxInfrastructureError && error.statusCode === 403) ||
+            (error instanceof AutopodError &&
+              error.code === 'AZURE_SANDBOX_HTTP_ERROR' &&
+              error.statusCode === 429)
+          )
+            throw new AutopodError(
+              'Azure rejected the Sandbox checkpoint before execution',
+              CHECKPOINT_CAPTURE_NOT_DISPATCHED,
+              409,
+            );
+          throw new AutopodError(
+            'Sandbox checkpoint capture exit is unverified; retaining original workspace',
+            CHECKPOINT_CAPTURE_UNVERIFIED,
+            409,
+          );
+        }),
     );
+    if (!Number.isSafeInteger(capture.exitCode))
+      throw new AutopodError(
+        'Sandbox checkpoint capture exit is unverified; retaining original workspace',
+        CHECKPOINT_CAPTURE_UNVERIFIED,
+        409,
+      );
     if (capture.exitCode !== 0) return empty(sequence, capture.stderr || 'snapshot capture failed');
     const [sourceHead, sourceTree, snapshotCommit, snapshotTree] = (
       await owned(() => cm.readFile(containerId, remoteMeta))
@@ -585,6 +619,22 @@ export async function checkpointSandboxWorkspace(
       await rm(temp, { recursive: true, force: true });
     }
   } catch (err) {
+    if (err instanceof AutopodError) {
+      if (err.code === 'STALE_VALIDATION_EXECUTION') throw err;
+      if (
+        err.code === CHECKPOINT_CAPTURE_UNVERIFIED ||
+        err.code === CHECKPOINT_CAPTURE_NOT_DISPATCHED
+      )
+        return {
+          ...empty(sequence, err.message),
+          error: {
+            phase: 'capture',
+            code: err.code,
+            retryable: err.code === CHECKPOINT_CAPTURE_NOT_DISPATCHED,
+            message: err.message,
+          },
+        };
+    }
     return empty(sequence, err instanceof Error ? err.message : String(err));
   }
 }

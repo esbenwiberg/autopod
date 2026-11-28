@@ -1,4 +1,5 @@
 import type { Pod } from '@autopod/shared';
+import { CodexSandboxStartRefusal } from '../containers/codex-sandbox-start-refusal.js';
 import type { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
 import { assertValidationMutationSettled } from './validation-recovery-policy.js';
 export function sandboxInfrastructureFailure(
@@ -89,14 +90,26 @@ export function createWorkspaceInfrastructureRecovery(
       return false;
     }
 
-    const validationOnlyRecovery = capturedPod.skipAgent;
+    const validationOnlyRecovery = capturedPod.skipAgent && phase === 'setup';
     const durableEvidence = hasDurableAgentExecutionEvidence(capturedPod);
     // A fresh-container validation-only run deliberately carries the completed
     // agent's durable evidence forward. That evidence is not ambiguous for this
     // lifecycle: skipAgent fences processPod from starting or resuming an agent.
     // Treat a setup failure here like any other pre-agent transport failure and
     // preserve skipAgent across the fresh-sandbox retry.
-    if (!validationOnlyRecovery && (runtimeEventObserved || durableEvidence)) {
+    const executions = podRepo.taskExecutions;
+    const unsettled =
+      executions?.hasActiveRun(podId) || executions?.hasUnverifiedTermination(podId);
+    const agentStartProvenAbsent =
+      error instanceof CodexSandboxStartRefusal &&
+      executions?.hasCodexSandboxNonDispatch?.(capturedPod);
+    if (
+      unsettled ||
+      (!validationOnlyRecovery &&
+        (runtimeEventObserved ||
+          durableEvidence ||
+          (capturedPod.runtime === 'codex' && phase === 'agent' && !agentStartProvenAbsent)))
+    ) {
       podRepo.update(podId, {
         infrastructureFailure: sandboxInfrastructureFailure(
           error,

@@ -30,12 +30,16 @@ export class ExecNotDispatchedError extends AutopodError {
 
 /** An interruption and cleanup are separate from an observed command exit. */
 export class ExecInterruptedError extends AutopodError {
-  constructor(readonly execution?: ExecInterruption) {
+  constructor(
+    readonly execution?: ExecInterruption,
+    /** Operator-safe diagnostic from the adapter, never an underlying exception message. */
+    diagnostic?: string,
+  ) {
     const budget = execution?.timeoutMs;
     const reason =
       execution?.cause === 'timeout'
         ? `Execution timed out${budget === undefined ? '' : ` after ${budget}ms`}`
-        : 'Execution cancelled';
+        : (diagnostic ?? 'Execution cancelled');
     const observed = execution?.observedExitCode;
     const outcome =
       observed === undefined
@@ -43,7 +47,7 @@ export class ExecInterruptedError extends AutopodError {
         : `Command exit observed with code ${observed}; required validation is incomplete.`;
     super(
       execution
-        ? `${reason}; cleanup ${execution.cleanup}. ${outcome} Automatic retry blocked; reconcile termination before explicit validation Resume. Partial output may contain test failures.`
+        ? `${reason}${execution.cause === 'timeout' && diagnostic ? `; ${diagnostic}` : ''}; cleanup ${execution.cleanup}. ${outcome} Automatic retry blocked; reconcile termination before explicit validation Resume. Partial output may contain test failures.`
         : 'Streaming exec exit was not observed; verify termination before another execution.',
       observed === undefined ? 'EXEC_EXIT_UNVERIFIED' : 'EXEC_INTERRUPTED',
       409,

@@ -1,4 +1,5 @@
 import type { Pod } from '@autopod/shared';
+import { isBudgetStopped } from './budget-stop.js';
 import { describeSyncFailure } from './completion-diagnostics.js';
 import {
   assertValidationMutationSettled,
@@ -32,6 +33,8 @@ export function createWorkspacePreservationRecovery(
    */
   async function preserveWorkspaceAfterAgentFailure(podId: string, reason: string): Promise<void> {
     const pod = podRepo.getOrThrow(podId);
+    // Budget-stop preservation owns its exact settlement and source receipt.
+    if (isBudgetStopped(pod)) return;
     if (
       (pod.executionTarget !== 'sandbox' && pod.executionTarget !== 'local') ||
       !pod.containerId ||

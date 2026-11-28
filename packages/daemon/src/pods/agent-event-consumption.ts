@@ -10,6 +10,7 @@ import {
   describeTaskBudgetUsage,
   PROVIDER_FAILOVER_HANDOFF_PATH,
 } from '@autopod/shared';
+import { CodexSandboxStartRefusal } from '../containers/codex-sandbox-start-refusal.js';
 import { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
 import { atomicPodChange } from '../db/unit-of-work.js';
 import type { PodExecutionSettings } from '../interfaces/pod-execution-settings.js';
@@ -40,6 +41,7 @@ import { waitForRetryBackoff } from './retry-backoff-wait.js';
 import { createRuntimeUsageCounter } from './runtime-usage-counter.js';
 import { canFail } from './state-machine.js';
 import { TaskRetryBlockedError } from './task-retry-ledger.js';
+import { ValidationSupersededError } from './validation-ownership.js';
 import { workerRetryDeadline } from './worker-retry-deadline.js';
 import {
   unavailableWorkerInputs,
@@ -163,13 +165,16 @@ export function createAgentEventConsumption(
     let localClaudeCursor: { sessionId?: string; total: number } | undefined;
     let claudeResultObserved = false;
     let claudeTokensIncomplete = false;
+    const priorRunOrAttemptExposure =
+      podRepo.taskExecutions?.hasPriorAgentUsageExposure?.(podId) ??
+      ((podRepo.taskExecutions?.snapshot(podId).agentRunCount ?? 0) > 0 ||
+        (deps.providerAttemptRepo?.listRaw(podId).some((p) => p.endedAt !== null) ?? false));
     const priorUsageIncomplete =
       initialPod.tokenTelemetryAccuracy === 'partial' &&
       (initialPod.inputTokens > 0 ||
         initialPod.outputTokens > 0 ||
         initialPod.costUsd > 0 ||
-        (podRepo.taskExecutions?.snapshot(podId).agentRunCount ?? 0) > 0 ||
-        (deps.providerAttemptRepo?.listRaw(podId).some((p) => p.endedAt !== null) ?? false));
+        priorRunOrAttemptExposure);
     const stopUsageWorker = async () => {
       if (!ownsRun()) return;
       try {
@@ -930,6 +935,9 @@ export function createAgentEventConsumption(
         // failures do not acquire an automatic worker retry allowance.
         category:
           err instanceof SandboxInfrastructureError &&
+          (attemptPod.runtime !== 'codex' ||
+            attemptPod.executionTarget !== 'sandbox' ||
+            err instanceof CodexSandboxStartRefusal) &&
           !workerEventObserved &&
           !hasDurableAgentExecutionEvidence(attemptPod)
             ? 'transient'
@@ -958,7 +966,11 @@ export function createAgentEventConsumption(
       // must stop before touching a replacement lifecycle.
       const recordedOutcome = superseded ? (observedTerminalOutcome ?? outcome) : outcome;
       try {
-        if (!superseded && !executionTerminationUnverified)
+        if (
+          !superseded &&
+          !executionTerminationUnverified &&
+          !(eventError instanceof CodexSandboxStartRefusal && !workerEventObserved)
+        )
           await syncSandboxRuntimeSessionState(attemptPod, ownsRun);
       } finally {
         try {
@@ -1108,10 +1120,28 @@ export function createAgentEventConsumption(
                 podRepo.completionJournal?.settle(stopped);
                 if (stopped.containerId && stopped.worktreePath) {
                   try {
-                    await captured.preservePodWorkspace(stopped, 'verified token-budget stop');
-                    const current = podRepo.getOrThrow(podId);
-                    if (ownsStoppedRun() && current.finalization?.cycle === cycle)
-                      podRepo.completionJournal?.mark(current, 'ready', true);
+                    const assertStoppedOwner = () => {
+                      const current = podRepo.getOrThrow(podId);
+                      if (
+                        !ownsStoppedRun() ||
+                        current.status !== 'failed' ||
+                        current.containerId !== stopped.containerId ||
+                        current.executionTarget !== stopped.executionTarget ||
+                        current.worktreePath !== stopped.worktreePath ||
+                        current.finalization?.cycle !== cycle ||
+                        !podRepo.taskExecutions?.hasSettledRun?.(current, cycle, 'token_budget')
+                      )
+                        throw new ValidationSupersededError();
+                    };
+                    assertStoppedOwner();
+                    await captured.preservePodWorkspace(
+                      stopped,
+                      'verified token-budget stop',
+                      undefined,
+                      assertStoppedOwner,
+                    );
+                    assertStoppedOwner();
+                    podRepo.completionJournal?.mark(podRepo.getOrThrow(podId), 'ready', true);
                   } catch (error) {
                     logger.error(
                       { error, podId },

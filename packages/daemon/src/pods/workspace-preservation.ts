@@ -33,6 +33,7 @@ export function createWorkspacePreservation(deps: WorkspacePreservationDependenc
     pod: Pod,
     reason: string,
     observeSandboxCheckpoint?: (checkpoint: WorkspaceCheckpointResult) => void,
+    assertStoppedOwner?: () => void,
   ): Promise<void>;
   checkpointSandboxWorkspaceForPod(pod: Pod): Promise<WorkspaceCheckpointResult>;
 } {
@@ -53,8 +54,13 @@ export function createWorkspacePreservation(deps: WorkspacePreservationDependenc
     pod: Pod,
     reason: string,
     observeSandboxCheckpoint?: (checkpoint: WorkspaceCheckpointResult) => void,
+    assertStoppedOwner?: () => void,
   ): Promise<void> {
-    const assertCurrent = deps.captureAuthority(pod);
+    const captured = deps.captureAuthority(pod);
+    const assertCurrent = () => {
+      captured();
+      assertStoppedOwner?.();
+    };
     assertCurrent();
     if (!pod.containerId || !pod.worktreePath) return;
     const cm = getContainerManager(pod.executionTarget);
@@ -71,7 +77,8 @@ export function createWorkspacePreservation(deps: WorkspacePreservationDependenc
       }
     }
     if (pod.executionTarget === 'sandbox') {
-      const checkpoint = await checkpointSandboxWorkspaceForPod(pod);
+      const checkpoint = await checkpointSandboxWorkspaceForPod(pod, assertStoppedOwner);
+      assertCurrent();
       if (!checkpoint.promoted || !checkpoint.materialized || !checkpoint.lineageVerified) {
         throw new Error(checkpoint.error?.message ?? 'sandbox checkpoint was not fully verified');
       }
@@ -86,6 +93,7 @@ export function createWorkspacePreservation(deps: WorkspacePreservationDependenc
       pod.id,
       pod.executionTarget,
     );
+    assertCurrent();
     logger.info(
       {
         podId: pod.id,
@@ -99,8 +107,16 @@ export function createWorkspacePreservation(deps: WorkspacePreservationDependenc
     emitActivityStatus(pod.id, `Workspace preserved before ${reason}.`);
   }
 
-  async function checkpointSandboxWorkspaceForPod(pod: Pod): Promise<WorkspaceCheckpointResult> {
-    const assertCurrent = captureSandboxCheckpointAuthority(pod, deps.captureAuthority(pod));
+  async function checkpointSandboxWorkspaceForPod(
+    pod: Pod,
+    assertStoppedOwner?: () => void,
+  ): Promise<WorkspaceCheckpointResult> {
+    const captured = deps.captureAuthority(pod);
+    const assertCurrent = captureSandboxCheckpointAuthority(pod, () => {
+      const owned = captured();
+      assertStoppedOwner?.();
+      return owned;
+    });
     assertCurrent();
     if (!pod.containerId || !pod.worktreePath) {
       return {
@@ -125,16 +141,21 @@ export function createWorkspacePreservation(deps: WorkspacePreservationDependenc
       };
     }
     const existing = sandboxCheckpointRuns.get(pod.id);
-    if (existing) return existing;
+    if (existing) {
+      if (assertStoppedOwner) throw new Error('Another workspace preservation is still in flight');
+      return existing;
+    }
     if (workspaceCheckpointController) {
       const decision = await workspaceCheckpointController.request(
         pod.id,
         'completion',
         undefined,
         assertCurrent,
+        ...(assertStoppedOwner ? ([{ freshAfterInterval: true }] as const) : []),
       );
       assertCurrent();
       if (decision.result) return decision.result;
+      if (assertStoppedOwner) throw new Error('Post-stop checkpoint returned no verified result');
     }
     const run = (sandboxWorkspaceCheckpoint ?? checkpointSandboxWorkspace)({
       containerManager: getContainerManager('sandbox'),

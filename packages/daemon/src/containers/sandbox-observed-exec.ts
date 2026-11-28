@@ -23,11 +23,45 @@ const STOP = `import pathlib,sys
 pathlib.Path(sys.argv[1]).touch(mode=0o600)
 `;
 
-/** A launch acknowledgment is never an exit. Only the exact private receipt
- * settles the command; uncertainty never submits another start.
+const POLL_MS = 250;
+const MAX_CONSECUTIVE_READ_FAILURES = 3;
+
+class SupervisorTransportError extends Error {}
+class SupervisorEvidenceError extends Error {}
+class SupervisorTimeoutError extends ExecInterruptedError {}
+
+function transportDiagnostic(error: unknown): string {
+  // Raw exceptions and unrecognized transport fields may include credentials.
+  const transport = (
+    error as {
+      transport?: { failure?: unknown; operationId?: unknown; responseStatus?: unknown };
+    } | null
+  )?.transport;
+  const failure = transport?.failure;
+  const id = transport?.operationId;
+  const status = transport?.responseStatus;
+  const classification =
+    typeof failure === 'string' &&
+    /^(timeout|authentication|http|pre_dispatch|invalid_response|network|unknown)$/.test(failure)
+      ? failure
+      : 'unavailable';
+  const http =
+    typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599
+      ? `, HTTP ${status}`
+      : '';
+  const correlation =
+    typeof id === 'string' &&
+    /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(id)
+      ? `, operation ${id}`
+      : '';
+  return `${classification}${http}${correlation}`;
+}
+
+/** The exact private receipt may settle a lost acknowledgement or read, but
+ * only before cleanup begins. Neither uncertainty nor polling replays a launch.
  */
 export async function runSandboxObservedExec(
-  client: SandboxApiClient,
+  client: Pick<SandboxApiClient, 'exec' | 'supportsBoundedExec'>,
   containerId: string,
   command: string[],
   options: ExecOptions,
@@ -55,28 +89,70 @@ export async function runSandboxObservedExec(
     if (Date.now() >= deadline)
       throw new ExecInterruptedError({ cause: 'timeout', cleanup: 'unverified', timeoutMs });
   };
-  const rpc = async (argv: string[], cleanup = false) => {
-    if (!cleanup) check();
-    const result = await client.exec(containerId, argv, {
-      user: 'root',
-      env: SANDBOX_GOAL_SUPERVISOR_ENV,
-      timeoutMs: cleanup ? 1000 : Math.max(1, Math.min(5000, deadline - Date.now())),
-      maxOutputBytes: 100_000,
-      singleAttempt: true,
-      beforeSend: cleanup ? undefined : check,
+  const rpc = async (argv: string[], cleanupDeadline?: number) => {
+    if (cleanupDeadline === undefined) check();
+    const rpcDeadline = Math.min(
+      cleanupDeadline ?? deadline,
+      Date.now() + (cleanupDeadline === undefined ? 5000 : 1000),
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let expired = false;
+    const timeoutMs = Math.max(1, rpcDeadline - Date.now());
+    const bounded = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        expired = true;
+        reject(new SupervisorTransportError('RPC deadline exceeded'));
+      }, timeoutMs);
     });
-    if (result.exitCode !== 0) throw new Error('Sandbox supervisor request failed');
+    let result: Awaited<ReturnType<SandboxApiClient['exec']>>;
+    try {
+      // The provider's fetch budget doesn't bound time waiting on authorization.
+      // Keep our own wait bounded, and fence requests that have not yet sent.
+      result = await Promise.race([
+        bounded,
+        client.exec(containerId, argv, {
+          user: 'root',
+          env: SANDBOX_GOAL_SUPERVISOR_ENV,
+          timeoutMs,
+          maxOutputBytes: 100_000,
+          singleAttempt: true,
+          beforeSend: () => {
+            if (cleanupDeadline === undefined) check();
+            if (expired || Date.now() >= rpcDeadline)
+              throw new SupervisorTransportError('RPC deadline exceeded');
+          },
+        }),
+      ]);
+    } catch (error) {
+      throw new SupervisorTransportError(
+        error instanceof SupervisorTransportError ? error.message : transportDiagnostic(error),
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+    if (Date.now() >= rpcDeadline) throw new SupervisorTransportError('RPC deadline exceeded');
+    if (result.exitCode !== 0) throw new SupervisorEvidenceError('Supervisor request failed');
     return result;
   };
-  const observe = async (cleanup = false) => {
-    const result = await rpc(['python3', '-I', '-c', OBSERVE, identity.pidPath], cleanup);
-    const value = JSON.parse(result.stdout);
-    const code = value === null ? null : sandboxGoalExit(identity, result.stdout);
-    return { value, code };
+  const observe = async (cleanupDeadline?: number) => {
+    const result = await rpc(['python3', '-I', '-c', OBSERVE, identity.pidPath], cleanupDeadline);
+    try {
+      const value = JSON.parse(result.stdout);
+      const code = value === null ? null : sandboxGoalExit(identity, result.stdout);
+      return { value, code };
+    } catch {
+      throw new SupervisorEvidenceError('Supervisor receipt invalid or mismatched');
+    }
   };
+  const pause = (until: number, interval: number) =>
+    new Promise((resolve) =>
+      setTimeout(resolve, Math.min(interval, Math.max(0, until - Date.now()))),
+    );
   let launchAttempted = false;
+  let launchIssue: string | undefined;
+  let readIssue: string | undefined;
+  let consecutiveReadFailures = 0;
   try {
-    check();
     await rpc([
       'python3',
       '-I',
@@ -91,58 +167,104 @@ export async function runSandboxObservedExec(
     check();
     // Never replay this request, including when its response is lost.
     launchAttempted = true;
-    await rpc(['python3', '-I', `${root}/supervisor.py`, '--detach']);
+    try {
+      await rpc(['python3', '-I', `${root}/supervisor.py`, '--detach']);
+    } catch (error) {
+      if (!(error instanceof SupervisorTransportError)) throw error;
+      launchIssue = `Supervisor launch acknowledgement unavailable (${error.message})`;
+      check();
+    }
     for (;;) {
       check();
-      const { value, code } = await observe();
+      let receipt: Awaited<ReturnType<typeof observe>>;
+      try {
+        receipt = await observe();
+      } catch (error) {
+        if (!(error instanceof SupervisorTransportError)) throw error;
+        readIssue ??= `Supervisor receipt read unavailable (${error.message})`;
+        check();
+        if (++consecutiveReadFailures >= MAX_CONSECUTIVE_READ_FAILURES) throw error;
+        await pause(deadline, POLL_MS);
+        continue;
+      }
       check();
+      const { value, code } = receipt;
+      if (value !== null) launchIssue = undefined; // Exact claim reconciles a lost acknowledgement.
+      readIssue = undefined;
+      consecutiveReadFailures = 0;
       if (code !== null) {
         if (value.timedOut === true)
-          throw new ExecInterruptedError({
+          throw new SupervisorTimeoutError({
             cause: 'timeout',
             cleanup: 'confirmed',
             timeoutMs,
             observedExitCode: code,
           });
-        if (typeof value.output?.stdout !== 'string' || typeof value.output?.stderr !== 'string')
-          throw new Error('Sandbox supervisor output unverified');
+        if (
+          value.timedOut !== false ||
+          typeof value.output?.stdout !== 'string' ||
+          typeof value.output?.stderr !== 'string'
+        )
+          throw new SupervisorEvidenceError('Supervisor result incomplete');
         const stdout = Buffer.from(value.output.stdout, 'base64');
         const stderr = Buffer.from(value.output.stderr, 'base64');
-        if (stdout.length + stderr.length > maxOutputBytes)
-          throw new Error('Sandbox supervisor output exceeds bound');
+        if (
+          stdout.length + stderr.length > maxOutputBytes ||
+          stdout.toString('base64') !== value.output.stdout ||
+          stderr.toString('base64') !== value.output.stderr
+        )
+          throw new SupervisorEvidenceError('Supervisor output invalid or exceeds bound');
         return { stdout: stdout.toString('utf8'), stderr: stderr.toString('utf8'), exitCode: code };
       }
-      await new Promise((resolve) =>
-        setTimeout(resolve, Math.min(250, Math.max(1, deadline - Date.now()))),
-      );
+      await pause(deadline, POLL_MS);
     }
   } catch (error) {
+    // The supervisor's own timeout receipt already establishes termination.
+    if (error instanceof SupervisorTimeoutError) throw error;
+    // Keep the original failure separate from the best-effort termination evidence.
+    const diagnostic =
+      [
+        launchIssue,
+        readIssue,
+        error instanceof SupervisorEvidenceError
+          ? error.message
+          : !launchAttempted && error instanceof SupervisorTransportError
+            ? `Supervisor staging unavailable (${error.message})`
+            : undefined,
+      ]
+        .filter(Boolean)
+        .join('; ') || undefined;
+    const timedOut =
+      (error instanceof ExecInterruptedError && error.execution?.cause === 'timeout') ||
+      Date.now() >= deadline;
     // Revoke a late detached start using the same supervisor; never launch another.
     let observedExitCode: number | undefined;
     if (launchAttempted) {
       try {
-        await rpc(['python3', '-I', '-c', STOP, `${root}/stop`], true);
+        await rpc(['python3', '-I', '-c', STOP, `${root}/stop`], Date.now() + 1000);
         const cleanupDeadline = Date.now() + 5000;
         do {
-          const { code } = await observe(true);
+          const { code } = await observe(cleanupDeadline);
           if (code !== null) {
             observedExitCode = code;
             break;
           }
-          await new Promise((resolve) => setTimeout(resolve, 100));
+          await pause(cleanupDeadline, 100);
         } while (Date.now() < cleanupDeadline);
       } catch {
         /* Lost or rebound evidence remains unverified. */
       }
     }
-    throw new ExecInterruptedError({
-      cause:
-        error instanceof ExecInterruptedError && error.execution?.cause === 'timeout'
-          ? 'timeout'
-          : 'cancelled',
-      timeoutMs,
-      cleanup: observedExitCode === undefined ? 'unverified' : 'confirmed',
-      ...(observedExitCode === undefined ? {} : { observedExitCode }),
-    });
+    throw new ExecInterruptedError(
+      {
+        // Keep the existing interruption contract for callers. A lost observation
+        // is described by its own diagnostic, not as a user cancellation.
+        cause: timedOut ? 'timeout' : 'cancelled',
+        timeoutMs,
+        cleanup: observedExitCode === undefined ? 'unverified' : 'confirmed',
+        ...(observedExitCode === undefined ? {} : { observedExitCode }),
+      },
+      diagnostic,
+    );
   }
 }

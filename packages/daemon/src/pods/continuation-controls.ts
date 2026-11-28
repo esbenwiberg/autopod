@@ -414,6 +414,20 @@ export function createContinuationControls(deps: ContinuationLiveDependencies, c
         409,
       );
     }
+    if (
+      pod.executionTarget === 'sandbox' &&
+      pod.runtime === 'codex' &&
+      !pod.skipAgent &&
+      pod.infrastructureFailure?.phase === 'agent' &&
+      pod.infrastructureFailure.code === 'AZURE_SANDBOX_TRANSIENT_FORBIDDEN' &&
+      !podRepo.taskExecutions?.hasCodexSandboxNonDispatch?.(pod)
+    ) {
+      throw new AutopodError(
+        'Codex sandbox retry has no exact non-dispatch receipt. Inspect retained execution evidence before resuming.',
+        'SANDBOX_AGENT_START_UNVERIFIED',
+        409,
+      );
+    }
     if (pod.executionTarget === 'sandbox' && podRepo.sandboxStartupRetries) {
       const latest = podRepo.sandboxStartupRetries.state(podId).latest;
       if (latest && latest.outcome !== 'pass') {
