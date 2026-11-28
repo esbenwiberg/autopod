@@ -1291,9 +1291,11 @@ describe('PodManager', () => {
   });
 
   it.each([
-    true,
-    false,
-  ])('retries an empty 403 only with exact Codex non-dispatch evidence (%s)', async (proven) => {
+    'proven',
+    'ambiguous',
+    'proven then complete',
+  ])('retries an empty 403 only with exact Codex non-dispatch evidence (%s)', async (scenario) => {
+    const proven = scenario !== 'ambiguous';
     const ctx = createTestContext(undefined, {
       executionTarget: 'sandbox',
       defaultRuntime: 'codex',
@@ -1326,6 +1328,7 @@ describe('PodManager', () => {
     );
     expect(ledger?.hasPriorAgentUsageExposure?.(created.id)).toBe(!proven);
     if (!proven) {
+      expect(ctx.podRepo.workerRetries?.state(created.id).retryFailure).toBe('unknown');
       expect(ctx.podRepo.getOrThrow(created.id)).toMatchObject({
         status: 'failed',
         infrastructureFailure: {
@@ -1352,6 +1355,48 @@ describe('PodManager', () => {
     });
     expect(ctx.deps.requeueSessionAfterCurrent).toHaveBeenCalledWith(created.id);
     expect(ctx.podRepo.workerRetries?.state(created.id).retryFailure).toBe('transient');
+
+    if (scenario === 'proven then complete') {
+      const completion = vi.spyOn(manager, 'handleCompletion').mockResolvedValue(undefined);
+      vi.mocked(ctx.runtime.spawn).mockImplementationOnce(async function* () {
+        const timestamp = new Date().toISOString();
+        yield { type: 'status', timestamp, message: 'Thread started', sessionId: 'retry-session' };
+        yield {
+          type: 'usage',
+          timestamp,
+          usageSegmentId: 'retry',
+          sessionId: 'retry-session',
+          usageSequence: 1,
+          totalInputTokens: 8,
+          totalOutputTokens: 1,
+        };
+        yield {
+          type: 'complete',
+          timestamp,
+          result: 'Done',
+          usageSegmentId: 'retry',
+          usageSequence: 2,
+          totalInputTokens: 12,
+          totalOutputTokens: 2,
+        };
+      });
+      await manager.processPod(created.id);
+      expect(ctx.podRepo.getOrThrow(created.id).failureReason).toBeNull();
+      expect(completion).toHaveBeenCalledOnce();
+      expect(ledger?.hasActiveRun(created.id)).toBe(false);
+      expect(ctx.podRepo.getOrThrow(created.id)).toMatchObject({
+        inputTokens: 12,
+        outputTokens: 2,
+        tokenTelemetryAccuracy: 'complete',
+      });
+      expect(attempts.listRaw(created.id)).toMatchObject([
+        { ordinal: 1, outcome: 'failed', nativeSessionId: null, inputTokens: 0 },
+        { ordinal: 2, outcome: 'completed', inputTokens: 12, outputTokens: 2 },
+      ]);
+      expect(ctx.validationEngine.validate).not.toHaveBeenCalled();
+      expect(ctx.prManager.createPr).not.toHaveBeenCalled();
+      return;
+    }
 
     await manager.processPod(created.id);
 

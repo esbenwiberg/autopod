@@ -1,4 +1,5 @@
 import type { WorkspaceCheckpointResult } from '../worktrees/sandbox-workspace-checkpoint.js';
+import { ValidationSupersededError } from './validation-ownership.js';
 
 export type CheckpointReason = 'interval' | 'completion' | 'destructive' | 'reconcile';
 
@@ -83,7 +84,7 @@ function sameFingerprint(a: WorkspaceFingerprint, b: WorkspaceFingerprint): bool
 export class WorkspaceCheckpointController {
   private readonly inFlight = new Map<
     string,
-    { promise: Promise<CheckpointDecision>; assertCurrent: () => void }
+    { promise: Promise<CheckpointDecision>; assertCurrent: () => void; reason: CheckpointReason }
   >();
   private readonly lastFingerprint = new Map<string, WorkspaceFingerprint>();
   private readonly lastAttemptAt = new Map<string, number>();
@@ -140,8 +141,28 @@ export class WorkspaceCheckpointController {
     reason: Exclude<CheckpointReason, 'interval'>,
     fingerprint?: WorkspaceFingerprint,
     caller?: () => void,
+    options?: { freshAfterInterval: boolean },
   ): Promise<CheckpointDecision> {
     const assertCurrent = this.authority(podId, reason, caller);
+    if (options?.freshAfterInterval) {
+      const predecessor = this.inFlight.get(podId);
+      if (predecessor) {
+        if (predecessor.reason !== 'interval')
+          throw new Error('Another workspace preservation is still in flight');
+        // Drain the exact interval; never take its receipt as post-stop evidence.
+        // Transport failure is not evidence that the preceding guest command exited.
+        try {
+          const prior = await predecessor.promise;
+          if (!prior.checkpointed) throw new Error('Interval checkpoint settlement is unverified');
+        } catch (error) {
+          if (!(error instanceof ValidationSupersededError)) throw error;
+        }
+        assertCurrent();
+      }
+      if (this.inFlight.has(podId))
+        throw new Error('Another workspace preservation took ownership during interval drain');
+      return this.start(podId, reason, undefined, assertCurrent);
+    }
     const observed = fingerprint ?? (await this.deps.observe(podId, assertCurrent));
     assertCurrent();
     return this.run(podId, reason, observed, assertCurrent);
@@ -209,10 +230,19 @@ export class WorkspaceCheckpointController {
       current.assertCurrent();
       return current.promise;
     }
+    return this.start(podId, reason, fingerprint, assertCurrent);
+  }
+
+  private start(
+    podId: string,
+    reason: CheckpointReason,
+    fingerprint: WorkspaceFingerprint | undefined,
+    assertCurrent: () => void,
+  ): Promise<CheckpointDecision> {
     const promise = this.execute(podId, reason, fingerprint, assertCurrent).finally(() =>
       this.inFlight.delete(podId),
     );
-    this.inFlight.set(podId, { promise, assertCurrent });
+    this.inFlight.set(podId, { promise, assertCurrent, reason });
     return promise;
   }
 
@@ -243,7 +273,7 @@ export class WorkspaceCheckpointController {
   private async execute(
     podId: string,
     reason: CheckpointReason,
-    fingerprint: WorkspaceFingerprint,
+    fingerprint: WorkspaceFingerprint | undefined,
     assertCurrent: () => void,
   ): Promise<CheckpointDecision> {
     assertCurrent();
@@ -255,13 +285,23 @@ export class WorkspaceCheckpointController {
     let shouldRetry = true;
     try {
       assertCurrent();
+      const observed = fingerprint ?? (await this.deps.observe(podId, assertCurrent));
+      assertCurrent();
       do {
         attempts++;
         assertCurrent();
         const sequence = await this.nextSequence(podId);
         assertCurrent();
         result = await this.deps.checkpoint(podId, reason, sequence, assertCurrent);
-        assertCurrent();
+        try {
+          assertCurrent();
+        } catch (error) {
+          if (reason === 'interval' && result.error && error instanceof ValidationSupersededError)
+            throw new Error('Superseded interval checkpoint settlement is unverified', {
+              cause: error,
+            });
+          throw error;
+        }
         shouldRetry = !!result.error?.retryable && attempts <= this.retryDelaysMs.length;
         if (!shouldRetry) break;
         const base = this.retryDelaysMs[attempts - 1] ?? 0;
@@ -272,7 +312,7 @@ export class WorkspaceCheckpointController {
       await this.deps.records.save({
         podId,
         sequence: result.sequence,
-        fingerprint,
+        fingerprint: observed,
         result,
         attempts,
         verifiedAt: verified ? new Date(this.now()).toISOString() : null,

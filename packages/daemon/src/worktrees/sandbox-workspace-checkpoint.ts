@@ -4,6 +4,7 @@ import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify, TextDecoder } from 'node:util';
+import { AutopodError } from '@autopod/shared';
 import type { ContainerManager } from '../interfaces/container-manager.js';
 import type { WorkspaceFingerprint } from '../pods/workspace-checkpoint-controller.js';
 import { inspectAdoptionGit, safeAdoptionGit } from './source-adoption-git.js';
@@ -585,6 +586,7 @@ export async function checkpointSandboxWorkspace(
       await rm(temp, { recursive: true, force: true });
     }
   } catch (err) {
+    if (err instanceof AutopodError && err.code === 'STALE_VALIDATION_EXECUTION') throw err;
     return empty(sequence, err instanceof Error ? err.message : String(err));
   }
 }

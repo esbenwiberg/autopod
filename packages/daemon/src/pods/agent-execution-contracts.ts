@@ -117,7 +117,14 @@ export interface AgentProcessCaptured {
 }
 
 export interface AgentConsumerCaptured {
-  preservePodWorkspace(pod: Pod, reason: string): Promise<void>;
+  preservePodWorkspace(
+    pod: Pod,
+    reason: string,
+    observeSandboxCheckpoint?: (
+      checkpoint: import('../worktrees/sandbox-workspace-checkpoint.js').WorkspaceCheckpointResult,
+    ) => void,
+    assertStoppedOwner?: () => void,
+  ): Promise<void>;
   runtimeRegistry: RuntimeRegistry;
   containerManagerFactory: { get(target: ExecutionTarget): ContainerManager };
   podRepo: PodRepository;
