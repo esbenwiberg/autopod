@@ -107,6 +107,25 @@ describe('explicit retention-safe continuation', () => {
       expect(method).not.toHaveBeenCalled();
   });
 
+  it('refuses unavailable ancestry and does not re-dispatch an already activated request on restart', async () => {
+    const f = await fixture();
+    await f.recovery.continueRetained(f.podId, f.input, f.actor);
+    await f.recovery.wait(f.input.id);
+    expect(f.pod().status).toBe('queued');
+    f.worktrees.assertSourceDescendsFrom = undefined;
+    const reopened = createRetainedCheckpointRecovery(f.deps);
+    const run = vi.fn(async () => {});
+    await expect(reopened.process(f.podId, run)).rejects.toMatchObject({
+      code: 'CHECKPOINT_BASE_INTEGRATION_REQUIRED',
+    });
+    const replay = await reopened.continueRetained(f.podId, f.input, f.actor);
+    expect(replay.blocked?.code).toBe('CHECKPOINT_BASE_INTEGRATION_REQUIRED');
+    await expect(reopened.process(f.podId, run)).rejects.toThrow('not eligible');
+    expect(run).not.toHaveBeenCalled();
+    expect(f.deps.prepare).toHaveBeenCalledTimes(1);
+    expect(f.deps.enqueue).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps legacy checkpoint admission unchanged for an ordinary settled task', async () => {
     const f = await fixture();
     await expect(f.submit()).rejects.toThrow('Use ordinary checks/approval');
@@ -345,6 +364,12 @@ describe('explicit retention-safe continuation', () => {
         head: f.prepared.head,
         remoteHead: remote,
       });
+      f.worktrees.inspectSourceAdoption.mockImplementation(async (cwd, branch) => ({
+        branch,
+        commitSha: cwd === f.prepared.worktree ? remote : f.prepared.head,
+        treeSha: cwd === f.prepared.worktree ? 'f'.repeat(40) : f.prepared.tree,
+        worktreeClean: true,
+      }));
       return { head: remote, tree: 'f'.repeat(40), baseCommitSha: '1'.repeat(40) };
     });
     await f.recovery.continueRetained(f.podId, { ...f.input, remoteHead: remote }, f.actor);

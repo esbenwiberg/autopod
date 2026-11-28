@@ -255,7 +255,12 @@ export interface WorktreeManager {
     baseBranch: string;
     assertCurrent(): void;
   }): Promise<{ head: string; tree: string; baseCommitSha: string }>;
-  assertSourceDescendsFrom?(worktreePath: string, head: string): Promise<void>;
+  /** Prove ancestry of an exact candidate commit when supplied, otherwise of HEAD. */
+  assertSourceDescendsFrom?(
+    worktreePath: string,
+    head: string,
+    candidateHead?: string,
+  ): Promise<void>;
   /** Strict clean identity, refusing hidden indexes, executable filters and submodules before status. */
   /** Hardened identity/dirty observation for preserved source; never a clean/adoption receipt. */
   inspectSourcePreservation?(

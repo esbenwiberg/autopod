@@ -442,9 +442,32 @@ export interface LocalWorktreeManagerConfig {
  */
 export class LocalWorktreeManager implements WorktreeManager {
   readonly supportsCreateOnlyPublication = true as const;
-  async assertSourceDescendsFrom(worktreePath: string, head: string): Promise<void> {
-    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head))
+  async assertSourceDescendsFrom(
+    worktreePath: string,
+    head: string,
+    candidateHead?: string,
+  ): Promise<void> {
+    const sha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+    const options = {
+      cwd: worktreePath,
+      env: SOURCE_GIT_ENV,
+      ...(candidateHead !== undefined ? { timeout: 30_000 } : {}),
+    };
+    if (!sha.test(head) || (candidateHead !== undefined && !sha.test(candidateHead)))
       throw new AutopodError('Exact source ancestor required', 'CHECKPOINT_SOURCE_UNVERIFIED', 409);
+    if (candidateHead !== undefined) {
+      // Don't accept a short object name, tag, or hash-shaped ref in place of a
+      // pinned commit. SOURCE_GIT_ENV excludes grafts, replacements and lazy fetch.
+      for (const commit of new Set([head, candidateHead])) {
+        const { stdout } = await git(['rev-parse', '--verify', `${commit}^{commit}`], options);
+        if (stdout.trim() !== commit)
+          throw new AutopodError(
+            'Pinned commit identity unavailable',
+            'CHECKPOINT_SOURCE_UNVERIFIED',
+            409,
+          );
+      }
+    }
     await git(
       [
         '--no-replace-objects',
@@ -453,9 +476,9 @@ export class LocalWorktreeManager implements WorktreeManager {
         'merge-base',
         '--is-ancestor',
         head,
-        'HEAD',
+        candidateHead ?? 'HEAD',
       ],
-      { cwd: worktreePath, env: SOURCE_GIT_ENV },
+      options,
     );
   }
 

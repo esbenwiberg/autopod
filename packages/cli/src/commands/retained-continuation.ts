@@ -10,7 +10,10 @@ const inspectionResponse = z.object({
     .array(
       z.object({
         id: z.string(),
-        prepared: z.unknown(),
+        prepared: z
+          .object({ baseIntegrationRequired: z.string().optional() })
+          .nullable()
+          .optional(),
         activated: z.unknown(),
         checking: z.unknown(),
         checked: z.unknown(),
@@ -110,6 +113,8 @@ function renderInspection(value: unknown) {
     console.log(
       `Retained operation ${terminalText(operation.id.slice(0, 256))}: ${terminalText(stage)}. Observe/reuse its request ID; do not create another to bypass custody.`,
     );
+    if (!operation.blocked && !operation.activated && operation.prepared?.baseIntegrationRequired)
+      console.log(terminalText(operation.prepared.baseIntegrationRequired));
   }
   const prerequisites = inspection.prerequisites;
   console.log(

@@ -11,6 +11,7 @@ import {
 import { INTEGRATION_TEST_TIMEOUT_MS } from '../test-utils/test-budgets.js';
 import { LocalWorktreeManager } from '../worktrees/local-worktree-manager.js';
 import { verifiedCheckpointApprovalSnapshot } from './checkpoint-approval-snapshot.js';
+import { createRetainedCheckpointRecovery } from './retained-checkpoint-recovery.js';
 import { checkpointHash } from './retained-checkpoint-repository.js';
 import { assertSourceDeliveryAllowed } from './source-custody-guards.js';
 
@@ -18,6 +19,14 @@ import { assertSourceDeliveryAllowed } from './source-custody-guards.js';
 vi.setConfig({ testTimeout: INTEGRATION_TEST_TIMEOUT_MS });
 
 const exec = promisify(execFile);
+const git = async (cwd: string, ...args: string[]) =>
+  (
+    await exec(
+      'git',
+      ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args],
+      { cwd, env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } },
+    )
+  ).stdout.trim();
 const fixtures: Awaited<ReturnType<typeof retainedCheckpointFixture>>[] = [];
 afterEach(async () => {
   for (const f of fixtures.splice(0)) {
@@ -186,7 +195,10 @@ describe('retained repaired source through real manager checks (provider and eng
     expect(f.cm.kill).not.toHaveBeenCalled();
   });
 
-  it('pins manual repair, runs new checks/review, preserves reports and waits for another approval', async () => {
+  it.each([
+    false,
+    true,
+  ])('requires base integration before fresh checks and approval (prepareOnly=%s)', async (prepareOnly) => {
     const f = await retainedCheckpointFixture('validation');
     fixtures.push(f);
     vi.stubEnv('DATA_DIR', f.root);
@@ -208,46 +220,96 @@ describe('retained repaired source through real manager checks (provider and eng
       },
     }));
     const original = f.pod();
-    f.worktrees.selectRetainedContinuationSource = vi.fn(async (input) => {
-      const source = await f.worktrees.inspectSourceAdoption(input.worktreePath, input.branch);
-      return {
-        head: source.commitSha,
-        tree: source.treeSha,
-        baseCommitSha: f.input.checkpointHead,
-      };
-    });
+    const originalPath = original.worktreePath;
+    if (!originalPath) throw new Error('Missing original fixture checkout');
+    const baseSource = path.join(f.root, 'base-source');
+    const remote = path.join(f.root, 'remote.git');
+    await git(f.root, 'clone', '--no-local', originalPath, baseSource);
+    await git(baseSource, 'checkout', '-b', original.baseBranch ?? 'main');
+    await writeFile(path.join(baseSource, 'unrelated-feature.txt'), 'new base feature\n');
+    await writeFile(path.join(baseSource, 'obsolete-feature.txt'), 'added on newer base\n');
+    await git(baseSource, 'add', '.');
+    await git(baseSource, 'commit', '-m', 'advance main with unrelated features');
+    const base = await git(baseSource, 'rev-parse', 'HEAD');
+    await git(f.root, 'clone', '--bare', '--no-local', baseSource, remote);
+    await writeFile(path.join(originalPath, 'saved-task.txt'), 'saved candidate commit\n');
+    await git(originalPath, 'add', 'saved-task.txt');
+    await git(originalPath, 'commit', '-m', 'implement saved task');
+    f.input.checkpointHead = await git(originalPath, 'rev-parse', 'HEAD');
     const real = new LocalWorktreeManager({
       cacheDir: path.join(f.root, 'cache'),
       worktreeDir: path.join(f.root, 'unused'),
       logger: f.ctx.deps.logger,
     });
+    f.worktrees.selectRetainedContinuationSource = vi.fn(async (input) => {
+      // Substitute only transport; the real selector pins the fetched tip from a local fixture.
+      await git(input.worktreePath, 'config', `url.file://${remote}.insteadOf`, input.repository);
+      (
+        real as unknown as { getAuthenticatedRemote(): Promise<{ url: string }> }
+      ).getAuthenticatedRemote = async () => ({ url: input.repository });
+      return real.selectRetainedContinuationSource(input);
+    });
+    f.worktrees.inspectSourceAdoption.mockImplementation(real.inspectSourceAdoption.bind(real));
     f.worktrees.assertSourceDescendsFrom = real.assertSourceDescendsFrom.bind(real);
-    await f.recovery.continueRetained(f.podId, { ...f.input, prepareOnly: true }, f.actor);
+    f.worktrees.getDiff = real.getDiff.bind(real);
+    const request = { ...f.input, prepareOnly };
+    const retriesBefore = f.ctx.podRepo.taskRetries?.state(f.podId);
+    await f.recovery.continueRetained(f.podId, request, f.actor);
     await f.recovery.wait(f.input.id);
-    const prepared = f.recovery.list(f.podId)[0]!.prepared!;
-    expect(f.pod().lifecycleGeneration).toBe(original.lifecycleGeneration);
+    const op = f.recovery.list(f.podId)[0];
+    expect(op, JSON.stringify(vi.mocked(f.deps.logger.error).mock.calls)).toMatchObject({
+      activated: null,
+      checking: null,
+      selected: null,
+      blocked: null,
+    });
+    const prepared = op?.prepared;
+    if (!prepared) throw new Error('Missing prepared fixture checkout');
+    expect(prepared.baseCommitSha).toBe(base);
+    if (prepareOnly) expect(prepared.baseIntegrationRequired).toBeUndefined();
+    else expect(prepared.baseIntegrationRequired).toContain(base);
+    expect(f.pod()).toEqual(original);
+    const run = vi.fn(async () => {});
+    await expect(f.recovery.process(f.podId, run)).rejects.toThrow('not eligible');
+    expect(run).not.toHaveBeenCalled();
+    expect(f.deps.enqueue).not.toHaveBeenCalled();
     expect(f.cm.spawn).not.toHaveBeenCalled();
-    await writeFile(
-      path.join(prepared.worktree, 'source.ts'),
-      'export const preserved = true;\nexport const repaired = true;\n',
+    expect(f.ctx.validationEngine.validate).not.toHaveBeenCalled();
+    const reopened = createRetainedCheckpointRecovery(f.deps);
+    expect(await reopened.continueRetained(f.podId, request, f.actor)).toEqual(op);
+    expect(f.worktrees.selectRetainedContinuationSource).toHaveBeenCalledTimes(1);
+
+    // Reproduce the incident: candidate-side changes didn't touch either base
+    // feature; the direct diff used for review would attribute both deletions.
+    expect(await git(prepared.worktree, 'diff', '--name-status', `${base}...HEAD`)).toBe(
+      'A\tsaved-task.txt',
     );
-    await exec('git', ['add', 'source.ts'], { cwd: prepared.worktree });
-    await exec(
-      'git',
-      [
-        '-c',
-        'user.name=Fixture',
-        '-c',
-        'user.email=fixture@example.invalid',
-        'commit',
-        '-m',
-        'fix: targeted retained repair',
-      ],
-      { cwd: prepared.worktree },
+    expect(await real.getDiff(prepared.worktree, 'main', undefined, base)).toContain(
+      '--- a/unrelated-feature.txt',
     );
-    const head = (
-      await exec('git', ['rev-parse', 'HEAD'], { cwd: prepared.worktree })
-    ).stdout.trim();
+    const check = {
+      expectedGeneration: original.lifecycleGeneration,
+      expectedResultHash: f.input.expectedResultHash,
+      candidateHead: prepared.head,
+      reason: 'Select committed targeted repair for fresh checks; retain original resource',
+    };
+    await expect(
+      reopened.checkCandidate(f.podId, f.input.id, check, f.actor),
+    ).rejects.toMatchObject({
+      code: 'CHECKPOINT_BASE_INTEGRATION_REQUIRED',
+      message: expect.stringContaining(base),
+    });
+    expect(f.deps.enqueue).not.toHaveBeenCalled();
+    expect(f.ctx.podRepo.taskRetries?.state(f.podId)).toEqual(retriesBefore);
+
+    // Owner-side fixture operation, never a daemon rebase/merge.
+    await git(prepared.worktree, 'merge', '--no-edit', base);
+    await git(prepared.worktree, 'rm', 'obsolete-feature.txt');
+    await git(prepared.worktree, 'commit', '-m', 'intentionally remove obsolete feature');
+    const head = await git(prepared.worktree, 'rev-parse', 'HEAD');
+    await expect(reopened.checkCandidate(f.podId, f.input.id, check, f.actor)).rejects.toThrow(
+      'exact clean committed',
+    );
     f.ctx.podRepo.taskRetries!.authorize(
       f.podId,
       'one-fresh-repaired-source-check',
@@ -255,18 +317,19 @@ describe('retained repaired source through real manager checks (provider and eng
       f.actor,
     );
     const retries = f.ctx.podRepo.taskRetries!.state(f.podId);
-    await f.recovery.checkCandidate(
-      f.podId,
-      f.input.id,
-      {
-        expectedGeneration: original.lifecycleGeneration,
-        expectedResultHash: f.input.expectedResultHash,
-        candidateHead: head,
-        reason:
-          'Select committed targeted repair for fresh independent validation; retain original resource',
-      },
-      f.actor,
-    );
+    const exact = { ...check, candidateHead: head };
+    if (!prepareOnly)
+      await expect(
+        reopened.checkCandidate(
+          f.podId,
+          f.input.id,
+          { ...exact, testBudget: { seconds: 1200, reason: 'Do not widen the direct request' } },
+          f.actor,
+        ),
+      ).rejects.toThrow('Select only the repaired source');
+    const selected = await reopened.checkCandidate(f.podId, f.input.id, exact, f.actor);
+    expect(await f.recovery.checkCandidate(f.podId, f.input.id, exact, f.actor)).toEqual(selected);
+    expect(f.deps.enqueue).toHaveBeenCalledTimes(1);
     expect(() => assertSourceDeliveryAllowed(f.ctx.db, f.podId)).toThrow('current exact-source');
     await f.manager.processPod(f.podId);
     const current = f.pod();
@@ -275,6 +338,11 @@ describe('retained repaired source through real manager checks (provider and eng
     expect(current.status, current.failureReason ?? '').toBe('validated');
     expect(record.checked?.result.overall).toBe('pass');
     expect(record.checked?.result.taskReview?.status).toBe('pass');
+    const diff = record.checked?.result.taskReview?.diff;
+    expect(diff).toContain('--- a/obsolete-feature.txt');
+    expect(diff).not.toContain('unrelated-feature.txt');
+    expect(diff).toContain('+++ b/saved-task.txt');
+    expect(f.ctx.validationEngine.validate).toHaveBeenCalledTimes(1);
     expect(record.selected?.head).toBe(head);
     expect(record.prepared?.head).toBe(f.input.checkpointHead);
     expect(current.validationAttempts).toBe(original.validationAttempts + 1);
@@ -285,9 +353,17 @@ describe('retained repaired source through real manager checks (provider and eng
     expect(f.cm.kill).not.toHaveBeenCalled();
     expect(f.cm.start).not.toHaveBeenCalledWith(f.containerId, expect.anything());
     expect(f.cm.stop).not.toHaveBeenCalledWith(f.containerId);
-    expect(await readFile(path.join(original.worktreePath!, 'source.ts'), 'utf8')).not.toContain(
-      'repaired',
-    );
+    expect(await git(originalPath, 'rev-parse', 'HEAD')).toBe(f.input.checkpointHead);
+    expect(await git(originalPath, 'status', '--porcelain')).toBe('');
+    expect(
+      await git(
+        f.root,
+        '--git-dir',
+        remote,
+        'rev-parse',
+        `refs/heads/${original.baseBranch ?? 'main'}`,
+      ),
+    ).toBe(base);
     expect(
       await readFile(path.join(original.worktreePath!, 'ignored-report.txt'), 'utf8'),
     ).toContain('Original report');
