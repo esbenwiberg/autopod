@@ -1980,7 +1980,21 @@ export function createRetainedCheckpointRecovery(deps: {
         const ancestry =
           deps.worktreeManager.assertSourceDescendsFrom ??
           checkpointError('Repair ancestry verification unavailable');
-        await ancestry.call(deps.worktreeManager, record.prepared!.worktree, record.prepared!.head);
+        // Ordinary retained selection binds both ancestry proofs to the same
+        // observed commit, never the private checkout's mutable HEAD.
+        if (requiresIntegratedBase(record))
+          await ancestry.call(
+            deps.worktreeManager,
+            record.prepared!.worktree,
+            record.prepared!.head,
+            source.commitSha,
+          );
+        else
+          await ancestry.call(
+            deps.worktreeManager,
+            record.prepared!.worktree,
+            record.prepared!.head,
+          );
         assertCurrent();
       }
       if (requiresIntegratedBase(record)) {

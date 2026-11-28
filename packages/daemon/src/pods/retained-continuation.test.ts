@@ -168,6 +168,7 @@ describe('explicit retention-safe continuation', () => {
     expect(f.worktrees.assertSourceDescendsFrom).toHaveBeenCalledWith(
       f.prepared.worktree,
       f.prepared.head,
+      candidate,
     );
     expect(f.pod()).toMatchObject({
       status: 'queued',
@@ -190,6 +191,47 @@ describe('explicit retention-safe continuation', () => {
     expect(() => f.ctx.db.prepare('DELETE FROM retained_continuation_sources').run()).toThrow(
       'cannot be deleted',
     );
+  });
+
+  it('refuses an exact candidate omitting the prepared tip even if mutable HEAD descends from it', async () => {
+    const f = await fixture();
+    const before = f.pod();
+    await f.recovery.continueRetained(f.podId, { ...f.input, prepareOnly: true }, f.actor);
+    await f.recovery.wait(f.input.id);
+    const candidate = 'e'.repeat(40);
+    f.worktrees.inspectSourceAdoption.mockResolvedValue({
+      branch: before.branch,
+      commitSha: candidate,
+      treeSha: 'd'.repeat(40),
+      worktreeClean: true,
+    });
+    // Model C -> D -> C: both observations see C, but a proof using
+    // checkout HEAD sees D, which happens to include the saved tip.
+    f.worktrees.assertSourceDescendsFrom = vi.fn(async (_path, ancestor, exactHead) => {
+      if (ancestor === f.prepared.head && exactHead === candidate)
+        throw new Error('Exact candidate is missing the saved tip');
+    });
+    await expect(
+      f.recovery.checkCandidate(
+        f.podId,
+        f.input.id,
+        {
+          expectedGeneration: before.lifecycleGeneration,
+          expectedResultHash: f.input.expectedResultHash,
+          candidateHead: candidate,
+          reason: 'Check exact candidate without losing saved work',
+        },
+        f.actor,
+      ),
+    ).rejects.toThrow('Exact candidate is missing the saved tip');
+    expect(f.worktrees.assertSourceDescendsFrom).toHaveBeenCalledExactlyOnceWith(
+      f.prepared.worktree,
+      f.prepared.head,
+      candidate,
+    );
+    expect(f.pod()).toEqual(before);
+    expect(f.recovery.list(f.podId)[0]).toMatchObject({ selected: null, activated: null });
+    expect(f.deps.enqueue).not.toHaveBeenCalled();
   });
 
   it('pins a human Docker test allowance and uses the existing started admission as its one-shot receipt', async () => {
