@@ -1,4 +1,8 @@
-import type { WorkspaceCheckpointResult } from '../worktrees/sandbox-workspace-checkpoint.js';
+import { AutopodError } from '@autopod/shared';
+import {
+  CHECKPOINT_CAPTURE_UNVERIFIED,
+  type WorkspaceCheckpointResult,
+} from '../worktrees/sandbox-workspace-checkpoint.js';
 import { ValidationSupersededError } from './validation-ownership.js';
 
 export type CheckpointReason = 'interval' | 'completion' | 'destructive' | 'reconcile';
@@ -86,6 +90,7 @@ export class WorkspaceCheckpointController {
     string,
     { promise: Promise<CheckpointDecision>; assertCurrent: () => void; reason: CheckpointReason }
   >();
+  private readonly uncertainCapture = new Set<string>();
   private readonly lastFingerprint = new Map<string, WorkspaceFingerprint>();
   private readonly lastAttemptAt = new Map<string, number>();
   private active = 0;
@@ -169,6 +174,7 @@ export class WorkspaceCheckpointController {
   }
 
   async mayDestroy(podId: string): Promise<boolean> {
+    if (await this.hasUnverifiedCapture(podId)) return false;
     const record = await this.deps.records.latestVerified(podId);
     const age = record?.verifiedAt
       ? this.now() - new Date(record.verifiedAt).getTime()
@@ -262,6 +268,14 @@ export class WorkspaceCheckpointController {
     else this.active--;
   }
 
+  private async hasUnverifiedCapture(podId: string): Promise<boolean> {
+    return (
+      this.uncertainCapture.has(podId) ||
+      (await this.deps.records.latest(podId))?.error?.code === CHECKPOINT_CAPTURE_UNVERIFIED ||
+      this.uncertainCapture.has(podId)
+    );
+  }
+
   private async nextSequence(podId: string): Promise<number> {
     const current = this.sequenceByPod.get(podId);
     const previous = current ?? (await this.deps.records.latest(podId))?.sequence ?? 0;
@@ -285,6 +299,13 @@ export class WorkspaceCheckpointController {
     let shouldRetry = true;
     try {
       assertCurrent();
+      if (await this.hasUnverifiedCapture(podId))
+        throw new AutopodError(
+          'A previous Sandbox checkpoint capture has no verified exit; original workspace retained',
+          CHECKPOINT_CAPTURE_UNVERIFIED,
+          409,
+        );
+      assertCurrent();
       const observed = fingerprint ?? (await this.deps.observe(podId, assertCurrent));
       assertCurrent();
       do {
@@ -293,6 +314,21 @@ export class WorkspaceCheckpointController {
         const sequence = await this.nextSequence(podId);
         assertCurrent();
         result = await this.deps.checkpoint(podId, reason, sequence, assertCurrent);
+        if (result.error?.code === CHECKPOINT_CAPTURE_UNVERIFIED) {
+          this.uncertainCapture.add(podId);
+          // This is a receipt of uncertainty for an attempted capture, not a
+          // source mutation or verified proof. Keep it even after owner drift.
+          await this.deps.records.save({
+            podId,
+            sequence,
+            fingerprint: observed,
+            result,
+            attempts,
+            verifiedAt: null,
+            error: result.error,
+          });
+          throw new AutopodError(result.error.message, result.error.code, 409);
+        }
         try {
           assertCurrent();
         } catch (error) {

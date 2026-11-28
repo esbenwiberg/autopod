@@ -21,7 +21,7 @@ import {
   deriveAgentAttempt,
   hasLatestPersistedAgentTerminalEventComplete,
 } from './agent-execution-policy.js';
-import { BUDGET_CONTINUATION_PENDING } from './budget-stop.js';
+import { BUDGET_CONTINUATION_PENDING, isBudgetStopped } from './budget-stop.js';
 import { canPreserveHostedCodexFinalProofHold } from './codex-final-proof-hold.js';
 import { REWORK_IN_PROGRESS_PREFIX } from './continuation-policy.js';
 import { AgentContinuationSupersededError } from './continuation-preflight.js';
@@ -772,6 +772,7 @@ export function createAgentProcessWorkflow(
         visibleFailurePhase = 'completion';
         await this.handleCompletion(podId);
       } else if (outcome === 'failed') {
+        if (isBudgetStopped(podRepo.getOrThrow(podId))) return;
         const hold = podRepo.taskExecutions?.codexFinalProofHold?.(podId, lifecycleGeneration);
         if (hold) {
           // A Hosted checkpoint preserves source but confers no checks/replay

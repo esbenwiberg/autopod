@@ -1,10 +1,19 @@
 import { randomUUID } from 'node:crypto';
+import { AutopodError } from '@autopod/shared';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createTestContext } from '../test-utils/mock-helpers.js';
+import {
+  CHECKPOINT_CAPTURE_UNVERIFIED,
+  checkpointSandboxWorkspace,
+} from '../worktrees/sandbox-workspace-checkpoint.js';
 import { createPodManager } from './pod-manager.js';
 import { captureSandboxCheckpointAuthority } from './sandbox-checkpoint-policy.js';
 import { captureValidationMutationGuard } from './validation-recovery-policy.js';
-import { WorkspaceCheckpointController } from './workspace-checkpoint-controller.js';
+import {
+  type CheckpointRecord,
+  WorkspaceCheckpointController,
+} from './workspace-checkpoint-controller.js';
+import { createWorkspaceCheckpointRepository } from './workspace-checkpoint-repository.js';
 
 const contexts: ReturnType<typeof createTestContext>[] = [];
 afterEach(() => {
@@ -215,6 +224,117 @@ it('does not record preservation after container replacement during checkpoint',
   expect(f.mark).not.toHaveBeenCalled();
   expect(f.save).not.toHaveBeenCalled();
   expect(f.ctx.containerManager.kill).not.toHaveBeenCalled();
+});
+
+it('persists uncertain capture from the real Sandbox conversion and refuses later requests', async () => {
+  const ctx = createTestContext();
+  contexts.push(ctx);
+  const records = createWorkspaceCheckpointRepository(ctx.db);
+  const operation = Promise.withResolvers<never>();
+  const dispatched = Promise.withResolvers<void>();
+  let stopped = false;
+  vi.mocked(ctx.containerManager.execInContainer).mockImplementation(async () => {
+    dispatched.resolve();
+    return operation.promise;
+  });
+  const pod = createPodManager(ctx.deps).createSession(
+    { profileName: 'test-profile', task: 'Preserve exact capture' },
+    'operator',
+  );
+  const deps = {
+    captureAuthority: () => {
+      const expected = stopped;
+      return () => {
+        if (stopped !== expected)
+          throw new AutopodError('Superseded', 'STALE_VALIDATION_EXECUTION', 409);
+      };
+    },
+    observe: async () => ({ head: 'a'.repeat(40), tree: 'b'.repeat(40), dirty: true }),
+    checkpoint: (id: string, _reason: string, sequence: number, assertCurrent: () => void) =>
+      checkpointSandboxWorkspace({
+        containerManager: ctx.containerManager,
+        containerId: 'original',
+        podId: id,
+        worktreePath: '/unused',
+        sequence,
+        assertCurrent,
+      }),
+    records,
+  };
+  const interval = new WorkspaceCheckpointController(deps).poll(pod.id);
+  void interval.catch(() => {});
+  await dispatched.promise;
+  stopped = true;
+  operation.reject(new AutopodError('Lost response', 'EXEC_EXIT_UNVERIFIED', 409));
+  await expect(interval).rejects.toMatchObject({ code: CHECKPOINT_CAPTURE_UNVERIFIED });
+  expect(await records.latest(pod.id)).toMatchObject<Partial<CheckpointRecord>>({
+    verifiedAt: null,
+    error: expect.objectContaining({ code: CHECKPOINT_CAPTURE_UNVERIFIED, retryable: false }),
+  });
+  const fresh = new WorkspaceCheckpointController(deps);
+  await expect(
+    fresh.request(pod.id, 'completion', undefined, undefined, { freshAfterInterval: true }),
+  ).rejects.toMatchObject({ code: CHECKPOINT_CAPTURE_UNVERIFIED });
+  await expect(fresh.request(pod.id, 'completion')).rejects.toMatchObject({
+    code: CHECKPOINT_CAPTURE_UNVERIFIED,
+  });
+  await expect(fresh.mayDestroy(pod.id)).resolves.toBe(false);
+  expect(ctx.containerManager.execInContainer).toHaveBeenCalledOnce();
+});
+
+it('processPod does not retry a refused budget checkpoint through generic failure cleanup', async () => {
+  const ctx = createTestContext();
+  contexts.push(ctx);
+  const profile = ctx.profileStore.get('test-profile');
+  vi.mocked(ctx.profileStore.get).mockReturnValue({
+    ...profile,
+    executionTarget: 'sandbox',
+    warmImageTag: 'example.azurecr.io/autopod/test-profile:latest',
+    tokenBudgetPolicy: 'hard',
+  });
+  ctx.runtime.suspendForUsage = vi.fn(async () => {});
+  vi.mocked(ctx.runtime.spawn).mockImplementation(async function* () {
+    const timestamp = new Date().toISOString();
+    yield { type: 'status', timestamp, message: 'Started', sessionId: 'budget-worker' };
+    yield {
+      type: 'usage',
+      timestamp,
+      usageSegmentId: 'budget-worker',
+      usageSequence: 1,
+      sessionId: 'budget-worker',
+      totalInputTokens: 101,
+      totalOutputTokens: 1,
+    };
+  });
+  const request = vi.fn(async () => {
+    throw new AutopodError('Lost exit evidence', CHECKPOINT_CAPTURE_UNVERIFIED, 409);
+  });
+  ctx.deps.workspaceCheckpointController = {
+    request,
+    poll: vi.fn(async () => ({ checkpointed: false, degraded: false })),
+  };
+  const manager = createPodManager(ctx.deps);
+  const pod = manager.createSession(
+    {
+      profileName: 'test-profile',
+      task: 'Do not replay a budget checkpoint',
+      tokenBudget: 100,
+      executionTarget: 'sandbox',
+    },
+    'operator',
+  );
+  await manager.processPod(pod.id);
+  const failed = manager.getSession(pod.id);
+  expect(failed).toMatchObject({ status: 'failed', executionTarget: 'sandbox' });
+  expect(failed.failureReason).toContain('Token budget exceeded');
+  expect(failed.containerId).toBeTruthy();
+  expect(failed.finalization?.agentSettledAt).toBeTruthy();
+  expect(failed.finalization?.sourcePreservedAt).toBeNull();
+  expect(request).toHaveBeenCalledOnce();
+  expect(ctx.containerManager.kill).not.toHaveBeenCalled();
+  expect(() => manager.assertCanRework(pod.id)).toThrow(
+    /needs verified worker termination and source preservation/,
+  );
 });
 
 it('does not attempt preservation with unverified native termination', async () => {
