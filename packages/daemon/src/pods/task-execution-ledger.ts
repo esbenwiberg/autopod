@@ -10,6 +10,7 @@ import {
   type TaskExecutionSummary,
 } from '@autopod/shared';
 import type Database from 'better-sqlite3';
+import type { CodexSandboxStartBoundary } from '../containers/codex-sandbox-start-refusal.js';
 import { codexFinalProofHeld, readCodexFinalProofHold } from './codex-final-proof-hold.js';
 import { readComposableUsage } from './composable-usage.js';
 import { COST_PHASE_COLUMNS } from './cost-pod-projection.js';
@@ -80,6 +81,15 @@ export interface TaskExecutionLedger
   hasActiveRun(podId: string): boolean;
   /** Worker runs recorded for this pod alone (not the whole logical task). */
   podRunCount?(podId: string): number;
+  /** Task-wide historical run/attempt exposure, excluding exact non-dispatch receipts. */
+  hasPriorAgentUsageExposure?(podId: string): boolean;
+  recordCodexSandboxNonDispatch?(
+    pod: Pod,
+    providerOrdinal: number,
+    boundary: CodexSandboxStartBoundary,
+  ): boolean;
+  hasCodexSandboxNonDispatch?(pod: Pod): boolean;
+  hasCodexSandboxPredecessorNonDispatch?(pod: Pod): boolean;
   /** Positive settlement evidence for this exact lifecycle, cycle and recorded resource. */
   hasSettledRun?(
     pod: Pick<Pod, 'id' | 'lifecycleGeneration' | 'containerId' | 'executionTarget'>,
@@ -227,6 +237,35 @@ export function createTaskExecutionLedger(db: Database.Database): TaskExecutionL
     };
     assign(podId);
   });
+  function hasPriorAgentUsageExposure(
+    podId: string,
+    archived = false,
+    except?: { runId: string; ordinal: number },
+  ): boolean {
+    // Restore/conversion rehearsal can read a schema predating these receipts.
+    const receipts = db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='codex_sandbox_non_dispatch'",
+      )
+      .get();
+    return Boolean(
+      db
+        .prepare(`SELECT 1 WHERE EXISTS (
+      SELECT 1 FROM retained_task_agent_runs r WHERE r.pod_id=? AND r.id IS NOT ?
+      ${receipts ? `AND NOT EXISTS(SELECT 1 FROM codex_sandbox_non_dispatch n WHERE n.run_id=r.id)` : ''}
+    ) OR EXISTS (
+      SELECT 1 FROM retained_provider_attempts a WHERE a.pod_id=? AND a.ordinal IS NOT ?
+      AND (a.ended_at IS NOT NULL OR ?)
+      ${
+        receipts
+          ? `AND NOT EXISTS(SELECT 1 FROM codex_sandbox_non_dispatch n
+        WHERE n.pod_id=a.pod_id AND n.provider_ordinal=a.ordinal)`
+          : ''
+      }
+    )`)
+        .get(podId, except?.runId ?? null, podId, except?.ordinal ?? null, archived ? 1 : 0),
+    );
+  }
   function snapshot(podId: string): TaskExecutionSummary {
     const identity = membership(podId);
     if (!identity)
@@ -306,19 +345,10 @@ export function createTaskExecutionLedger(db: Database.Database): TaskExecutionL
               outputTokens: row.output_tokens,
               costUsd: row.cost_usd,
             };
-      const priorRuns = (
-        db
-          .prepare('SELECT COUNT(*) AS count FROM retained_task_agent_runs WHERE pod_id = ?')
-          .get(row.id) as {
-          count: number;
-        }
-      ).count;
-      // An opened zero-use provider segment can precede the first runtime event.
-      // Existing runs, settled segments and positive usage demonstrate prior work.
+      // An open provider segment can precede dispatch. Existing runs and
+      // settled segments are ambiguous unless positively proven not dispatched.
       const priorWork =
-        priorRuns > 0 ||
-        (row.history_archived === 1 && attempts.count > 0) ||
-        (attempts.settledCount ?? 0) > 0 ||
+        hasPriorAgentUsageExposure(row.id, row.history_archived === 1) ||
         row.input_tokens > 0 ||
         row.output_tokens > 0 ||
         row.cost_usd > 0 ||
@@ -364,8 +394,12 @@ export function createTaskExecutionLedger(db: Database.Database): TaskExecutionL
         row.token_telemetry_accuracy !== 'repaired' &&
         !composable?.goalObserved
       ) {
-        diagnostics.push(`${row.id}: agent telemetry incomplete`);
-        if (priorWork) nameIncompleteAgentTelemetry(row.id);
+        if (!priorWork && (attempts.settledCount ?? 0) > 0) {
+          diagnostics.push(`${row.id}: prior Codex non-dispatch proven; no agent usage measured`);
+        } else {
+          diagnostics.push(`${row.id}: agent telemetry incomplete`);
+          if (priorWork) nameIncompleteAgentTelemetry(row.id);
+        }
       }
       for (const accepted of readUnmeasuredUsageAcceptances(db, row.id))
         diagnostics.push(
@@ -662,6 +696,77 @@ export function createTaskExecutionLedger(db: Database.Database): TaskExecutionL
           count: number;
         }
       ).count,
+    hasPriorAgentUsageExposure(podId) {
+      const identity = membership(podId);
+      if (!identity) return true;
+      const members = db
+        .prepare('SELECT pod_id AS podId FROM retained_task_executions WHERE task_id=?')
+        .all(identity.taskId) as Array<{ podId: string }>;
+      return members.some((member) => hasPriorAgentUsageExposure(member.podId));
+    },
+    recordCodexSandboxNonDispatch: db.transaction((pod, providerOrdinal, boundary) => {
+      if (pod.executionTarget !== 'sandbox' || !pod.containerId || !pod.finalization) return false;
+      const run = db
+        .prepare(`SELECT r.id FROM task_agent_runs r
+        JOIN pods p ON p.id=r.pod_id AND p.lifecycle_generation=r.generation
+        JOIN provider_attempts a ON a.pod_id=p.id AND a.ordinal=?
+        WHERE r.pod_id=? AND r.generation=? AND r.cycle=? AND p.container_id=?
+          AND p.execution_target='sandbox' AND p.codex_session_id IS NULL
+          AND p.input_tokens=0 AND p.output_tokens=0 AND p.cost_usd=0
+          AND r.ended_at IS NOT NULL AND r.outcome='failed' AND r.failure_category='transient'
+          AND json_extract(r.binding,'$.runtime')='codex'
+          AND json_extract(r.binding,'$.version')=2
+          AND json_extract(r.binding,'$.resource.executionTarget')='sandbox'
+          AND json_extract(r.binding,'$.resource.containerId')=p.container_id
+          AND a.runtime='codex' AND a.ended_at IS NOT NULL AND a.outcome='failed'
+          AND a.classification_category='transient' AND a.native_session_id IS NULL
+          AND a.input_tokens=0 AND a.output_tokens=0 AND a.cost_usd=0`)
+        .get(
+          providerOrdinal,
+          pod.id,
+          pod.lifecycleGeneration,
+          pod.finalization.cycle,
+          pod.containerId,
+        ) as { id: string } | undefined;
+      if (
+        !run ||
+        hasPriorAgentUsageExposure(pod.id, true, { runId: run.id, ordinal: providerOrdinal })
+      )
+        return false;
+      db.prepare(`INSERT INTO codex_sandbox_non_dispatch(run_id,pod_id,provider_ordinal,boundary)
+        VALUES(?,?,?,?) ON CONFLICT (run_id) DO NOTHING`).run(
+        run.id,
+        pod.id,
+        providerOrdinal,
+        boundary,
+      );
+      return true;
+    }),
+    hasCodexSandboxNonDispatch(pod) {
+      if (pod.executionTarget !== 'sandbox' || !pod.containerId || !pod.finalization) return false;
+      return (
+        Boolean(
+          db
+            .prepare(`SELECT 1 FROM codex_sandbox_non_dispatch n
+        JOIN task_agent_runs r ON r.id=n.run_id AND r.pod_id=n.pod_id
+        WHERE r.pod_id=? AND r.generation=? AND r.cycle=?
+          AND json_extract(r.binding,'$.resource.containerId')=?`)
+            .get(pod.id, pod.lifecycleGeneration, pod.finalization.cycle, pod.containerId),
+        ) && !hasPriorAgentUsageExposure(pod.id)
+      );
+    },
+    hasCodexSandboxPredecessorNonDispatch(pod) {
+      if (pod.executionTarget !== 'sandbox' || pod.containerId !== null) return false;
+      return (
+        Boolean(
+          db
+            .prepare(`SELECT 1 FROM codex_sandbox_non_dispatch n
+        JOIN task_agent_runs r ON r.id=n.run_id AND r.pod_id=n.pod_id
+        WHERE r.pod_id=? AND r.generation=?`)
+            .get(pod.id, pod.lifecycleGeneration - 1),
+        ) && !hasPriorAgentUsageExposure(pod.id)
+      );
+    },
     hasActiveRun: (podId) =>
       Boolean(
         db

@@ -32,6 +32,20 @@ active, rather than waiting for `turn.completed` or `task_complete`.
 - Runtime usage metadata is separate from the public `AgentEvent` activity union.
   Existing CLI/mobile activity consumers do not acquire a new wire event kind.
 
+## Hosted startup refusals
+
+A transient sandbox 403, empty activity stream, and missing Codex session ID
+are not proof that the worker never started. A fresh Codex launch can record
+non-dispatch only for a transient refusal during runtime configuration (before
+calling streaming exec) or at the adapter's pre-start wrapper-staging boundary.
+The daemon binds that evidence to the exact settled run and closed provider
+attempt. It retains both records, and omits only their proven non-dispatch
+from historical usage-exposure checks. It does not mark telemetry complete or
+insert a zero-usage sample. Existing startup and worker retry limits, ownership,
+and the confirmed old-sandbox deletion requirement still apply. An ambiguous
+agent-phase 403 remains held; queued legacy retries without a receipt cannot
+be used as proof or replayed.
+
 ## Limits and termination
 
 A hard token cap is checked against measured task-wide usage after each accepted
@@ -95,9 +109,17 @@ event nor a final task summary is process-exit evidence.
    **Validated** allows ordinary separate human approval (including PR-only
    publication); nothing is automatically pushed, and usage stays partial.
 
+Hosted is not eligible for the Docker source-seal route. After a final-proof
+refusal, an observed exit from the exact tracked exec (or verified termination)
+can permit a workspace checkpoint on the reachable original sandbox. An
+unsettled exec is not checkpointed by this path. The checkpoint does not seal
+an exact source for checks, preserve ignored reports, or authorize release of
+the original sandbox. Even on an explicitly unlimited task, a refusal is not
+completion, validation, or publication authority. Measured usage stays partial.
+
 This is prospective and does not infer receipts for old refusals from a log or
-summary. Other execution targets do not qualify for the Docker source-seal route.
-Do not use Resume, Rework or provider continuation to replay a worker on this hold.
+summary. Do not use Resume, Rework or provider continuation to replay a worker
+on this hold.
 
 ## Inline review is not a budget escape
 

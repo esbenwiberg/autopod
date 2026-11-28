@@ -2,6 +2,7 @@ import { rm } from 'node:fs/promises';
 import type { RuntimeEvent as AgentEvent, EscalationRequest } from '@autopod/shared';
 import { AutopodError, generateId, PROVIDER_FAILOVER_HANDOFF_PATH } from '@autopod/shared';
 import { isExecutionCapacityUnverified } from '../configuration/backend-capabilities.js';
+import { CodexSandboxStartRefusal } from '../containers/codex-sandbox-start-refusal.js';
 import { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
 import { type ClaudeRuntime, ResumeSessionNotFoundError } from '../runtimes/claude-runtime.js';
 import type { CodexRuntime } from '../runtimes/codex-runtime.js';
@@ -21,6 +22,7 @@ import {
   hasLatestPersistedAgentTerminalEventComplete,
 } from './agent-execution-policy.js';
 import { BUDGET_CONTINUATION_PENDING } from './budget-stop.js';
+import { canPreserveHostedCodexFinalProofHold } from './codex-final-proof-hold.js';
 import { REWORK_IN_PROGRESS_PREFIX } from './continuation-policy.js';
 import { AgentContinuationSupersededError } from './continuation-preflight.js';
 import { persistEscalation } from './escalation-coordinator.js';
@@ -78,6 +80,7 @@ export function createAgentProcessWorkflow(
     const startingAttempt = deriveAgentAttempt(pod.phaseTokenUsage);
     let visibleFailurePhase: OperatorFailurePhase = 'setup';
     let runtimeEventObserved = false;
+    let dispatchProviderOrdinal: number | undefined;
     const stagedReferenceArchivePaths = new Set<string>();
     let startupAdmission: { id: string; started: number | null } | undefined;
     const finishStartup = (outcome: import('@autopod/shared').TaskRetryOutcome): void => {
@@ -113,6 +116,30 @@ export function createAgentProcessWorkflow(
       return;
     }
 
+    const infrastructure = pod.infrastructureFailure;
+    if (
+      pod.executionTarget === 'sandbox' &&
+      pod.runtime === 'codex' &&
+      !pod.skipAgent &&
+      infrastructure?.phase === 'agent' &&
+      infrastructure.recoveryDisposition === 'automatic_retry_scheduled' &&
+      !podRepo.taskExecutions?.hasCodexSandboxPredecessorNonDispatch?.(pod)
+    ) {
+      const message =
+        'Codex sandbox retry has no exact non-dispatch receipt for the previous lifecycle. Inspect retained execution evidence; no worker replay was attempted.';
+      transition(pod, 'failed', {
+        failureReason: message,
+        completedAt: new Date().toISOString(),
+        infrastructureFailure: {
+          ...infrastructure,
+          safeAgentRestart: false,
+          recoveryDisposition: 'agent_execution_ambiguous',
+          retryNotBefore: null,
+        },
+      });
+      emitActivityError(podId, message, true);
+      return;
+    }
     const networkWait = dockerNetworkCapacityWait(pod);
     if (networkWait && Date.parse(networkWait.retryNotBefore) > Date.now()) return;
 
@@ -713,6 +740,7 @@ export function createAgentProcessWorkflow(
           yield event;
         }
       })();
+      dispatchProviderOrdinal = deps.providerAttemptRepo?.getActive(podId)?.ordinal;
       const outcome = await this.consumeAgentEvents(podId, observedEvents, startingAttempt, {
         generation: lifecycleGeneration,
         containerId,
@@ -744,20 +772,49 @@ export function createAgentProcessWorkflow(
         visibleFailurePhase = 'completion';
         await this.handleCompletion(podId);
       } else if (outcome === 'failed') {
-        // This hold owns a separate, exact stop-and-retain archive. Do not
-        // release a zero-usage worker or treat an ordinary mirror as the seal.
-        if (podRepo.taskExecutions?.codexFinalProofHold?.(podId, lifecycleGeneration)) return;
+        const hold = podRepo.taskExecutions?.codexFinalProofHold?.(podId, lifecycleGeneration);
+        if (hold) {
+          // A Hosted checkpoint preserves source but confers no checks/replay
+          // authority. Docker continues to use the separate Stop & Retain seal.
+          const current = podRepo.getOrThrow(podId);
+          if (canPreserveHostedCodexFinalProofHold(podRepo.taskExecutions, current, hold))
+            await preserveWorkspaceAfterAgentFailure(podId, 'settled Codex final-proof refusal');
+          return;
+        }
         await preserveWorkspaceAfterAgentFailure(podId, 'fatal agent exit');
         await releaseZeroWorkFailure(podId, lifecycleGeneration, containerId);
       }
     } catch (err) {
       if (err instanceof AgentContinuationSupersededError) return;
+      if (!ownsLifecycle(podId, lifecycleGeneration, null)) {
+        finishStartup('unknown');
+        logger.info({ podId, generation: lifecycleGeneration }, 'Discarded stale lifecycle error');
+        return;
+      }
+      const current = podRepo.getOrThrow(podId);
+      const provenNonDispatch =
+        visibleFailurePhase === 'agent' &&
+        err instanceof CodexSandboxStartRefusal &&
+        !runtimeEventObserved &&
+        dispatchProviderOrdinal !== undefined &&
+        pod.containerId !== null &&
+        ownsLifecycle(podId, lifecycleGeneration, pod.containerId) &&
+        !hasDurableAgentExecutionEvidence(current) &&
+        !podRepo.hasInfrastructureBlocker?.(podId) &&
+        !podRepo.retainedCoding?.isOwner(podId) &&
+        !podRepo.recoveryForks?.child(podId) &&
+        podRepo.taskExecutions?.recordCodexSandboxNonDispatch?.(
+          current,
+          dispatchProviderOrdinal,
+          err.boundary,
+        );
       if (startupAdmission) {
-        const current = podRepo.getOrThrow(podId);
         const safeTransient =
           err instanceof SandboxInfrastructureError &&
           !runtimeEventObserved &&
-          (current.skipAgent || !hasDurableAgentExecutionEvidence(current));
+          (provenNonDispatch ||
+            ((visibleFailurePhase === 'setup' || current.runtime !== 'codex') &&
+              (current.skipAgent || !hasDurableAgentExecutionEvidence(current))));
         finishStartup(
           startupAdmission.started === null
             ? 'cancelled'
@@ -765,10 +822,6 @@ export function createAgentProcessWorkflow(
               ? 'transient'
               : 'nonretryable',
         );
-      }
-      if (!ownsLifecycle(podId, lifecycleGeneration, null)) {
-        logger.info({ podId, generation: lifecycleGeneration }, 'Discarded stale lifecycle error');
-        return;
       }
       if (podRepo.hasInfrastructureBlocker?.(podId)) {
         logger.warn(
@@ -787,7 +840,11 @@ export function createAgentProcessWorkflow(
           visibleFailurePhase,
         );
         if (recovered) return;
-        if (!runtimeEventObserved && !hasDurableAgentExecutionEvidence(podRepo.getOrThrow(podId))) {
+        if (
+          (visibleFailurePhase === 'setup' || current.runtime !== 'codex') &&
+          !runtimeEventObserved &&
+          !hasDurableAgentExecutionEvidence(podRepo.getOrThrow(podId))
+        ) {
           closeProviderAttempt(podId, 'aborted');
         }
       }

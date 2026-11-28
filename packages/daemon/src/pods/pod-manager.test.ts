@@ -64,6 +64,7 @@ vi.mock('../providers/memory-reviewer.js', () => ({
 
 import { execFile } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { CodexSandboxStartRefusal } from '../containers/codex-sandbox-start-refusal.js';
 import { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
 
 const mockedExecFile = vi.mocked(execFile);
@@ -1289,27 +1290,57 @@ describe('PodManager', () => {
     expect(ctx.pendingOverrideRepo.list(pod.id)).toEqual([]);
   });
 
-  it('auto-recovers exactly one pre-agent transient sandbox failure and fails closed on unsafe evidence', async () => {
+  it.each([
+    true,
+    false,
+  ])('retries an empty 403 only with exact Codex non-dispatch evidence (%s)', async (proven) => {
     const ctx = createTestContext(undefined, {
       executionTarget: 'sandbox',
+      defaultRuntime: 'codex',
       warmImageTag: 'example.azurecr.io/autopod/test-profile:latest',
     });
+    const attempts = createProviderAttemptRepository(ctx.db);
+    ctx.deps.providerAttemptRepo = attempts;
     ctx.deps.requeueSessionAfterCurrent = vi.fn();
     // This fixture stubs sleeps; cooldown clock behavior has separate coverage.
     ctx.deps.workerInfrastructureRetryBackoffMs = [0];
     ctx.deps.sandboxInfrastructureRecoveryDelay = vi.fn(async () => {});
     // biome-ignore lint/correctness/useYield: models an iterator that throws before its first event
     vi.mocked(ctx.runtime.spawn).mockImplementation(async function* () {
-      throw new SandboxInfrastructureError(403, { 'x-ms-request-id': 'safe-request-id' });
+      const error = new SandboxInfrastructureError(403, { 'x-ms-request-id': 'safe-request-id' });
+      throw proven ? new CodexSandboxStartRefusal('runtime-config', error) : error;
     });
     const manager = createPodManager(ctx.deps);
     const created = manager.createSession(
-      { profileName: 'test-profile', task: 'recover once' },
+      { profileName: 'test-profile', task: 'recover once', tokenBudget: 100 },
       'user-1',
     );
 
     await manager.processPod(created.id);
-
+    expect(attempts.listRaw(created.id)).toMatchObject([
+      { ordinal: 1, outcome: 'failed', nativeSessionId: null, inputTokens: 0 },
+    ]);
+    const ledger = ctx.podRepo.taskExecutions;
+    expect(ledger?.snapshot(created.id).budgetCheck?.status).toBe(
+      proven ? 'below_recorded_limit' : 'unavailable',
+    );
+    expect(ledger?.hasPriorAgentUsageExposure?.(created.id)).toBe(!proven);
+    if (!proven) {
+      expect(ctx.podRepo.getOrThrow(created.id)).toMatchObject({
+        status: 'failed',
+        infrastructureFailure: {
+          recoveryDisposition: 'agent_execution_ambiguous',
+          safeAgentRestart: false,
+        },
+      });
+      expect(ctx.containerManager.kill).not.toHaveBeenCalled();
+      expect(ctx.deps.requeueSessionAfterCurrent).not.toHaveBeenCalled();
+      await expect(manager.resumePod(created.id)).rejects.toMatchObject({
+        code: 'SANDBOX_AGENT_START_UNVERIFIED',
+      });
+      expect(ctx.runtime.spawn).toHaveBeenCalledOnce();
+      return;
+    }
     expect(ctx.podRepo.getOrThrow(created.id)).toMatchObject({
       status: 'queued',
       containerId: null,
@@ -1326,6 +1357,11 @@ describe('PodManager', () => {
 
     expect(ctx.containerManager.spawn).toHaveBeenCalledTimes(2);
     expect(vi.mocked(ctx.runtime.spawn).mock.calls[1]?.[0]).toMatchObject({ task: 'recover once' });
+    expect(attempts.listRaw(created.id)).toMatchObject([
+      { ordinal: 1, outcome: 'failed' },
+      { ordinal: 2, outcome: 'failed' },
+    ]);
+    expect(ledger?.hasPriorAgentUsageExposure?.(created.id)).toBe(false);
     expect(ctx.podRepo.getOrThrow(created.id)).toMatchObject({
       status: 'failed',
       infrastructureRecoveryCount: 1,
@@ -1333,6 +1369,44 @@ describe('PodManager', () => {
         recoveryDisposition: 'automatic_retry_exhausted',
       }),
     });
+  });
+
+  it('does not replay an old queued Codex sandbox retry without a predecessor receipt', async () => {
+    const ctx = createTestContext(undefined, {
+      executionTarget: 'sandbox',
+      defaultRuntime: 'codex',
+      warmImageTag: 'example.azurecr.io/autopod/test-profile:latest',
+    });
+    try {
+      const manager = createPodManager(ctx.deps);
+      const pod = manager.createSession(
+        { profileName: 'test-profile', task: 'Retained', tokenBudget: null },
+        'operator',
+      );
+      ctx.podRepo.incrementLifecycleGeneration(pod.id);
+      ctx.podRepo.update(pod.id, {
+        infrastructureFailure: {
+          source: 'azure-sandbox',
+          code: 'AZURE_SANDBOX_TRANSIENT_FORBIDDEN',
+          phase: 'agent',
+          statusCode: 403,
+          diagnostics: {},
+          safeAgentRestart: true,
+          recoveryDisposition: 'automatic_retry_scheduled',
+          occurredAt: new Date().toISOString(),
+          retryNotBefore: null,
+        },
+      });
+      await manager.processPod(pod.id);
+      expect(manager.getSession(pod.id)).toMatchObject({
+        status: 'failed',
+        infrastructureFailure: { recoveryDisposition: 'agent_execution_ambiguous' },
+      });
+      expect(ctx.containerManager.spawn).not.toHaveBeenCalled();
+      expect(ctx.runtime.spawn).not.toHaveBeenCalled();
+    } finally {
+      ctx.db.close();
+    }
   });
 
   it('keeps exhausted sandbox startup retries across manager restart and Resume without mutating sources', async () => {
@@ -2024,6 +2098,83 @@ describe('PodManager', () => {
       materialized: true,
       quarantineRef: 'refs/autopod-quarantine/preservation/1',
     };
+
+    it.each([
+      true,
+      false,
+    ])('holds unlimited Hosted Codex final-proof timeout and preserves only a settled worker (%s)', async (settled) => {
+      const ctx = createTestContext(undefined, {
+        executionTarget: 'sandbox',
+        defaultRuntime: 'codex',
+        warmImageTag: 'registry.azurecr.io/test:latest',
+      });
+      try {
+        const attempts = createProviderAttemptRepository(ctx.db);
+        ctx.deps.providerAttemptRepo = attempts;
+        ctx.deps.sandboxWorkspaceCheckpoint = vi.fn(async () => completeProof);
+        vi.mocked(ctx.containerManager.getStatus).mockResolvedValue('running');
+        const manager = createPodManager(ctx.deps);
+        const completion = vi.spyOn(manager, 'handleCompletion');
+        const pod = manager.createSession(
+          { profileName: 'test-profile', task: 'Finish', tokenBudget: null },
+          'operator',
+        );
+        vi.mocked(ctx.runtime.spawn).mockImplementation(async function* () {
+          const timestamp = new Date().toISOString();
+          yield { type: 'status', timestamp, message: 'Thread started', sessionId: 'fixture' };
+          yield {
+            type: 'usage',
+            timestamp,
+            usageSegmentId: 'segment',
+            usageSequence: 1,
+            sessionId: 'fixture',
+            totalInputTokens: 80,
+            totalOutputTokens: 7,
+          };
+          yield {
+            type: 'error',
+            timestamp,
+            fatal: true,
+            usageIncomplete: true,
+            codexFinalProofRefusal: 'timeout',
+            message: 'Missing final usage proof',
+            ...(!settled && { executionTermination: 'unverified' as const }),
+          };
+        });
+
+        await manager.processPod(pod.id);
+
+        const current = manager.getSession(pod.id);
+        expect(current).toMatchObject({
+          status: 'failed',
+          containerId: expect.any(String),
+          lastValidationResult: null,
+          inputTokens: 80,
+          outputTokens: 7,
+          tokenTelemetryAccuracy: 'partial',
+          prUrl: null,
+        });
+        expect(attempts.listRaw(pod.id)).toMatchObject([
+          { ordinal: 1, outcome: 'failed', inputTokens: 80, outputTokens: 7 },
+        ]);
+        expect(ctx.podRepo.taskExecutions?.snapshot(pod.id).budgetCheck?.status).toBe('unlimited');
+        expect(
+          ctx.podRepo.taskExecutions?.codexFinalProofHold?.(pod.id, current.lifecycleGeneration),
+        ).toMatchObject({
+          reason: 'timeout',
+          endedAt: settled ? expect.any(String) : null,
+        });
+        expect(ctx.deps.sandboxWorkspaceCheckpoint).toHaveBeenCalledTimes(settled ? 1 : 0);
+        expect(completion).not.toHaveBeenCalled();
+        expect(ctx.containerManager.kill).not.toHaveBeenCalled();
+        await expect(manager.revalidateSession(pod.id)).rejects.toBeDefined();
+        await expect(manager.approveSession(pod.id)).rejects.toBeDefined();
+        await expect(manager.resumePod(pod.id)).rejects.toBeDefined();
+        expect(ctx.runtime.spawn).toHaveBeenCalledOnce();
+      } finally {
+        ctx.db.close();
+      }
+    });
 
     function preservationPod(ctx: TestContext) {
       const manager = createPodManager(ctx.deps);

@@ -27,7 +27,23 @@ const CODEX_FINAL_PROOF_NEXT_STEP =
 export function codexFinalProofNextStep(pod: Pick<Pod, 'id' | 'executionTarget'>): string {
   return pod.executionTarget === 'local'
     ? `Inspect stalled execution in Recovery (GET /pods/${pod.id}/stalled-worker-recovery). Only a verified stopped-resource receipt with an exact clean commit can enter retained checks.`
-    : 'The stopped-Docker source seal does not support this execution target. Retain the original source and resource; no checks or worker replay are authorized by this hold.';
+    : 'A positively settled Hosted worker can preserve a workspace checkpoint, not a checks seal. Retain the original sandbox; this hold authorizes neither checks nor worker replay.';
+}
+
+export function canPreserveHostedCodexFinalProofHold(
+  ledger: TaskExecutionLedger | undefined,
+  pod: Pod,
+  hold: NonNullable<ReturnType<typeof readCodexFinalProofHold>>,
+): boolean {
+  return Boolean(
+    pod.executionTarget === 'sandbox' &&
+      pod.status === 'failed' &&
+      pod.finalization?.cycle === hold.cycle &&
+      hold.endedAt &&
+      ledger?.hasSettledRun?.(pod, hold.cycle) &&
+      !ledger.hasActiveRun(pod.id) &&
+      !ledger.hasUnverifiedTermination(pod.id),
+  );
 }
 
 export function codexFinalProofHeld(): never {

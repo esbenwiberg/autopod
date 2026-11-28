@@ -18,6 +18,13 @@ import type {
 } from '@autopod/shared';
 import { AutopodError, CONTAINER_HOME_DIR } from '@autopod/shared';
 import type { Logger } from 'pino';
+import { CodexSandboxStartRefusal } from '../containers/codex-sandbox-start-refusal.js';
+import {
+  ExecNotDispatchedError,
+  isObservedExitCode,
+  unverifiedExecExit,
+} from '../containers/exec-exit-evidence.js';
+import { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
 import type { ContainerManager, StreamingExecResult } from '../interfaces/container-manager.js';
 import type { EventBus } from '../pods/event-bus.js';
 import type { PodRepository } from '../pods/pod-repository.js';
@@ -285,13 +292,19 @@ export class CodexRuntime implements Runtime {
 
     // Write Codex's config.toml so the CLI picks up escalation + profile MCP servers
     // from disk. Codex reads `~/.codex/config.toml` automatically — no flag required.
-    await this.writeMcpConfig(
-      config.containerId,
-      config.mcpServers,
-      config.executionTarget,
-      config.reasoningEffort,
-      config.env,
-    );
+    try {
+      await this.writeMcpConfig(
+        config.containerId,
+        config.mcpServers,
+        config.executionTarget,
+        config.reasoningEffort,
+        config.env,
+      );
+    } catch (error) {
+      if (config.executionTarget === 'sandbox' && error instanceof SandboxInfrastructureError)
+        throw new CodexSandboxStartRefusal('runtime-config', error);
+      throw error;
+    }
     this.mcpServersBySession.set(config.podId, config.mcpServers);
     this.reasoningEffortBySession.set(config.podId, config.reasoningEffort);
     if (config.customInstructions?.trim()) {
@@ -335,6 +348,14 @@ export class CodexRuntime implements Runtime {
         undefined,
         summary.observed,
       );
+    } catch (error) {
+      if (config.executionTarget === 'sandbox') {
+        if (error instanceof ExecNotDispatchedError)
+          throw CodexSandboxStartRefusal.fromExec(error) ?? error;
+        // After entering execStreaming, a bare 403 is not proof of non-dispatch.
+        if (error instanceof SandboxInfrastructureError) throw unverifiedExecExit(error);
+      }
+      throw error;
     } finally {
       summary.dispose();
     }
@@ -562,18 +583,28 @@ export class CodexRuntime implements Runtime {
       event: CodexUsageConflictEvent,
     ): Promise<CodexUsageConflictEvent> => {
       this.intentionalTerminations.add(handle);
-      const stop = await settlePromiseWithin(
-        Promise.resolve().then(() => handle.kill()),
-        stalledExecKillTimeoutMs(),
-      );
       const reason = event.codexFinalProofRefusal;
+      // Only the tracked exec's observed exit or a verified stop settles a
+      // Hosted refusal. Neither one proves completion or fills missing usage.
+      const observedExit = async () =>
+        isObservedExitCode(await settledOrNull(handle.exitCode).catch(() => null));
+      const hostedRefusal = Boolean(recovery && reason);
+      const settled =
+        (hostedRefusal && (await observedExit())) ||
+        (
+          await settlePromiseWithin(
+            Promise.resolve().then(() => handle.kill()),
+            stalledExecKillTimeoutMs(),
+          )
+        ).status === 'fulfilled' ||
+        (hostedRefusal && (await observedExit()));
       return {
         ...event,
         usageIncomplete: true,
         ...(reason && {
-          message: `Native Codex final usage could not be verified (${reason}). Measured usage retained as partial. For ordinary Docker tasks, inspect Stop & Retain before retained checks; do not Resume or Rework.`,
+          message: `Native Codex final usage could not be verified (${reason}). Measured usage retained as partial. ${recovery ? 'Hosted checks remain blocked; retain the original sandbox.' : 'For ordinary Docker tasks, inspect Stop & Retain before retained checks.'} Do not Resume or Rework.`,
         }),
-        ...(stop.status !== 'fulfilled' && { executionTermination: 'unverified' as const }),
+        ...(!settled && { executionTermination: 'unverified' as const }),
       };
     };
     this.usageAccumulators.set(podId, usageAccumulator);
@@ -703,6 +734,7 @@ export class CodexRuntime implements Runtime {
             message:
               'Codex turn was interrupted, but the previous invocation could not be terminated safely',
             fatal: true,
+            executionTermination: 'unverified',
           };
           interrupted = false;
         }
@@ -716,6 +748,7 @@ export class CodexRuntime implements Runtime {
 
       return (
         interrupted &&
+        !(exitError?.type === 'error' && exitError.executionTermination === 'unverified') &&
         !sawNonRecoverableFatal &&
         !intentionallyTerminated &&
         !outputState.sawComplete
@@ -1258,7 +1291,10 @@ export class CodexRuntime implements Runtime {
       runtimeName: 'codex-runtime',
       podId,
       logger: this.logger,
-    }).catch(() => ({ code: null, timedOut: true }));
+    }).catch((error) => {
+      if (error instanceof ExecNotDispatchedError) throw error;
+      return { code: null, timedOut: true };
+    });
 
     if (exitResult.timedOut) {
       const killResult = await settlePromiseWithin(handle.kill(), stalledExecKillTimeoutMs());
