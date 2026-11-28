@@ -296,7 +296,7 @@ describe('validation inputs persisted effects', () => {
   it.each([
     [true, 'local', 'container'],
     [false, 'local', undefined],
-    [true, 'sandbox', undefined],
+    [true, 'sandbox', 'container'],
     [false, 'sandbox', undefined],
   ] as const)('routes browser facts using native=%s target=%s', async (native, target, expected) => {
     const f = fixture();

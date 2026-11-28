@@ -498,6 +498,7 @@ describe('required fact execution', () => {
     command?: string;
     setupWorktree?: (worktreePath: string) => Promise<void>;
     browserFactExecution?: 'container';
+    executionTarget?: 'local' | 'sandbox';
     containerFactExitCode?: number;
     artifactPath?: string;
   }) {
@@ -554,10 +555,13 @@ describe('required fact execution', () => {
         healthTimeout: 1,
         smokePages: [],
         attempt: 1,
-        task: 'prove browser fact host execution',
+        task: 'prove browser fact execution boundary',
+        executionTarget: options.executionTarget,
         browserFactExecution: options.browserFactExecution,
         hasWebUi: false,
-        worktreePath,
+        // Container facts don't need the host checkout. Checkpoint restoration is
+        // exercised by the separate Sandbox validation cleanup fixtures.
+        worktreePath: options.executionTarget === 'sandbox' ? undefined : worktreePath,
         skipPhases: ['review'],
         diff: `diff --git a/${artifactPath} b/${artifactPath}
 new file mode 100644
@@ -592,8 +596,11 @@ human_review: []
   }
 
   it.each([
-    0, 1,
-  ])('runs an unchanged browser fact in its selected container without host fallback (exit=%s)', async (exitCode) => {
+    ['local', 0],
+    ['local', 1],
+    ['sandbox', 0],
+    ['sandbox', 1],
+  ] as const)('runs an unchanged browser fact with no host fallback (target=%s exit=%s)', async (executionTarget, exitCode) => {
     const command = "node scripts/e2e.mjs --grep 'customer-only creation'";
     const getAvailability = vi.fn(async () => {
       throw new Error('Host must not be used');
@@ -601,6 +608,7 @@ human_review: []
     const { result, execCommands } = await validateBrowserFact({
       command,
       browserFactExecution: 'container',
+      executionTarget,
       containerFactExitCode: exitCode,
       hostBrowserRunner: { getAvailability } as unknown as HostBrowserRunner,
     });
