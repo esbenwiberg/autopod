@@ -95,17 +95,22 @@ describe('repository preparation', () => {
   it.each([
     'success',
     'nonzero',
+    'lost-terminal-read',
+    'lost-terminal-failure',
+    'cleanup-only-zero',
     'lost',
     'mismatch',
     'timeout',
     'cancelled',
     'lost-start',
   ] as const)('observes one long Sandbox preparation through bounded RPCs: %s', async (scenario) => {
-    const f = await fixture('sleep 35 && echo prepared');
+    const f = await fixture('npm ci && npm run bootstrap && npm run verify:worker');
+    timedExec(f, '1 10.00\n2 20.00\n3 30.00\nend 45.00\n');
     vi.useFakeTimers();
     const started = Date.now();
     let launches = 0;
     let stopped = false;
+    let lostTerminalRead = false;
     let root = '';
     const requests = vi.fn<SandboxApiClient['exec']>(async (id, argv, options) => {
       expect(id).toBe('candidate');
@@ -124,7 +129,22 @@ describe('repository preparation', () => {
       } else if (argv[3]?.includes('read_text')) {
         expect(argv.at(-1)).toBe(`${root}/state.json`);
         const terminal = stopped || (scenario !== 'timeout' && Date.now() - started >= 35000);
-        if (scenario === 'lost' && terminal) throw new Error('Lost terminal observation');
+        if ((scenario === 'lost' || (scenario === 'cleanup-only-zero' && !stopped)) && terminal)
+          throw Object.assign(new Error('transport-credential-fixture'), {
+            transport: {
+              failure: 'network',
+              responseStatus: 503,
+              operationId: '11111111-1111-4111-8111-111111111111',
+            },
+          });
+        if (
+          (scenario === 'lost-terminal-read' || scenario === 'lost-terminal-failure') &&
+          terminal &&
+          !lostTerminalRead
+        ) {
+          lostTerminalRead = true;
+          throw new Error('Lost terminal observation');
+        }
         return {
           exitCode: 0,
           stderr: '',
@@ -136,8 +156,18 @@ describe('repository preparation', () => {
             observedExit: terminal,
             ...(terminal
               ? {
-                  exitCode: stopped ? 143 : scenario === 'nonzero' ? 7 : 0,
-                  output: { stdout: Buffer.from('prepared').toString('base64'), stderr: '' },
+                  exitCode:
+                    stopped && scenario !== 'lost-terminal-read' && scenario !== 'cleanup-only-zero'
+                      ? 143
+                      : scenario === 'nonzero' || scenario === 'lost-terminal-failure'
+                        ? 7
+                        : 0,
+                  output: {
+                    stdout: Buffer.from('prepared').toString('base64'),
+                    stderr: Buffer.from('Dependency checksum mismatch: private-fixture').toString(
+                      'base64',
+                    ),
+                  },
                   timedOut: false,
                 }
               : {}),
@@ -146,7 +176,7 @@ describe('repository preparation', () => {
       }
       return { exitCode: 0, stdout: '', stderr: '' };
     });
-    const client = { supportsBoundedExec: true, exec: requests } as unknown as SandboxApiClient;
+    const client = { supportsBoundedExec: true, exec: requests };
     const sandbox = { ...f.cm, execObserved: runSandboxObservedExec.bind(null, client) };
     const cm = new RoutingContainerManager({
       local: f.cm,
@@ -158,7 +188,7 @@ describe('repository preparation', () => {
       f.config,
       cm,
       'candidate',
-      {},
+      { PRIVATE_VALUE: 'private-fixture' },
       {
         record,
         assertCurrent() {
@@ -170,24 +200,52 @@ describe('repository preparation', () => {
     await vi.advanceTimersByTimeAsync(126000);
     const result = await outcome;
     expect(launches).toBe(1);
-    if (scenario === 'success') {
+    if (scenario === 'success' || scenario === 'lost-terminal-read' || scenario === 'lost-start') {
       expect(result).toMatchObject({
         status: 'passed',
         exitCode: 0,
         source,
-        timing: { commandMs: 35000 },
+        timing: {
+          commandMs: scenario === 'lost-terminal-read' ? 35250 : 35000,
+          stages: [
+            { index: 1, status: 'passed' },
+            { index: 2, status: 'passed' },
+            { index: 3, status: 'passed' },
+          ],
+        },
       });
       expect(stopped).toBe(false);
     } else {
+      const failed = scenario === 'nonzero' || scenario === 'lost-terminal-failure';
       expect(result).toBeInstanceOf(Error);
-      expect(stopped).toBe(scenario !== 'nonzero');
-      if (scenario !== 'cancelled')
+      expect(stopped).toBe(!failed);
+      if (scenario === 'cancelled') {
+        expect(record).not.toHaveBeenCalled();
+      } else {
         expect(record).toHaveBeenCalledWith(
           expect.objectContaining({
-            status: scenario === 'nonzero' ? 'failed' : 'unverified',
-            exitCode: scenario === 'nonzero' ? 7 : null,
+            status: failed ? 'failed' : 'unverified',
+            exitCode: failed ? 7 : null,
           }),
         );
+      }
+      if (failed) expect((result as Error).message).toContain('Dependency checksum mismatch');
+      if (scenario === 'cleanup-only-zero') {
+        expect(result).toMatchObject({
+          terminationUnverified: false,
+          execution: { cleanup: 'confirmed', observedExitCode: 0 },
+        });
+        expect((result as Error).message).toContain('result incomplete');
+      }
+      if (scenario === 'lost') {
+        expect(result).toMatchObject({ terminationUnverified: true });
+        expect((result as Error).message).toContain(
+          'Supervisor receipt read unavailable (network, HTTP 503, operation 11111111-1111-4111-8111-111111111111)',
+        );
+      }
+      const published = JSON.stringify(record.mock.calls) + (result as Error).message;
+      expect(published).not.toContain('private-fixture');
+      expect(published).not.toContain('transport-credential-fixture');
     }
   });
 

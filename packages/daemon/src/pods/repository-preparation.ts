@@ -620,18 +620,18 @@ export async function prepareLaunchRepository(
     assertCurrent();
     await readStageTiming(null);
     assertCurrent();
+    const execution = error instanceof ExecInterruptedError ? error.execution : undefined;
+    const exitObserved = isObservedExitCode(execution?.observedExitCode);
     const category =
-      error instanceof ExecInterruptedError && error.execution?.cause === 'timeout'
+      execution?.cause === 'timeout'
         ? 'timed out'
-        : 'exit unverified';
+        : exitObserved
+          ? 'result incomplete'
+          : 'exit unverified';
     return fail(
       `${category}; ${failureDetail(error instanceof Error ? error.message : 'transport unavailable', command, env, options.sensitiveValues ?? [], literals)}`,
-      !(
-        error instanceof ExecInterruptedError &&
-        error.execution?.cleanup === 'confirmed' &&
-        isObservedExitCode(error.execution.observedExitCode)
-      ),
-      error instanceof ExecInterruptedError ? error.execution : undefined,
+      !(execution?.cleanup === 'confirmed' && exitObserved),
+      execution,
     );
   }
   evidence.exitCode = isObservedExitCode(result.exitCode) ? result.exitCode : null;
