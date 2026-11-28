@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { AutopodError } from '@autopod/shared';
+import pino from 'pino';
 import { afterEach, expect, it, vi } from 'vitest';
+import { AzureSandboxApiClient } from '../containers/azure-sandbox-api-client.js';
+import { SandboxContainerManager } from '../containers/sandbox-container-manager.js';
 import { createTestContext } from '../test-utils/mock-helpers.js';
 import {
+  CHECKPOINT_CAPTURE_NOT_DISPATCHED,
   CHECKPOINT_CAPTURE_UNVERIFIED,
   checkpointSandboxWorkspace,
 } from '../worktrees/sandbox-workspace-checkpoint.js';
@@ -280,6 +284,70 @@ it('persists uncertain capture from the real Sandbox conversion and refuses late
   });
   await expect(fresh.mayDestroy(pod.id)).resolves.toBe(false);
   expect(ctx.containerManager.execInContainer).toHaveBeenCalledOnce();
+});
+
+it.each([
+  403, 429,
+])('does not persist a capture hold on a known Azure %s refusal', async (status) => {
+  const logger = pino({ level: 'silent' });
+  const ctx = createTestContext();
+  contexts.push(ctx);
+  const records = createWorkspaceCheckpointRepository(ctx.db);
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockImplementationOnce(async () => new Response('', { status }))
+    .mockImplementationOnce(async () =>
+      Response.json({ exitCode: 17, stdout: '', stderr: 'Observed child failure' }),
+    );
+  const cm = new SandboxContainerManager(
+    new AzureSandboxApiClient(
+      {
+        subscriptionId: 'sub',
+        resourceGroup: 'rg',
+        location: 'swedencentral',
+        sandboxGroup: 'fixture',
+        fetch,
+        credential: {
+          getToken: async () => ({ token: 'fixture', expiresOnTimestamp: Date.now() + 60_000 }),
+        },
+        retry: { maxAttempts: 1 },
+      },
+      logger,
+    ),
+    logger,
+  );
+  const { id } = createPodManager(ctx.deps).createSession(
+    { profileName: 'test-profile', task: 'Preserve after a known rejection' },
+    'operator',
+  );
+  const deps = {
+    captureAuthority: () => () => {},
+    observe: async () => ({ head: 'a'.repeat(40), tree: 'b'.repeat(40), dirty: true }),
+    checkpoint: (podId: string, _reason: string, sequence: number, assertCurrent: () => void) =>
+      checkpointSandboxWorkspace({
+        containerManager: cm,
+        containerId: 'original',
+        podId,
+        worktreePath: '/unused',
+        sequence,
+        assertCurrent,
+      }),
+    records,
+    retryDelaysMs: [],
+  };
+  await expect(new WorkspaceCheckpointController(deps).poll(id)).resolves.toMatchObject({
+    checkpointed: false,
+    result: { error: { code: CHECKPOINT_CAPTURE_NOT_DISPATCHED, retryable: true } },
+  });
+  await expect(
+    new WorkspaceCheckpointController(deps).request(id, 'completion', undefined, undefined, {
+      freshAfterInterval: true,
+    }),
+  ).resolves.toMatchObject({
+    checkpointed: false,
+    result: { error: { code: 'CHECKPOINT_FAILED', message: 'Observed child failure' } },
+  });
+  expect(fetch).toHaveBeenCalledTimes(2);
 });
 
 it('processPod does not retry a refused budget checkpoint through generic failure cleanup', async () => {

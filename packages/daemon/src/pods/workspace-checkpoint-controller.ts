@@ -1,5 +1,6 @@
 import { AutopodError } from '@autopod/shared';
 import {
+  CHECKPOINT_CAPTURE_NOT_DISPATCHED,
   CHECKPOINT_CAPTURE_UNVERIFIED,
   type WorkspaceCheckpointResult,
 } from '../worktrees/sandbox-workspace-checkpoint.js';
@@ -158,7 +159,11 @@ export class WorkspaceCheckpointController {
         // Transport failure is not evidence that the preceding guest command exited.
         try {
           const prior = await predecessor.promise;
-          if (!prior.checkpointed) throw new Error('Interval checkpoint settlement is unverified');
+          if (
+            !prior.checkpointed &&
+            prior.result?.error?.code !== CHECKPOINT_CAPTURE_NOT_DISPATCHED
+          )
+            throw new Error('Interval checkpoint settlement is unverified');
         } catch (error) {
           if (!(error instanceof ValidationSupersededError)) throw error;
         }
@@ -332,7 +337,12 @@ export class WorkspaceCheckpointController {
         try {
           assertCurrent();
         } catch (error) {
-          if (reason === 'interval' && result.error && error instanceof ValidationSupersededError)
+          if (
+            reason === 'interval' &&
+            result.error &&
+            result.error.code !== CHECKPOINT_CAPTURE_NOT_DISPATCHED &&
+            error instanceof ValidationSupersededError
+          )
             throw new Error('Superseded interval checkpoint settlement is unverified', {
               cause: error,
             });

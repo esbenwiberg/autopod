@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify, TextDecoder } from 'node:util';
 import { AutopodError } from '@autopod/shared';
+import { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
 import type { ContainerManager } from '../interfaces/container-manager.js';
 import type { WorkspaceFingerprint } from '../pods/workspace-checkpoint-controller.js';
 import { inspectAdoptionGit, safeAdoptionGit } from './source-adoption-git.js';
@@ -249,6 +250,7 @@ async function inspectUnpublishedRewrite(input: {
 }
 
 export const CHECKPOINT_CAPTURE_UNVERIFIED = 'CHECKPOINT_CAPTURE_UNVERIFIED';
+export const CHECKPOINT_CAPTURE_NOT_DISPATCHED = 'CHECKPOINT_CAPTURE_NOT_DISPATCHED';
 
 function empty(sequence: number, message: string, phase = 'capture'): WorkspaceCheckpointResult {
   return {
@@ -369,6 +371,19 @@ export async function checkpointSandboxWorkspace(
         .catch((error: unknown) => {
           if (error instanceof AutopodError && error.code === 'STALE_VALIDATION_EXECUTION')
             throw error;
+          // Only Azure's explicit rejection-before-processing responses are
+          // known not to have dispatched this guest mutation.
+          if (
+            (error instanceof SandboxInfrastructureError && error.statusCode === 403) ||
+            (error instanceof AutopodError &&
+              error.code === 'AZURE_SANDBOX_HTTP_ERROR' &&
+              error.statusCode === 429)
+          )
+            throw new AutopodError(
+              'Azure rejected the Sandbox checkpoint before execution',
+              CHECKPOINT_CAPTURE_NOT_DISPATCHED,
+              409,
+            );
           throw new AutopodError(
             'Sandbox checkpoint capture exit is unverified; retaining original workspace',
             CHECKPOINT_CAPTURE_UNVERIFIED,
@@ -606,10 +621,18 @@ export async function checkpointSandboxWorkspace(
   } catch (err) {
     if (err instanceof AutopodError) {
       if (err.code === 'STALE_VALIDATION_EXECUTION') throw err;
-      if (err.code === CHECKPOINT_CAPTURE_UNVERIFIED)
+      if (
+        err.code === CHECKPOINT_CAPTURE_UNVERIFIED ||
+        err.code === CHECKPOINT_CAPTURE_NOT_DISPATCHED
+      )
         return {
           ...empty(sequence, err.message),
-          error: { phase: 'capture', code: err.code, retryable: false, message: err.message },
+          error: {
+            phase: 'capture',
+            code: err.code,
+            retryable: err.code === CHECKPOINT_CAPTURE_NOT_DISPATCHED,
+            message: err.message,
+          },
         };
     }
     return empty(sequence, err instanceof Error ? err.message : String(err));
