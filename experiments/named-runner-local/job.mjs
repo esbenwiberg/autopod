@@ -24,6 +24,8 @@ function requireJob(condition, message) {
 }
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const objectId = (type, bytes) =>
+  createHash('sha1').update(`${type} ${bytes.length}\0`).update(bytes).digest('hex');
 const fullSha = /^[a-f0-9]{40}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
@@ -38,6 +40,8 @@ export function selectSource(cwd, sha) {
     timeout: 3000, maxBuffer, stdio: ['ignore', 'pipe', 'pipe'],
   });
   requireJob(git(['cat-file', '-t', sha]).toString() === 'commit\n', 'expected a commit object');
+  requireJob(objectId('commit', git(['cat-file', 'commit', sha], 512 * 1024)) === sha,
+    'commit object identity differs');
   const tree = git(['ls-tree', '-z', '--full-tree', sha, '--', ...files], 8192)
     .toString('utf8').split('\0');
   requireJob(tree.pop() === '' && tree.length === files.length, 'allowlist is incomplete');
@@ -54,7 +58,7 @@ export function selectSource(cwd, sha) {
     requireJob(Number.isSafeInteger(size) && size > 0 && size <= 512 * 1024 &&
       (total += size) <= 2 * 1024 * 1024, 'source byte limit exceeded');
     const bytes = git(['cat-file', 'blob', oid], size);
-    requireJob(bytes.length === size, 'blob size changed');
+    requireJob(bytes.length === size && objectId('blob', bytes) === oid, 'blob identity changed');
     return { path, bytes };
   });
   return { sha, blobs, sourceDigest: sourceDigest(blobs) };

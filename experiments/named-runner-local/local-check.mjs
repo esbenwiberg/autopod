@@ -66,7 +66,13 @@ function resultFromSerial(child, key, job, binding) {
     function consume(chunk) {
       const parts = chunk.toString('latin1').split('\n');
       for (const [index, part] of parts.entries()) {
-        if (pending.length + part.length > 5000) overflow = true;
+        if (pending.length + part.length > 5000) {
+          if (!overflow && (pending + part.slice(0, 11)).startsWith('APNR_CHECK ')) {
+            finish(new Error('guest frame exceeds limit'));
+            return;
+          }
+          overflow = true;
+        }
         if (!overflow) pending += part;
         if (index === parts.length - 1) break;
         if (!overflow && pending.startsWith('APNR_CHECK ')) {

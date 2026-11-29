@@ -22,6 +22,9 @@ test('selects only fixed ordinary committed blobs and detects mutated bytes', (t
   assert.deepEqual(changed.blobs.map((blob) => blob.path), files);
   assert.notEqual(changed.sourceDigest, source.sourceDigest);
   assert.throws(() => selectSource(repo.root, repo.baseline.slice(0, 12)), /full commit/);
+  const disguisedRef = 'a'.repeat(40);
+  repo.git('update-ref', `refs/heads/${disguisedRef}`, repo.baseline);
+  assert.throws(() => selectSource(repo.root, disguisedRef));
   const job = jobSpec({ ...source, runner: 'macbook' });
   source.blobs[0].bytes[0] ^= 1;
   assert.throws(() => stageSource(source, job, join(scratch(t), 'source')), /changed/);
