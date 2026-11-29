@@ -33,6 +33,7 @@ export async function exportSandboxWorkspace(
   const excludeArgs = tarExcludeArgs(excludes);
   try {
     assertDirectoryExtractionCurrent(options);
+    options?.onExportStep?.('archive creation');
     const result = await client.exec(
       sandboxId,
       [
@@ -57,6 +58,7 @@ export async function exportSandboxWorkspace(
       );
     }
     assertDirectoryExtractionCurrent(options);
+    options?.onExportStep?.('part listing');
     const listing = await client.listFiles(sandboxId, remote);
     const parts = listing.entries.map((entry) => entry.name).sort();
     if (
@@ -65,6 +67,7 @@ export async function exportSandboxWorkspace(
     ) {
       throw new Error('Sandbox workspace archive has missing or unexpected parts');
     }
+    options?.onExportStep?.('download and unpack');
     const unpack = extract();
     const links: Array<{ name: string; relative: string; target: string }> = [];
     const directories: Array<{ name: string; mode: number }> = [];

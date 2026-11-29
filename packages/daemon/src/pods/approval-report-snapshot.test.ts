@@ -208,7 +208,13 @@ describe('ordinary sandbox approval report preservation', () => {
   ])('%s preservation failure retains the running sandbox and prevents auto-approval', async (kind) => {
     const f = fixture();
     f.podRepo.update('prepare', { autoApprove: true });
-    vi.mocked(f.cm.extractDirectoryFromContainer).mockRejectedValueOnce(new Error('export failed'));
+    vi.mocked(f.cm.extractDirectoryFromContainer).mockImplementationOnce(
+      async (_id, _src, _target, _excludes, guard) => {
+        guard?.onExportStarted?.();
+        guard?.onExportStep?.('part listing');
+        throw new Error('provider response containing private workspace details');
+      },
+    );
     await f.passValidation(kind === 'revalidation');
     await new Promise((resolve) => setImmediate(resolve));
     expect(f.pod()).toMatchObject({
@@ -216,7 +222,8 @@ describe('ordinary sandbox approval report preservation', () => {
       containerId: 'container-123',
       artifactsPath: null,
     });
-    expect(f.pod().failureReason).toContain('reports could not be preserved before stop');
+    expect(f.pod().failureReason).toContain('Workspace report export failed during part listing.');
+    expect(f.pod().failureReason).not.toContain('private workspace details');
     expect(f.cm.stop).not.toHaveBeenCalled();
     expect(f.cm.kill).not.toHaveBeenCalled();
     expect(f.calls.approveSession).not.toHaveBeenCalled();

@@ -14,6 +14,10 @@ export interface DirectoryExtractionOptions {
   preserveRootMode?: boolean;
   /** Called after verified wakeup, before export; permits separate wake/copy budgets. */
   onExportStarted?: () => void;
+  /** Daemon-selected diagnostic phase; never remote command output or workspace paths. */
+  onExportStep?: (
+    step: 'archive creation' | 'part listing' | 'download and unpack' | 'host mirror',
+  ) => void;
   signal?: AbortSignal;
   /** Synchronous ownership check immediately before collection and publication; throws if stale. */
   assertCurrent?: () => void;

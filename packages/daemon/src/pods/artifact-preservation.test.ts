@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -48,6 +48,27 @@ describe('artifact snapshot publication', () => {
     expect((await readdir(root)).sort()).toEqual(
       [path.basename(published), `${path.basename(published)}.receipt.json`].sort(),
     );
+    expect(config.containerManager.kill).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes a rejected inventory from a failed transfer without publishing a receipt', async () => {
+    const config = options();
+    vi.mocked(config.containerManager.extractDirectoryFromContainer).mockImplementation(
+      async (_id, _src, target, _excludes, guard) => {
+        guard?.onExportStarted?.();
+        const file = path.join(target, 'private-report');
+        await writeFile(file, '');
+        await truncate(file, 1_073_741_825);
+      },
+    );
+    await expect(
+      collectArtifactSnapshot({ ...config, wakeupTimeoutMs: 50_000 }),
+    ).rejects.toMatchObject({
+      code: 'ARTIFACT_PRESERVATION_FAILED',
+      message:
+        'Workspace report export failed during snapshot inventory and receipt. Original resources retained; retry approval after resolving preservation.',
+    });
+    expect(await readdir(root)).toEqual([]);
     expect(config.containerManager.kill).not.toHaveBeenCalled();
   });
 

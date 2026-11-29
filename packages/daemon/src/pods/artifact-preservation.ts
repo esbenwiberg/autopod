@@ -23,6 +23,7 @@ export async function collectArtifactSnapshot(options: {
   excludes?: string[];
 }): Promise<string> {
   let stage: 'wakeup' | 'export' = options.wakeupTimeoutMs === undefined ? 'export' : 'wakeup';
+  let exportStep = 'export staging';
   const failure = (cause?: unknown) => {
     // Keep actionable wakeup outcomes intact through the approval/API boundary.
     // A generic copy failure must not turn an unresolved request into retry advice.
@@ -61,7 +62,7 @@ export async function collectArtifactSnapshot(options: {
             : 'Retained sandbox wakeup failed; check sandbox availability.'
           : timedOut
             ? 'Workspace report export timed out.'
-            : 'Workspace report export failed.';
+            : `Workspace report export failed during ${exportStep}.`;
       error.message = `${detail} Original resources retained; retry approval after resolving preservation.`;
     }
     return error;
@@ -118,6 +119,9 @@ export async function collectArtifactSnapshot(options: {
         assertCurrent: () => {
           if (expired || !options.isCurrent()) throw failure();
         },
+        onExportStep: (step) => {
+          exportStep = step;
+        },
         onExportStarted: () => {
           if (expired || !options.isCurrent()) throw failure();
           if (stage === 'wakeup') {
@@ -141,6 +145,7 @@ export async function collectArtifactSnapshot(options: {
     if (timer) clearTimeout(timer);
     if (!options.isCurrent()) throw failure();
     snapshot = path.join(options.artifactRoot, `generation-${options.generation}-${randomUUID()}`);
+    exportStep = 'snapshot inventory and receipt';
     await writeArtifactSnapshotReceipt(
       staging,
       snapshot,
@@ -149,6 +154,7 @@ export async function collectArtifactSnapshot(options: {
       options.approvalBinding,
     );
     if (!options.isCurrent()) throw failure();
+    exportStep = 'snapshot publication';
     await rename(staging, snapshot);
     return snapshot;
   } catch (cause) {
