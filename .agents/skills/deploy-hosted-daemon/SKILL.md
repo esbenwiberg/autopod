@@ -77,7 +77,7 @@ bounded retry window is a deployment failure.
 - **`--force` means explicit interruption authority.** Use it only after the
   user explicitly approves restarting despite the exact restart-blocking pods.
   It overrides a verified ordinary lifecycle count with loud warnings. Unknown
-  counts and unverified disposal candidates still stop the deploy. Build,
+  counts, unverified disposal candidates and an unavailable drain still stop the deploy. Build,
   reviewer/browser prewarm, bundle verification and service health still apply.
 - **Deps changed = different deploy.** If `package.json`/`pnpm-lock.yaml` moved
   between live and target, the node_modules-reuse shortcut is invalid. The script
@@ -133,8 +133,8 @@ on the box (pruning always protects both current and previous-live, on top of th
 
 - `az login` done, on the right subscription.
 - You can mint a daemon token (`ap token`) for the API observation and drain.
-  Without it the preflight uses the VM database and a normal deployment cannot
-  acquire the drain. The audited bootstrap path still requires the final VM gate.
+  Without it the preflight uses the VM database and deployment stops at drain
+  acquisition.
 - You're deploying a commit that's actually pushed to `origin` — the VM clones
   from GitHub, not from your laptop's working tree. Uncommitted local changes
   will NOT ship.

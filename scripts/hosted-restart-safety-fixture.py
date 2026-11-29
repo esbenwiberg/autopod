@@ -36,6 +36,14 @@ def seed(database, mode):
             db.execute("INSERT INTO hosted_deploy_drain(singleton,actor_user_id,expires_at) VALUES (1,'fixture',?)",
                        (EXPIRY,))
         db.execute("INSERT INTO profiles(name) VALUES ('fixture')")
+        db.execute("INSERT INTO pod_fleet_archives VALUES ('inventory-held',?,'fixture','fixture',NULL)",
+                   (NOW,))
+        if mode == "archived-ordinary":
+            db.execute("""INSERT INTO pods(id,profile_name,task,model,branch,user_id,status)
+                VALUES ('ordinary-archive','fixture','synthetic work','fixture-model',
+                        'fixture-branch','fixture-user','running')""")
+            db.execute("INSERT INTO pod_fleet_archives VALUES ('ordinary-archive',?,'fixture','fixture',NULL)",
+                       (NOW,))
         for index, (pid, cid) in enumerate(PODS.items()):
             task, generation = "task:" + pid, 1
             path = "/example/worktrees/" + pid
@@ -44,7 +52,8 @@ def seed(database, mode):
                 container_id,worktree_path,execution_target,profile_snapshot,require_sidecars)
                 VALUES (?,'fixture','synthetic work','fixture-model','fixture-branch','fixture-user',
                 'review_required',?,?,?,?,?)""",
-                       (pid, cid, path, target, "{}", '["example"]' if mode == "sidecar" and index == 0 else None))
+                       (pid, cid, path, target, '{"name":"fixture","executionTarget":"local","testPipeline":null}',
+                        '["example"]' if mode == "sidecar" and index == 0 else None))
             db.execute("INSERT INTO logical_tasks VALUES (?,?,?)", (task, pid, NOW))
             db.execute("INSERT INTO task_executions VALUES (?,?,?,NULL,?)", (pid, "execution:" + pid, task, NOW))
             request = {"requestKey": "delete", "expectedGeneration": generation,
@@ -104,7 +113,9 @@ def seed(database, mode):
 def serve(database, socket_path, state_path):
     # Stand in for MainPID with a real open DB descriptor. The production gate
     # still reads /proc and verifies that the socket and DB belong to this host.
-    with open(database, "rb"):
+    with sqlite3.connect(database) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("SELECT count(*) FROM pods").fetchone()
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
                 pass

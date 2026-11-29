@@ -20,9 +20,8 @@
 #
 #   --target <sha|ref>   Commit/ref to deploy (default: origin/main HEAD).
 #   --yes                Skip the confirm-before-swap prompt (CI / unattended).
-#   --force              Explicitly restart despite active restart-blocking pods and,
-#                        when an older daemon cannot serve the drain endpoint, audibly
-#                        bootstrap this feature. All non-pod safety gates still apply.
+#   --force              Explicitly restart despite a verified ordinary blocking count.
+#                        Requires the deployment drain and a verified final gate.
 #   --full               Force clean clone + full `pnpm install` (no node_modules
 #                        reuse). Auto-selected when deps changed or live sha is
 #                        not present locally.
@@ -236,11 +235,11 @@ api_active_count() {
 # Stream the checked-out helper over Run Command. The live release need only
 # have the existing schema. No files are installed or copied into its tree.
 restart_safety_command() {
-  local review_ids="$1" drain="$2"
+  local review_ids="$1" drain="$2" phase="$3"
   printf '%s\n' "
 restart_safety() {
   gate_pid=\$(systemctl show $SERVICE --property=MainPID --value) || return 1
-  gate_result=\$(timeout 30s sudo -n -u $SERVICE_USER -H -- python3 -I -B - \"\$gate_pid\" /data/autopod/autopod.db /var/run/docker.sock '$review_ids' '$drain' <<'PY_RESTART_SAFETY'
+  gate_result=\$(timeout 30s sudo -n -u $SERVICE_USER -H -- python3 -I -B - \"\$gate_pid\" /data/autopod/autopod.db /var/run/docker.sock '$review_ids' '$drain' '$phase' <<'PY_RESTART_SAFETY'
 $RESTART_SAFETY_SOURCE
 PY_RESTART_SAFETY
   ) || return 1
@@ -258,7 +257,7 @@ vm_db_active_count() {
   local raw
   if raw="$(remote "
 set -eu
-$(restart_safety_command "$1" "$DRAIN_EXPIRY")
+$(restart_safety_command "$1" "$DRAIN_EXPIRY" "$GATE_PHASE")
 restart_safety
 ")"; then
     local count
@@ -268,7 +267,11 @@ restart_safety
     if [ "$count" != '?' ]; then printf '%s\n' "$count"; return; fi
   fi
   printf '%s\n' "$raw" >&2
-  echo '?'
+  if printf '%s\n' "$raw" | grep -qxF DEPLOY_DRAIN_UNVERIFIED; then
+    echo 'drain?'
+  else
+    echo '?'
+  fi
 }
 
 active_count() {
@@ -294,6 +297,7 @@ TOKEN="$(ap token 2>/dev/null || true)"
 DAEMON="$(grep -E '^daemon:' "$HOME/.autopod/config.yaml" | awk '{print $2}')"
 DRAIN_RESPONSE=""
 DRAIN_EXPIRY=""
+GATE_PHASE=preflight
 ACTIVE="$(active_count)"
 note "active (restart-blocking) pods: $ACTIVE"
 if [ "$ACTIVE" != "0" ] && [ "$ACTIVE" != "?" ]; then
@@ -339,8 +343,7 @@ esac
 # ---- deployment drain -----------------------------------------------------
 # The initial active-pod snapshot is not enough: a pod can be created while the
 # staged release builds. A durable daemon-owned drain closes admission, then we
-# take a second snapshot before proceeding. An explicit --force is the sole
-# auditable bootstrap path for an older daemon that cannot expose this endpoint.
+# take a second snapshot before proceeding.
 DEPLOY_DRAIN_ACTIVE=0
 release_hosted_deploy_drain() {
   if [ "$DEPLOY_DRAIN_ACTIVE" -eq 1 ]; then
@@ -361,24 +364,25 @@ if [ -n "$TOKEN" ] && [ -n "$DAEMON" ]; then
     --data '{"ttlSeconds":1800}')" || DRAIN_RESPONSE=""
 fi
 
-if DRAIN_EXPIRY="$(printf '%s' "$DRAIN_RESPONSE" | python3 "$RESTART_SAFETY_PY" drain 2>/dev/null)"; then
-  DEPLOY_DRAIN_ACTIVE=1
-  trap release_hosted_deploy_drain EXIT
-  note "hosted deployment drain active"
+DRAIN_EXPIRY="$(printf '%s' "$DRAIN_RESPONSE" | python3 "$RESTART_SAFETY_PY" drain 2>/dev/null)" ||
+  die "cannot verify the hosted deployment drain — refusing deployment"
+DEPLOY_DRAIN_ACTIVE=1
+trap release_hosted_deploy_drain EXIT
+note "hosted deployment drain active"
 
-  ACTIVE_AFTER_DRAIN="$(active_count)"
-  [ "$ACTIVE_AFTER_DRAIN" != "?" ] ||
-    die "could not determine active pods after drain activation — refusing deployment"
-  if [ "$ACTIVE_AFTER_DRAIN" != "0" ]; then
-    if [ "$FORCE" -eq 0 ]; then
-      die "${ACTIVE_AFTER_DRAIN} restart-blocking pod(s) remain after drain activation — refusing deployment"
-    fi
-    note "FORCE: $ACTIVE_AFTER_DRAIN restart-blocking pod(s) still active after drain"
+GATE_PHASE=post-drain
+ACTIVE_AFTER_DRAIN="$(active_count)"
+if [ "$ACTIVE_AFTER_DRAIN" = 'drain?' ]; then
+  DEPLOY_DRAIN_ACTIVE=0 # the drain no longer matches this deployment
+  die "could not verify the drain after activation — refusing deployment"
+fi
+[ "$ACTIVE_AFTER_DRAIN" != "?" ] ||
+  die "could not determine active pods after drain activation — refusing deployment"
+if [ "$ACTIVE_AFTER_DRAIN" != "0" ]; then
+  if [ "$FORCE" -eq 0 ]; then
+    die "${ACTIVE_AFTER_DRAIN} restart-blocking pod(s) remain after drain activation — refusing deployment"
   fi
-elif [ "$FORCE" -eq 1 ]; then
-  note "FORCE BOOTSTRAP: drain endpoint unavailable or rejected; final VM-database active-pod gate remains mandatory"
-else
-  die "cannot activate hosted deployment drain; refusing unprotected rollout (use --force only for audited bootstrap)"
+  note "FORCE: $ACTIVE_AFTER_DRAIN restart-blocking pod(s) still active after drain"
 fi
 
 # ---- confirm --------------------------------------------------------------
@@ -603,15 +607,16 @@ if [ "$STAGE_ONLY" -eq 1 ]; then
 fi
 
 # ---- final restart-blocking-pod gate + atomic swap ------------------------
-# The drain blocks new admission for ordinary deployments. The forced bootstrap
-# path still gets this last check, but cannot provide the same admission guarantee.
-# Query SQLite on the VM rather than relying on an access token that may have
-# expired during build/prewarm. The assertion and restart deliberately share
+# The drain blocks new admission. Query the VM instead of relying on an access
+# token that may have expired during build/prewarm. The assertion and restart share
 # one remote shell to minimize the interval between observation and switch.
 note "swapping symlink + restarting $SERVICE"
 final_gate_refused() {
   if printf '%s\n' "$SWAP_OUT" | grep -qxF FINAL_GATE_REFUSED; then
     SWAP_ATTEMPTED=0 # explicit pre-switch refusal: the maintenance drain may be released
+    if printf '%s\n' "$SWAP_OUT" | grep -qxF DEPLOY_DRAIN_UNVERIFIED; then
+      DEPLOY_DRAIN_ACTIVE=0
+    fi
     die "final gate refused before the release switch — live release $LIVE_SHA unchanged, nothing to roll back"
   fi
 }
@@ -626,7 +631,7 @@ if [ \"\$(basename \"\$PREV\")\" != '$LIVE_SHA' ]; then
   exit 1
 fi
 FORCE=$FORCE
-$(restart_safety_command "" "$DRAIN_EXPIRY")
+$(restart_safety_command "" "$DRAIN_EXPIRY" switch)
 if ! FINAL_RESULT=\$(restart_safety) || [ \"\$(readlink $CURRENT_LINK)\" != \"\$PREV\" ]; then
   echo 'Final restart safety or live release identity could not be verified'
   echo FINAL_GATE_REFUSED

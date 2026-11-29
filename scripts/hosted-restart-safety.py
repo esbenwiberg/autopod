@@ -18,11 +18,16 @@ BLOCKING = (
 ).split()
 KNOWN = set(BLOCKING + "research_ready queued failed complete handoff killed".split())
 DOCKER_ID = re.compile(r"[a-f0-9]{64}")
+ENGINE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9:._-]{0,255}")
 POD_ID = re.compile(r"[a-zA-Z0-9_-]{1,128}")
 MAX_BODY = 8 * 1024 * 1024
 
 
 class Refusal(Exception):
+    pass
+
+
+class DrainRefusal(Refusal):
     pass
 
 
@@ -69,7 +74,7 @@ def api_count():
             review_ids.append(pod["id"])
         elif pod["status"] in BLOCKING:
             count += 1
-    if count or not review_ids:
+    if not review_ids:
         return count
     require(len(review_ids) <= 64, "too many API review candidates")
     return "review:" + ",".join(review_ids)
@@ -171,7 +176,10 @@ class Docker(http.client.HTTPConnection):
             self.request("GET", route)
             response = self.getresponse()
             require(response.status == 200, "Docker GET failed for " + route)
-            return decode(response.read(MAX_BODY + 1))
+            length = response.length
+            body = response.read(MAX_BODY + 1)
+            require(length is None or len(body) == length, "Docker response body is incomplete")
+            return decode(body)
         finally:
             self.close()
 
@@ -179,7 +187,7 @@ class Docker(http.client.HTTPConnection):
         st = self.path.stat()
         require(stat.S_ISSOCK(st.st_mode), "configured Docker endpoint is not a socket")
         info = self.get("/info")
-        require(isinstance(info, dict) and isinstance(info.get("ID"), str) and info["ID"].strip()
+        require(isinstance(info, dict) and isinstance(info.get("ID"), str) and ENGINE_ID.fullmatch(info["ID"])
                 and type(info.get("Containers")) is int and 0 <= info["Containers"] <= 4096
                 and type(info.get("ContainersRunning")) is int and info["ContainersRunning"] == 0
                 and type(info.get("ContainersPaused")) is int and info["ContainersPaused"] == 0
@@ -228,6 +236,7 @@ UNSUPPORTED = {
     "open or external reviewer": """isolated_reviewer_runs WHERE pod_id=:pod
         AND (execution_target IS NOT 'local' OR state NOT IN ('completed','failed') OR cleanup IS NOT 'clean')""",
     "managed execution": "managed_pods WHERE pod_id=:pod",
+    "native Goal execution": "pod_goals WHERE pod_id=:pod",
     "external delivery": "external_delivery_observations WHERE pod_id=:pod",
     "pipeline action": """action_audit WHERE pod_id=:pod
         AND action_name IN ('ado.run_test_pipeline','ado_run_test_pipeline')""",
@@ -272,18 +281,28 @@ def check_profile(db, pod):
                 and execution["sidecars"] == {}, "unsupported launch snapshot topology")
     else:
         # Legacy execution settings can still come from the live profile.
-        profile = db.execute("SELECT test_pipeline FROM profiles WHERE name=?",
-                             (pod["profile_name"],)).fetchone()
-        require(profile is not None and (profile["test_pipeline"] is None
-                or decode(profile["test_pipeline"]) is None), "live legacy profile or pipeline is unsupported")
-        require(object_of(pod["profile_snapshot"]).get("testPipeline") is None,
-                "external test pipeline configured in legacy snapshot")
+        name = pod["profile_name"]
+        for _ in range(6):
+            profile = db.execute("SELECT extends,test_pipeline FROM profiles WHERE name=?", (name,)).fetchone()
+            require(profile is not None and (profile["test_pipeline"] is None
+                    or decode(profile["test_pipeline"]) is None), "live legacy profile or pipeline is unsupported")
+            name = profile["extends"]
+            if name is None:
+                break
+        else:
+            raise Refusal("unsupported legacy profile inheritance")
+        frozen = object_of(pod["profile_snapshot"])
+        require(frozen["name"] == pod["profile_name"]
+                and frozen["executionTarget"] in (None, "local") and frozen["testPipeline"] is None,
+                "legacy profile snapshot has unsupported topology")
 
 
 def execution_claims(db, pod, engine):
     pid, generation, cid = (pod[key] for key in ("id", "lifecycle_generation", "container_id"))
     require(pod["execution_target"] == "local" and pod["agent_mode"] == "auto"
-            and pod["output_mode"] != "workspace" and isinstance(cid, str)
+            and pod["output_mode"] == "pr" and pod["output_target"] in ("pr", "branch")
+            and isinstance(pod["worktree_path"], str) and pod["worktree_path"].startswith("/")
+            and isinstance(pod["branch"], str) and pod["branch"] and isinstance(cid, str)
             and DOCKER_ID.fullmatch(cid) and type(generation) is int and generation >= 0,
             "unsupported local task or missing exact container identity")
     task = db.execute("""
@@ -296,6 +315,7 @@ def execution_claims(db, pod, engine):
         WHERE pod_id=? OR task_id=? ORDER BY rowid LIMIT 3""", (pid, task["task_id"])).fetchall()
     require(0 < len(intents) <= 2, "exact operator disposal fence unavailable")
     prior_intent = None
+    keys = {}
     for intent in intents:
         request, actor, subject = (object_of(intent[key]) for key in ("request", "actor", "subject"))
         require(intent["pod_id"] == pid and intent["task_id"] == task["task_id"]
@@ -317,6 +337,7 @@ def execution_claims(db, pod, engine):
                         ("status", "container_id", "execution_target", "worktree_path", "branch")),
                 "operator disposal does not bind the current exact human subject")
         prior_intent = request["intent"]
+        keys[intent["request_key"]] = prior_intent
 
     require(not any(pod[key] is not None for key in (
         "linked_pod_id", "fix_pod_id", "depends_on_pod_id", "recovery_worktree_path", "series_id"
@@ -330,7 +351,6 @@ def execution_claims(db, pod, engine):
 
     ids = {cid}
     engine_bound = False
-    keys = {intent["request_key"] for intent in intents}
     for event in db.execute("""SELECT e.* FROM operator_disposal_events e
         WHERE e.pod_id=? ORDER BY e.sequence""", (pid,)):
         kind, evidence = event["kind"], decode(event["evidence"])
@@ -355,7 +375,7 @@ def execution_claims(db, pod, engine):
             if kind == "diagnostic":
                 require(isinstance(evidence.get("message"), str), "invalid disposal diagnostic")
             elif kind == "complete":
-                require(evidence.get("state") == "stopped",
+                require(keys[event["request_key"]] == "kill" and evidence.get("state") == "stopped",
                         "disposal outcome conflicts with the retained current container")
             else:
                 require(evidence.get("target") == kind.split(":", 1)[1] != "",
@@ -409,13 +429,22 @@ def execution_claims(db, pod, engine):
             ids.add(evidence["id"])
             engine_bound |= evidence["id"] == cid
     require(engine_bound, "current container has no durable binding to the observed Docker engine")
-    require(db.execute("""SELECT 1 FROM pods WHERE id<>? AND container_id IN
-        (SELECT value FROM json_each(?)) LIMIT 1""", (pid, json.dumps(sorted(ids)))).fetchone() is None,
+    require(db.execute("""WITH ids AS (SELECT value FROM json_each(:ids))
+        SELECT 1 FROM pods WHERE id<>:pod AND container_id IN ids
+        UNION ALL SELECT 1 FROM task_agent_runs WHERE pod_id<>:pod
+            AND json_extract(binding,'$.resource.containerId') IN ids
+        UNION ALL SELECT 1 FROM validation_dispatches WHERE pod_id<>:pod
+            AND json_extract(binding,'$.containerId') IN ids
+        UNION ALL SELECT 1 FROM retained_finalization_resources WHERE pod_id<>:pod AND container_id IN ids
+        LIMIT 1""", {"pod": pid, "ids": json.dumps(sorted(ids))}).fetchone() is None,
         "another pod claims an exact container")
     return ids
 
 
-def vm_count(pid, db_name, socket_name, expected_reviews, drain):
+def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase):
+    require(phase in ("preflight", "post-drain", "switch"), "unknown gate phase")
+    if not drain and phase != "preflight":
+        raise DrainRefusal("deployment drain is required for this gate")
     db_path, socket_path = Path(db_name), Path(socket_name)
     start = service_config(pid, db_path)
     db_identity = file_identity(db_path)
@@ -426,14 +455,15 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain):
         db.execute("BEGIN")
         if drain:
             row = db.execute("SELECT expires_at FROM hosted_deploy_drain WHERE singleton=1").fetchone()
-            require(row is not None and row["expires_at"] == drain, "deployment drain changed or disappeared")
+            if row is None or row["expires_at"] != drain:
+                raise DrainRefusal("deployment drain changed or disappeared")
         statuses = db.execute("SELECT DISTINCT status FROM pods").fetchall()
         require(all(row["status"] in KNOWN for row in statuses), "unknown pod status in live database")
         count = db.execute("SELECT count(*) FROM pods WHERE status IN (" +
                            ",".join("?" for _ in BLOCKING) + ") AND status <> 'review_required'",
                            BLOCKING).fetchone()[0]
         reviews = db.execute("""SELECT id,status,lifecycle_generation,container_id,execution_target,
-            agent_mode,output_mode,worktree_path,branch,linked_pod_id,fix_pod_id,depends_on_pod_id,
+            agent_mode,output_mode,output_target,worktree_path,branch,linked_pod_id,fix_pod_id,depends_on_pod_id,
             recovery_worktree_path,series_id,depends_on_pod_ids,require_sidecars,sidecar_container_ids,
             test_run_branches,profile_name,profile_snapshot,launch_config_digest
             FROM pods WHERE status='review_required' LIMIT 65""").fetchall()
@@ -469,12 +499,17 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain):
             require(docker.inventory() == inventory and docker.identity() == identity,
                     "Docker inventory or engine changed during qualification")
         db.rollback()
-        require(db.execute("PRAGMA data_version").fetchone()[0] == version
-                and file_identity(db_path) == db_identity
+        require(file_identity(db_path) == db_identity
                 and service_config(pid, db_path, socket_path if candidates else None) == start,
                 "daemon or database changed during qualification")
-        require(not drain or datetime.fromisoformat(drain.replace("Z", "+00:00")) > datetime.now(timezone.utc),
-                "deployment drain expired before restart")
+        if drain:
+            row = db.execute("SELECT expires_at FROM hosted_deploy_drain WHERE singleton=1").fetchone()
+            if row is None or row["expires_at"] != drain:
+                raise DrainRefusal("deployment drain changed or disappeared")
+            if datetime.fromisoformat(drain.replace("Z", "+00:00")) <= datetime.now(timezone.utc):
+                raise DrainRefusal("deployment drain expired before restart")
+        require(db.execute("PRAGMA data_version").fetchone()[0] == version,
+                "database changed during qualification")
         return count
 
 
@@ -491,4 +526,6 @@ except (Refusal, OSError, sqlite3.Error, ValueError, KeyError, TypeError, http.c
     # Only controlled refusal text is printed. SQLite, Docker and config may contain secrets.
     reason = str(error) if isinstance(error, Refusal) else type(error).__name__
     print("Restart safety unverified: " + reason, file=sys.stderr)
+    if isinstance(error, DrainRefusal):
+        print("DEPLOY_DRAIN_UNVERIFIED", file=sys.stderr)
     sys.exit(1)

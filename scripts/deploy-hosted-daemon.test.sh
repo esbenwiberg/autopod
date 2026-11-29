@@ -41,6 +41,7 @@ case "$*" in
     fi ;;
   *'hosted-deploy-drain'*)
     if [[ "$*" == *'-X DELETE'* ]]; then echo removed >"$DEPLOY_TEST_DRAIN_REMOVED"; fi
+    if [[ "$*" == *'-X POST'* && "${DEPLOY_TEST_DRAIN_FAIL:-0}" = 1 ]]; then exit 22; fi
     if [[ "$*" == *'-X POST'* && -n "${DEPLOY_TEST_POST_DRAIN_DOCKER:-}" ]]; then
       echo "$DEPLOY_TEST_POST_DRAIN_DOCKER" >"$DEPLOY_TEST_DOCKER_STATE"
     fi
@@ -122,6 +123,13 @@ case "$remote_script" in
     # Like Run Command: transport success even when the guest script exits 1.
     if [ -n "${DEPLOY_TEST_FINAL_DOCKER:-}" ]; then
       echo "$DEPLOY_TEST_FINAL_DOCKER" >"$DEPLOY_TEST_DOCKER_STATE"
+    fi
+    if [ "${DEPLOY_TEST_FINAL_DRAIN_CHANGED:-0}" = 1 ]; then
+      python3 - "$DEPLOY_TEST_FIXTURE_DB" <<'PYDRAIN'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE hosted_deploy_drain SET expires_at='2099-01-02T00:00:00.000Z'")
+PYDRAIN
     fi
     export DEPLOY_TEST_GATE_FINAL=1
     if [ "${DEPLOY_TEST_TRUNCATE_REMOTE:-0}" = 1 ]; then
@@ -225,9 +233,9 @@ start_gate_fixture() {
   python3 "$gate_fixture" seed "$fixture_db" "$mode"
   (
     cd /
-    unset DOCKER_HOST
-    if [ "$mode" = remote-host ]; then export DOCKER_HOST=tcp://remote.example:2376; fi
-    exec env DB_PATH="$fixture_db" python3 "$gate_fixture" serve "$fixture_db" "$fixture_socket" "$fixture_state"
+    settings=(PATH="$PATH" DB_PATH="$fixture_db")
+    if [ "$mode" = remote-host ]; then settings+=(DOCKER_HOST=tcp://remote.example:2376); fi
+    exec env -i "${settings[@]}" python3 "$gate_fixture" serve "$fixture_db" "$fixture_socket" "$fixture_state"
   ) &
   fixture_pid=$!
   for ((i=0; i<100; i++)); do
@@ -258,7 +266,7 @@ refused_gate() {
 }
 
 start_gate_fixture idle
-fixture_digest="$(sha256sum "$fixture_db")"
+fixture_digest="$(sha256sum "$fixture_db" "$fixture_db-wal")"
 for api in complete unavailable partial malformed bad-row; do
   reset_fixture
   case "$api" in
@@ -271,7 +279,7 @@ for api in complete unavailable partial malformed bad-row; do
   esac || { cat "$tmp/real-gate-out" >&2; exit 1; }
   grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
   [ "$(wc -l <"$tmp/db-preflight")" -eq 2 ]
-  [ "$(sha256sum "$fixture_db")" = "$fixture_digest" ]
+  [ "$(sha256sum "$fixture_db" "$fixture_db-wal")" = "$fixture_digest" ]
 done
 
 for item in 'running:idle state is unverified' 'current-missing:current container missing' \
@@ -292,6 +300,10 @@ DEPLOY_TEST_FINAL_DOCKER=inspect-error refused_gate 'final gate refused before t
 [ -e "$tmp/drain-removed" ]
 printf 'idle\n' >"$fixture_state"
 review_page='[{"id":"not-in-db","status":"review_required"}]' refused_gate 'API and live database disagree'
+DEPLOY_TEST_DRAIN_FAIL=1 refused_gate 'cannot verify the hosted deployment drain' --force
+[ ! -e "$tmp/drain-removed" ]
+DEPLOY_TEST_FINAL_DRAIN_CHANGED=1 refused_gate 'deployment drain changed or disappeared' --force
+[ ! -e "$tmp/drain-removed" ]
 
 for item in 'wrong-subject:does not bind the current exact human subject' \
   'foreign-engine:unknown or foreign engine' 'remote-host:not the supported local socket' \
@@ -299,6 +311,7 @@ for item in 'wrong-subject:does not bind the current exact human subject' \
   'unbound-engine:no durable binding to the observed Docker engine' \
   'sandbox:unsupported local task' 'sidecar:unsupported topology in require_sidecars' \
   'reviewer:open or external reviewer' 'external-reviewer:open or external reviewer' \
+  'archived-ordinary:1 restart-blocking pod(s)' \
   'pipeline:pipeline action' 'missing-drain:deployment drain changed or disappeared'; do
   start_gate_fixture "${item%%:*}"
   refused_gate "${item#*:}"
