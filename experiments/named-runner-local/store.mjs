@@ -1,0 +1,122 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { lstatSync, realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+export const runnerIds = ['macbook', 'mini'];
+export const fixture = 'hello-linux-v1';
+export const fixtureOutput = 'Autopod offline Linux fixture v1\n';
+export const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
+export const fixtureInput = digest(fixture);
+export const bodyLimit = 8192;
+
+export function requireThat(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+export function privateRoot(path) {
+  const root = realpathSync(path);
+  const stat = lstatSync(root);
+  requireThat(
+    root === resolve(path) && stat.isDirectory() && stat.uid === process.getuid() &&
+      (stat.mode & 0o777) === 0o700,
+    'state root must be a canonical, owned 0700 directory',
+  );
+  return root;
+}
+
+export function openStore(path) {
+  const root = privateRoot(path);
+  const db = new DatabaseSync(resolve(root, 'custody.sqlite'));
+  db.exec(`
+    PRAGMA busy_timeout = 5000;
+    PRAGMA synchronous = FULL;
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE IF NOT EXISTS runners (
+      id TEXT PRIMARY KEY, generation TEXT NOT NULL, online INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS attempts (
+      attempt TEXT PRIMARY KEY, allocation TEXT UNIQUE NOT NULL,
+      runner TEXT NOT NULL, generation TEXT NOT NULL, input TEXT NOT NULL,
+      launch TEXT NOT NULL, phase TEXT NOT NULL, lease TEXT, seal TEXT,
+      cancelled INTEGER NOT NULL DEFAULT 0, released INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS capacity ON attempts(runner)
+      WHERE phase NOT IN ('deleted');
+    CREATE TABLE IF NOT EXISTS imports (
+      attempt TEXT PRIMARY KEY REFERENCES attempts(attempt),
+      receipt TEXT NOT NULL UNIQUE, digest TEXT NOT NULL, bytes TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state = 'pending')
+    );
+  `);
+  return { root, db };
+}
+
+export function transaction(db, work) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = work();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+export function identity(row) {
+  const { attempt, allocation, runner, generation, input, launch } = row;
+  return { attempt, allocation, runner, generation, input, launch };
+}
+
+export function exact(db, binding) {
+  const row = db.prepare('SELECT * FROM attempts WHERE attempt = ?').get(binding.attempt);
+  requireThat(row && Object.entries(identity(row)).every(([key, value]) => binding[key] === value),
+    'allocation identity mismatch');
+  const enrollment = db.prepare('SELECT * FROM runners WHERE id = ?').get(row.runner);
+  requireThat(enrollment?.generation === row.generation, 'runner generation revoked');
+  requireThat(row.phase !== 'deleted', 'allocation superseded or deleted');
+  return row;
+}
+
+export function admission(db, request, launch) {
+  switch (request.op) {
+    case 'enroll': {
+      requireThat(runnerIds.includes(request.runner), 'unknown runner');
+      const generation = randomUUID();
+      db.prepare(`
+        INSERT INTO runners VALUES (?, ?, 1)
+        ON CONFLICT(id) DO UPDATE SET generation = excluded.generation, online = 1
+      `).run(request.runner, generation);
+      return { runner: request.runner, generation };
+    }
+    case 'online': {
+      requireThat(typeof request.online === 'boolean', 'invalid availability');
+      const updated = db.prepare('UPDATE runners SET online = ? WHERE id = ? AND generation = ?')
+        .run(Number(request.online), request.runner, request.generation);
+      requireThat(updated.changes === 1, 'runner generation revoked');
+      return { online: request.online };
+    }
+    case 'claim': {
+      requireThat(request.os === 'linux' && request.fixture === fixture, 'incompatible guest');
+      requireThat(runnerIds.includes(request.runner), 'unknown runner');
+      const enrollment = db.prepare('SELECT * FROM runners WHERE id = ?').get(request.runner);
+      requireThat(enrollment?.generation === request.generation, 'runner generation revoked');
+      if (!enrollment.online) return { waiting: 'offline' };
+      const existing = db.prepare("SELECT * FROM attempts WHERE runner = ? AND phase != 'deleted'")
+        .get(request.runner);
+      if (existing) return { waiting: 'busy' };
+      const binding = {
+        attempt: randomUUID(), allocation: randomUUID(), runner: request.runner,
+        generation: request.generation, input: fixtureInput, launch,
+      };
+      db.prepare(`
+        INSERT INTO attempts(attempt, allocation, runner, generation, input, launch, phase)
+        VALUES (?, ?, ?, ?, ?, ?, 'reserved')
+      `).run(...Object.values(binding));
+      return { binding };
+    }
+    default:
+      throw new Error('unknown operation');
+  }
+}
