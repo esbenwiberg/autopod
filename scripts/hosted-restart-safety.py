@@ -350,7 +350,7 @@ def execution_claims(db, pod, engine):
         require(db.execute("SELECT 1 FROM " + query + " LIMIT 1", {"pod": pid}).fetchone() is None, reason)
 
     ids = {cid}
-    engine_bound = False
+    engine_bound = set()
     for event in db.execute("""SELECT e.* FROM operator_disposal_events e
         WHERE e.pod_id=? ORDER BY e.sequence""", (pid,)):
         kind, evidence = event["kind"], decode(event["evidence"])
@@ -394,7 +394,7 @@ def execution_claims(db, pod, engine):
                     and DOCKER_ID.fullmatch(target["id"]), "disposal target has an unknown or foreign engine")
             if target["kind"] == "docker_container":
                 ids.add(target["id"])
-                engine_bound |= target["id"] == cid
+                engine_bound.add(target["id"])
 
     for run in db.execute("SELECT * FROM task_agent_runs WHERE pod_id=?", (pid,)):
         binding = object_of(run["binding"])["resource"]
@@ -413,6 +413,7 @@ def execution_claims(db, pod, engine):
         require(decode(binding["resourceScope"]) == ["docker", engine, binding["containerId"]],
                 "validation dispatch has an unknown or foreign engine")
         ids.add(binding["containerId"])
+        engine_bound.add(binding["containerId"])
     for allocation in db.execute("""SELECT a.*,f.kind,f.evidence FROM retained_allocation_attempts a
         LEFT JOIN retained_allocation_facts f ON f.attempt_id=a.id AND f.kind<>'create-reply'
         WHERE a.pod_id=? OR a.task_id=?""", (pid, task["task_id"])):
@@ -427,8 +428,11 @@ def execution_claims(db, pod, engine):
                     "allocation has an unknown or foreign engine")
         if allocation["role"] == "container":
             ids.add(evidence["id"])
-            engine_bound |= evidence["id"] == cid
-    require(engine_bound, "current container has no durable binding to the observed Docker engine")
+            engine_bound.add(evidence["id"])
+    require(cid in engine_bound, "current container has no durable binding to the observed Docker engine")
+    # A worker binding's local target identifies a backend, not an engine.
+    # An exact ID must be anchored before this engine can establish its absence.
+    require(ids <= engine_bound, "historical container has no durable binding to the observed Docker engine")
     require(db.execute("""WITH ids AS (SELECT value FROM json_each(:ids))
         SELECT 1 FROM pods WHERE id<>:pod AND container_id IN ids
         UNION ALL SELECT 1 FROM task_agent_runs WHERE pod_id<>:pod

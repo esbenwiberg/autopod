@@ -51,12 +51,15 @@ bounded retry window is a deployment failure.
 - **A narrow restart exception applies to disposal-fenced local tasks.** The
   gate looks for an exact accepted human Kill or Delete for the current
   generation and subject of an ordinary `review_required` Docker task. It
-  checks execution history and auxiliary admissions, binds the current container
-  to the daemon's configured local engine, and requires a complete, stable
-  engine inventory with every container exited. Exact containers present in the
-  inventory must independently inspect as owned and exited. An earlier full
-  container ID can be missing from this complete idle inventory even when
-  legacy discard still lacks historical ownership or closure proof.
+  checks execution history and auxiliary admissions, verifies a durable binding
+  for each exact current and historical container to the configured local engine,
+  and requires a complete, stable engine inventory with every container exited.
+  An exact validation dispatch scope, Docker allocation record, or disposal
+  target can establish the engine binding. A worker record marked `local` alone
+  leaves its engine unknown and blocks restart. Containers present in the
+  inventory must independently inspect as owned and exited. An earlier,
+  engine-bound container can be absent from the idle inventory while legacy
+  discard still lacks historical ownership or closure proof.
 - **Restart qualification leaves cleanup pending.** Worktrees, bridges, receipts,
   review history and custody can remain. A stopped receipt by itself cannot
   qualify a pod. Missing or stale fences, a missing current container, conflicting

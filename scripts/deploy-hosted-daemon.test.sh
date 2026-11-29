@@ -309,6 +309,7 @@ for item in 'wrong-subject:does not bind the current exact human subject' \
   'foreign-engine:unknown or foreign engine' 'remote-host:not the supported local socket' \
   'foreign-validation:validation dispatch has an unknown or foreign engine' \
   'unbound-engine:no durable binding to the observed Docker engine' \
+  'unbound-worker:legacy-replaced-one: historical container has no durable binding to the observed Docker engine' \
   'sandbox:unsupported local task' 'sidecar:unsupported topology in require_sidecars' \
   'reviewer:open or external reviewer' 'external-reviewer:open or external reviewer' \
   'archived-ordinary:1 restart-blocking pod(s)' \

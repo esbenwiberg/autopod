@@ -87,6 +87,8 @@ def seed(database, mode):
                     VALUES (?,?,1,1,?,?,?,'failed')""",
                            ("run:" + pid, pid, json.dumps({"resource": {
                                "executionTarget": "local", "containerId": previous}}), NOW, NOW))
+                if mode == "unbound-worker" and index == 1:
+                    continue
                 dispatch = "dispatch:" + pid
                 db.execute("INSERT INTO validation_dispatches VALUES (?,?,?,?,?,?,?,?)",
                            (dispatch, pid, task, generation, 1, "admission:" + pid, json.dumps({
