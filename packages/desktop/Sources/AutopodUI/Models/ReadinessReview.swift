@@ -287,7 +287,9 @@ public extension SeriesReadinessReview {
         if let readiness = owner.readinessReview, readiness.scope == .series {
             return fromDaemonScopedSnapshot(readiness, owner: owner, seriesPods: inputPods)
         }
-        let pods = inputPods.isEmpty ? [owner] : inputPods
+        let pods = owner.prUrl == nil
+            ? inputPods
+            : [owner] + inputPods.filter { sharesApprovalScope(with: owner, sibling: $0) }
         guard let seriesId = owner.seriesId, pods.count > 1 else { return nil }
 
         let orderedPods = pods.sorted { lhs, rhs in
@@ -390,11 +392,20 @@ public extension SeriesReadinessReview {
         )
     }
 
+    // The desktop pod does not carry prMode. Only use sibling approval evidence on
+    // the published shared branch: a branch-only contribution or the same PR.
+    private static func sharesApprovalScope(with owner: Pod, sibling: Pod) -> Bool {
+        guard let pr = owner.prUrl, sibling.id != owner.id,
+              let seriesId = owner.seriesId, sibling.seriesId == seriesId,
+              sibling.branch == owner.branch else { return false }
+        return sibling.prUrl.map { $0 == pr } ?? (sibling.pod.output == .branch)
+    }
+
     // A missing member snapshot is reviewable; an explicit unavailable review is a hold.
     private static func explicitHold(for owner: Pod, seriesPods: [Pod]) -> ReadinessReview? {
         if let review = owner.readinessReview, review.status == .notAvailable { return review }
         return seriesPods.lazy
-            .filter { $0.id != owner.id }
+            .filter { sharesApprovalScope(with: owner, sibling: $0) }
             .compactMap(\.readinessReview)
             .first { $0.status == .notAvailable }
     }

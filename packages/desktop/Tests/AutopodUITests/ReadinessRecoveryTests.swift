@@ -18,7 +18,8 @@ func retainedSeriesReadinessHoldsApprovalUntilSettlement(blocked: Bool) throws {
     areas: [], findings: [])
   var owner = Pod(id: "retained-pr", status: .validated, pod: PodConfig(agentMode: .auto, output: .pr),
     branch: "feature/series", profileName: "fixture", model: "fixture",
-    startedAt: Date(timeIntervalSince1970: 20), seriesId: "retained-series", readinessReview: ready)
+    startedAt: Date(timeIntervalSince1970: 20), prUrl: URL(string: "https://example.invalid/pull/1"),
+    seriesId: "retained-series", readinessReview: ready)
   var member = Pod(id: "sibling", status: .validated, pod: PodConfig(agentMode: .auto, output: .branch),
     branch: "feature/series", profileName: "fixture", model: "fixture",
     startedAt: Date(timeIntervalSince1970: 10), seriesId: "retained-series")
@@ -60,6 +61,44 @@ func retainedSeriesReadinessHoldsApprovalUntilSettlement(blocked: Bool) throws {
   #expect(settled.status == .ready)
   #expect(ReadinessTab(pod: owner, seriesReadiness: settled).canApprove)
   #expect(owner.readinessApprovalStatus(seriesReadiness: settled)?.canApproveFromHeader == true)
+}
+
+@Test(arguments: [false, true]) @MainActor
+func heldStackedSiblingDoesNotBlockIndependentPRApproval(blocked: Bool) throws {
+  let ready = ReadinessReview(status: .ready, summary: "Ready to release.", computedAt: Date(),
+    areas: [], findings: [])
+  let owner = Pod(id: "independent-pr", status: .validated, pod: PodConfig(agentMode: .auto, output: .pr),
+    branch: "feature/independent", profileName: "fixture", model: "fixture",
+    startedAt: Date(timeIntervalSince1970: 20), prUrl: URL(string: "https://example.invalid/pull/1"),
+    seriesId: "stacked-series", readinessReview: ready)
+  let summary = blocked ? "Retained release is blocked." : "Checks passed. Saving reports…"
+  let hold = ReadinessReview(status: .notAvailable, summary: summary, computedAt: Date(),
+    areas: [], findings: [ReadinessFinding(
+      id: blocked ? "retained-release-blocked" : "retained-release-saving-reports",
+      area: .validation, severity: blocked ? .error : .info, title: summary, detail: summary, sourceRefs: [])])
+  var sibling = Pod(id: "held-pr", status: .validated, pod: PodConfig(agentMode: .auto, output: .pr),
+    branch: "feature/held", profileName: "fixture", model: "fixture",
+    startedAt: Date(timeIntervalSince1970: 10), prUrl: URL(string: "https://example.invalid/pull/2"),
+    seriesId: "stacked-series", readinessReview: hold)
+  let scopedReady = ReadinessReview(status: .ready, summary: "Series ready.", computedAt: Date(),
+    scope: .series, areas: [], findings: [])
+
+  // Separate PR identities stay independent, even if branch names happen to overlap.
+  for branch in ["feature/held", owner.branch] {
+    sibling.branch = branch
+    let pods = [sibling, owner]
+    let rollup = SeriesReadinessReview.rollup(for: owner, seriesPods: pods)
+    #expect(rollup == nil)
+    #expect(owner.readinessApprovalStatus(seriesReadiness: rollup)?.canApproveFromHeader == true)
+    #expect(ReadinessTab(pod: owner, seriesReadiness: rollup).canApprove)
+    let scoped = try #require(SeriesReadinessReview.fromDaemonScopedSnapshot(scopedReady, owner: owner, seriesPods: pods))
+    #expect(scoped.status == .ready)
+    #expect(ReadinessTab(pod: owner, seriesReadiness: scoped).canApprove)
+
+    let siblingRollup = SeriesReadinessReview.rollup(for: sibling, seriesPods: pods)
+    #expect(sibling.readinessApprovalStatus(seriesReadiness: siblingRollup)?.canApproveFromHeader == false)
+    #expect(!ReadinessTab(pod: sibling, seriesReadiness: siblingRollup).canApprove)
+  }
 }
 
 // These render tests share process-global AppKit accessibility settings.
