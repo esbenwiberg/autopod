@@ -324,6 +324,8 @@ export function createValidationPassDelivery(captured: ValidationPassCaptured) {
     if (checksOnly && postAdvisoryPod.containerId) {
       // Capture while this verified execution resource is still Running. Approval
       // can verify the exact receipt without a second cold resume just to read reports.
+      const assertReportsCurrent = () =>
+        advisoryPublicationOwnership(validatedPod, result, validationRecord?.id).assertCurrent();
       const artifactsPath = await collectArtifactSnapshot({
         containerManager: containerManagerFactory.get(postAdvisoryPod.executionTarget),
         containerId: postAdvisoryPod.containerId,
@@ -336,11 +338,7 @@ export function createValidationPassDelivery(captured: ValidationPassCaptured) {
         cycle: postAdvisoryPod.finalization?.cycle ?? 0,
         isCurrent: () => {
           try {
-            advisoryPublicationOwnership(
-              validatedPod,
-              result,
-              validationRecord?.id,
-            ).assertCurrent();
+            assertReportsCurrent();
             return true;
           } catch {
             return false;
@@ -348,9 +346,17 @@ export function createValidationPassDelivery(captured: ValidationPassCaptured) {
         },
         excludes: APPROVAL_SNAPSHOT_EXCLUDES,
         wakeupTimeoutMs: 150_000,
+      }).catch((err: unknown) => {
+        if (!checkpoint.binding.continuation) throw err;
+        assertReportsCurrent();
+        // The checkpoint owner records the missing reports as a durable block.
+        // Do not route an already-validated continuation into agent error cleanup.
+        logger.error({ err, podId }, 'Retained continuation report capture failed');
+        return null;
       });
-      advisoryPublicationOwnership(validatedPod, result, validationRecord?.id).assertCurrent();
+      assertReportsCurrent();
       podRepo.update(podId, { artifactsPath });
+      if (!artifactsPath) return;
     }
     if (!checksOnly && needsApprovalReportSnapshot(postAdvisoryPod)) {
       const assertReportsCurrent = () =>

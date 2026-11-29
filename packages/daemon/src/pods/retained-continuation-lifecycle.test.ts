@@ -2,8 +2,12 @@ import { execFile } from 'node:child_process';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import type { OperatorTarget, Pod } from '@autopod/shared';
+import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { podRoutes } from '../api/routes/pods.js';
 import { createFailingValidationResult } from '../test-utils/mock-helpers.js';
+import { deferred } from '../test-utils/resource-helpers.js';
 import {
   materializeCheckpointFixture,
   retainedCheckpointFixture,
@@ -121,6 +125,189 @@ describe('retained repaired source through real manager checks (provider and eng
     expect(f.ctx.runtime.spawn).not.toHaveBeenCalled();
     expect(f.worktrees.pushBranch).not.toHaveBeenCalled();
     expect(f.cm.kill).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'success',
+    'report failure',
+  ] as const)('projects retained release readiness only after the checked receipt (%s)', async (outcome) => {
+    const f = await retainedCheckpointFixture('validation');
+    fixtures.push(f);
+    vi.stubEnv('DATA_DIR', f.root);
+    await materializeCheckpointFixture(f);
+    f.worktrees.selectRetainedContinuationSource = vi.fn(async (input) => {
+      const source = await f.worktrees.inspectSourceAdoption(input.worktreePath, input.branch);
+      return {
+        head: source.commitSha,
+        tree: source.treeSha,
+        baseCommitSha: f.input.checkpointHead,
+      };
+    });
+    const validate = vi.mocked(f.ctx.validationEngine.validate).getMockImplementation();
+    if (!validate) throw new Error('Missing validation fixture');
+    vi.mocked(f.ctx.validationEngine.validate).mockImplementation(async (config) => ({
+      ...(await validate(config)),
+      taskReview: {
+        status: 'pass',
+        reasoning: 'Independent retained source review',
+        issues: [],
+        model: 'fixture',
+        screenshots: [],
+        diff: config.diff,
+      },
+    }));
+    const retries = f.ctx.podRepo.taskRetries;
+    if (!retries) throw new Error('Missing retry ledger');
+    retries.authorize(
+      f.podId,
+      'retained-release-readiness',
+      'Run one fresh check without restarting the original execution',
+      f.actor,
+    );
+    await f.recovery.continueRetained(f.podId, f.input, f.actor);
+    await f.recovery.wait(f.input.id);
+
+    const capturing = deferred();
+    const releaseCapture = deferred();
+    const stopping = deferred();
+    const releaseStop = deferred();
+    const extract = vi.mocked(f.cm.extractDirectoryFromContainer);
+    const originalExtract = extract?.getMockImplementation();
+    if (!extract || !originalExtract) throw new Error('Missing report capture fixture');
+    extract.mockImplementationOnce(async (...args) => {
+      capturing.resolve();
+      await releaseCapture.promise;
+      if (outcome === 'report failure') throw new Error('Fixture report transfer failed');
+      return originalExtract(...args);
+    });
+    const stop = vi.mocked(f.cm.stop);
+    const originalStop = stop.getMockImplementation();
+    if (!originalStop) throw new Error('Missing container stop fixture');
+    stop.mockImplementation(async (id) => {
+      if (id !== f.containerId && f.pod().artifactsPath) {
+        stopping.resolve();
+        await releaseStop.promise;
+      }
+      return originalStop(id);
+    });
+
+    const app = Fastify({ logger: false });
+    app.addHook('preHandler', async (request) => {
+      request.user = { oid: f.actor.userId } as typeof request.user;
+    });
+    podRoutes(app, f.manager, undefined, undefined, f.ctx.podRepo);
+    const podUrl = `/pods/${f.podId}`;
+    const readPod = async () => {
+      const response = await app.inject({ method: 'GET', url: podUrl });
+      expect(response.statusCode).toBe(200);
+      const pod = response.json<Pod>();
+      const list = await app.inject({ method: 'GET', url: '/pods' });
+      expect(list.statusCode).toBe(200);
+      expect(list.json<Pod[]>().find(({ id }) => id === pod.id)?.readinessReview).toEqual(
+        pod.readinessReview,
+      );
+      const target = await app.inject({ method: 'GET', url: `${podUrl}/operator-target-v1` });
+      expect(target.statusCode).toBe(200);
+      expect(target.json<OperatorTarget>().readiness).toEqual({
+        status: pod.readinessReview?.status,
+        summary: pod.readinessReview?.summary,
+      });
+      return pod;
+    };
+    const assertApprovalHeld = async () => {
+      for (const action of ['approve', 'publish-pr']) {
+        const response = await app.inject({
+          method: 'POST',
+          url: `${podUrl}/${action}`,
+          payload: { reason: 'Inspect and approve the exact retained result' },
+        });
+        expect(response.statusCode).toBe(409);
+        expect(response.json().message).toContain('Checkpoint recovery owns this task');
+      }
+    };
+    const refreshes: Array<{ status?: string; checked: boolean }> = [];
+    const unsubscribe = f.ctx.eventBus.subscribeToSession(f.podId, (event) => {
+      if (event.type !== 'pod.status_changed' || event.newStatus !== 'validated') return;
+      refreshes.push({
+        status: f.pod().readinessReview?.status,
+        checked: Boolean(f.recovery.list(f.podId)[0]?.checked),
+      });
+    });
+    const processing = f.manager.processPod(f.podId);
+    const settled = processing.catch(() => undefined);
+    try {
+      await Promise.race([capturing.promise, processing]);
+      expect(await readPod()).toMatchObject({
+        status: 'validated',
+        artifactsPath: null,
+        lastValidationResult: { overall: 'pass', taskReview: { status: 'pass' } },
+        readinessReview: {
+          status: 'not_available',
+          summary: expect.stringContaining('Saving reports'),
+        },
+      });
+      expect(f.recovery.list(f.podId)[0]).toMatchObject({
+        checking: { generation: f.pod().lifecycleGeneration },
+        checked: null,
+        blocked: null,
+      });
+      await assertApprovalHeld();
+      const bulk = await app.inject({ method: 'POST', url: '/pods/approve-all' });
+      expect(bulk.statusCode).toBe(200);
+      expect(bulk.json()).toMatchObject({
+        approved: [],
+        skipped: [{ podId: f.podId, status: 'not_available' }],
+      });
+      releaseCapture.resolve();
+      if (outcome === 'success') {
+        await Promise.race([stopping.promise, processing]);
+        expect((await readPod()).artifactsPath).toBeTruthy();
+        expect((await readPod()).readinessReview?.status).toBe('not_available');
+        expect(f.recovery.list(f.podId)[0]?.checked).toBeNull();
+        releaseStop.resolve();
+        await processing;
+        expect(f.recovery.list(f.podId)[0]?.checked?.snapshot?.path).toBe(f.pod().artifactsPath);
+        expect((await readPod()).readinessReview).toMatchObject({
+          status: 'ready',
+          summary: 'Ready to release.',
+        });
+        expect(refreshes).toEqual([
+          { status: 'not_available', checked: false },
+          { status: 'ready', checked: true },
+        ]);
+        expect(() => assertSourceDeliveryAllowed(f.ctx.db, f.podId)).not.toThrow();
+        expect((await readPod()).prUrl).toBeNull();
+      } else {
+        await expect(processing).rejects.toMatchObject({ code: 'CHECKPOINT_REPORTS_UNVERIFIED' });
+        expect(f.recovery.list(f.podId)[0]).toMatchObject({
+          checked: null,
+          blocked: { code: 'CHECKPOINT_REPORTS_UNVERIFIED' },
+        });
+        expect(await readPod()).toMatchObject({
+          status: 'validated',
+          artifactsPath: null,
+          readinessReview: {
+            status: 'not_available',
+            summary: expect.stringContaining('Retained release is blocked'),
+          },
+        });
+        expect(refreshes).toEqual([
+          { status: 'not_available', checked: false },
+          { status: 'not_available', checked: false },
+        ]);
+        await assertApprovalHeld();
+      }
+      expect(f.ctx.validationEngine.validate).toHaveBeenCalledOnce();
+      expect(f.worktrees.pushBranch).not.toHaveBeenCalled();
+      expect(f.worktrees.mergeBranch).not.toHaveBeenCalled();
+      expect(f.cm.kill).not.toHaveBeenCalled();
+    } finally {
+      releaseCapture.resolve();
+      releaseStop.resolve();
+      await settled;
+      unsubscribe();
+      await app.close();
+    }
   });
 
   it('records failed checks without coding feedback, automatic retries or destructive legacy recovery', async () => {

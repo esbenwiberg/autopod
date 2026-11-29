@@ -47,6 +47,13 @@ describe('approval policy', () => {
         { automation: true },
       ),
     ).toThrow(expect.objectContaining({ code: 'READINESS_NOT_READY' }));
+    expect(() =>
+      assertApprovalAllowed(
+        'pod',
+        { status: 'not_available', summary: 'Saving retained reports' },
+        { reason: 'A reason cannot override custody' },
+      ),
+    ).toThrow(expect.objectContaining({ code: 'READINESS_NOT_READY' }));
     for (const status of ['risky', 'waived'] as const) {
       expect(() => assertApprovalAllowed('pod', { status, summary: '' }, { reason: ' ' })).toThrow(
         expect.objectContaining({ code: 'READINESS_REASON_REQUIRED' }),

@@ -1772,6 +1772,21 @@ export function createPodManager(deps: PodManagerDependencies): PodManager {
           logger,
           transition,
           emit: emitActivityStatus,
+          onReadinessSettled: (podId, generation, blocked) => {
+            const current = podRepo.getOrThrow(podId);
+            if (current.lifecycleGeneration !== generation || current.status !== 'validated')
+              return;
+            if (!blocked) refreshReadiness(podId, { advisoryQaInFlight: false });
+            // Existing clients refetch the pod on this event. Retained receipt
+            // settlement changes release readiness, not the lifecycle state.
+            eventBus.emit({
+              type: 'pod.status_changed',
+              timestamp: new Date().toISOString(),
+              podId,
+              previousStatus: 'validated',
+              newStatus: 'validated',
+            });
+          },
           root: path.join(
             process.env.DATA_DIR ??
               (process.env.DB_PATH

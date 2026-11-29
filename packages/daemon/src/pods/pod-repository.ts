@@ -79,7 +79,7 @@ import {
 import { displayProfile, profileDisplayColumns } from './pod-display-profile.js';
 import { displayRepository, repositoryDisplayColumns } from './pod-display-repository.js';
 import { type ProviderUsageProjection, readProviderUsage } from './provider-usage-projection.js';
-import { withLifecycleReadiness } from './readiness-projection.js';
+import { withLifecycleReadiness, withRetainedReleaseReadiness } from './readiness-projection.js';
 import {
   createRecoveryForkRepository,
   type RecoveryForkRepository,
@@ -842,15 +842,21 @@ export function createPodRepository(db: Database.Database): PodRepository {
   const sandboxWakeups = createSandboxWakeupJournal(db);
   const sourceAdoptions = createSourceAdoptionRepository(db);
   const mergeJournal = createMergeJournal(db);
+  const retainedCheckpoints = createRetainedCheckpointRepository(db);
   const readinessProjection = (pod: Pod): Pod => {
-    if (!pod.readinessReview) return pod;
-    const review = sourceAdoptions.hasCustody(pod.id)
-      ? withLifecycleReadiness(pod.readinessReview, pod.status, pod.lastValidationResult, true)
-      : pod.readinessReview;
-    return {
-      ...pod,
-      readinessReview: withDeliveryReadiness(review, deliveryReadinessBlock(pod, mergeJournal)),
-    };
+    let review = pod.readinessReview ?? null;
+    if (review) {
+      if (sourceAdoptions.hasCustody(pod.id))
+        review = withLifecycleReadiness(review, pod.status, pod.lastValidationResult, true);
+      review = withDeliveryReadiness(review, deliveryReadinessBlock(pod, mergeJournal));
+    }
+    const projected = withRetainedReleaseReadiness(
+      pod,
+      review,
+      retainedCheckpoints,
+      () => completionJournal.get(pod.id, pod.lifecycleGeneration)?.cycle ?? 0,
+    );
+    return projected ? { ...pod, readinessReview: projected } : pod;
   };
   const fleetArchives = createFleetArchiveRepository(db);
   const operatorDisposals = createOperatorDisposalRepository(db);
@@ -964,7 +970,7 @@ export function createPodRepository(db: Database.Database): PodRepository {
     retainedFinalizations: createRetainedFinalizationRepository(db),
     retainedCleanup: hasRetainedCleanupSchema(db) ? createRetainedCleanupRepository(db) : undefined,
     stalledRecoveries: createStalledWorkerRecoveryRepository(db),
-    retainedCheckpoints: createRetainedCheckpointRepository(db),
+    retainedCheckpoints,
     retainedAllocations: createRetainedAllocationInventory(db),
     retainedCoding: createRetainedCodingRepository(db),
     recoveryForks: createRecoveryForkRepository(db),

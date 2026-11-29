@@ -75,6 +75,10 @@ export function createApprovalReadiness(captured: ApprovalReadinessCaptured) {
     options: { waitForAdvisory?: boolean } = {},
   ): Promise<ApprovalReadiness> {
     assertGuidanceCollected(pod.id);
+    const held = podRepo.getOrThrow(pod.id).readinessReview;
+    if (held?.status === 'not_available') {
+      return { status: held.status, summary: held.summary, scope: 'pod', podReview: held };
+    }
     const advisoryRun = advisoryRuns.get(pod.id);
     let podReview = readinessService.refreshPodReadiness(pod.id, {
       advisoryQaInFlight: Boolean(advisoryRun),
@@ -110,6 +114,9 @@ export function createApprovalReadiness(captured: ApprovalReadinessCaptured) {
     actor: OperatorActor,
     reason?: string,
   ): void {
+    if (readiness.status === 'not_available') {
+      throw new AutopodError(readiness.summary, 'READINESS_NOT_READY', 409);
+    }
     const approval: ReadinessApproval = {
       approvedAt: new Date().toISOString(),
       statusAtApproval: readiness.status,
