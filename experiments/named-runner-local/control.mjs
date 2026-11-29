@@ -9,7 +9,7 @@ import {
 function operation(db, request, launch, clock) {
   if (['enroll', 'online', 'claim'].includes(request.op)) return admission(db, request, launch);
 
-  const row = exact(db, request.binding ?? {});
+  const row = exact(db, request.binding ?? {}, { allowDeleted: request.op === 'status' });
   const receipt = db.prepare('SELECT receipt, digest, state FROM imports WHERE attempt = ?')
     .get(row.attempt);
   switch (request.op) {
@@ -19,8 +19,12 @@ function operation(db, request, launch, clock) {
     case 'renew': {
       requireThat(!row.cancelled && ['armed', 'running'].includes(row.phase), 'lease inactive');
       const lease = JSON.parse(row.lease);
-      const sample = clock();
-      requireThat(leaseIsLive(lease, sample, row.observed), 'lease expired or clock uncertain');
+      let sample;
+      try { sample = clock(); } catch { /* Fail closed below. */ }
+      if (!sample || !leaseIsLive(lease, sample, row.observed)) {
+        db.prepare("UPDATE attempts SET phase = 'stopping' WHERE attempt = ?").run(row.attempt);
+        return { rejected: 'lease expired or clock uncertain' };
+      }
       db.prepare('UPDATE attempts SET lease = ? WHERE attempt = ?').run(
         JSON.stringify({ ...lease, issued: sample.now, until: sample.now + lease.duration }),
         row.attempt,
@@ -81,7 +85,10 @@ export async function listen(root, launch, { clock = hostClock(), afterOperation
       let request;
       try {
         request = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        reply = { ok: transaction(db, () => operation(db, request, launch, clock)) };
+        const result = transaction(db, () => operation(db, request, launch, clock), {
+          readOnly: request.op === 'status',
+        });
+        reply = result.rejected ? { error: result.rejected } : { ok: result };
       } catch (error) {
         reply = { error: error.message };
       }

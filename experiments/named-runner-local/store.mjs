@@ -30,6 +30,7 @@ export function openStore(path) {
   const db = new DatabaseSync(resolve(root, 'custody.sqlite'));
   db.exec(`
     PRAGMA busy_timeout = 5000;
+    PRAGMA journal_mode = WAL;
     PRAGMA synchronous = FULL;
     PRAGMA foreign_keys = ON;
     CREATE TABLE IF NOT EXISTS runners (
@@ -39,7 +40,7 @@ export function openStore(path) {
       attempt TEXT PRIMARY KEY, allocation TEXT UNIQUE NOT NULL,
       runner TEXT NOT NULL, generation TEXT NOT NULL, input TEXT NOT NULL,
       launch TEXT NOT NULL, phase TEXT NOT NULL, lease TEXT, observed INTEGER, seal TEXT,
-      disk TEXT,
+      disk TEXT, result TEXT,
       cancelled INTEGER NOT NULL DEFAULT 0, released INTEGER NOT NULL DEFAULT 0
     );
     CREATE UNIQUE INDEX IF NOT EXISTS capacity ON attempts(runner)
@@ -53,8 +54,8 @@ export function openStore(path) {
   return { root, db };
 }
 
-export function transaction(db, work) {
-  db.exec('BEGIN IMMEDIATE');
+export function transaction(db, work, { readOnly = false } = {}) {
+  db.exec(readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE');
   try {
     const result = work();
     db.exec('COMMIT');
@@ -70,13 +71,14 @@ export function identity(row) {
   return { attempt, allocation, runner, generation, input, launch };
 }
 
-export function exact(db, binding) {
+export function exact(db, binding, { allowDeleted = false } = {}) {
   const row = db.prepare('SELECT * FROM attempts WHERE attempt = ?').get(binding.attempt);
   requireThat(row && Object.entries(identity(row)).every(([key, value]) => binding[key] === value),
     'allocation identity mismatch');
   const enrollment = db.prepare('SELECT * FROM runners WHERE id = ?').get(row.runner);
   requireThat(enrollment?.generation === row.generation, 'runner generation revoked');
-  requireThat(!['deleted', 'retired'].includes(row.phase), 'allocation superseded or deleted');
+  requireThat(row.phase !== 'retired' && (allowDeleted || row.phase !== 'deleted'),
+    'allocation superseded or deleted');
   return row;
 }
 

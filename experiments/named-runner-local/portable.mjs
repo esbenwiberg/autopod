@@ -21,10 +21,15 @@ export const portable = {
   start(disk) {
     const child = spawn(process.execPath, ['-e', `
       const fs = require('node:fs');
-      fs.writeFileSync('started', 'once', { flag: 'wx' });
+      fs.writeFileSync('started', String(process.pid), { flag: 'wx' });
       process.send(${JSON.stringify(fixtureOutput)});
+      process.on('disconnect', () => process.exit(1));
       setInterval(() => {}, 1000);
     `], { cwd: disk, env: {}, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
-    return managedGuest(child, new Promise((resolve) => child.once('message', resolve)));
+    const result = new Promise((resolve) => {
+      child.once('message', resolve);
+      child.once('close', () => resolve(undefined));
+    });
+    return managedGuest(child, result);
   },
 };

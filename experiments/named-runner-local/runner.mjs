@@ -29,7 +29,7 @@ export async function supervise(path, enrollment, binding, driver, clock, durati
   requireThat(binding.launch === driver.launch, 'launch identity mismatch');
   requireThat(Number.isInteger(duration) && duration >= 300 && duration <= 120000, 'invalid lease');
   const { db, root } = openStore(path);
-  db.exec('PRAGMA busy_timeout = 75');
+  db.exec('PRAGMA busy_timeout = 25');
   const disk = allocationPath(root, binding.allocation);
   const update = (phase) => db.prepare('UPDATE attempts SET phase = ? WHERE attempt = ?')
     .run(phase, binding.attempt);
@@ -51,14 +51,31 @@ export async function supervise(path, enrollment, binding, driver, clock, durati
     let stopped = false;
     let stopping = false;
     let failure;
-    function live() {
+    let sealing;
+    function live(record) {
       const row = exact(db, binding);
-      const sample = clock();
+      if (!['armed', 'running'].includes(row.phase)) return false;
+      let sample;
+      try { sample = clock(); } catch { /* Fail closed below. */ }
       const lease = JSON.parse(row.lease);
-      if (row.cancelled || !leaseIsLive(lease, sample, floor)) return false;
+      if (row.cancelled || !sample || !leaseIsLive(lease, sample, floor)) {
+        return false;
+      }
       floor = sample.now;
-      db.prepare('UPDATE attempts SET observed = ? WHERE attempt = ?').run(floor, row.attempt);
+      if (record) {
+        db.prepare('UPDATE attempts SET observed = ? WHERE attempt = ?').run(floor, row.attempt);
+      }
       return true;
+    }
+    async function journal(work) {
+      for (;;) {
+        try {
+          return transaction(db, work);
+        } catch (error) {
+          if (error.errcode !== 5) throw error;
+          await delay(25);
+        }
+      }
     }
 
     try {
@@ -68,22 +85,22 @@ export async function supervise(path, enrollment, binding, driver, clock, durati
       await driver.prepare(disk);
       // Keep the launch decision fenced against concurrent cancellation,
       // renewal and re-enrollment. The arm record is already durable.
-      transaction(db, () => {
-        if (!live()) return;
+      await journal(() => {
+        if (!live(true)) return;
         requireThat(diskIdentity(disk) === diskId, 'allocation disk identity changed');
         guest = driver.start(disk);
         update('running');
       });
       if (!guest) return;
       guest.closed.then(() => { stopped = true; });
-      guest.result.then((bytes) => {
+      sealing = guest.result.then(async (bytes) => {
         if (bytes !== fixtureOutput) return;
         try {
-          transaction(db, () => {
-            if (stopping || !live()) return;
-            db.prepare('UPDATE attempts SET seal = ? WHERE attempt = ? AND seal IS NULL')
+          await journal(() => {
+            if (stopping || !live(true)) return;
+            db.prepare('UPDATE attempts SET seal = ?, result = ? WHERE attempt = ? AND seal IS NULL')
               .run(JSON.stringify({ length: Buffer.byteLength(bytes), digest: digest(bytes) }),
-                binding.attempt);
+                bytes, binding.attempt);
           });
         } catch (error) {
           failure = error;
@@ -92,7 +109,17 @@ export async function supervise(path, enrollment, binding, driver, clock, durati
 
       while (!stopped && !stopping) {
         try {
-          stopping = Boolean(failure) || !transaction(db, live);
+          stopping = Boolean(failure) || !transaction(db, () => live(false), { readOnly: true });
+          if (!stopping) {
+            // Publish the runner's observed clock floor when the writer is
+            // available. A held controller transaction cannot extend a lease.
+            try {
+              db.prepare('UPDATE attempts SET observed = ? WHERE attempt = ?')
+                .run(floor, binding.attempt);
+            } catch (error) {
+              if (error.errcode !== 5) throw error;
+            }
+          }
         } catch {
           stopping = true;
         }
@@ -101,18 +128,33 @@ export async function supervise(path, enrollment, binding, driver, clock, durati
     } finally {
       if (guest) {
         if (!stopped) {
-          // Losing the journal must still trigger stop. Only observed child
-          // exit permits the stopped transition.
-          try { update('stopping'); } finally { guest.stop(); }
+          stopping = true;
+          guest.stop();
         }
         await guest.closed;
+        await sealing;
       }
-      transaction(db, () => {
+      await journal(() => {
         const current = db.prepare('SELECT generation FROM runners WHERE id = ?').get(binding.runner);
         update(current?.generation === binding.generation ? 'stopped' : 'retired');
       });
     }
     if (failure) throw failure;
+  } finally {
+    db.close();
+  }
+}
+
+export function exportResult(path, enrollment, binding) {
+  requireThat(enrollment.runner === binding.runner && enrollment.generation === binding.generation,
+    'wrong runner identity');
+  const { db } = openStore(path);
+  try {
+    return transaction(db, () => {
+      const row = exact(db, binding);
+      requireThat(row.seal && !row.released && !row.cancelled, 'sealed result unavailable');
+      return row.result;
+    });
   } finally {
     db.close();
   }

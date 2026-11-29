@@ -1,14 +1,14 @@
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdtempSync, realpathSync } from 'node:fs';
+import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { hostClock } from './clock.mjs';
 import { listen, rpc } from './control.mjs';
 import { portable } from './portable.mjs';
-import { removeReleased, supervise } from './runner.mjs';
-import { bodyLimit, fixture, fixtureOutput, requireThat, runnerIds } from './store.mjs';
+import { exportResult, removeReleased, supervise } from './runner.mjs';
+import { bodyLimit, fixture, requireThat, runnerIds } from './store.mjs';
 
 export async function waitFor(check, timeout = 10000) {
   const deadline = performance.now() + timeout;
@@ -22,31 +22,38 @@ export async function waitFor(check, timeout = 10000) {
 
 export async function demo(runner, driver, clock, start, duration) {
   requireThat(runnerIds.includes(runner), 'choose macbook or mini');
-  const root = mkdtempSync(join(tmpdir(), 'apnr-'));
+  const root = mkdtempSync(join(realpathSync('/tmp'), 'apnr-'));
   let daemon;
   try {
     daemon = await listen(root, driver.launch, { clock });
     const enrollment = await rpc(daemon.path, { op: 'enroll', runner });
     const { binding } = await rpc(daemon.path, { op: 'claim', ...enrollment, os: 'linux', fixture });
+    console.log(JSON.stringify({ root, enrollment, binding }));
     const request = (op, extra) => rpc(daemon.path, { op, binding, ...extra });
     const supervised = start(root, enrollment, binding, duration);
     // Surface a startup failure while the status poll is pending.
     supervised.catch(() => {});
     await Promise.race([
-      waitFor(async () => (await request('status')).seal, duration),
-      supervised.then(() => { throw new Error('guest stopped before the fixture sealed'); }),
+      waitFor(async () => {
+        const status = await request('status');
+        if (status.seal) return status.seal;
+        requireThat(status.phase !== 'stopped', 'guest stopped before the fixture sealed');
+        return null;
+      }, duration),
+      supervised.then(() => new Promise(() => {})),
     ]);
-    // Restart the private controller during handoff. Tests exercise raw partial
-    // bodies and the crash window after durable commit independently.
+    const bytes = exportResult(root, enrollment, binding);
+    await interruptUpload(daemon.path, { op: 'accept', binding, bytes });
+    requireThat(!(await request('status')).receipt, 'partial upload accepted');
     await daemon.close();
     daemon = await listen(root, driver.launch, { clock });
-    const receipt = await request('accept', { bytes: fixtureOutput });
-    const replay = await request('accept', { bytes: fixtureOutput });
+    const receipt = await request('accept', { bytes });
+    const replay = await request('accept', { bytes });
     requireThat(receipt.receipt === replay.receipt, 'receipt changed on replay');
     await supervised;
     const stopped = await request('status');
     requireThat(stopped.phase === 'stopped' && !stopped.released, 'guest custody not confirmed');
-    console.log(JSON.stringify({ root, binding, receipt, status: stopped }, null, 2));
+    console.log(JSON.stringify({ root, enrollment, binding, receipt, status: stopped }, null, 2));
     console.log('Guest storage retained. Inspect status, then authorize an exact release separately.');
     return { root, binding, enrollment };
   } catch (error) {
@@ -58,10 +65,14 @@ export async function demo(runner, driver, clock, start, duration) {
 }
 
 export function runPortableSupervisor(root, enrollment, binding, duration) {
-  const child = spawn(process.execPath, [
+  return launchSupervisor([
     fileURLToPath(import.meta.url), 'run', root, JSON.stringify(enrollment), JSON.stringify(binding),
     String(duration),
-  ], { stdio: ['ignore', 'ignore', 'inherit'] });
+  ]);
+}
+
+export function launchSupervisor(args) {
+  const child = spawn(process.execPath, args, { stdio: ['ignore', 'ignore', 'inherit'] });
   return new Promise((resolve, reject) => {
     child.once('error', reject);
     child.once('close', (code) => {
@@ -71,7 +82,19 @@ export function runPortableSupervisor(root, enrollment, binding, duration) {
   });
 }
 
-function parseJson(value) {
+export function interruptUpload(path, request) {
+  return new Promise((resolve, reject) => {
+    const socket = createConnection(path);
+    const text = JSON.stringify(request);
+    socket.setTimeout(2000, () => socket.destroy(new Error('partial upload timed out')));
+    socket.once('connect', () => socket.end(text.slice(0, -4)));
+    socket.on('error', reject);
+    socket.resume();
+    socket.once('end', resolve);
+  });
+}
+
+export function parseJson(value) {
   requireThat(typeof value === 'string' && Buffer.byteLength(value) <= bodyLimit, 'invalid input');
   return JSON.parse(value);
 }
@@ -82,7 +105,7 @@ async function main([command, ...args]) {
       await demo(args[0], portable, hostClock(), runPortableSupervisor, 2500);
       break;
     case 'serve': {
-      const server = await listen(args[0], portable.launch);
+      const server = await listen(args[0], args[1] ?? portable.launch, { clock: hostClock(args[2]) });
       console.log(server.path);
       break;
     }
@@ -96,8 +119,11 @@ async function main([command, ...args]) {
     case 'delete':
       console.log(JSON.stringify(removeReleased(args[0], parseJson(args[1]), parseJson(args[2]))));
       break;
+    case 'export':
+      console.log(JSON.stringify(exportResult(args[0], parseJson(args[1]), parseJson(args[2]))));
+      break;
     default:
-      throw new Error('choose demo, serve, rpc, run or delete');
+      throw new Error('choose demo, serve, rpc, run, export or delete');
   }
 }
 
