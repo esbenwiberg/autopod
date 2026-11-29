@@ -1,0 +1,155 @@
+"""Isolated pre-change schema and Docker Unix socket for the hosted deploy test."""
+
+from http.server import BaseHTTPRequestHandler
+import json
+from pathlib import Path
+import socketserver
+import sqlite3
+import sys
+
+
+ENGINE = "fixture-engine"
+NOW = "2026-01-01T00:00:00.000Z"
+EXPIRY = "2099-01-01T00:00:00.000Z"
+PODS = {"inventory-held": "a" * 64, "legacy-replaced-one": "b" * 64, "legacy-replaced-two": "c" * 64}
+
+
+def seed(database, mode):
+    migrations = Path(__file__).resolve().parents[1] / "packages/daemon/src/db/migrations"
+    with sqlite3.connect(database) as db:
+        # The fixture has no retained path ownership records or real mounts.
+        db.create_function("autopod_paths_overlap", 2, lambda _left, _right: 0)
+        # 194's runner-only rebuild removes a legacy profile FK. These fixtures
+        # keep their profile, so the inline migration's schema suffices.
+        for path in sorted(migrations.glob("*.sql")):
+            sql = path.read_text()
+            if "-- @allow-duplicate-columns" not in sql:
+                db.executescript(sql)
+            else:
+                for statement in sql.split(";"):
+                    try:
+                        db.execute(statement)
+                    except sqlite3.OperationalError as error:
+                        if "duplicate column name" not in str(error):
+                            raise
+        if mode != "missing-drain":
+            db.execute("INSERT INTO hosted_deploy_drain(singleton,actor_user_id,expires_at) VALUES (1,'fixture',?)",
+                       (EXPIRY,))
+        db.execute("INSERT INTO profiles(name) VALUES ('fixture')")
+        for index, (pid, cid) in enumerate(PODS.items()):
+            task, generation = "task:" + pid, 1
+            path = "/example/worktrees/" + pid
+            target = "sandbox" if mode == "sandbox" and index == 0 else "local"
+            db.execute("""INSERT INTO pods(id,profile_name,task,model,branch,user_id,status,
+                container_id,worktree_path,execution_target,profile_snapshot,require_sidecars)
+                VALUES (?,'fixture','synthetic work','fixture-model','fixture-branch','fixture-user',
+                'review_required',?,?,?,?,?)""",
+                       (pid, cid, path, target, "{}", '["example"]' if mode == "sidecar" and index == 0 else None))
+            db.execute("INSERT INTO logical_tasks VALUES (?,?,?)", (task, pid, NOW))
+            db.execute("INSERT INTO task_executions VALUES (?,?,?,NULL,?)", (pid, "execution:" + pid, task, NOW))
+            request = {"requestKey": "delete", "expectedGeneration": generation,
+                       "intent": "delete", "acknowledgeDataLoss": True}
+            subject = {"id": pid, "status": "review_required", "lifecycle_generation": generation,
+                       "container_id": cid, "execution_target": target, "worktree_path": path,
+                       "branch": "fixture-branch", "scope": "exact-pod-unpublished-resources"}
+            if mode == "wrong-subject" and index == 0:
+                subject["worktree_path"] += "-stale"
+            db.execute("INSERT INTO operator_disposal_intents VALUES (?,?,?,?,?,?,?,?)",
+                       (pid, "delete", generation, task, json.dumps(request),
+                        json.dumps({"type": "human", "userId": "fixture-operator"}), json.dumps(subject), NOW))
+
+            docker = {"kind": "docker_container", "id": cid, "namespace": (
+                "another-engine" if mode == "foreign-engine" and index == 0 else ENGINE)}
+
+            def event(kind, evidence):
+                db.execute("""INSERT INTO operator_disposal_events(pod_id,request_key,kind,evidence,recorded_at)
+                    VALUES (?,'delete',?,?,?)""", (pid, kind, json.dumps(evidence), NOW))
+
+            if mode != "unbound-engine" or index != 0:
+                event("stopped:" + cid, {"target": docker})
+            if index == 0:
+                if mode != "unbound-engine":
+                    event("targets", [docker, {"kind": "docker_bridge", "id": "d" * 64, "namespace": ENGINE},
+                                      {"kind": "host_worktree", "id": path, "namespace": "retained-fs"}])
+                event("diagnostic", {"message": "Exact ownership or physical closure observation failed."})
+            else:
+                previous = ("e" if index == 1 else "f") * 64
+                db.execute("""INSERT INTO task_agent_runs(id,pod_id,generation,cycle,binding,started_at,ended_at,outcome)
+                    VALUES (?,?,1,1,?,?,?,'failed')""",
+                           ("run:" + pid, pid, json.dumps({"resource": {
+                               "executionTarget": "local", "containerId": previous}}), NOW, NOW))
+                dispatch = "dispatch:" + pid
+                db.execute("INSERT INTO validation_dispatches VALUES (?,?,?,?,?,?,?,?)",
+                           (dispatch, pid, task, generation, 1, "admission:" + pid, json.dumps({
+                               "podId": pid, "taskId": task, "cycle": 1, "admissionId": "admission:" + pid,
+                               "generation": generation, "executionTarget": "local",
+                               "worktreePath": path, "containerId": previous, "resourceScope": json.dumps(
+                                   ["docker", "another-engine" if mode == "foreign-validation" else ENGINE, previous],
+                                   separators=(",", ":"))}), NOW))
+                db.execute("INSERT INTO validation_dispatch_outcomes VALUES (?,?,?)",
+                           (dispatch, "fixture", '{"status":"unverified","category":"timeout"}'))
+                event("diagnostic", {"message": "Recorded predecessor lacks independently verified stop closure."})
+        if mode in ("reviewer", "external-reviewer"):
+            db.execute("""INSERT INTO isolated_reviewer_runs(
+                id,pod_id,lifecycle_generation,configuration_digest,account_id,runtime,model,
+                execution_target,state,cleanup,created_at,updated_at)
+                VALUES ('review','inventory-held',1,'digest','account','codex','fixture',?,?,?, ?,?)""",
+                       ("sandbox" if mode == "external-reviewer" else "local",
+                        "completed" if mode == "external-reviewer" else "running",
+                        "clean" if mode == "external-reviewer" else "pending", NOW, NOW))
+        if mode == "pipeline":
+            db.execute("INSERT INTO action_audit(pod_id,action_name) VALUES ('inventory-held','ado_run_test_pipeline')")
+
+
+def serve(database, socket_path, state_path):
+    # Stand in for MainPID with a real open DB descriptor. The production gate
+    # still reads /proc and verifies that the socket and DB belong to this host.
+    with open(database, "rb"):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                mode = Path(state_path).read_text().strip()
+                inventory = {cid: "exited" for cid in PODS.values()}
+                if mode == "running":
+                    inventory["e" * 64] = "running"
+                if mode == "current-missing":
+                    inventory.pop(PODS["inventory-held"])
+                status = 200
+                if self.path == "/info":
+                    body = {"ID": ENGINE, "Containers": len(inventory), "ContainersRunning": int(mode == "running"),
+                            "ContainersPaused": 0, "Swarm": {"LocalNodeState": "inactive"}}
+                elif self.path == "/containers/json?all=1":
+                    body = [{"Id": cid, "State": state} for cid, state in inventory.items()]
+                    if mode == "truncated-inventory":
+                        body.pop()
+                    if mode == "duplicate-inventory":
+                        body.append(body[0])
+                else:
+                    cid = self.path.split("/")[2]
+                    owner = next((pid for pid, value in PODS.items() if value == cid), None)
+                    if cid not in inventory or not owner or mode == "inspect-error":
+                        status = 404
+                        body = {}
+                    else:
+                        body = {"Id": cid, "State": {"Status": "exited", "Pid": 0, "Running": False,
+                                "Paused": False, "Restarting": mode == "inspect-conflict", "Dead": False},
+                                "Config": {"Env": ["POD_ID=" + owner], "Labels": {"com.autopod.pod-id": owner}},
+                                "HostConfig": {"Privileged": False, "PidMode": "", "IpcMode": "private",
+                                               "NetworkMode": "fixture", "VolumesFrom": None,
+                                               "RestartPolicy": {"Name": "always" if mode == "auto-restart" else "no"}}}
+                encoded = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        with socketserver.UnixStreamServer(socket_path, Handler) as server:
+            server.serve_forever()
+
+
+if sys.argv[1] == "seed":
+    seed(*sys.argv[2:])
+elif sys.argv[1] == "serve":
+    serve(*sys.argv[2:])
