@@ -114,3 +114,109 @@ above. Native deployment, physical sleep, mini SSH, and native macOS workloads
 are outside the portable results. The Linux clock reads boot ID and
 `/proc/uptime`. The Mac clock helper uses the boot session UUID and
 `mach_continuous_time`. Both keep lease arithmetic within a single host boot.
+
+## Opt-in repository check on Apple silicon
+
+Install the reviewed candidate outside the selected checkout. Run its
+`local-check.py` from the supplied local Git checkout with exactly one runner
+ID (`macbook` or `mini`), a full local commit SHA, and the fixed check ID
+`pr-test-report-v1`. The command leaves the selected checkout in place.
+
+Use Tart 2.42.0, Homebrew Node with `node:sqlite`, Homebrew e2fsprogs, Xcode
+command line tools, APFS, Docker Desktop at `~/.docker/run/docker.sock`, and
+at least 24 GiB free. Pre-stage the local `linux/arm64` pilot image
+`autopod-pilot/node22-pw:c424d5a21-arm64-1795979803`. The known manifest is
+`sha256:439e75c3fc0a2c6ca620272d0b82786be3ef0c52af946b9da5c36376223d8b46`.
+Containerd-backed host inspect can return that digest as its ID. The launcher
+instead verifies the exported config bytes against
+`sha256:54600abfa346b54cc533e5b61b0aaf6fa9c992ec26bc2ef0a1e7204c2f53c7c2`.
+The guest validates its loaded image and runs by that immutable config ID.
+Host preparation needs access to the pinned public Debian base and Docker
+28.5.2 static distribution. It uses the stock login on a disconnected builder
+console. The job boots a private copy with guest logins disabled and read-only
+transfer media. The guest has no routed uplink or host shares.
+
+The selector reads 13 fixed regular Git blobs with limits of 512 KiB per file
+and 2 MiB total. The selected files are data on the Mac. Guest Docker runs
+`/usr/local/bin/node --test scripts/check-pr-test-report.test.mjs` by immutable
+image ID with `--pull=never`. It uses a read-only root and source, disabled
+network, UID/GID 65534, dropped capabilities and no Docker socket in the job.
+The job has one CPU, 256 MiB memory, 64 PIDs and a 35-second wait. An independent
+supervisor enforces the 120-second lease. The trusted guest service signs the
+result with a one-time key kept on separate media outside the container. The
+result binds source SHA and byte digest, command, image config, platform,
+runner, attempt, allocation and generation. Each stream has a 1 KiB bound and
+a truncation flag.
+
+Wrapper exit `0` means check success, `2` means a completed nonzero check,
+and `1` means infrastructure failure. The authenticated result records the
+actual check exit and bounded transcript. Both completed outcomes can receive
+a receipt. A missing or invalid guest frame leaves no result. Keep the private
+evidence and custody directories when diagnosing an interrupted run.
+
+### Parent smoke on the reviewed candidate
+
+Set `CANDIDATE_SHA` to the reviewed full candidate SHA already present in the
+local repository. Run this in Bash from the supplied repository. The failing
+fixture uses a private index and a disposable commit.
+
+```bash
+set -e -o pipefail
+umask 077
+BASELINE=73928abd3900d2cbd8ae1777246d16e926de4876
+INSTALL="$(mktemp -d /private/tmp/apnr-installed.XXXXXX)"
+SMOKE="$(mktemp -d /private/tmp/apnr-smoke.XXXXXX)"
+git archive "$CANDIDATE_SHA" experiments/named-runner-local | tar -xf - -C "$INSTALL"
+RECIPE="$INSTALL/experiments/named-runner-local"
+RUNNER=macbook
+NODE=/opt/homebrew/bin/node
+
+git cat-file blob "$BASELINE:scripts/test-pr.sh" |
+  sed 's/SKIP_DB_TESTS=0/SKIP_DB_TESTS=1/g' > "$SMOKE/failing-script"
+BLOB="$(git hash-object -w --stdin --no-filters < "$SMOKE/failing-script")"
+GIT_INDEX_FILE="$SMOKE/index" git read-tree "$BASELINE"
+MODE="$(git ls-tree "$BASELINE" -- scripts/test-pr.sh | cut -d' ' -f1)"
+GIT_INDEX_FILE="$SMOKE/index" git update-index --cacheinfo "$MODE,$BLOB,scripts/test-pr.sh"
+TREE="$(GIT_INDEX_FILE="$SMOKE/index" git write-tree)"
+FAIL_SHA="$(git -c user.name='Local smoke fixture' -c user.email=smoke@example.invalid \
+  -c commit.gpgsign=false commit-tree "$TREE" -p "$BASELINE" -m 'Make the inventory check fail')"
+test "$(git diff-tree --no-commit-id --name-only -r "$FAIL_SHA")" = scripts/test-pr.sh
+
+PASS_STATUS=0
+/usr/bin/python3 -I -S "$RECIPE/local-check.py" "$RUNNER" "$BASELINE" pr-test-report-v1 \
+  > "$SMOKE/pass.log" 2>&1 || PASS_STATUS=$?
+FAIL_STATUS=0
+/usr/bin/python3 -I -S "$RECIPE/local-check.py" "$RUNNER" "$FAIL_SHA" pr-test-report-v1 \
+  > "$SMOKE/fail.log" 2>&1 || FAIL_STATUS=$?
+cat "$SMOKE/pass.log" "$SMOKE/fail.log"
+test "$PASS_STATUS" -eq 0
+test "$FAIL_STATUS" -eq 2
+
+for EXPECTED_EXIT in 0 1; do
+  LOG="$SMOKE/pass.log"
+  if [ "$EXPECTED_EXIT" -eq 1 ]; then LOG="$SMOKE/fail.log"; fi
+  EVIDENCE="$(sed -n 's/^Private evidence directory //p' "$LOG")"
+  ALLOCATION="$("$NODE" -p 'require(process.argv[1]).binding.allocation' "$EVIDENCE/custody.json")"
+  "$NODE" "$RECIPE/local-check.mjs" inspect "$EVIDENCE" "$ALLOCATION"
+  "$NODE" -e '
+    const r = require(process.argv[1]);
+    require("node:assert/strict").equal(r.exit, Number(process.argv[2]));
+    console.log(JSON.stringify({job:r.job,binding:r.binding,exit:r.exit}));
+    for (const name of ["stdout", "stderr"]) {
+      const stream = r[name];
+      console.log(name, "truncated=" + stream.truncated,
+        JSON.stringify(Buffer.from(stream.base64, "base64").toString("utf8")));
+    }
+  ' "$EVIDENCE/result.json" "$EXPECTED_EXIT"
+  if "$NODE" "$RECIPE/local-check.mjs" delete "$EVIDENCE" "$ALLOCATION"; then exit 1; fi
+  "$NODE" "$RECIPE/local-check.mjs" inspect "$EVIDENCE" "$ALLOCATION"
+  "$NODE" "$RECIPE/local-check.mjs" release "$EVIDENCE" "$ALLOCATION"
+  "$NODE" "$RECIPE/local-check.mjs" delete "$EVIDENCE" "$ALLOCATION"
+done
+```
+
+The inspect calls open replacement controllers, verify replay of the sealed
+bytes and receipt, and confirm Tart reports stopped with the disk present.
+Delete checks exact disk absence and retained builder disk identity. The Linux
+tests use a process fixture. Native Tart and live guest Docker qualification
+requires the two smoke attempts on the owner's Mac.
