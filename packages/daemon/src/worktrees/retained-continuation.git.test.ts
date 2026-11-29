@@ -4,9 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import pino from 'pino';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { INTEGRATION_TEST_TIMEOUT_MS } from '../test-utils/test-budgets.js';
 import { LocalWorktreeManager } from './local-worktree-manager.js';
 import { prepareRetainedCheckpointWorkspace } from './retained-checkpoint-workspace.js';
+
+vi.setConfig({ testTimeout: INTEGRATION_TEST_TIMEOUT_MS });
 
 const exec = promisify(execFile);
 const roots: string[] = [];
@@ -113,6 +116,21 @@ describe('retained continuation real Git isolation', () => {
     expect(await git(f.original, 'rev-parse', '--git-common-dir')).not.toBe(
       await git(f.prepared.worktree, 'rev-parse', '--git-common-dir'),
     );
+  });
+  it('proves ancestry of exact commits without falling back to HEAD or grafted history', async () => {
+    const f = await fixture();
+    const selected = await f.manager.selectRetainedContinuationSource(f.input);
+    const cwd = f.prepared.worktree;
+    const divergent = await git(cwd, 'rev-parse', `${selected.head}^1`);
+    await expect(
+      f.manager.assertSourceDescendsFrom(cwd, f.base, selected.head),
+    ).resolves.toBeUndefined();
+    await expect(
+      f.manager.assertSourceDescendsFrom(cwd, 'f'.repeat(40), selected.head),
+    ).rejects.toThrow();
+    const graft = path.join(f.prepared.bare, 'info', 'grafts');
+    await writeFile(graft, `${divergent} ${f.base}\n`);
+    await expect(f.manager.assertSourceDescendsFrom(cwd, f.base, divergent)).rejects.toThrow();
   });
   it('refuses remote movement without rewinding either the original or remote branch', async () => {
     const f = await fixture();

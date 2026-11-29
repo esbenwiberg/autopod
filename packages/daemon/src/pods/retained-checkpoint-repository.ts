@@ -120,8 +120,21 @@ export interface CheckpointRecoveryBinding {
     };
   };
 }
+/** Typed coding claims have a separate ledger and must be excluded by the caller. */
+export function isOrdinaryRetainedContinuation(record: CheckpointRecoveryRecord) {
+  // The other source protocols own a different review base or require sealed bytes.
+  return (
+    Boolean(record.binding.continuation) &&
+    !record.binding.continuation?.infrastructure &&
+    !record.binding.approvalRewrite &&
+    !record.originalEvidence.prevalidationSource
+  );
+}
+
 export type PreparedCheckpoint = Awaited<ReturnType<typeof prepareRetainedCheckpointWorkspace>> & {
   baseCommitSha?: string;
+  /** Direct ordinary admission stopped at preparation; no checks were queued. */
+  baseIntegrationRequired?: string;
 };
 export interface CheckpointOutcomeRequest {
   expectedGeneration: number;

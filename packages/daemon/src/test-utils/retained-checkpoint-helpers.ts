@@ -529,6 +529,7 @@ export async function retainedCheckpointFixture(
   vi.mocked(cm.getStatus).mockResolvedValue('stopped');
   const head = 'a'.repeat(40);
   const tree = 'b'.repeat(40);
+  ctx.worktreeManager.assertSourceDescendsFrom = vi.fn(async () => {});
   const worktrees = Object.assign(ctx.worktreeManager, {
     inspectSourceAdoption: vi.fn(async (_cwd: string, branch: string) => ({
       branch,

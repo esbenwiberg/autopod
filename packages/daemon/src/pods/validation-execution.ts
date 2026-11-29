@@ -24,7 +24,10 @@ import { createValidationIdentityCollector } from '../validation/validation-iden
 import type { PodRepository } from './pod-repository.js';
 import { observeRecoveryCheckSource } from './recovery-fork-checks.js';
 import { RepositoryPreparationError } from './repository-preparation.js';
-import { checkpointResourceIdentity } from './retained-checkpoint-repository.js';
+import {
+  checkpointResourceIdentity,
+  isOrdinaryRetainedContinuation,
+} from './retained-checkpoint-repository.js';
 import { waitForRetryBackoff } from './retry-backoff-wait.js';
 import { TaskRetryBlockedError } from './task-retry-ledger.js';
 import type { captureValidationOwnership } from './validation-ownership.js';
@@ -295,13 +298,16 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
         const verifyRepair = async () => {
           if (
             (memoryRecovery ||
+              (repair &&
+                isOrdinaryRetainedContinuation(repair) &&
+                !podRepo.retainedCoding?.get(repair.id)) ||
               repair?.binding.approvalRewrite ||
               repair?.binding.continuation?.infrastructure?.mode === 'rework' ||
               podRepo.retainedCoding?.finalSource(podId, pod.lifecycleGeneration)) &&
             repair?.activated?.generation === pod.lifecycleGeneration
           ) {
             if (!deps.verifySelectedSource)
-              throw new TaskRetryBlockedError('Rewrite repair source verification is unavailable');
+              throw new TaskRetryBlockedError('Selected source verification is unavailable');
             await deps.verifySelectedSource(podId);
             ownership.assertCurrent();
           }

@@ -257,6 +257,17 @@ that additional review gate.
 
 Admission returns a durable operation, not successful validation. Reuse the same
 request ID and identical inputs after an uncertain response to observe it.
+For ordinary continuation, the exact clean candidate must include the exact
+pinned base commit. If direct selection cannot prove that ancestry, it stops at
+preparation without queuing checks. Inspect the same operation with
+`ap retained-continuation POD --json`: `prepared.baseIntegrationRequired`
+explains the refusal, and `prepared.worktree` and `prepared.baseCommitSha`
+identify the private checkout and exact base. Do not submit a new request.
+Follow the repair steps below and select the integrated candidate with `--check`
+on the same request ID. Only the source can be changed at this point; execution
+and timeout choices from the direct request cannot be extended. Already queued
+ordinary operations are rechecked before dispatch; if ancestry cannot be proven,
+inspect the blocked operation rather than replaying it or changing its source.
 
 ## Targeted repairs before checks
 
@@ -265,12 +276,17 @@ an independent repair checkout **without** changing the pod generation or queuin
 a worker/checks. Its path and source identity are in the operation's `prepared`
 evidence. Keep edits inside that private checkout; never reset the original or
 push around its custody. Read the selected repository's instructions, integrate
-against the recorded base, perform the authorized targeted repair and commit it.
-The repair must descend from the explicitly selected prepared source.
+the exact recorded `prepared.baseCommitSha`, perform the authorized targeted
+repair and commit it. For ordinary continuation, the repair must descend from
+both the prepared head and the pinned base. For example, manually merge the
+exact pinned commit in the private checkout and resolve conflicts there; a
+rebase that rewrites the prepared head doesn't meet the saved-source ancestry
+requirement. Checks and review use the integrated tree, so a real removal of
+base content still appears in review.
 
-If preparation did not select replacement execution, it can be selected once at
-`--check` with the paired `--execution-profile` and `--execution-digest` from a fresh
-preview. This supports qualifying infrastructure after source preparation without
+With explicit `--prepare-only`, if preparation did not select replacement
+execution, it can be selected once at `--check` with the paired
+`--execution-profile` and `--execution-digest` from a fresh preview. This supports qualifying infrastructure after source preparation without
 replacing the operation or its original custody. An execution choice already made
 at preparation cannot be replaced; omit these flags to retain that choice. The
 candidate and any late execution choice share one immutable, atomic selection.

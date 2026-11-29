@@ -48,6 +48,7 @@ import {
   checkpointError,
   checkpointHash,
   checkpointResourceIdentity,
+  isOrdinaryRetainedContinuation,
   type PreparedCheckpoint,
 } from './retained-checkpoint-repository.js';
 import type { CodingBinding } from './retained-coding-repository.js';
@@ -872,6 +873,31 @@ export function createRetainedCheckpointRecovery(deps: {
       repo.infrastructureEvent(id, 'stopped', { resourceKey: record.resourceKey });
     return true;
   }
+  function requiresIntegratedBase(record: CheckpointRecoveryRecord) {
+    return isOrdinaryRetainedContinuation(record) && !deps.podRepo.retainedCoding?.get(record.id);
+  }
+  async function includesPinnedBase(prepared: PreparedCheckpoint, candidateHead: string) {
+    try {
+      const prove = deps.worktreeManager.assertSourceDescendsFrom;
+      if (!prove || !prepared.baseCommitSha) return false;
+      await prove.call(
+        deps.worktreeManager,
+        prepared.worktree,
+        prepared.baseCommitSha,
+        candidateHead,
+      );
+      return true;
+    } catch {
+      // A negative or unavailable proof never grants checks. Don't emit raw Git errors.
+      return false;
+    }
+  }
+  function integrationHint(prepared: PreparedCheckpoint, head: string) {
+    const base = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(prepared.baseCommitSha ?? '')
+      ? prepared.baseCommitSha
+      : '(exact hash unavailable)';
+    return `Cannot prove that candidate ${head} includes pinned base ${base}. No checks queued. In the independent checkout (prepared.worktree), verify the pinned base is available, integrate that exact commit while preserving the prepared head, and use --check with the same request ID and exact clean committed candidate. Do not modify the original.`;
+  }
   async function prepare(id: string) {
     const record = repo.get(id) ?? checkpointError('Recovery record is unavailable');
     const assertCurrent = () => {
@@ -965,7 +991,34 @@ export function createRetainedCheckpointRecovery(deps: {
       )
         checkpointError('Sealed pre-validation original changed before activation');
     }
+    if (requiresIntegratedBase(record) && !record.binding.continuation?.prepareOnly) {
+      const integrated = await includesPinnedBase(prepared, prepared.head);
+      assertCurrent();
+      const source = await deps.worktreeManager.inspectSourceAdoption?.(
+        prepared.worktree,
+        record.binding.branch,
+      );
+      assertCurrent();
+      if (
+        !source?.worktreeClean ||
+        source.branch !== record.binding.branch ||
+        source.commitSha !== prepared.head ||
+        source.treeSha !== prepared.tree
+      )
+        checkpointError('Prepared source changed before checks', 'CHECKPOINT_SOURCE_CHANGED');
+      if (!integrated)
+        prepared = {
+          ...prepared,
+          baseIntegrationRequired: integrationHint(prepared, prepared.head),
+        };
+    }
     repo.append(id, 'prepared', prepared);
+    if (prepared.baseIntegrationRequired) {
+      // Custody was already claimed before base fetch. Keep this exact private
+      // checkout available for an explicit candidate selection, not a competing claim.
+      deps.emit(record.podId, prepared.baseIntegrationRequired);
+      return;
+    }
     if (record.binding.continuation?.infrastructure && !(await quiesce(record.id))) return;
     if (record.binding.continuation?.prepareOnly) {
       deps.emit(
@@ -1834,8 +1887,14 @@ export function createRetainedCheckpointRecovery(deps: {
         checkpointError('Rewrite repair identity/actor changed or expanded authority requested');
     }
     const requestHash = checkpointHash([podId, recoveryId, input, actor]);
-    if (record.podId !== podId || !record.binding.continuation?.prepareOnly)
+    const baseRepairOnly =
+      requiresIntegratedBase(record) && Boolean(record.prepared?.baseIntegrationRequired);
+    if (record.podId !== podId || (!record.binding.continuation?.prepareOnly && !baseRepairOnly))
       checkpointError('Prepared continuation required');
+    if (baseRepairOnly && (input.executionProfileId || input.testBudget))
+      checkpointError(
+        'Select only the repaired source; the direct request did not authorize new execution or test settings',
+      );
     if (record.selected) {
       if (record.selected.requestHash !== requestHash)
         checkpointError(
@@ -1852,7 +1911,7 @@ export function createRetainedCheckpointRecovery(deps: {
       record.binding.resultHash !== input.expectedResultHash
     )
       checkpointError('Original continuation changed', 'STALE_CHECKPOINT_RECOVERY');
-    if (input.executionProfileId && record.binding.continuation.execution)
+    if (input.executionProfileId && record.binding.continuation?.execution)
       checkpointError('Execution was already selected at preparation; it cannot be replaced');
     return repo.owned(recoveryId, async () => {
       const assertCurrent = () => {
@@ -1921,8 +1980,31 @@ export function createRetainedCheckpointRecovery(deps: {
         const ancestry =
           deps.worktreeManager.assertSourceDescendsFrom ??
           checkpointError('Repair ancestry verification unavailable');
-        await ancestry.call(deps.worktreeManager, record.prepared!.worktree, record.prepared!.head);
+        // Ordinary retained selection binds both ancestry proofs to the same
+        // observed commit, never the private checkout's mutable HEAD.
+        if (requiresIntegratedBase(record))
+          await ancestry.call(
+            deps.worktreeManager,
+            record.prepared!.worktree,
+            record.prepared!.head,
+            source.commitSha,
+          );
+        else
+          await ancestry.call(
+            deps.worktreeManager,
+            record.prepared!.worktree,
+            record.prepared!.head,
+          );
         assertCurrent();
+      }
+      if (requiresIntegratedBase(record)) {
+        const integrated = await includesPinnedBase(record.prepared!, source.commitSha);
+        assertCurrent();
+        if (!integrated)
+          checkpointError(
+            integrationHint(record.prepared!, source.commitSha),
+            'CHECKPOINT_BASE_INTEGRATION_REQUIRED',
+          );
       }
       if (record.binding.approvalRewrite)
         await assertApprovalRepairStorage(
@@ -2300,11 +2382,22 @@ export function createRetainedCheckpointRecovery(deps: {
       repo.freezeRepairCandidate(record.id, { head: source.commitSha, tree: source.treeSha });
     }
     const candidate = repo.get(record.id)?.infrastructure?.candidate;
+    const selectedHead =
+      final?.head ?? candidate?.head ?? record.selected?.head ?? record.prepared.head;
+    if (requiresIntegratedBase(record)) {
+      const integrated = await includesPinnedBase(record.prepared, selectedHead);
+      assertCurrent();
+      if (!integrated)
+        checkpointError(
+          'Cannot prove that the activated retained candidate includes its pinned base. Checks cannot use this source; inspect the existing operation for recovery.',
+          'CHECKPOINT_BASE_INTEGRATION_REQUIRED',
+        );
+    }
     const observed = await inspectCheckpointSource({
       podId,
       worktreePath: record.prepared.worktree,
       branch: record.binding.branch,
-      head: final?.head ?? candidate?.head ?? record.selected?.head ?? record.prepared.head,
+      head: selectedHead,
       tree: final?.tree ?? candidate?.tree ?? record.selected?.tree ?? record.prepared.tree,
       worktreeManager: deps.worktreeManager,
       assertCurrent,

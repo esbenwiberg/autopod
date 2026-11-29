@@ -193,13 +193,16 @@ describe('retained continuation CLI', () => {
     expect(client.continueRetained).not.toHaveBeenCalled();
     expect(client.checkRetainedCandidate).not.toHaveBeenCalled();
   });
-  it('shows prepared operation identity without suggesting a replacement request', async () => {
+  it('shows an existing prepared operation and its base-integration refusal without suggesting a replacement request', async () => {
     client.getCheckpointRecoveries.mockResolvedValue({
       inspection,
       operations: [
         {
           id: 'existing-request',
-          prepared: { head: 'b'.repeat(40) },
+          prepared: {
+            head: 'b'.repeat(40),
+            baseIntegrationRequired: 'Integrate the pinned base and use --check on this request.',
+          },
           activated: null,
           checking: null,
           checked: null,
@@ -210,6 +213,9 @@ describe('retained continuation CLI', () => {
     await runHuman();
     expect(console.log).toHaveBeenCalledWith(
       expect.stringContaining('Retained operation existing-request: prepared'),
+    );
+    expect(console.log).toHaveBeenCalledWith(
+      'Integrate the pinned base and use --check on this request.',
     );
     expect(client.checkRetainedCandidate).not.toHaveBeenCalled();
     expect(client.continueRetained).not.toHaveBeenCalled();
