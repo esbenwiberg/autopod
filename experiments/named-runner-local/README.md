@@ -70,29 +70,17 @@ home. Establish trust in the producer's key separately from the archive handoff.
 The launcher verifies the manifest against that key and checks the staged
 archive against the approved digest before importing. It creates
 a new mode-0700 Tart home for the exact allocation. The child gets a minimal
-environment with its own home and uses the explicit `--no-network`,
-`--no-graphics`, and `--serial` switches. If the installed Tart does not expose
-all three options, the command fails before importing or starting the VM.
+environment. On Tart 2.42.0, `/usr/bin/python3` opens an unnamed Unix datagram
+socketpair and **execs** Tart with `--net-fd`; neither endpoint is forwarded.
+The VM has a NIC, not a routed uplink. No shares; clipboard, USB accessories,
+audio and graphics disabled. The only output channel used is `--serial`.
+No fallback to default NAT. Import is `tart import <verified-staged-file> <name>`.
 
-Prepare the fixture offline with no accounts, secrets, host mounts, or guest
-agent. Configure a boot-time one-shot unit that, after the serial device is
-available, checks that `/sys/class/net` contains only `lo`, emits the following
-single line to the Tart virtio console (typically `/dev/hvc0`), and powers off
-after the line has drained. Allow enough time for the host to attach before
-emitting the line. Use an image that imports and boots within the 120-second
-lease.
-
-```sh
-#!/bin/sh
-set -eu
-set -- /sys/class/net/*
-test "$#" -eq 1
-test "$1" = /sys/class/net/lo
-sleep 10
-printf '%s\n' 'Autopod offline Linux fixture v1' > /dev/hvc0
-sleep 2
-systemctl --no-block poweroff
-```
+For approval without account trust, use [the qualification procedure](fixture/README.md).
+`qualify` is a separate entry point: it requires the producer key pinned in the
+reviewed candidate commit; `smoke` still requires the account authority. Neither
+accepts a key alongside the manifest. If neither authority has been established,
+stop before import. Do not create a key to pass.
 
 The producer's JSON manifest contains `fixture` set to `hello-linux-v1`, `os` to
 `linux`, `arch` to `arm64`, `format` to `tart-offline-v1`, and `sha256` to the
@@ -114,6 +102,11 @@ xcrun swiftc experiments/named-runner-local/continuous-clock.swift -o "$CLOCK_DI
 node experiments/named-runner-local/tart.mjs smoke macbook \
   "$TART_BIN" "$FIXTURE_ARCHIVE" "$FIXTURE_MANIFEST" "$FIXTURE_SIGNATURE" "$CLOCK_DIR/clock"
 ```
+
+For the separately approved qualification lane, substitute `qualify` for `smoke`.
+Keep the checkout clean at the reviewed commit for the entire run. The 120-second
+lease includes staging/import; an ordinary offline DHCP timeout can exceed it.
+Do not extend the lease as a workaround for an unsuitable image.
 
 A native smoke pass prints a sealed result, the same receipt on replay, observed
 stop, and retained disk custody. Verify explicit release using the commands

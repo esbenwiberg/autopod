@@ -1,7 +1,9 @@
+import { spawnSync } from 'node:child_process';
 import { createPublicKey, verify } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { fixture, privateRoot, requireThat } from './store.mjs';
 
 export const tartFormat = 'tart-offline-v1';
@@ -43,6 +45,33 @@ export function verifyFixture(manifest, signature, authorityPem) {
     'incompatible signed fixture manifest',
   );
   return approved.sha256;
+}
+
+// Qualification only: an independent review pins the producer public key in the
+// candidate commit. Never consume a loose key from the worktree or archive.
+export function qualificationFixture(
+  manifestPath,
+  signaturePath,
+  root = fileURLToPath(new URL('../../', import.meta.url)),
+) {
+  const key = spawnSync(
+    '/usr/bin/git',
+    ['cat-file', 'blob', 'HEAD:experiments/named-runner-local/qualification-authority.pem'],
+    {
+      cwd: root,
+      env: {
+        PATH: '/usr/bin:/bin',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_NO_REPLACE_OBJECTS: '1',
+        GIT_NO_LAZY_FETCH: '1',
+        GIT_TERMINAL_PROMPT: '0',
+      },
+      maxBuffer: 4096,
+    },
+  );
+  requireThat(key.status === 0 && !key.error, 'candidate lacks reviewed qualification authority');
+  return verifyFixture(boundedFile(manifestPath, 4096), boundedFile(signaturePath, 64), key.stdout);
 }
 
 export function approvedFixture(manifestPath, signaturePath) {

@@ -1,0 +1,9 @@
+[Unit]
+Description=Named runner offline qualification fixture
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /usr/local/lib/autopod-fixture/emit.sh
+
+[Install]
+WantedBy=multi-user.target
