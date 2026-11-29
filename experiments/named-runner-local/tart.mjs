@@ -15,10 +15,10 @@ import { join, resolve } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { ReadStream } from 'node:tty';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { hostClock } from './clock.mjs';
-import { approvedFixture, tartFormat } from './fixture-policy.mjs';
+import { approvedFixture, qualificationFixture, tartFormat } from './fixture-policy.mjs';
 import { demo, launchSupervisor, parseJson } from './main.mjs';
 import { managedGuest } from './portable.mjs';
 import { supervise } from './runner.mjs';
@@ -26,7 +26,14 @@ import { fixtureOutput, requireThat } from './store.mjs';
 
 const exec = promisify(execFile);
 const vm = 'autopod-fixture';
-const runFlags = ['--no-network', '--no-graphics', '--serial'];
+const runFlags = [
+  '--no-graphics',
+  '--no-audio',
+  '--no-clipboard',
+  '--no-usb-accessories',
+  '--serial',
+];
+const isolatedLauncher = fileURLToPath(new URL('./isolated-tart.py', import.meta.url));
 const maxArchive = 32 * 1024 ** 3;
 
 function environment(disk) {
@@ -115,7 +122,7 @@ function captureSerial(child) {
   });
 }
 
-function tartDriver(binary, archive, pin) {
+export function tartDriver(binary, archive, pin) {
   requireThat(
     binary?.startsWith('/') && archive?.startsWith('/'),
     'provide absolute Tart and fixture archive paths',
@@ -132,20 +139,24 @@ function tartDriver(binary, archive, pin) {
       mkdirSync(env.TART_HOME, { mode: 0o700 });
       const options = { cwd: disk, env, timeout: 10000, maxBuffer: 65536, killSignal: 'SIGKILL' };
       const { stdout } = await exec(binary, ['run', '--help'], options);
-      for (const flag of runFlags) {
+      for (const flag of ['--net-fd', ...runFlags]) {
         requireThat(stdout.split(/[,\s]+/).includes(flag), `Tart lacks required ${flag}`);
       }
-      const localArchive = join(disk, 'fixture.tart');
+      const localArchive = join(disk, 'fixture.tvm');
       await stageArchive(archive, localArchive, pin);
-      await exec(binary, ['import', vm, localArchive], { ...options, timeout: 45000 });
+      await exec(binary, ['import', localArchive, vm], { ...options, timeout: 45000 });
       rmSync(localArchive);
     },
     start(disk) {
-      const child = spawn(binary, ['run', ...runFlags, vm], {
-        cwd: disk,
-        env: environment(disk),
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      const child = spawn(
+        '/usr/bin/python3',
+        ['-I', '-S', isolatedLauncher, binary, ...runFlags, vm],
+        {
+          cwd: disk,
+          env: environment(disk),
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
       return managedGuest(child, captureSerial(child));
     },
   };
@@ -159,8 +170,10 @@ async function main([command, runner, binary, archive, manifest, signature, help
   requireThat(helper?.startsWith('/'), 'provide the absolute compiled continuous-clock path');
   const clock = hostClock(resolve(helper));
   clock();
-  const driver = tartDriver(binary, archive, approvedFixture(manifest, signature));
-  if (command === 'smoke') {
+  const qualification = command === 'qualify' || command === 'qualification-run';
+  const approve = qualification ? qualificationFixture : approvedFixture;
+  const driver = tartDriver(binary, archive, approve(manifest, signature));
+  if (command === 'smoke' || command === 'qualify') {
     await demo(
       runner,
       driver,
@@ -168,7 +181,7 @@ async function main([command, runner, binary, archive, manifest, signature, help
       (root, enrollment, binding, duration) =>
         launchSupervisor([
           fileURLToPath(import.meta.url),
-          'run',
+          qualification ? 'qualification-run' : 'run',
           runner,
           binary,
           archive,
@@ -184,11 +197,13 @@ async function main([command, runner, binary, archive, manifest, signature, help
     );
     return;
   }
-  requireThat(command === 'run', 'choose smoke or run');
+  requireThat(command === 'run' || command === 'qualification-run', 'choose smoke or qualify');
   await supervise(rest[0], parseJson(rest[1]), parseJson(rest[2]), driver, clock, Number(rest[3]));
 }
 
-main(process.argv.slice(2)).catch((error) => {
-  console.error(error.message);
-  process.exitCode = 1;
-});
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  main(process.argv.slice(2)).catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}
