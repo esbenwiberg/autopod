@@ -19,12 +19,16 @@ active, rather than waiting for `turn.completed` or `task_complete`.
   stdout activity (every 10 seconds by default), so a busy stream cannot leave live
   usage stuck at an old host copy. Final stdout completion refreshes the sandbox
   snapshot within a separate bounded window (30 seconds by default), including
-  when no host copy exists yet. Concurrent collectors coalesce; suspension,
-  supersession and timeout fence late publication. Missing or unreadable sandbox
-  proof never falls back to stdout totals. Local bind-mounted runs retain their
-  one-second finalization window. Metadata is streamed, not capped by total
-  transcript size; oversized metadata records and missing/corrupt final proof
-  fail closed. Ordinary tool bodies are never replayed as accounting or activity.
+  when no host copy exists yet. Concurrent collectors coalesce: the final
+  deadline takes over any in-flight live read rather than inheriting its earlier
+  cutoff. Suspension, supersession and timeout still fence late publication.
+  Missing or unreadable sandbox proof never falls back to stdout totals. If
+  the rollout already supplied verified completion, a duplicate stdout read
+  timeout or snapshot acquisition failure cannot revoke it. Local bind-mounted
+  runs retain their one-second finalization window. Metadata is streamed, not
+  capped by total transcript size; oversized metadata records and missing/corrupt
+  final proof fail closed. Ordinary tool bodies are never replayed as accounting
+  or activity.
 - Local resumes use the saved append boundary where available. Restored/sandbox
   files retain the existing strict timestamp boundary; clock uncertainty is not
   permission to replay previous turns. One CLI invocation represents one native

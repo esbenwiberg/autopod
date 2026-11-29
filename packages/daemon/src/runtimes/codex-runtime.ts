@@ -1088,8 +1088,20 @@ export class CodexRuntime implements Runtime {
               return;
             }
           } else {
-            yield next.result.value;
-            lastMergedEventAt = Date.now();
+            const event = next.result.value;
+            // The duplicate stdout snapshot may have failed while the consumer
+            // held an already verified rollout completion. Recheck at merge;
+            // lack of a second read is not contradictory native usage evidence.
+            if (
+              !sandboxRollout ||
+              !outputState.sawComplete ||
+              event.type !== 'error' ||
+              (event.codexFinalProofRefusal !== 'timeout' &&
+                event.codexFinalProofRefusal !== 'snapshot_unavailable')
+            ) {
+              yield event;
+              lastMergedEventAt = Date.now();
+            }
             stdoutNext = nextFrom('stdout', stdoutIterator);
           }
         } else if (next.result.done) {
@@ -1393,7 +1405,7 @@ export class CodexRuntime implements Runtime {
       if (sandboxRollout) {
         sandboxRollout.assertCurrent();
         try {
-          await sandboxRollout.refresh(Math.max(1, deadline - Date.now()));
+          await sandboxRollout.refresh(deadline - Date.now(), 'final');
           sandboxRollout.assertCurrent();
         } catch (error) {
           refreshRefusal =

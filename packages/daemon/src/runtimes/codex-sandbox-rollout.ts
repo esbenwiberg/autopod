@@ -11,22 +11,29 @@ export function createCodexSandboxRollout(options: {
   sessionId: () => string | undefined;
 }) {
   let inFlight: Promise<void> | undefined;
-  let shortenPending: ((timeoutMs: number) => void) | undefined;
+  let updatePendingDeadline: ((deadline: number, final: boolean) => void) | undefined;
   const assertCurrent = () => {
     options.signal.throwIfAborted();
     options.assertCurrent();
   };
   return {
     assertCurrent,
-    refresh(timeoutMs: number): Promise<void> {
+    refresh(timeoutMs: number, phase: 'background' | 'final' = 'background'): Promise<void> {
       assertCurrent();
+      const deadline = Date.now() + timeoutMs;
+      const final = phase === 'final';
       if (inFlight) {
-        shortenPending?.(timeoutMs);
+        updatePendingDeadline?.(deadline, final);
         return inFlight;
       }
       const controller = new AbortController();
       const sessionId = options.sessionId();
+      const timeout = () =>
+        controller.abort(new DOMException('Codex sandbox snapshot timed out', 'TimeoutError'));
+      let expiresAt = deadline;
+      let finalizing = final;
       const assertSnapshotCurrent = () => {
+        if (Date.now() >= expiresAt) timeout();
         controller.signal.throwIfAborted();
         assertCurrent();
         if (options.sessionId() !== sessionId)
@@ -34,15 +41,17 @@ export function createCodexSandboxRollout(options: {
       };
       const cancel = () => controller.abort(options.signal.reason);
       options.signal.addEventListener('abort', cancel, { once: true });
-      const timeout = () =>
-        controller.abort(new DOMException('Codex sandbox snapshot timed out', 'TimeoutError'));
-      let expiresAt = Date.now() + timeoutMs;
       let timer = setTimeout(timeout, timeoutMs);
-      shortenPending = (remainingMs) => {
-        if (Date.now() + remainingMs >= expiresAt) return;
-        expiresAt = Date.now() + remainingMs;
+      updatePendingDeadline = (requestedDeadline, requestedFinal) => {
+        if (Date.now() >= expiresAt) timeout();
+        if (controller.signal.aborted || (finalizing && !requestedFinal)) return;
+        // The first final reader owns the deadline, not the live poll that
+        // happened to start this read. Further joins can never extend it.
+        if (requestedFinal && !finalizing) finalizing = true;
+        else if (requestedDeadline >= expiresAt) return;
+        expiresAt = requestedDeadline;
         clearTimeout(timer);
-        timer = setTimeout(timeout, remainingMs);
+        timer = setTimeout(timeout, expiresAt - Date.now());
       };
       const aborted = new Promise<never>((_resolve, reject) => {
         controller.signal.addEventListener('abort', () => reject(controller.signal.reason), {
@@ -67,7 +76,7 @@ export function createCodexSandboxRollout(options: {
           controller.abort();
           if (inFlight === pending) {
             inFlight = undefined;
-            shortenPending = undefined;
+            updatePendingDeadline = undefined;
           }
         });
       inFlight = pending;

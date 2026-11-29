@@ -1659,6 +1659,7 @@ describe('CodexRuntime', () => {
       'stale',
       'absent',
       'lagged',
+      'slow-live',
       'resumed',
       'failed',
       'timed-out',
@@ -1668,8 +1669,15 @@ describe('CodexRuntime', () => {
       const root = await mkdtemp(join(tmpdir(), 'codex-sandbox-final-'));
       const previous = process.env.AUTOPOD_CODEX_STATE_DIR;
       const previousTimeout = process.env.AUTOPOD_CODEX_SANDBOX_FINAL_USAGE_TIMEOUT_MS;
+      const previousLiveTimeout = process.env.AUTOPOD_CODEX_SUMMARY_RECOVERY_TIMEOUT_MS;
+      const previousPoll = process.env.AUTOPOD_CODEX_ROLLOUT_POLL_MS;
       process.env.AUTOPOD_CODEX_STATE_DIR = root;
-      process.env.AUTOPOD_CODEX_SANDBOX_FINAL_USAGE_TIMEOUT_MS = '150';
+      process.env.AUTOPOD_CODEX_SANDBOX_FINAL_USAGE_TIMEOUT_MS =
+        mode === 'slow-live' ? '30000' : '150';
+      if (mode === 'slow-live') {
+        process.env.AUTOPOD_CODEX_SUMMARY_RECOVERY_TIMEOUT_MS = '30000';
+        process.env.AUTOPOD_CODEX_ROLLOUT_POLL_MS = '5';
+      }
       const session = 'native-sandbox-session';
       const handle = createMockHandle();
       if (mode === 'timed-out-without-exit') handle.exitCode = new Promise(() => {});
@@ -1726,9 +1734,15 @@ describe('CodexRuntime', () => {
         { ...terminal, timestamp: '2020-01-01T00:00:01Z' },
       ];
       let snapshots = 0;
+      let releaseLiveSnapshot = () => {};
+      const liveSnapshot = new Promise<void>((resolve) => {
+        releaseLiveSnapshot = resolve;
+      });
       vi.mocked(cm.extractDirectoryFromContainer).mockImplementation(
         async (_id, _path, _host, _excludes, options) => {
           snapshots++;
+          if (mode === 'slow-live' && snapshots === 1) await liveSnapshot;
+          if (mode === 'slow-live' && snapshots > 1) return new Promise<void>(() => {});
           if (mode === 'failed') throw new Error('Sandbox files unavailable');
           if (mode.startsWith('timed-out')) return new Promise<void>(() => {});
           options?.assertCurrent?.();
@@ -1748,8 +1762,11 @@ describe('CodexRuntime', () => {
           ]);
         },
       );
+      let slowLiveEvents: AgentEvent[] | undefined;
       try {
         if (mode !== 'absent') await writeSnapshot(prefix);
+        if (mode === 'slow-live')
+          vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
         const result = (async () => {
           const events: AgentEvent[] = [];
           const stream =
@@ -1766,11 +1783,16 @@ describe('CodexRuntime', () => {
                   executionTarget: 'sandbox',
                 });
           for await (const event of stream) events.push(event);
+          if (mode === 'slow-live') slowLiveEvents = events;
           return events;
         })();
         (handle.stdout as PassThrough).write(
           JSON.stringify({ type: 'thread.started', thread_id: session }) + '\n',
         );
+        if (mode === 'slow-live') {
+          await vi.waitFor(() => expect(snapshots).toBe(1));
+          await vi.advanceTimersByTimeAsync(20_000);
+        }
         (handle.stdout as PassThrough).write(
           JSON.stringify({
             type: 'turn.completed',
@@ -1778,34 +1800,61 @@ describe('CodexRuntime', () => {
           }) + '\n',
         );
         (handle as unknown as { finish(): void }).finish();
+        if (mode === 'slow-live') {
+          // The copy is ready after the old live deadline, but well within the
+          // stdout terminal window. The next read would not finish in time.
+          await vi.advanceTimersByTimeAsync(15_000);
+          releaseLiveSnapshot();
+          if (snapshots > 1) await vi.advanceTimersByTimeAsync(15_100);
+          await vi.waitFor(() => expect(slowLiveEvents).toBeDefined());
+        }
         const events = await withTimeout(result, 2000);
         if (mode === 'failed' || mode.startsWith('timed-out') || mode === 'missing-final') {
           expect(events.some((e) => e.type === 'complete')).toBe(false);
           expect(events).toContainEqual(
             expect.objectContaining({ type: 'error', fatal: true, usageIncomplete: true }),
           );
+          const refusal = events.find((e) => e.type === 'error' && e.codexFinalProofRefusal);
+          expect(refusal).toMatchObject({
+            codexFinalProofRefusal:
+              mode === 'failed'
+                ? 'snapshot_unavailable'
+                : mode === 'missing-final'
+                  ? 'missing_terminal'
+                  : 'timeout',
+          });
           if (mode.startsWith('timed-out')) {
-            const refusal = events.find((e) => e.type === 'error' && e.codexFinalProofRefusal);
-            expect(refusal).toMatchObject({ codexFinalProofRefusal: 'timeout' });
             expect((refusal as AgentErrorEvent).executionTermination).toBe(
               mode === 'timed-out-without-exit' ? 'unverified' : undefined,
             );
             expect(handle.kill).toHaveBeenCalledTimes(mode === 'timed-out-without-exit' ? 1 : 0);
           }
         } else {
+          expect(events.filter((e) => e.type === 'error' && e.fatal)).toEqual([]);
           expect(events.filter((e) => e.type === 'complete')).toHaveLength(1);
           expect(events.find((e) => e.type === 'complete')).toMatchObject({
             totalInputTokens: 300,
             totalOutputTokens: 20,
           });
-          expect(events.some((e) => e.type === 'error' && e.fatal)).toBe(false);
         }
         expect(snapshots).toBeGreaterThan(0);
+        if (mode === 'slow-live') {
+          expect(snapshots).toBe(1);
+          expect(cm.execStreaming).toHaveBeenCalledOnce();
+          expect(handle.kill).not.toHaveBeenCalled();
+        }
       } finally {
+        if (mode === 'slow-live') {
+          await runtime.suspend('pod-1');
+          releaseLiveSnapshot();
+          vi.useRealTimers();
+        }
         handle.stdout.destroy();
         handle.stderr.destroy();
         restoreEnv('AUTOPOD_CODEX_STATE_DIR', previous);
         restoreEnv('AUTOPOD_CODEX_SANDBOX_FINAL_USAGE_TIMEOUT_MS', previousTimeout);
+        restoreEnv('AUTOPOD_CODEX_SUMMARY_RECOVERY_TIMEOUT_MS', previousLiveTimeout);
+        restoreEnv('AUTOPOD_CODEX_ROLLOUT_POLL_MS', previousPoll);
         await rm(root, { recursive: true, force: true });
       }
     });
@@ -1813,18 +1862,23 @@ describe('CodexRuntime', () => {
     it.each([
       'stdout-final',
       'rollout-final',
+      'rollout-backpressure-timeout',
+      'rollout-backpressure-unavailable',
       'rollout-eof',
     ] as const)('refreshes native sandbox usage while stdout stays busy (%s)', async (mode) => {
+      const holdCompletion = mode.startsWith('rollout-backpressure');
       const root = await mkdtemp(join(tmpdir(), 'codex-sandbox-live-'));
       const env = [
         'AUTOPOD_CODEX_STATE_DIR',
         'AUTOPOD_CODEX_ROLLOUT_POLL_MS',
         'AUTOPOD_CODEX_SANDBOX_USAGE_POLL_MS',
+        'AUTOPOD_CODEX_SANDBOX_FINAL_USAGE_TIMEOUT_MS',
       ] as const;
       const previous = env.map((key) => process.env[key]);
       process.env.AUTOPOD_CODEX_STATE_DIR = root;
       process.env.AUTOPOD_CODEX_ROLLOUT_POLL_MS = '5';
       process.env.AUTOPOD_CODEX_SANDBOX_USAGE_POLL_MS = '10';
+      if (holdCompletion) process.env.AUTOPOD_CODEX_SANDBOX_FINAL_USAGE_TIMEOUT_MS = '100';
       const handle = createMockHandle();
       const cm = createMockContainerManager(handle);
       const runtime = new CodexRuntime(
@@ -1836,6 +1890,11 @@ describe('CodexRuntime', () => {
       let snapshots = 0;
       let terminal = false;
       let refuseSnapshots = false;
+      let duplicateReadStarted = false;
+      let releaseCompletion = () => {};
+      const completionReleased = new Promise<void>((resolve) => {
+        releaseCompletion = resolve;
+      });
       let completed = () => {};
       const completionObserved = new Promise<void>((resolve) => {
         completed = resolve;
@@ -1847,7 +1906,11 @@ describe('CodexRuntime', () => {
       vi.mocked(cm.extractDirectoryFromContainer).mockImplementation(
         async (_id, _path, host, _excludes, options) => {
           snapshots++;
-          if (refuseSnapshots) throw new Error('Later snapshot unavailable');
+          if (refuseSnapshots) {
+            duplicateReadStarted = true;
+            if (mode === 'rollout-backpressure-timeout') return new Promise<void>(() => {});
+            throw new Error('Later snapshot unavailable');
+          }
           const records: unknown[] = [
             { type: 'session_meta', payload: { id: 'live-thread', cli_version: '0.160.1' } },
           ];
@@ -1900,7 +1963,10 @@ describe('CodexRuntime', () => {
         })) {
           events.push(event);
           if (event.type === 'usage' && event.totalInputTokens === 300) measured();
-          if (event.type === 'complete') completed();
+          if (event.type === 'complete') {
+            completed();
+            if (holdCompletion) await completionReleased;
+          }
         }
       })();
       (handle.stdout as PassThrough).write(
@@ -1921,12 +1987,22 @@ describe('CodexRuntime', () => {
           await withTimeout(completionObserved, 2000);
           refuseSnapshots = true;
         }
+        if (holdCompletion) vi.useFakeTimers();
         if (mode !== 'rollout-eof')
           (handle.stdout as PassThrough).write(
             `${JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 300, output_tokens: 20 } })}\n`,
           );
         (handle as unknown as { finish(): void }).finish();
+        if (holdCompletion) {
+          // The consumer already has native completion, but has not asked for
+          // another event. Let the concurrent duplicate read finish without proof.
+          await vi.waitFor(() => expect(duplicateReadStarted).toBe(true));
+          await vi.advanceTimersByTimeAsync(150);
+          releaseCompletion();
+          vi.useRealTimers();
+        }
         await withTimeout(run, 2000);
+        expect(events.filter((e) => e.type === 'error' && e.fatal)).toEqual([]);
         expect(events.filter((e) => e.type === 'complete')).toHaveLength(1);
         expect(
           events
@@ -1935,6 +2011,10 @@ describe('CodexRuntime', () => {
         ).toEqual([100, 300]);
         expect(handle.kill).not.toHaveBeenCalled();
       } finally {
+        if (holdCompletion) {
+          releaseCompletion();
+          vi.useRealTimers();
+        }
         clearInterval(heartbeat);
         (handle as unknown as { finish(): void }).finish();
         handle.stdout.destroy();
