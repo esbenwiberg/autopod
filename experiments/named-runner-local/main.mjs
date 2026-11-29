@@ -26,14 +26,14 @@ export async function demo(runner, driver, clock, start, duration) {
   const root = mkdtempSync(join(realpathSync('/tmp'), 'apnr-'));
   let daemon;
   try {
-    daemon = await listen(root, driver.launch, { clock });
+    daemon = await listen(root, driver.launch, { clock, job: driver.job });
     const enrollment = await rpc(daemon.path, { op: 'enroll', runner });
     const { binding } = await rpc(daemon.path, {
       op: 'claim',
       ...enrollment,
       attempt: randomUUID(),
       os: 'linux',
-      fixture,
+      ...(driver.job ? { job: driver.job } : { fixture }),
     });
     console.log(JSON.stringify({ root, enrollment, binding }));
     const request = (op, extra) => rpc(daemon.path, { op, binding, ...extra });
@@ -44,7 +44,7 @@ export async function demo(runner, driver, clock, start, duration) {
       waitFor(async () => {
         const status = await request('status');
         if (status.seal) return status.seal;
-        requireThat(status.phase !== 'stopped', 'guest stopped before the fixture sealed');
+        requireThat(status.phase !== 'stopped', 'guest stopped before sealing a result');
         return null;
       }, duration),
       supervised.then(() => new Promise(() => {})),
@@ -53,7 +53,7 @@ export async function demo(runner, driver, clock, start, duration) {
     await interruptUpload(daemon.path, { op: 'accept', binding, bytes });
     requireThat(!(await request('status')).receipt, 'partial upload accepted');
     await daemon.close();
-    daemon = await listen(root, driver.launch, { clock });
+    daemon = await listen(root, driver.launch, { clock, job: driver.job });
     const receipt = await request('accept', { bytes });
     const replay = await request('accept', { bytes });
     requireThat(receipt.receipt === replay.receipt, 'receipt changed on replay');

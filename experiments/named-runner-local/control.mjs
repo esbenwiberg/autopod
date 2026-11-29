@@ -12,8 +12,8 @@ import {
   transaction,
 } from './store.mjs';
 
-function operation(db, request, launch, clock) {
-  if (['enroll', 'online', 'claim'].includes(request.op)) return admission(db, request, launch);
+function operation(db, request, launch, clock, job) {
+  if (['enroll', 'online', 'claim'].includes(request.op)) return admission(db, request, launch, job);
 
   const row = exact(db, request.binding ?? {}, { allowDeleted: request.op === 'status' });
   const receipt = db
@@ -87,7 +87,7 @@ function operation(db, request, launch, clock) {
 export async function listen(
   root,
   launch,
-  { clock = hostClock(), afterOperation = () => {} } = {},
+  { clock = hostClock(), afterOperation = () => {}, job } = {},
 ) {
   const { db } = openStore(root);
   const endpoint = mkdtempSync(join(root, 'rpc-'));
@@ -110,7 +110,7 @@ export async function listen(
       let request;
       try {
         request = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        const result = transaction(db, () => operation(db, request, launch, clock), {
+        const result = transaction(db, () => operation(db, request, launch, clock, job), {
           readOnly: request.op === 'status',
         });
         reply = result.rejected ? { error: result.rejected } : { ok: result };

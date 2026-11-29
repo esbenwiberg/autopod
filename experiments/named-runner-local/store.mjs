@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { jobLaunch, jobSpec } from './job.mjs';
 
 export const runnerIds = ['macbook', 'mini'];
 export const fixture = 'hello-linux-v1';
@@ -89,7 +90,7 @@ export function exact(db, binding, { allowDeleted = false } = {}) {
   return row;
 }
 
-export function admission(db, request, launch) {
+export function admission(db, request, launch, job) {
   switch (request.op) {
     case 'enroll': {
       requireThat(runnerIds.includes(request.runner), 'unknown runner');
@@ -113,7 +114,19 @@ export function admission(db, request, launch) {
       return { online: request.online };
     }
     case 'claim': {
-      requireThat(request.os === 'linux' && request.fixture === fixture, 'incompatible guest');
+      let input = fixtureInput;
+      if (job) {
+        const spec = jobSpec(job);
+        requireThat(
+          request.os === 'linux' && request.runner === spec.runner &&
+            JSON.stringify(request.job) === JSON.stringify(spec) && launch === jobLaunch(spec),
+          'incompatible job dispatch',
+        );
+        input = launch.slice('local-check:'.length);
+      } else {
+        requireThat(request.os === 'linux' && request.fixture === fixture &&
+          !launch.startsWith('local-check:'), 'incompatible guest');
+      }
       requireThat(runnerIds.includes(request.runner), 'unknown runner');
       requireThat(
         typeof request.attempt === 'string' && uuid.test(request.attempt),
@@ -127,6 +140,7 @@ export function admission(db, request, launch) {
           replay.runner === request.runner &&
             replay.generation === request.generation &&
             replay.launch === launch &&
+            replay.input === input &&
             !['deleted', 'retired'].includes(replay.phase),
           'attempt identity mismatch or superseded',
         );
@@ -142,7 +156,7 @@ export function admission(db, request, launch) {
         allocation: randomUUID(),
         runner: request.runner,
         generation: request.generation,
-        input: fixtureInput,
+        input,
         launch,
       };
       db.prepare(`
