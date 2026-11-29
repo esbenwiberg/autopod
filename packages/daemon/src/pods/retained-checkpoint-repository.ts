@@ -82,6 +82,18 @@ export function retainedCheckpointNetworkIdentities(db: Database.Database): Set<
 export function checkpointError(message: string, code = 'CHECKPOINT_RECOVERY_BLOCKED'): never {
   throw new AutopodError(message, code, 409);
 }
+/** Route retained report failures back to the owning checkpoint, not ordinary validation cleanup. */
+export class RetainedCheckpointReportsError extends AutopodError {
+  constructor(cause: unknown) {
+    super(
+      'Fresh checks passed but report capture did not complete',
+      'CHECKPOINT_REPORTS_UNVERIFIED',
+      409,
+    );
+    this.cause = cause;
+  }
+}
+
 export interface CheckpointRecoveryBinding {
   branch: string;
   head: string;

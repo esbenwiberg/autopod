@@ -130,6 +130,8 @@ describe('retained repaired source through real manager checks (provider and eng
   it.each([
     'success',
     'report failure',
+    'report path write failure',
+    'report path write failure with stale path',
   ] as const)('projects retained release readiness only after the checked receipt (%s)', async (outcome) => {
     const f = await retainedCheckpointFixture('validation');
     fixtures.push(f);
@@ -179,6 +181,20 @@ describe('retained repaired source through real manager checks (provider and eng
       await releaseCapture.promise;
       if (outcome === 'report failure') throw new Error('Fixture report transfer failed');
       return originalExtract(...args);
+    });
+    const oldPath =
+      outcome === 'report path write failure with stale path'
+        ? path.join(f.root, 'stale-report-path')
+        : null;
+    const failPathWrite = outcome.startsWith('report path write failure');
+    const pathWrites: string[] = [];
+    const update = f.ctx.podRepo.update.bind(f.ctx.podRepo);
+    vi.spyOn(f.ctx.podRepo, 'update').mockImplementation((id, changes) => {
+      if (failPathWrite && changes.artifactsPath !== undefined) {
+        pathWrites.push(changes.artifactsPath ?? '<null>');
+        throw new Error('Fixture could not durably record the artifact path');
+      }
+      return update(id, changes);
     });
     const stop = vi.mocked(f.cm.stop);
     const originalStop = stop.getMockImplementation();
@@ -258,6 +274,9 @@ describe('retained repaired source through real manager checks (provider and eng
         approved: [],
         skipped: [{ podId: f.podId, status: 'not_available' }],
       });
+      // A leftover row value must not be mistaken for the just-captured snapshot.
+      if (oldPath)
+        f.ctx.db.prepare('UPDATE pods SET artifacts_path=? WHERE id=?').run(oldPath, f.podId);
       releaseCapture.resolve();
       if (outcome === 'success') {
         await Promise.race([stopping.promise, processing]);
@@ -285,7 +304,8 @@ describe('retained repaired source through real manager checks (provider and eng
         });
         expect(await readPod()).toMatchObject({
           status: 'validated',
-          artifactsPath: null,
+          artifactsPath: oldPath,
+          lastValidationResult: { overall: 'pass', taskReview: { status: 'pass' } },
           readinessReview: {
             status: 'not_available',
             summary: expect.stringContaining('Retained release is blocked'),
@@ -296,6 +316,13 @@ describe('retained repaired source through real manager checks (provider and eng
           { status: 'not_available', checked: false },
         ]);
         await assertApprovalHeld();
+      }
+      if (failPathWrite) {
+        expect(pathWrites).toHaveLength(1);
+        expect(pathWrites[0]).not.toBe(oldPath);
+        expect(
+          await readFile(path.join(pathWrites[0] ?? '', 'fresh-validation-report.txt'), 'utf8'),
+        ).toContain('New sandbox validation reports');
       }
       expect(f.ctx.validationEngine.validate).toHaveBeenCalledOnce();
       expect(f.worktrees.pushBranch).not.toHaveBeenCalled();

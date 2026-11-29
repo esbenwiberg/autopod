@@ -13,7 +13,10 @@ import { verifyApprovalRewriteSource } from './approval-source-rewrite.js';
 import { rewriteError, rewriteHash } from './approval-source-rewrite-repository.js';
 import { collectArtifactSnapshot } from './artifact-preservation.js';
 import { reportPrDescriptionFallback } from './pr-description-fallback.js';
-import { checkpointError } from './retained-checkpoint-repository.js';
+import {
+  checkpointError,
+  RetainedCheckpointReportsError,
+} from './retained-checkpoint-repository.js';
 import { isTerminalState } from './state-machine.js';
 import { publishValidatedSource } from './validated-source-publication.js';
 import { ValidationSupersededError } from './validation-ownership.js';
@@ -326,37 +329,37 @@ export function createValidationPassDelivery(captured: ValidationPassCaptured) {
       // can verify the exact receipt without a second cold resume just to read reports.
       const assertReportsCurrent = () =>
         advisoryPublicationOwnership(validatedPod, result, validationRecord?.id).assertCurrent();
-      const artifactsPath = await collectArtifactSnapshot({
-        containerManager: containerManagerFactory.get(postAdvisoryPod.executionTarget),
-        containerId: postAdvisoryPod.containerId,
-        artifactRoot: path.join(
-          process.env.DATA_DIR ?? path.join(process.cwd(), '.autopod-data'),
-          'artifacts',
-          podId,
-        ),
-        generation: postAdvisoryPod.lifecycleGeneration,
-        cycle: postAdvisoryPod.finalization?.cycle ?? 0,
-        isCurrent: () => {
-          try {
-            assertReportsCurrent();
-            return true;
-          } catch {
-            return false;
-          }
-        },
-        excludes: APPROVAL_SNAPSHOT_EXCLUDES,
-        wakeupTimeoutMs: 150_000,
-      }).catch((err: unknown) => {
-        if (!checkpoint.binding.continuation) throw err;
+      try {
+        const artifactsPath = await collectArtifactSnapshot({
+          containerManager: containerManagerFactory.get(postAdvisoryPod.executionTarget),
+          containerId: postAdvisoryPod.containerId,
+          artifactRoot: path.join(
+            process.env.DATA_DIR ?? path.join(process.cwd(), '.autopod-data'),
+            'artifacts',
+            podId,
+          ),
+          generation: postAdvisoryPod.lifecycleGeneration,
+          cycle: postAdvisoryPod.finalization?.cycle ?? 0,
+          isCurrent: () => {
+            try {
+              assertReportsCurrent();
+              return true;
+            } catch {
+              return false;
+            }
+          },
+          excludes: APPROVAL_SNAPSHOT_EXCLUDES,
+          wakeupTimeoutMs: 150_000,
+        });
         assertReportsCurrent();
-        // The checkpoint owner records the missing reports as a durable block.
-        // Do not route an already-validated continuation into agent error cleanup.
-        logger.error({ err, podId }, 'Retained continuation report capture failed');
-        return null;
-      });
-      assertReportsCurrent();
-      podRepo.update(podId, { artifactsPath });
-      if (!artifactsPath) return;
+        podRepo.update(podId, { artifactsPath });
+      } catch (err) {
+        if (!checkpoint.binding.continuation || err instanceof ValidationSupersededError) throw err;
+        assertReportsCurrent();
+        // Let the checkpoint owner record the block even when a pod-row write
+        // fails or an old path is already present. Do not attempt another row write.
+        throw new RetainedCheckpointReportsError(err);
+      }
     }
     if (!checksOnly && needsApprovalReportSnapshot(postAdvisoryPod)) {
       const assertReportsCurrent = () =>

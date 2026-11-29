@@ -325,15 +325,16 @@ public extension SeriesReadinessReview {
                 ),
             ]
         }
-        let status = worstStatus(memberStatuses: members.map(\.status), findings: memberFindings)
+        let hold = explicitHold(for: owner, seriesPods: orderedPods)
+        let status = hold?.status ?? worstStatus(memberStatuses: members.map(\.status), findings: memberFindings)
         let affectedPods = Set(memberFindings.compactMap { finding -> String? in
             let pieces = finding.id.split(separator: ":")
             guard pieces.count > 2 else { return nil }
             return String(pieces[2])
         })
-        let summary = memberFindings.isEmpty
+        let summary = hold?.summary ?? (memberFindings.isEmpty
             ? "\(members.count) member pod(s) are ready."
-            : "\(memberFindings.count) finding(s) across \(affectedPods.count) of \(members.count) pod(s)."
+            : "\(memberFindings.count) finding(s) across \(affectedPods.count) of \(members.count) pod(s).")
         let areas = rollupAreas(from: orderedPods, status: status, findings: memberFindings)
         return SeriesReadinessReview(
             status: status,
@@ -376,9 +377,10 @@ public extension SeriesReadinessReview {
                 )
             }
 
+        let hold = explicitHold(for: owner, seriesPods: pods)
         return SeriesReadinessReview(
-            status: readiness.status,
-            summary: readiness.summary,
+            status: hold?.status ?? readiness.status,
+            summary: hold?.summary ?? readiness.summary,
             computedAt: readiness.computedAt,
             seriesId: readiness.approval?.seriesId ?? owner.seriesId ?? owner.id,
             branch: owner.branch,
@@ -386,6 +388,15 @@ public extension SeriesReadinessReview {
             findings: readiness.findings,
             members: members
         )
+    }
+
+    // A missing member snapshot is reviewable; an explicit unavailable review is a hold.
+    private static func explicitHold(for owner: Pod, seriesPods: [Pod]) -> ReadinessReview? {
+        if let review = owner.readinessReview, review.status == .notAvailable { return review }
+        return seriesPods.lazy
+            .filter { $0.id != owner.id }
+            .compactMap(\.readinessReview)
+            .first { $0.status == .notAvailable }
     }
 
     private static func worstStatus(
@@ -447,7 +458,9 @@ public extension Pod {
         return true
     }
 
-    var readinessApprovalStatus: ReadinessStatus? {
-        readinessReview?.status
+    func readinessApprovalStatus(seriesReadiness: SeriesReadinessReview?) -> ReadinessStatus? {
+        // Never let an aggregate (including a stale one) bypass this pod's own hold.
+        if readinessReview?.status == .notAvailable { return .notAvailable }
+        return seriesReadiness?.status ?? readinessReview?.status
     }
 }

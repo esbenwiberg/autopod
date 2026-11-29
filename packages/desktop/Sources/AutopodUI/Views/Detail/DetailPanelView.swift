@@ -203,7 +203,7 @@ public struct DetailPanelView: View {
         SeriesReadinessReview.rollup(for: pod, seriesPods: seriesPods)
     }
     private var activeReadinessStatus: ReadinessStatus? {
-        seriesReadiness?.status ?? pod.readinessReview?.status
+        pod.readinessApprovalStatus(seriesReadiness: seriesReadiness)
     }
     private var readinessPillTitle: String {
         if seriesReadiness != nil {

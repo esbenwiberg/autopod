@@ -12,6 +12,56 @@ import Testing
   return labels + (node.value(forKey: "accessibilityChildren") as? [NSObject] ?? []).flatMap(readinessLabels)
 }
 
+@Test(arguments: [false, true]) @MainActor
+func retainedSeriesReadinessHoldsApprovalUntilSettlement(blocked: Bool) throws {
+  let ready = ReadinessReview(status: .ready, summary: "Ready to release.", computedAt: Date(),
+    areas: [], findings: [])
+  var owner = Pod(id: "retained-pr", status: .validated, pod: PodConfig(agentMode: .auto, output: .pr),
+    branch: "feature/series", profileName: "fixture", model: "fixture",
+    startedAt: Date(timeIntervalSince1970: 20), seriesId: "retained-series", readinessReview: ready)
+  var member = Pod(id: "sibling", status: .validated, pod: PodConfig(agentMode: .auto, output: .branch),
+    branch: "feature/series", profileName: "fixture", model: "fixture",
+    startedAt: Date(timeIntervalSince1970: 10), seriesId: "retained-series")
+
+  let missing = try #require(SeriesReadinessReview.rollup(for: owner, seriesPods: [member, owner]))
+  #expect(missing.status == .needsReview)
+  #expect(ReadinessTab(pod: owner, seriesReadiness: missing).canApprove)
+
+  member.readinessReview = ready
+  let staleReady = try #require(SeriesReadinessReview.rollup(for: owner, seriesPods: [member, owner]))
+  #expect(staleReady.status == .ready)
+
+  let summary = blocked ? "Retained release is blocked." : "Checks passed. Saving reports…"
+  let hold = ReadinessReview(status: .notAvailable, summary: summary, computedAt: Date(),
+    areas: [], findings: [ReadinessFinding(
+      id: blocked ? "retained-release-blocked" : "retained-release-saving-reports",
+      area: .validation, severity: blocked ? .error : .info, title: summary, detail: summary, sourceRefs: [])])
+  owner.readinessReview = hold
+  let held = try #require(SeriesReadinessReview.rollup(for: owner, seriesPods: [member, owner]))
+  #expect(held.status == .notAvailable)
+  #expect(held.summary == summary)
+  #expect(!ReadinessTab(pod: owner, seriesReadiness: held).canApprove)
+  #expect(!ReadinessTab(pod: owner, seriesReadiness: staleReady).canApprove)
+  #expect(owner.readinessApprovalStatus(seriesReadiness: staleReady)?.canApproveFromHeader == false)
+
+  owner.readinessReview = ready
+  member.readinessReview = hold
+  let memberHeld = try #require(SeriesReadinessReview.rollup(for: owner, seriesPods: [member, owner]))
+  #expect(memberHeld.status == .notAvailable)
+  #expect(!ReadinessTab(pod: owner, seriesReadiness: memberHeld).canApprove)
+
+  let scopedReady = ReadinessReview(status: .ready, summary: "Series ready.", computedAt: Date(),
+    scope: .series, areas: [], findings: [])
+  let scopedHold = SeriesReadinessReview.fromDaemonScopedSnapshot(scopedReady, owner: owner, seriesPods: [member, owner])
+  #expect(scopedHold?.status == .notAvailable)
+
+  member.readinessReview = ready
+  let settled = try #require(SeriesReadinessReview.rollup(for: owner, seriesPods: [member, owner]))
+  #expect(settled.status == .ready)
+  #expect(ReadinessTab(pod: owner, seriesReadiness: settled).canApprove)
+  #expect(owner.readinessApprovalStatus(seriesReadiness: settled)?.canApproveFromHeader == true)
+}
+
 // These render tests share process-global AppKit accessibility settings.
 @Suite(.serialized) struct ReadinessRecoveryTests {
 @Test(arguments: [540.0, 1100.0]) @MainActor
