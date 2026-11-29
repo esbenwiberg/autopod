@@ -63,12 +63,14 @@ const compactSnapshot: ReadinessReview = {
 
 describe('Readiness Review types and schemas', () => {
   it('accepts the intended top-level and area statuses', () => {
-    const readinessStatuses: ReadinessStatus[] = ['ready', 'needs_review', 'risky', 'waived'];
-    const areaStatuses: ReadinessAreaStatus[] = [
-      ...readinessStatuses,
-      'not_applicable',
+    const readinessStatuses: ReadinessStatus[] = [
+      'ready',
+      'needs_review',
+      'risky',
+      'waived',
       'not_available',
     ];
+    const areaStatuses: ReadinessAreaStatus[] = [...readinessStatuses, 'not_applicable'];
 
     for (const status of readinessStatuses) {
       expect(readinessStatusSchema.parse(status)).toBe(status);
@@ -76,6 +78,18 @@ describe('Readiness Review types and schemas', () => {
     for (const status of areaStatuses) {
       expect(readinessAreaStatusSchema.parse(status)).toBe(status);
     }
+  });
+
+  it('supports unavailable release readiness but not an unavailable approval receipt', () => {
+    expect(
+      readinessReviewSchema.parse({ ...compactSnapshot, status: 'not_available' }).status,
+    ).toBe('not_available');
+    expect(
+      readinessReviewSchema.safeParse({
+        ...compactSnapshot,
+        approval: { ...compactSnapshot.approval, statusAtApproval: 'not_available' },
+      }).success,
+    ).toBe(false);
   });
 
   it('models a compact readiness snapshot without raw evidence fields', () => {

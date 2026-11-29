@@ -1,9 +1,14 @@
 import type {
+  Pod,
   PodStatus,
   ReadinessFinding,
   ReadinessReview,
   ValidationResult,
 } from '@autopod/shared';
+import {
+  checkpointHash,
+  type RetainedCheckpointRepository,
+} from './retained-checkpoint-repository.js';
 
 const DELIVERY_STATES = new Set<PodStatus>([
   'validated',
@@ -12,6 +17,62 @@ const DELIVERY_STATES = new Set<PodStatus>([
   'merge_pending',
   'complete',
 ]);
+
+/** Passing checks are not a release decision until this retained execution has its receipt.
+ * This is a read projection, not a replacement for the source/report verification at approval.
+ */
+export function withRetainedReleaseReadiness(
+  pod: Pod,
+  review: ReadinessReview | null,
+  checkpoints: Pick<RetainedCheckpointRepository, 'latest'>,
+  currentReportCycle: () => number,
+): ReadinessReview | null {
+  if (pod.status !== 'validated' || pod.lastValidationResult?.overall !== 'pass') return review;
+  const operation = checkpoints.latest(pod.id);
+  if (
+    !operation?.binding.continuation ||
+    operation.activated?.generation !== pod.lifecycleGeneration ||
+    operation.checking?.generation !== pod.lifecycleGeneration
+  )
+    return review;
+
+  const receipt = operation.checked;
+  const snapshot = receipt?.snapshot;
+  if (
+    !operation.blocked &&
+    receipt?.result.overall === 'pass' &&
+    receipt.resultHash === checkpointHash(pod.lastValidationResult) &&
+    operation.prepared?.worktree === pod.worktreePath &&
+    operation.binding.branch === pod.branch &&
+    snapshot &&
+    snapshot.path === pod.artifactsPath &&
+    snapshot.containerId === pod.containerId &&
+    snapshot.cycle === currentReportCycle()
+  )
+    return review;
+
+  const blocked = Boolean(operation.blocked || receipt);
+  const summary = blocked
+    ? 'Retained release is blocked: reports or checked custody could not be verified. Inspect the retained operation.'
+    : 'Checks passed. Saving reports and recording the checked receipt…';
+  const finding: ReadinessFinding = {
+    id: blocked ? 'retained-release-blocked' : 'retained-release-saving-reports',
+    area: 'validation',
+    severity: blocked ? 'error' : 'info',
+    title: blocked ? 'Retained release blocked' : 'Saving retained reports',
+    detail: summary,
+    sourceRefs: [{ kind: 'event', label: 'Retained checkpoint recovery' }],
+  };
+  return {
+    computedAt: pod.updatedAt,
+    scope: 'pod',
+    areas: [],
+    ...review,
+    status: 'not_available',
+    summary,
+    findings: [...(review?.findings ?? []), finding],
+  };
+}
 
 /** A cached pass/approval must not conceal a later failed or invalidated lifecycle. */
 export function withLifecycleReadiness(

@@ -30,6 +30,7 @@ import { dockerNetworkCapacityWait } from './execution-capacity-retry.js';
 import { inspectExecutionPreflight } from './execution-preflight.js';
 import { ProviderAttemptSupersededError } from './provider-attempt-repository.js';
 import { assertPreparationSourceCurrent } from './repository-preparation.js';
+import { RetainedCheckpointReportsError } from './retained-checkpoint-repository.js';
 import { canFail, canKill, isTerminalState } from './state-machine.js';
 
 export function createAgentProcessWorkflow(
@@ -786,6 +787,7 @@ export function createAgentProcessWorkflow(
         await releaseZeroWorkFailure(podId, lifecycleGeneration, containerId);
       }
     } catch (err) {
+      if (err instanceof RetainedCheckpointReportsError) throw err;
       if (err instanceof AgentContinuationSupersededError) return;
       if (!ownsLifecycle(podId, lifecycleGeneration, null)) {
         finishStartup('unknown');

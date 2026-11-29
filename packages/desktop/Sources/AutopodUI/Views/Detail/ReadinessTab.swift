@@ -17,7 +17,7 @@ struct ReadinessTab: View {
     @State private var isLoadingFirewallDenials = false
 
     private var decisionStatus: ReadinessStatus? {
-        seriesReadiness?.status ?? pod.readinessReview?.status
+        pod.readinessApprovalStatus(seriesReadiness: seriesReadiness)
     }
 
     private var requiresReason: Bool {
@@ -28,7 +28,7 @@ struct ReadinessTab: View {
         pod.status == .validated
     }
 
-    private var canApprove: Bool {
+    var canApprove: Bool {
         guard isApprovalState, !pod.hasUnansweredDecision else { return false }
         guard let decisionStatus, decisionStatus.canApproveFromReadinessTab else { return false }
         return !requiresReason || !approvalReason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

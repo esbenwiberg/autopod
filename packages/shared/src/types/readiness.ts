@@ -1,6 +1,7 @@
-export type ReadinessStatus = 'ready' | 'needs_review' | 'risky' | 'waived';
+/** `not_available` is a release hold, not an operator-overridable review finding. */
+export type ReadinessStatus = 'ready' | 'needs_review' | 'risky' | 'waived' | 'not_available';
 
-export type ReadinessAreaStatus = ReadinessStatus | 'not_applicable' | 'not_available';
+export type ReadinessAreaStatus = ReadinessStatus | 'not_applicable';
 
 export type ReadinessArea =
   | 'validation'
@@ -52,7 +53,7 @@ export interface ReadinessApproval {
   approvedAt: string;
   approvedBy?: string;
   actor?: OperatorActor;
-  statusAtApproval: ReadinessStatus;
+  statusAtApproval: Exclude<ReadinessStatus, 'not_available'>;
   scope: 'pod' | 'series';
   seriesId?: string;
   reason?: string;

@@ -353,10 +353,13 @@ struct OverviewTab: View {
     }
 
     private var readinessCardStatus: ReadinessStatus {
-        seriesReadiness?.status ?? pod.readinessReview?.status ?? .notAvailable
+        pod.readinessApprovalStatus(seriesReadiness: seriesReadiness) ?? .notAvailable
     }
 
     private var readinessCardLine: String {
+        if let hold = pod.readinessReview, hold.status == .notAvailable {
+            return "Readiness: \(hold.status.label) - \(hold.summary)"
+        }
         if let seriesReadiness {
             return "Series Readiness: \(seriesReadiness.status.label) - \(seriesReadiness.summary)"
         }
@@ -367,6 +370,10 @@ struct OverviewTab: View {
     }
 
     private var readinessCardSubtitle: String {
+        if readinessCardStatus == .notAvailable,
+           pod.readinessReview?.status == .notAvailable || seriesReadiness?.status == .notAvailable {
+            return "Approval is unavailable for this readiness review"
+        }
         if let seriesReadiness {
             let count = seriesReadiness.findings.filter { $0.severity != .info }.count
             if count == 0 { return "All member pods are ready" }

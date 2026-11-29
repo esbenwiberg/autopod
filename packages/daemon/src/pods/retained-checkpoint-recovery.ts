@@ -96,6 +96,7 @@ export function createRetainedCheckpointRecovery(deps: {
   enqueue(podId: string): void;
   transition(pod: Pod, status: PodStatus): Pod;
   emit(podId: string, message: string): void;
+  onReadinessSettled?(podId: string, generation: number, blocked: boolean): void;
   root: string;
   logger: Pick<Logger, 'error'>;
   prepare?: typeof prepareRetainedCheckpointWorkspace;
@@ -2147,7 +2148,20 @@ export function createRetainedCheckpointRecovery(deps: {
           throw error;
         }
       })
-      .finally(() => executions.delete(podId));
+      .finally(() => {
+        executions.delete(podId);
+        if (!record.binding.continuation || !deps.onReadinessSettled) return;
+        try {
+          const settled = repo.get(record.id);
+          if (settled?.blocked || settled?.checked?.result.overall === 'pass')
+            deps.onReadinessSettled(podId, generation, Boolean(settled.blocked));
+        } catch (err) {
+          deps.logger.error(
+            { err, podId },
+            'Failed to notify retained release readiness settlement',
+          );
+        }
+      });
     executions.set(podId, execution);
     return execution;
   }

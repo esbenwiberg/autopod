@@ -119,6 +119,9 @@ export function assertApprovalAllowed(
   options: ApproveSessionOptions = {},
 ): string | undefined {
   const reason = normalizeApprovalReason(options.reason);
+  if (readiness.status === 'not_available') {
+    throw new AutopodError(readiness.summary, 'READINESS_NOT_READY', 409);
+  }
   if (options.automation && readiness.status !== 'ready') {
     throw new AutopodError(readinessSkipReason(readiness), 'READINESS_NOT_READY', 409);
   }

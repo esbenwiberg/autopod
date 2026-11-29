@@ -25,7 +25,13 @@ import { computeQualitySignals } from './quality-signals.js';
 import { withLifecycleReadiness } from './readiness-projection.js';
 import type { ValidationRepository } from './validation-repository.js';
 
-const READINESS_STATUSES: ReadinessStatus[] = ['ready', 'needs_review', 'waived', 'risky'];
+const READINESS_STATUSES: ReadinessStatus[] = [
+  'ready',
+  'needs_review',
+  'waived',
+  'risky',
+  'not_available',
+];
 const AREA_TITLES: Record<ReadinessArea, string> = {
   validation: 'Validation',
   security: 'Security',
@@ -96,7 +102,7 @@ export interface SeriesReadinessReview {
   memberCount: number;
   memberStatuses: Array<{
     podId: string;
-    status: ReadinessStatus | 'not_available';
+    status: ReadinessStatus;
     summary: string;
   }>;
   findings: ReadinessFinding[];
@@ -722,6 +728,7 @@ function worstSeriesStatus(
   statuses: ReadinessStatus[],
   findings: ReadinessFinding[],
 ): ReadinessStatus {
+  if (statuses.includes('not_available')) return 'not_available';
   if (statuses.includes('risky')) return 'risky';
   if (
     statuses.includes('needs_review') ||

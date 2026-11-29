@@ -16,6 +16,7 @@ import { AgentContinuationSupersededError } from './continuation-preflight.js';
 import { buildCorrectionMessage } from './correction-context.js';
 import { assertNoInfrastructureBlocker, persistEscalation } from './escalation-coordinator.js';
 import { assertAgentTurnNotInterrupted, isInterruptedAgentTurn } from './interrupted-turn.js';
+import { RetainedCheckpointReportsError } from './retained-checkpoint-repository.js';
 import { resolvePodModel, resolvePodRuntime } from './runtime-resolver.js';
 import { isTerminalState } from './state-machine.js';
 import { TaskRetryBlockedError } from './task-retry-ledger.js';
@@ -1136,6 +1137,7 @@ export function createValidationTriggerWorkflow(
         }
       }
     } catch (err) {
+      if (err instanceof RetainedCheckpointReportsError) throw err;
       if (
         err instanceof AgentContinuationSupersededError ||
         err instanceof ValidationSupersededError

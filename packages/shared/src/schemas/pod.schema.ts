@@ -200,7 +200,13 @@ export const podStatusSchema = z.enum([
   'killed',
 ]);
 
-export const readinessStatusSchema = z.enum(['ready', 'needs_review', 'risky', 'waived']);
+export const readinessStatusSchema = z.enum([
+  'ready',
+  'needs_review',
+  'risky',
+  'waived',
+  'not_available',
+]);
 
 export const readinessAreaStatusSchema = z.enum([
   'ready',
@@ -256,7 +262,7 @@ export const readinessApprovalSchema = z
   .object({
     approvedAt: z.string().min(1).max(64),
     approvedBy: z.string().min(1).max(200).optional(),
-    statusAtApproval: readinessStatusSchema,
+    statusAtApproval: readinessStatusSchema.exclude(['not_available']),
     scope: z.enum(['pod', 'series']),
     seriesId: z.string().min(1).max(128).optional(),
     reason: z.string().min(1).max(2000).optional(),
