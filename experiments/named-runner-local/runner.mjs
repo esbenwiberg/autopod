@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, rmSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { leaseIsLive } from './clock.mjs';
@@ -12,8 +12,12 @@ function allocationPath(root, allocation) {
 function diskIdentity(path) {
   try {
     const stat = lstatSync(path, { bigint: true });
-    requireThat(stat.isDirectory() && stat.uid === BigInt(process.getuid()) &&
-      (stat.mode & 0o777n) === 0o700n, 'ambiguous allocation disk');
+    requireThat(
+      stat.isDirectory() &&
+        stat.uid === BigInt(process.getuid()) &&
+        (stat.mode & 0o777n) === 0o700n,
+      'ambiguous allocation disk',
+    );
     return `${stat.dev}:${stat.ino}`;
   } catch (error) {
     if (error.code === 'ENOENT') return null;
@@ -24,26 +28,32 @@ function diskIdentity(path) {
 // This process alone owns the child handle. A replacement runner never uses a
 // recorded PID or assumes an interrupted launch failed.
 export async function supervise(path, enrollment, binding, driver, clock, duration = 5000) {
-  requireThat(enrollment.runner === binding.runner && enrollment.generation === binding.generation,
-    'wrong runner identity');
+  requireThat(
+    enrollment.runner === binding.runner && enrollment.generation === binding.generation,
+    'wrong runner identity',
+  );
   requireThat(binding.launch === driver.launch, 'launch identity mismatch');
   requireThat(Number.isInteger(duration) && duration >= 300 && duration <= 120000, 'invalid lease');
   const { db, root } = openStore(path);
   db.exec('PRAGMA busy_timeout = 25');
   const disk = allocationPath(root, binding.allocation);
-  const update = (phase) => db.prepare('UPDATE attempts SET phase = ? WHERE attempt = ?')
-    .run(phase, binding.attempt);
+  const update = (phase) =>
+    db.prepare('UPDATE attempts SET phase = ? WHERE attempt = ?').run(phase, binding.attempt);
   try {
     const initial = transaction(db, () => {
       const row = exact(db, binding);
       requireThat(row.phase === 'reserved', 'launch already attempted or ambiguous');
       const runner = db.prepare('SELECT online FROM runners WHERE id = ?').get(row.runner);
       requireThat(runner.online, 'runner offline');
-      requireThat(!row.cancelled && !diskIdentity(disk), 'allocation cancelled or disk already exists');
+      requireThat(
+        !row.cancelled && !diskIdentity(disk),
+        'allocation cancelled or disk already exists',
+      );
       const { boot, now } = clock();
       const lease = { boot, issued: now, until: now + duration, duration };
-      db.prepare("UPDATE attempts SET phase = 'armed', lease = ?, observed = ? WHERE attempt = ?")
-        .run(JSON.stringify(lease), now, row.attempt);
+      db.prepare(
+        "UPDATE attempts SET phase = 'armed', lease = ?, observed = ? WHERE attempt = ?",
+      ).run(JSON.stringify(lease), now, row.attempt);
       return lease;
     });
     let floor = initial.issued;
@@ -56,7 +66,11 @@ export async function supervise(path, enrollment, binding, driver, clock, durati
       const row = exact(db, binding);
       if (!['armed', 'running'].includes(row.phase)) return false;
       let sample;
-      try { sample = clock(); } catch { /* Fail closed below. */ }
+      try {
+        sample = clock();
+      } catch {
+        /* Fail closed below. */
+      }
       const lease = JSON.parse(row.lease);
       if (row.cancelled || !sample || !leaseIsLive(lease, sample, floor)) {
         return false;
@@ -69,10 +83,14 @@ export async function supervise(path, enrollment, binding, driver, clock, durati
     }
     async function journal(work) {
       for (;;) {
+        let entered = false;
         try {
-          return transaction(db, work);
+          return transaction(db, () => {
+            entered = true;
+            return work();
+          });
         } catch (error) {
-          if (error.errcode !== 5) throw error;
+          if (entered || error.errcode !== 5) throw error;
           await delay(25);
         }
       }
@@ -92,20 +110,31 @@ export async function supervise(path, enrollment, binding, driver, clock, durati
         update('running');
       });
       if (!guest) return;
-      guest.closed.then(() => { stopped = true; });
-      sealing = guest.result.then(async (bytes) => {
-        if (bytes !== fixtureOutput) return;
-        try {
-          await journal(() => {
-            if (stopping || !live(true)) return;
-            db.prepare('UPDATE attempts SET seal = ?, result = ? WHERE attempt = ? AND seal IS NULL')
-              .run(JSON.stringify({ length: Buffer.byteLength(bytes), digest: digest(bytes) }),
-                bytes, binding.attempt);
-          });
-        } catch (error) {
+      guest.closed.then(() => {
+        stopped = true;
+      });
+      sealing = guest.result.then(
+        async (bytes) => {
+          if (bytes !== fixtureOutput) return;
+          try {
+            await journal(() => {
+              if (stopping || !live(true)) return;
+              db.prepare(
+                'UPDATE attempts SET seal = ?, result = ? WHERE attempt = ? AND seal IS NULL',
+              ).run(
+                JSON.stringify({ length: Buffer.byteLength(bytes), digest: digest(bytes) }),
+                bytes,
+                binding.attempt,
+              );
+            });
+          } catch (error) {
+            failure = error;
+          }
+        },
+        (error) => {
           failure = error;
-        }
-      }, (error) => { failure = error; });
+        },
+      );
 
       while (!stopped && !stopping) {
         try {
@@ -114,8 +143,10 @@ export async function supervise(path, enrollment, binding, driver, clock, durati
             // Publish the runner's observed clock floor when the writer is
             // available. A held controller transaction cannot extend a lease.
             try {
-              db.prepare('UPDATE attempts SET observed = ? WHERE attempt = ?')
-                .run(floor, binding.attempt);
+              db.prepare('UPDATE attempts SET observed = ? WHERE attempt = ?').run(
+                floor,
+                binding.attempt,
+              );
             } catch (error) {
               if (error.errcode !== 5) throw error;
             }
@@ -135,7 +166,9 @@ export async function supervise(path, enrollment, binding, driver, clock, durati
         await sealing;
       }
       await journal(() => {
-        const current = db.prepare('SELECT generation FROM runners WHERE id = ?').get(binding.runner);
+        const current = db
+          .prepare('SELECT generation FROM runners WHERE id = ?')
+          .get(binding.runner);
         update(current?.generation === binding.generation ? 'stopped' : 'retired');
       });
     }
@@ -146,8 +179,10 @@ export async function supervise(path, enrollment, binding, driver, clock, durati
 }
 
 export function exportResult(path, enrollment, binding) {
-  requireThat(enrollment.runner === binding.runner && enrollment.generation === binding.generation,
-    'wrong runner identity');
+  requireThat(
+    enrollment.runner === binding.runner && enrollment.generation === binding.generation,
+    'wrong runner identity',
+  );
   const { db } = openStore(path);
   try {
     return transaction(db, () => {
@@ -161,15 +196,19 @@ export function exportResult(path, enrollment, binding) {
 }
 
 export function removeReleased(path, enrollment, binding, checkpoints = {}) {
-  requireThat(enrollment.runner === binding.runner && enrollment.generation === binding.generation,
-    'wrong runner identity');
+  requireThat(
+    enrollment.runner === binding.runner && enrollment.generation === binding.generation,
+    'wrong runner identity',
+  );
   const { db, root } = openStore(path);
   try {
     const disk = allocationPath(root, binding.allocation);
     transaction(db, () => {
       const row = exact(db, binding);
-      requireThat(row.released && ['stopped', 'deleting'].includes(row.phase),
-        'exact release and observed stop required');
+      requireThat(
+        row.released && ['stopped', 'deleting'].includes(row.phase),
+        'exact release and observed stop required',
+      );
       db.prepare("UPDATE attempts SET phase = 'deleting' WHERE attempt = ?").run(row.attempt);
     });
     checkpoints.afterIntent?.();
@@ -181,6 +220,12 @@ export function removeReleased(path, enrollment, binding, checkpoints = {}) {
       if (current) rmSync(disk, { recursive: true });
       checkpoints.afterRemoval?.();
       requireThat(!diskIdentity(disk), 'allocation disk still present');
+      const parent = openSync(root, 'r');
+      try {
+        fsyncSync(parent);
+      } finally {
+        closeSync(parent);
+      }
       db.prepare("UPDATE attempts SET phase = 'deleted' WHERE attempt = ?").run(row.attempt);
       return { deleted: true };
     });

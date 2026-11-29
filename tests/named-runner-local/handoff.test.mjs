@@ -5,12 +5,15 @@ import test from 'node:test';
 import { interruptUpload } from '../../experiments/named-runner-local/main.mjs';
 import { exportResult, removeReleased } from '../../experiments/named-runner-local/runner.mjs';
 import { digest, fixtureOutput, openStore } from '../../experiments/named-runner-local/store.mjs';
-import { rig, claim, sealed, status } from './helpers.mjs';
+import { claim, rig, sealed, status } from './helpers.mjs';
 
 function imports(root) {
   const { db } = openStore(root);
   try {
-    return db.prepare('SELECT * FROM imports').all().map((row) => ({ ...row }));
+    return db
+      .prepare('SELECT * FROM imports')
+      .all()
+      .map((row) => ({ ...row }));
   } finally {
     db.close();
   }
@@ -56,10 +59,16 @@ test('receipt survives both restart windows and exact cleanup resumes after cras
   assert.throws(() => removeReleased(r.root, macbook, binding), /exact release/);
   assert.deepEqual(await control.call('release', { binding }), { released: true });
 
-  assert.deepEqual(await r.crashDelete(macbook, binding, 'afterIntent').finished, [null, 'SIGKILL']);
+  assert.deepEqual(await r.crashDelete(macbook, binding, 'afterIntent').finished, [
+    null,
+    'SIGKILL',
+  ]);
   assert.equal((await status(control, binding)).phase, 'deleting');
   assert.equal(existsSync(disk), true);
-  assert.deepEqual(await r.crashDelete(macbook, binding, 'afterRemoval').finished, [null, 'SIGKILL']);
+  assert.deepEqual(await r.crashDelete(macbook, binding, 'afterRemoval').finished, [
+    null,
+    'SIGKILL',
+  ]);
   assert.equal(existsSync(disk), false);
   assert.equal((await status(control, binding)).phase, 'deleting');
   assert.deepEqual(removeReleased(r.root, macbook, binding), { deleted: true });

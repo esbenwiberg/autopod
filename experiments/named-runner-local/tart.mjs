@@ -1,12 +1,19 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  constants, createReadStream, createWriteStream, fstatSync, lstatSync, mkdirSync,
-  openSync, closeSync, rmSync,
+  closeSync,
+  constants,
+  createReadStream,
+  createWriteStream,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  rmSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { ReadStream } from 'node:tty';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -22,8 +29,12 @@ const runFlags = ['--no-network', '--no-graphics', '--serial'];
 const maxArchive = 32 * 1024 ** 3;
 
 function environment(disk) {
-  return { HOME: disk, TART_HOME: join(disk, 'tart'), PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
-    LC_ALL: 'C' };
+  return {
+    HOME: disk,
+    TART_HOME: join(disk, 'tart'),
+    PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+    LC_ALL: 'C',
+  };
 }
 
 async function stageArchive(source, target, expected) {
@@ -56,14 +67,23 @@ function captureSerial(child) {
       if (!tty) return;
       try {
         const device = lstatSync(tty);
-        requireThat(device.isCharacterDevice() && device.uid === process.getuid(),
-          'Tart serial device not owned');
-        const fd = openSync(tty, constants.O_RDONLY | constants.O_NOFOLLOW |
-          constants.O_NOCTTY | constants.O_NONBLOCK);
+        requireThat(
+          device.isCharacterDevice() && device.uid === process.getuid(),
+          'Tart serial device not owned',
+        );
+        const fd = openSync(
+          tty,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NOCTTY | constants.O_NONBLOCK,
+        );
         try {
           const opened = fstatSync(fd);
-          requireThat(opened.isCharacterDevice() && opened.uid === process.getuid() &&
-            opened.rdev === device.rdev && opened.ino === device.ino, 'Tart serial device changed');
+          requireThat(
+            opened.isCharacterDevice() &&
+              opened.uid === process.getuid() &&
+              opened.rdev === device.rdev &&
+              opened.ino === device.ino,
+            'Tart serial device changed',
+          );
           serial = new ReadStream(fd);
         } catch (error) {
           closeSync(fd);
@@ -95,11 +115,15 @@ function captureSerial(child) {
 }
 
 function tartDriver(binary, archive, pin) {
-  requireThat(binary?.startsWith('/') && archive?.startsWith('/') && /^[0-9a-f]{64}$/.test(pin),
-    'provide absolute Tart and fixture archive paths and the approved fixture SHA-256');
+  requireThat(
+    binary?.startsWith('/') && archive?.startsWith('/') && /^[0-9a-f]{64}$/.test(pin),
+    'provide absolute Tart and fixture archive paths and the approved fixture SHA-256',
+  );
   const fixture = lstatSync(archive);
-  requireThat(fixture.isFile() && fixture.size > 0 && fixture.size <= maxArchive,
-    'fixture must be a bounded local regular archive');
+  requireThat(
+    fixture.isFile() && fixture.size > 0 && fixture.size <= maxArchive,
+    'fixture must be a bounded local regular archive',
+  );
   return {
     launch: `tart-offline-v1:${pin}`,
     async prepare(disk) {
@@ -117,7 +141,9 @@ function tartDriver(binary, archive, pin) {
     },
     start(disk) {
       const child = spawn(binary, ['run', ...runFlags, vm], {
-        cwd: disk, env: environment(disk), stdio: ['ignore', 'pipe', 'pipe'],
+        cwd: disk,
+        env: environment(disk),
+        stdio: ['ignore', 'pipe', 'pipe'],
       });
       return managedGuest(child, captureSerial(child));
     },
@@ -125,17 +151,35 @@ function tartDriver(binary, archive, pin) {
 }
 
 async function main([command, runner, binary, archive, pin, helper, ...rest]) {
-  requireThat(process.platform === 'darwin' && process.arch === 'arm64',
-    'Tart smoke requires an Apple silicon macOS host');
+  requireThat(
+    process.platform === 'darwin' && process.arch === 'arm64',
+    'Tart smoke requires an Apple silicon macOS host',
+  );
   requireThat(helper?.startsWith('/'), 'provide the absolute compiled continuous-clock path');
   const clock = hostClock(resolve(helper));
   clock();
   const driver = tartDriver(binary, archive, pin);
   if (command === 'smoke') {
-    await demo(runner, driver, clock, (root, enrollment, binding, duration) => launchSupervisor([
-      fileURLToPath(import.meta.url), 'run', runner, binary, archive, pin, helper,
-      root, JSON.stringify(enrollment), JSON.stringify(binding), String(duration),
-    ]), 120000);
+    await demo(
+      runner,
+      driver,
+      clock,
+      (root, enrollment, binding, duration) =>
+        launchSupervisor([
+          fileURLToPath(import.meta.url),
+          'run',
+          runner,
+          binary,
+          archive,
+          pin,
+          helper,
+          root,
+          JSON.stringify(enrollment),
+          JSON.stringify(binding),
+          String(duration),
+        ]),
+      120000,
+    );
     return;
   }
   requireThat(command === 'run', 'choose smoke or run');

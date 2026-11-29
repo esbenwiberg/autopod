@@ -9,6 +9,7 @@ export const fixtureOutput = 'Autopod offline Linux fixture v1\n';
 export const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 export const fixtureInput = digest(fixture);
 export const bodyLimit = 8192;
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 export function requireThat(condition, message) {
   if (!condition) throw new Error(message);
@@ -18,7 +19,9 @@ export function privateRoot(path) {
   const root = realpathSync(path);
   const stat = lstatSync(root);
   requireThat(
-    root === resolve(path) && stat.isDirectory() && stat.uid === process.getuid() &&
+    root === resolve(path) &&
+      stat.isDirectory() &&
+      stat.uid === process.getuid() &&
       (stat.mode & 0o777) === 0o700,
     'state root must be a canonical, owned 0700 directory',
   );
@@ -73,12 +76,16 @@ export function identity(row) {
 
 export function exact(db, binding, { allowDeleted = false } = {}) {
   const row = db.prepare('SELECT * FROM attempts WHERE attempt = ?').get(binding.attempt);
-  requireThat(row && Object.entries(identity(row)).every(([key, value]) => binding[key] === value),
-    'allocation identity mismatch');
+  requireThat(
+    row && Object.entries(identity(row)).every(([key, value]) => binding[key] === value),
+    'allocation identity mismatch',
+  );
   const enrollment = db.prepare('SELECT * FROM runners WHERE id = ?').get(row.runner);
   requireThat(enrollment?.generation === row.generation, 'runner generation revoked');
-  requireThat(row.phase !== 'retired' && (allowDeleted || row.phase !== 'deleted'),
-    'allocation superseded or deleted');
+  requireThat(
+    row.phase !== 'retired' && (allowDeleted || row.phase !== 'deleted'),
+    'allocation superseded or deleted',
+  );
   return row;
 }
 
@@ -99,7 +106,8 @@ export function admission(db, request, launch) {
     }
     case 'online': {
       requireThat(typeof request.online === 'boolean', 'invalid availability');
-      const updated = db.prepare('UPDATE runners SET online = ? WHERE id = ? AND generation = ?')
+      const updated = db
+        .prepare('UPDATE runners SET online = ? WHERE id = ? AND generation = ?')
         .run(Number(request.online), request.runner, request.generation);
       requireThat(updated.changes === 1, 'runner generation revoked');
       return { online: request.online };
@@ -107,17 +115,35 @@ export function admission(db, request, launch) {
     case 'claim': {
       requireThat(request.os === 'linux' && request.fixture === fixture, 'incompatible guest');
       requireThat(runnerIds.includes(request.runner), 'unknown runner');
+      requireThat(
+        typeof request.attempt === 'string' && uuid.test(request.attempt),
+        'claim requires a UUID attempt id',
+      );
       const enrollment = db.prepare('SELECT * FROM runners WHERE id = ?').get(request.runner);
       requireThat(enrollment?.generation === request.generation, 'runner generation revoked');
+      const replay = db.prepare('SELECT * FROM attempts WHERE attempt = ?').get(request.attempt);
+      if (replay) {
+        requireThat(
+          replay.runner === request.runner &&
+            replay.generation === request.generation &&
+            replay.launch === launch &&
+            !['deleted', 'retired'].includes(replay.phase),
+          'attempt identity mismatch or superseded',
+        );
+        return { binding: identity(replay) };
+      }
       if (!enrollment.online) return { waiting: 'offline' };
-      const existing = db.prepare(
-        "SELECT * FROM attempts WHERE runner = ? AND phase NOT IN ('deleted', 'retired')",
-      )
+      const existing = db
+        .prepare("SELECT * FROM attempts WHERE runner = ? AND phase NOT IN ('deleted', 'retired')")
         .get(request.runner);
       if (existing) return { waiting: 'busy' };
       const binding = {
-        attempt: randomUUID(), allocation: randomUUID(), runner: request.runner,
-        generation: request.generation, input: fixtureInput, launch,
+        attempt: request.attempt,
+        allocation: randomUUID(),
+        runner: request.runner,
+        generation: request.generation,
+        input: fixtureInput,
+        launch,
       };
       db.prepare(`
         INSERT INTO attempts(attempt, allocation, runner, generation, input, launch, phase)

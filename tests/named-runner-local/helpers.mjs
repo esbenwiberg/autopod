@@ -1,4 +1,5 @@
 import { fork } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -13,9 +14,7 @@ export function rig(t) {
   const root = mkdtempSync(join(realpathSync('/tmp'), 'apnr-test-'));
   const children = [];
   function launch(args, bootFile) {
-    const child = fork(worker, args, {
-      env: bootFile ? { ...process.env, TEST_BOOT_FILE: bootFile } : process.env,
-    });
+    const child = fork(worker, [...args, bootFile ?? '']);
     const finished = once(child, 'exit');
     children.push({ child, finished });
     return { child, finished };
@@ -30,16 +29,21 @@ export function rig(t) {
   return {
     root,
     async controller(mode = 'normal', bootFile) {
-      const process = launch(['controller', root, mode], bootFile);
+      const process = launch(['controller', root, mode, ''], bootFile);
       const path = await Promise.race([
         once(process.child, 'message').then(([path]) => path),
-        process.finished.then(() => { throw new Error('controller exited before listening'); }),
+        process.finished.then(() => {
+          throw new Error('controller exited before listening');
+        }),
       ]);
       const call = (op, args) => rpc(path, { op, ...args });
       return { ...process, path, call };
     },
     runner(enrollment, binding, duration, bootFile) {
-      return launch(['runner', root, '', JSON.stringify({ enrollment, binding, duration })], bootFile);
+      return launch(
+        ['runner', root, '', JSON.stringify({ enrollment, binding, duration })],
+        bootFile,
+      );
     },
     crashDelete(enrollment, binding, checkpoint) {
       return launch(['delete', root, checkpoint, JSON.stringify({ enrollment, binding })]);
@@ -48,7 +52,7 @@ export function rig(t) {
 }
 
 export const claim = (control, enrollment, extra) =>
-  control.call('claim', { ...enrollment, os: 'linux', fixture, ...extra });
+  control.call('claim', { ...enrollment, attempt: randomUUID(), os: 'linux', fixture, ...extra });
 
 export const status = (control, binding) => control.call('status', { binding });
 

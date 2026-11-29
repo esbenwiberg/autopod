@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { rig, claim, sealed, status } from './helpers.mjs';
+import { waitFor } from '../../experiments/named-runner-local/main.mjs';
+import { claim, rig, sealed, status } from './helpers.mjs';
 
 test('a real stopped controller cannot prevent independent expiry or stop a peer', async (t) => {
   const r = rig(t);
@@ -17,10 +19,24 @@ test('a real stopped controller cannot prevent independent expiry or stop a peer
   const disk = join(r.root, binding.allocation);
   const guestPid = Number(readFileSync(join(disk, 'started')));
   assert.equal(process.kill(guestPid, 0), true);
+  const locked = once(control.child, 'message');
+  control.child.send('lock');
+  assert.equal((await locked)[0], 'locked');
   assert.equal(control.child.kill('SIGSTOP'), true);
-  assert.deepEqual(await runner.finished, [0, null]);
-  assert.throws(() => process.kill(guestPid, 0), { code: 'ESRCH' });
+  await waitFor(() => {
+    try {
+      process.kill(guestPid, 0);
+      return false;
+    } catch (error) {
+      assert.equal(error.code, 'ESRCH');
+      return true;
+    }
+  }, 4000);
   assert.equal(control.child.kill('SIGCONT'), true);
+  const unlocked = once(control.child, 'message');
+  control.child.send('unlock');
+  assert.equal((await unlocked)[0], 'unlocked');
+  assert.deepEqual(await runner.finished, [0, null]);
   assert.equal((await status(control, binding)).phase, 'stopped');
   assert.equal((await status(control, peer)).phase, 'running');
   assert.match(readFileSync(join(disk, 'fixture-disk'), 'utf8'), /storage/);

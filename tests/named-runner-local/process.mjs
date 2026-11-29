@@ -3,13 +3,14 @@ import { hostClock } from '../../experiments/named-runner-local/clock.mjs';
 import { listen } from '../../experiments/named-runner-local/control.mjs';
 import { portable } from '../../experiments/named-runner-local/portable.mjs';
 import { removeReleased, supervise } from '../../experiments/named-runner-local/runner.mjs';
+import { openStore } from '../../experiments/named-runner-local/store.mjs';
 
-const [role, root, mode, extra] = process.argv.slice(2);
+const [role, root, mode, extra, bootFile] = process.argv.slice(2);
 const realClock = hostClock();
 const clock = () => {
   const sample = realClock();
-  if (!process.env.TEST_BOOT_FILE) return sample;
-  return { ...sample, boot: readFileSync(process.env.TEST_BOOT_FILE, 'utf8') || sample.boot };
+  if (!bootFile) return sample;
+  return { ...sample, boot: readFileSync(bootFile, 'utf8') || sample.boot };
 };
 if (role === 'controller') {
   const daemon = await listen(root, portable.launch, {
@@ -19,6 +20,17 @@ if (role === 'controller') {
         process.kill(process.pid, 'SIGKILL');
       }
     },
+  });
+  // Exercise a controller suspended even while SQLite's writer lock is held.
+  const { db } = openStore(root);
+  process.on('message', (message) => {
+    if (message === 'lock') {
+      db.exec('BEGIN IMMEDIATE');
+      process.send('locked');
+    } else if (message === 'unlock') {
+      db.exec('ROLLBACK');
+      process.send('unlocked');
+    }
   });
   process.send(daemon.path);
 } else if (role === 'runner') {

@@ -79,8 +79,16 @@ after the line has drained. Allow enough time for the host to attach before
 emitting the line. Use an image that imports and boots within the 120-second
 lease.
 
-```text
-Autopod offline Linux fixture v1
+```sh
+#!/bin/sh
+set -eu
+set -- /sys/class/net/*
+test "$#" -eq 1
+test "$1" = /sys/class/net/lo
+sleep 10
+printf '%s\n' 'Autopod offline Linux fixture v1' > /dev/hvc0
+sleep 2
+systemctl --no-block poweroff
 ```
 
 Replay on the exact reviewed candidate from a checkout that already contains

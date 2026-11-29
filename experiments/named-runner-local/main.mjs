@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, realpathSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
@@ -27,7 +28,13 @@ export async function demo(runner, driver, clock, start, duration) {
   try {
     daemon = await listen(root, driver.launch, { clock });
     const enrollment = await rpc(daemon.path, { op: 'enroll', runner });
-    const { binding } = await rpc(daemon.path, { op: 'claim', ...enrollment, os: 'linux', fixture });
+    const { binding } = await rpc(daemon.path, {
+      op: 'claim',
+      ...enrollment,
+      attempt: randomUUID(),
+      os: 'linux',
+      fixture,
+    });
     console.log(JSON.stringify({ root, enrollment, binding }));
     const request = (op, extra) => rpc(daemon.path, { op, binding, ...extra });
     const supervised = start(root, enrollment, binding, duration);
@@ -54,7 +61,9 @@ export async function demo(runner, driver, clock, start, duration) {
     const stopped = await request('status');
     requireThat(stopped.phase === 'stopped' && !stopped.released, 'guest custody not confirmed');
     console.log(JSON.stringify({ root, enrollment, binding, receipt, status: stopped }, null, 2));
-    console.log('Guest storage retained. Inspect status, then authorize an exact release separately.');
+    console.log(
+      'Guest storage retained. Inspect status, then authorize an exact release separately.',
+    );
     return { root, binding, enrollment };
   } catch (error) {
     console.error('Inspect retained state at', root);
@@ -66,7 +75,11 @@ export async function demo(runner, driver, clock, start, duration) {
 
 export function runPortableSupervisor(root, enrollment, binding, duration) {
   return launchSupervisor([
-    fileURLToPath(import.meta.url), 'run', root, JSON.stringify(enrollment), JSON.stringify(binding),
+    fileURLToPath(import.meta.url),
+    'run',
+    root,
+    JSON.stringify(enrollment),
+    JSON.stringify(binding),
     String(duration),
   ]);
 }
@@ -105,7 +118,9 @@ async function main([command, ...args]) {
       await demo(args[0], portable, hostClock(), runPortableSupervisor, 2500);
       break;
     case 'serve': {
-      const server = await listen(args[0], args[1] ?? portable.launch, { clock: hostClock(args[2]) });
+      const server = await listen(args[0], args[1] ?? portable.launch, {
+        clock: hostClock(args[2]),
+      });
       console.log(server.path);
       break;
     }
@@ -113,8 +128,14 @@ async function main([command, ...args]) {
       console.log(JSON.stringify(await rpc(args[0], parseJson(args[1]))));
       break;
     case 'run':
-      await supervise(args[0], parseJson(args[1]), parseJson(args[2]), portable, hostClock(),
-        Number(args[3]));
+      await supervise(
+        args[0],
+        parseJson(args[1]),
+        parseJson(args[2]),
+        portable,
+        hostClock(),
+        Number(args[3]),
+      );
       break;
     case 'delete':
       console.log(JSON.stringify(removeReleased(args[0], parseJson(args[1]), parseJson(args[2]))));
