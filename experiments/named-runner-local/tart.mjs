@@ -18,6 +18,7 @@ import { ReadStream } from 'node:tty';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { hostClock } from './clock.mjs';
+import { approvedFixture, tartFormat } from './fixture-policy.mjs';
 import { demo, launchSupervisor, parseJson } from './main.mjs';
 import { managedGuest } from './portable.mjs';
 import { supervise } from './runner.mjs';
@@ -63,7 +64,7 @@ function captureSerial(child) {
     function discover(chunk) {
       if (serial) return;
       carry = (carry + chunk).slice(-4096);
-      const tty = carry.match(/(?:^|\s)(\/dev\/ttys[0-9a-f]+)(?=\s)/i)?.[1];
+      const tty = carry.match(/(?:^|[\s"'])(\/dev\/ttys[0-9a-f]+)(?=[\s"'.,)])/i)?.[1];
       if (!tty) return;
       try {
         const device = lstatSync(tty);
@@ -116,8 +117,8 @@ function captureSerial(child) {
 
 function tartDriver(binary, archive, pin) {
   requireThat(
-    binary?.startsWith('/') && archive?.startsWith('/') && /^[0-9a-f]{64}$/.test(pin),
-    'provide absolute Tart and fixture archive paths and the approved fixture SHA-256',
+    binary?.startsWith('/') && archive?.startsWith('/'),
+    'provide absolute Tart and fixture archive paths',
   );
   const fixture = lstatSync(archive);
   requireThat(
@@ -125,7 +126,7 @@ function tartDriver(binary, archive, pin) {
     'fixture must be a bounded local regular archive',
   );
   return {
-    launch: `tart-offline-v1:${pin}`,
+    launch: `${tartFormat}:${pin}`,
     async prepare(disk) {
       const env = environment(disk);
       mkdirSync(env.TART_HOME, { mode: 0o700 });
@@ -150,7 +151,7 @@ function tartDriver(binary, archive, pin) {
   };
 }
 
-async function main([command, runner, binary, archive, pin, helper, ...rest]) {
+async function main([command, runner, binary, archive, manifest, signature, helper, ...rest]) {
   requireThat(
     process.platform === 'darwin' && process.arch === 'arm64',
     'Tart smoke requires an Apple silicon macOS host',
@@ -158,7 +159,7 @@ async function main([command, runner, binary, archive, pin, helper, ...rest]) {
   requireThat(helper?.startsWith('/'), 'provide the absolute compiled continuous-clock path');
   const clock = hostClock(resolve(helper));
   clock();
-  const driver = tartDriver(binary, archive, pin);
+  const driver = tartDriver(binary, archive, approvedFixture(manifest, signature));
   if (command === 'smoke') {
     await demo(
       runner,
@@ -171,7 +172,8 @@ async function main([command, runner, binary, archive, pin, helper, ...rest]) {
           runner,
           binary,
           archive,
-          pin,
+          manifest,
+          signature,
           helper,
           root,
           JSON.stringify(enrollment),

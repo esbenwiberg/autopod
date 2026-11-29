@@ -62,10 +62,13 @@ has no automatic repair for ambiguous native stop evidence.
 ## Apple silicon Tart smoke
 
 Use an Apple silicon Mac with Node 22.13+, Tart, and the Apple command line
-developer tools already available. The smoke requires a pre-staged, trusted ARM64
-Linux Tart export made for this fixture and a SHA-256 pin obtained from its
-producer. The fixture archive and pin are separate operator inputs. The command
-checks the staged archive bytes against the pin before importing. It creates
+developer tools already available. The smoke requires a pre-staged ARM64 Linux
+Tart export and a signed manifest from an independently trusted fixture producer.
+Provision that producer's Ed25519 public key as `authority.pem` in
+`~/.autopod-named-runner-trust`, an owned 0700 directory in the account's actual
+home. Establish trust in the producer's key separately from the archive handoff.
+The launcher verifies the manifest against that key and checks the staged
+archive against the approved digest before importing. It creates
 a new mode-0700 Tart home for the exact allocation. The child gets a minimal
 environment with its own home and uses the explicit `--no-network`,
 `--no-graphics`, and `--serial` switches. If the installed Tart does not expose
@@ -91,11 +94,17 @@ sleep 2
 systemctl --no-block poweroff
 ```
 
+The producer's JSON manifest contains `fixture` set to `hello-linux-v1`, `os` to
+`linux`, `arch` to `arm64`, `format` to `tart-offline-v1`, and `sha256` to the
+lowercase SHA-256 of the export. The detached signature is the 64 raw bytes
+from signing the exact manifest file with the producer's Ed25519 key. Keep
+that private key on the producer's side.
+
 Replay on the exact reviewed candidate from a checkout that already contains
 it. Set `CANDIDATE_SHA` to the full SHA from the worker summary,
 `TART_BIN` to the absolute path of the trusted installed Tart executable,
-`FIXTURE_ARCHIVE` to the absolute path of the export, and `FIXTURE_SHA256` to
-the separately approved lowercase SHA-256:
+`FIXTURE_ARCHIVE` to the absolute path of the export, and `FIXTURE_MANIFEST`
+and `FIXTURE_SIGNATURE` to the absolute paths of the manifest and signature:
 
 ```sh
 git switch --detach "$CANDIDATE_SHA" &&
@@ -103,7 +112,7 @@ test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA" &&
 CLOCK_DIR="$(mktemp -d /private/tmp/apnr-clock.XXXXXX)" &&
 xcrun swiftc experiments/named-runner-local/continuous-clock.swift -o "$CLOCK_DIR/clock" &&
 node experiments/named-runner-local/tart.mjs smoke macbook \
-  "$TART_BIN" "$FIXTURE_ARCHIVE" "$FIXTURE_SHA256" "$CLOCK_DIR/clock"
+  "$TART_BIN" "$FIXTURE_ARCHIVE" "$FIXTURE_MANIFEST" "$FIXTURE_SIGNATURE" "$CLOCK_DIR/clock"
 ```
 
 A native smoke pass prints a sealed result, the same receipt on replay, observed
