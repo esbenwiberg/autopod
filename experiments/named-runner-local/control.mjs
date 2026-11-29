@@ -1,11 +1,12 @@
 import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { join } from 'node:path';
+import { hostClock, leaseIsLive } from './clock.mjs';
 import {
   admission, bodyLimit, digest, exact, openStore, requireThat, transaction,
 } from './store.mjs';
 
-function operation(db, request, launch) {
+function operation(db, request, launch, clock) {
   if (['enroll', 'online', 'claim'].includes(request.op)) return admission(db, request, launch);
 
   const row = exact(db, request.binding ?? {});
@@ -15,6 +16,17 @@ function operation(db, request, launch) {
     case 'status':
       return { phase: row.phase, cancelled: Boolean(row.cancelled), seal: JSON.parse(row.seal),
         released: Boolean(row.released), receipt };
+    case 'renew': {
+      requireThat(!row.cancelled && ['armed', 'running'].includes(row.phase), 'lease inactive');
+      const lease = JSON.parse(row.lease);
+      const sample = clock();
+      requireThat(leaseIsLive(lease, sample, row.observed), 'lease expired or clock uncertain');
+      db.prepare('UPDATE attempts SET lease = ? WHERE attempt = ?').run(
+        JSON.stringify({ ...lease, issued: sample.now, until: sample.now + lease.duration }),
+        row.attempt,
+      );
+      return { renewed: true };
+    }
     case 'accept': {
       const seal = JSON.parse(row.seal);
       requireThat(seal && typeof request.bytes === 'string', 'sealed result required');
@@ -30,7 +42,11 @@ function operation(db, request, launch) {
     }
     case 'cancel':
       if (receipt) return { cancelled: false, receipt };
-      db.prepare('UPDATE attempts SET cancelled = 1 WHERE attempt = ?').run(row.attempt);
+      db.prepare(`
+        UPDATE attempts SET cancelled = 1,
+          phase = CASE WHEN phase = 'reserved' THEN 'stopped' ELSE phase END
+        WHERE attempt = ?
+      `).run(row.attempt);
       return { cancelled: true };
     case 'release':
       requireThat(receipt || row.cancelled, 'release requires a receipt or cancellation');
@@ -44,7 +60,7 @@ function operation(db, request, launch) {
 
 // Each controller incarnation publishes its own endpoint. A crash cannot leave
 // a stale pathname that needs to be unlinked to start a replacement.
-export async function listen(root, launch, afterOperation = () => {}) {
+export async function listen(root, launch, { clock = hostClock(), afterOperation = () => {} } = {}) {
   const { db } = openStore(root);
   const endpoint = mkdtempSync(join(root, 'rpc-'));
   chmodSync(endpoint, 0o700);
@@ -65,7 +81,7 @@ export async function listen(root, launch, afterOperation = () => {}) {
       let request;
       try {
         request = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        reply = { ok: transaction(db, () => operation(db, request, launch)) };
+        reply = { ok: transaction(db, () => operation(db, request, launch, clock)) };
       } catch (error) {
         reply = { error: error.message };
       }

@@ -38,11 +38,12 @@ export function openStore(path) {
     CREATE TABLE IF NOT EXISTS attempts (
       attempt TEXT PRIMARY KEY, allocation TEXT UNIQUE NOT NULL,
       runner TEXT NOT NULL, generation TEXT NOT NULL, input TEXT NOT NULL,
-      launch TEXT NOT NULL, phase TEXT NOT NULL, lease TEXT, seal TEXT,
+      launch TEXT NOT NULL, phase TEXT NOT NULL, lease TEXT, observed INTEGER, seal TEXT,
+      disk TEXT,
       cancelled INTEGER NOT NULL DEFAULT 0, released INTEGER NOT NULL DEFAULT 0
     );
     CREATE UNIQUE INDEX IF NOT EXISTS capacity ON attempts(runner)
-      WHERE phase NOT IN ('deleted');
+      WHERE phase NOT IN ('deleted', 'retired');
     CREATE TABLE IF NOT EXISTS imports (
       attempt TEXT PRIMARY KEY REFERENCES attempts(attempt),
       receipt TEXT NOT NULL UNIQUE, digest TEXT NOT NULL, bytes TEXT NOT NULL,
@@ -75,7 +76,7 @@ export function exact(db, binding) {
     'allocation identity mismatch');
   const enrollment = db.prepare('SELECT * FROM runners WHERE id = ?').get(row.runner);
   requireThat(enrollment?.generation === row.generation, 'runner generation revoked');
-  requireThat(row.phase !== 'deleted', 'allocation superseded or deleted');
+  requireThat(!['deleted', 'retired'].includes(row.phase), 'allocation superseded or deleted');
   return row;
 }
 
@@ -88,6 +89,10 @@ export function admission(db, request, launch) {
         INSERT INTO runners VALUES (?, ?, 1)
         ON CONFLICT(id) DO UPDATE SET generation = excluded.generation, online = 1
       `).run(request.runner, generation);
+      db.prepare(`
+        UPDATE attempts SET phase = 'retired' WHERE runner = ?
+        AND phase IN ('reserved', 'stopped', 'deleting')
+      `).run(request.runner);
       return { runner: request.runner, generation };
     }
     case 'online': {
@@ -103,7 +108,9 @@ export function admission(db, request, launch) {
       const enrollment = db.prepare('SELECT * FROM runners WHERE id = ?').get(request.runner);
       requireThat(enrollment?.generation === request.generation, 'runner generation revoked');
       if (!enrollment.online) return { waiting: 'offline' };
-      const existing = db.prepare("SELECT * FROM attempts WHERE runner = ? AND phase != 'deleted'")
+      const existing = db.prepare(
+        "SELECT * FROM attempts WHERE runner = ? AND phase NOT IN ('deleted', 'retired')",
+      )
         .get(request.runner);
       if (existing) return { waiting: 'busy' };
       const binding = {
