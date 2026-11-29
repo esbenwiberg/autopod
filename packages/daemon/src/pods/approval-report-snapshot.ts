@@ -43,7 +43,9 @@ export const approvalArtifactRoot = (podId: string) =>
 export function approvalReportPreservationFailure(error: unknown): string {
   const detail =
     error instanceof AutopodError &&
-    (error.code.startsWith('SANDBOX_WAKEUP_') || error.code === 'APPROVAL_REPORT_SOURCE_UNVERIFIED')
+    (error.code.startsWith('SANDBOX_WAKEUP_') ||
+      error.code === 'ARTIFACT_PRESERVATION_FAILED' ||
+      error.code === 'APPROVAL_REPORT_SOURCE_UNVERIFIED')
       ? error.message
       : 'Workspace reports could not be preserved before stop. Original sandbox retained; retry approval to collect reports.';
   return `Approval delivery failed. ${detail}`;

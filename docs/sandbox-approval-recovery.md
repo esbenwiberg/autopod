@@ -92,6 +92,12 @@ response evidence. Obtain the original provider outcome using the retained
 request ID; a stopped state alone does not prove rejection. There is no blind
 replay or manual-clear recovery action.
 
+For a non-timeout export failure, the delivery reason identifies the last operation
+(e.g. archive creation, part listing, download and unpack, host mirror, or snapshot
+inventory and receipt). It does not include provider responses, report contents or
+private paths. The operation identifies where to investigate, not why it failed.
+Older generic export messages cannot be narrowed retrospectively from pod status.
+
 On export failure, or once the provider outcome is resolved, explicitly retry
 ordinary approval. Do not delete the sandbox, skip preservation, or restart an
 agent to bypass a wakeup or export failure. Late extraction cannot publish a

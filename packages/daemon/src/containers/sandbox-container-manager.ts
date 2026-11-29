@@ -813,6 +813,7 @@ for root in sys.argv[1:]:
         await this.extractSandboxPath(containerId, rootPath, rootPath, stagingPath, excludes);
       }
       assertDirectoryExtractionCurrent(options);
+      options?.onExportStep?.('host mirror');
       mirrorStagedDirectory(stagingPath, hostPath, excludes, options ? undefined : stagingBase);
     } finally {
       rmSync(stagingPath, { recursive: true, force: true });

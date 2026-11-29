@@ -117,7 +117,13 @@ it('streams multiple bounded chunks and preserves executable modes and dependenc
       },
     ]),
   );
-  await exportSandboxWorkspace(fake.client, 'sandbox', '/workspace', root);
+  const onExportStep = vi.fn();
+  await exportSandboxWorkspace(fake.client, 'sandbox', '/workspace', root, { onExportStep });
+  expect(onExportStep.mock.calls.flat()).toEqual([
+    'archive creation',
+    'part listing',
+    'download and unpack',
+  ]);
   expect(fake.read).toHaveBeenCalledTimes(2);
   expect((await readFile(join(root, 'node_modules/dependency/index.js'))).equals(content)).toBe(
     true,
