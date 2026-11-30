@@ -1,13 +1,27 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
-  existsSync, lstatSync, mkdirSync, readFileSync, rmSync, truncateSync, writeFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  truncateSync,
+  writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hostClock } from './clock.mjs';
 import { listen, rpc } from './control.mjs';
-import { checkedResult, decodeFrame, files, jobLaunch, jobSpec, selectSource, stageSource } from './job.mjs';
+import {
+  checkedResult,
+  decodeFrame,
+  files,
+  jobLaunch,
+  jobSpec,
+  selectSource,
+  stageSource,
+} from './job.mjs';
 import { demo } from './main.mjs';
 import { managedGuest } from './portable.mjs';
 import { exportResult, removeReleased, supervise } from './runner.mjs';
@@ -32,16 +46,22 @@ function readJson(path) {
 }
 
 const env = (root) => ({
-  HOME: root, TART_HOME: join(root, 'tart'), TART_NO_AUTO_PRUNE: '1',
-  LC_ALL: 'C', PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+  HOME: root,
+  TART_HOME: join(root, 'tart'),
+  TART_NO_AUTO_PRUNE: '1',
+  LC_ALL: 'C',
+  PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
 });
 
 function observeStopped(disk) {
   const image = join(disk, 'tart', 'vms', vm, 'disk.img');
   requireLocal(lstatSync(image).isFile(), 'retained Tart disk missing');
-  const state = JSON.parse(execFileSync(tart, ['get', vm, '--format', 'json'], {
-    env: env(disk), timeout: 10000,
-  }));
+  const state = JSON.parse(
+    execFileSync(tart, ['get', vm, '--format', 'json'], {
+      env: env(disk),
+      timeout: 10000,
+    }),
+  );
   requireLocal(state.State === 'stopped' && state.Running === false, 'Tart stop unconfirmed');
 }
 
@@ -89,7 +109,9 @@ function resultFromSerial(child, key, job, binding) {
     }
     process.stdin.on('data', consume);
     process.stdin.once('error', onError);
-    child.once('close', () => finish(new Error('Tart stopped without an authenticated check frame')));
+    child.once('close', () =>
+      finish(new Error('Tart stopped without an authenticated check frame')),
+    );
   });
 }
 
@@ -111,8 +133,11 @@ function nativeDriver(root, serial, job) {
       const copy = join(vms, vm);
       mkdirSync(vms, { recursive: true, mode: 0o700 });
       execFileSync('/bin/cp', ['-cR', source, copy], { env: env(disk), timeout: 30000 });
-      requireLocal(lstatSync(join(copy, 'disk.img'), { bigint: true }).ino !== original.ino &&
-        lstatSync(sourceDisk, { bigint: true }).ino === original.ino, 'builder disk identity changed');
+      requireLocal(
+        lstatSync(join(copy, 'disk.img'), { bigint: true }).ino !== original.ino &&
+          lstatSync(sourceDisk, { bigint: true }).ino === original.ino,
+        'builder disk identity changed',
+      );
       const seed = join(disk, 'bind-seed');
       mkdirSync(seed, { mode: 0o700 });
       writeJson(join(seed, 'request.json'), { job, binding });
@@ -121,17 +146,53 @@ function nativeDriver(root, serial, job) {
       const media = join(disk, 'binding.ext4');
       writeFileSync(media, '', { flag: 'wx', mode: 0o600 });
       truncateSync(media, 8 * 1024 ** 2);
-      execFileSync(mkfs, ['-q', '-F', '-t', 'ext4', '-m', '0', '-E', 'root_owner=0:0',
-        '-L', 'APNR_BIND', '-d', seed, media], { env: env(disk), timeout: 15000 });
+      execFileSync(
+        mkfs,
+        [
+          '-q',
+          '-F',
+          '-t',
+          'ext4',
+          '-m',
+          '0',
+          '-E',
+          'root_owner=0:0',
+          '-L',
+          'APNR_BIND',
+          '-d',
+          seed,
+          media,
+        ],
+        { env: env(disk), timeout: 15000 },
+      );
       rmSync(seed, { recursive: true });
     },
     start(disk) {
-      const child = spawn('/usr/bin/python3', ['-I', '-S', isolated, tart,
-        '--no-graphics', '--no-clipboard', '--no-audio', '--no-usb-accessories',
-        '--serial-path', serial, '--disk', `${join(root, 'inputs.ext4')}:ro`,
-        '--disk', `${join(disk, 'binding.ext4')}:ro`, vm], {
-        env: env(disk), cwd: disk, stdio: ['ignore', 'ignore', 'inherit'],
-      });
+      const child = spawn(
+        '/usr/bin/python3',
+        [
+          '-I',
+          '-S',
+          isolated,
+          tart,
+          '--no-graphics',
+          '--no-clipboard',
+          '--no-audio',
+          '--no-usb-accessories',
+          '--serial-path',
+          serial,
+          '--disk',
+          `${join(root, 'inputs.ext4')}:ro`,
+          '--disk',
+          `${join(disk, 'binding.ext4')}:ro`,
+          vm,
+        ],
+        {
+          env: env(disk),
+          cwd: disk,
+          stdio: ['ignore', 'ignore', 'inherit'],
+        },
+      );
       return managedGuest(child, resultFromSerial(child, key, job, binding));
     },
   };
@@ -146,14 +207,22 @@ async function main([op, root, ...args]) {
     writeJson(join(root, 'job.json'), job);
     return;
   }
-  requireLocal(process.platform === 'darwin' && process.arch === 'arm64',
-    'native custody needs Apple silicon macOS');
+  requireLocal(
+    process.platform === 'darwin' && process.arch === 'arm64',
+    'native custody needs Apple silicon macOS',
+  );
   const job = jobSpec(readJson(join(root, 'job.json')));
   const clock = hostClock(join(root, 'clock'));
   if (op === 'supervise') {
     const [serial, stateRoot, enrollment, binding] = args;
-    await supervise(stateRoot, JSON.parse(enrollment), JSON.parse(binding),
-      nativeDriver(root, serial, job), clock, duration);
+    await supervise(
+      stateRoot,
+      JSON.parse(enrollment),
+      JSON.parse(binding),
+      nativeDriver(root, serial, job),
+      clock,
+      duration,
+    );
     return;
   }
   if (op === 'dispatch') {
@@ -161,19 +230,37 @@ async function main([op, root, ...args]) {
     requireLocal(args.length === 1, 'bad internal dispatch arguments');
     writeFileSync(join(root, 'dispatched'), '', { flag: 'wx', mode: 0o600 });
     const driver = nativeDriver(root, serial, job);
-    const start = (stateRoot, enrollment, binding) => new Promise((resolve, reject) => {
-      writeJson(join(root, 'custody.json'), { stateRoot, enrollment, binding,
-        builder: builderIdentity(root) });
-      const child = spawn(process.execPath, [script, 'supervise', root, serial, stateRoot,
-        JSON.stringify(enrollment), JSON.stringify(binding)], {
-        detached: true, env: env(root), stdio: [0, 'ignore', 'inherit'],
+    const start = (stateRoot, enrollment, binding) =>
+      new Promise((resolve, reject) => {
+        writeJson(join(root, 'custody.json'), {
+          stateRoot,
+          enrollment,
+          binding,
+          builder: builderIdentity(root),
+        });
+        const child = spawn(
+          process.execPath,
+          [
+            script,
+            'supervise',
+            root,
+            serial,
+            stateRoot,
+            JSON.stringify(enrollment),
+            JSON.stringify(binding),
+          ],
+          {
+            detached: true,
+            env: env(root),
+            stdio: [0, 'ignore', 'inherit'],
+          },
+        );
+        child.once('error', reject);
+        child.once('close', (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`native supervisor failed (${code})`));
+        });
       });
-      child.once('error', reject);
-      child.once('close', (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`native supervisor failed (${code})`));
-      });
-    });
     const custody = await demo(job.runner, driver, clock, start, duration);
     const { root: stateRoot, enrollment, binding } = custody;
     observeStopped(join(stateRoot, binding.allocation));
@@ -186,8 +273,10 @@ async function main([op, root, ...args]) {
     process.exitCode = result.exit === 0 ? 0 : 2;
     return;
   }
-  requireLocal(['inspect', 'release', 'delete'].includes(op) && args.length === 1,
-    'invalid custody command');
+  requireLocal(
+    ['inspect', 'release', 'delete'].includes(op) && args.length === 1,
+    'invalid custody command',
+  );
   const { stateRoot, enrollment, binding, builder } = readJson(join(root, 'custody.json'));
   requireLocal(args[0] === binding.allocation, 'exact allocation ID required');
   const controller = await listen(stateRoot, jobLaunch(job), { clock, job });
@@ -199,14 +288,23 @@ async function main([op, root, ...args]) {
       observeStopped(disk);
       const bytes = exportResult(stateRoot, enrollment, binding);
       const result = checkedResult(bytes, job, binding);
-      requireLocal(before.phase === 'stopped' && !before.released, 'unreleased stopped disk required');
+      requireLocal(
+        before.phase === 'stopped' && !before.released,
+        'unreleased stopped disk required',
+      );
       const receipt = await request('accept', { bytes });
       const replay = await request('accept', { bytes });
-      requireLocal(receipt.receipt === replay.receipt &&
-        (!before.receipt || before.receipt.receipt === receipt.receipt), 'replay receipt changed');
+      requireLocal(
+        receipt.receipt === replay.receipt &&
+          (!before.receipt || before.receipt.receipt === receipt.receipt),
+        'replay receipt changed',
+      );
       const saved = join(root, 'result.json');
-      if (existsSync(saved)) requireLocal(readFileSync(saved, 'utf8') === bytes, 'saved bytes differ');
-      console.log(JSON.stringify({ result, receipt, receiptReplayed: true, stoppedDiskRetained: true }));
+      if (existsSync(saved))
+        requireLocal(readFileSync(saved, 'utf8') === bytes, 'saved bytes differ');
+      console.log(
+        JSON.stringify({ result, receipt, receiptReplayed: true, stoppedDiskRetained: true }),
+      );
     } else if (op === 'release') {
       if (!before.released) {
         requireLocal(before.phase === 'stopped', 'unreleased stopped disk required');
@@ -216,9 +314,15 @@ async function main([op, root, ...args]) {
     } else {
       requireLocal(builderIdentity(root) === builder, 'builder disk identity changed');
       const result = removeReleased(stateRoot, enrollment, binding);
-      requireLocal((await request('status')).phase === 'deleted' && !existsSync(disk) &&
-        builderIdentity(root) === builder, 'exact deletion could not be verified');
-      console.log(JSON.stringify({ ...result, allocation: binding.allocation, builderRetained: true }));
+      requireLocal(
+        (await request('status')).phase === 'deleted' &&
+          !existsSync(disk) &&
+          builderIdentity(root) === builder,
+        'exact deletion could not be verified',
+      );
+      console.log(
+        JSON.stringify({ ...result, allocation: binding.allocation, builderRetained: true }),
+      );
     }
   } finally {
     await controller.close();

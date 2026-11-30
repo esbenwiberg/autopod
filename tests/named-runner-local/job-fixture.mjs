@@ -17,10 +17,26 @@ export function scratch(t, beforeCleanup) {
 export function checkout(t) {
   const root = scratch(t);
   const repository = fileURLToPath(new URL('../../', import.meta.url));
-  const git = (...args) => execFileSync('/usr/bin/git', [
-    '-C', root, '-c', 'user.name=Named Runner Test', '-c', 'user.email=test@example.invalid',
-    '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', ...args,
-  ], { env: { PATH: '/usr/bin:/bin', HOME: root, GIT_CONFIG_NOSYSTEM: '1' } }).toString().trim();
+  const git = (...args) =>
+    execFileSync(
+      '/usr/bin/git',
+      [
+        '-C',
+        root,
+        '-c',
+        'user.name=Named Runner Test',
+        '-c',
+        'user.email=test@example.invalid',
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-c',
+        'commit.gpgsign=false',
+        ...args,
+      ],
+      { env: { PATH: '/usr/bin:/bin', HOME: root, GIT_CONFIG_NOSYSTEM: '1' } },
+    )
+      .toString()
+      .trim();
   git('init', '-q');
   for (const path of files) {
     mkdirSync(join(root, dirname(path)), { recursive: true });
@@ -37,15 +53,18 @@ export function checkout(t) {
 export function processDriver(job, source) {
   let binding;
   return {
-    job, launch: jobLaunch(job),
+    job,
+    launch: jobLaunch(job),
     prepare(disk, exact) {
       binding = exact;
       stageSource(source, job, join(disk, 'selected'));
     },
     start(disk) {
-      const child = fork(fileURLToPath(new URL('./job-process.mjs', import.meta.url)), [
-        join(disk, 'selected'), JSON.stringify({ job, binding }),
-      ], { env: {}, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+      const child = fork(
+        fileURLToPath(new URL('./job-process.mjs', import.meta.url)),
+        [join(disk, 'selected'), JSON.stringify({ job, binding })],
+        { env: {}, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] },
+      );
       const result = new Promise((resolve) => {
         child.once('message', resolve);
         child.once('close', () => resolve(undefined));

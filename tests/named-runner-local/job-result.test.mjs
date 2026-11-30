@@ -3,7 +3,13 @@ import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkedResult, decodeFrame, jobLaunch, jobSpec, selectSource } from '../../experiments/named-runner-local/job.mjs';
+import {
+  checkedResult,
+  decodeFrame,
+  jobLaunch,
+  jobSpec,
+  selectSource,
+} from '../../experiments/named-runner-local/job.mjs';
 import { checkout, processDriver, scratch } from './job-fixture.mjs';
 
 async function run(t, repo, sha) {
@@ -11,8 +17,12 @@ async function run(t, repo, sha) {
   const job = jobSpec({ ...source, runner: 'mini' });
   const launch = jobLaunch(job);
   const binding = {
-    attempt: randomUUID(), allocation: randomUUID(), runner: job.runner,
-    generation: randomUUID(), input: launch.slice('local-check:'.length), launch,
+    attempt: randomUUID(),
+    allocation: randomUUID(),
+    runner: job.runner,
+    generation: randomUUID(),
+    input: launch.slice('local-check:'.length),
+    launch,
   };
   const driver = processDriver(job, source);
   const disk = scratch(t);
@@ -43,10 +53,15 @@ test('guest report rejects truncation, impersonation and wrong result identity',
   const repo = checkout(t);
   const { bytes, job, binding } = await run(t, repo, repo.baseline);
   const key = randomBytes(32);
-  const frame = (text, secret = key) => `APNR_CHECK ${createHmac('sha256', secret)
-    .update(text).digest('hex')} ${Buffer.from(text).toString('base64')}`;
+  const frame = (text, secret = key) =>
+    `APNR_CHECK ${createHmac('sha256', secret)
+      .update(text)
+      .digest('hex')} ${Buffer.from(text).toString('base64')}`;
   assert.equal(decodeFrame(frame(bytes), key, job, binding), bytes);
-  assert.throws(() => decodeFrame(frame(bytes, randomBytes(32)), key, job, binding), /authentication/);
+  assert.throws(
+    () => decodeFrame(frame(bytes, randomBytes(32)), key, job, binding),
+    /authentication/,
+  );
   assert.throws(() => decodeFrame(frame(bytes).slice(0, -4), key, job, binding), /authentication/);
   assert.throws(() => decodeFrame(frame('{}'), key, job, binding), /transcript/);
   assert.throws(() => checkedResult(bytes, job, { ...binding, attempt: randomUUID() }), /binding/);
