@@ -26,6 +26,7 @@ public struct NamedRunnerVectors: Decodable {
     public struct Event: Decodable, Equatable {
         public let sequence: Int
         public let status: Status
+        public let availability: Availability
         public let outcome: Outcome
         public let receipt: String?
         public let disk: Disk
@@ -52,6 +53,26 @@ public struct NamedRunnerVectors: Decodable {
             throw CocoaError(.fileReadCorruptFile)
         }
         return vectors
+    }
+}
+
+/// New Pod sheet state. A changed placement requires a fresh resolution.
+public struct NamedRunnerDraft {
+    public var runnerID: String? {
+        didSet { if runnerID != oldValue { preview = nil } }
+    }
+    public private(set) var preview: NamedRunnerFixtures.Preview?
+    private let key: String
+
+    public init(key: String = UUID().uuidString) { self.key = key }
+
+    @MainActor public mutating func resolve(using fixtures: NamedRunnerFixtures) {
+        preview = runnerID.map { fixtures.resolve(runnerID: $0) }
+    }
+
+    @MainActor public func submit(using fixtures: NamedRunnerFixtures) -> String? {
+        guard let preview, preview.runnerID == runnerID else { return nil }
+        return fixtures.submit(preview, key: key)
     }
 }
 
