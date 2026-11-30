@@ -451,7 +451,7 @@ def execution_claims(db, pod, engine):
     return ids
 
 
-def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase):
+def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_holds=""):
     require(phase in ("preflight", "post-drain", "switch"), "unknown gate phase")
     if not drain and phase != "preflight":
         raise DrainRefusal("deployment drain is required for this gate")
@@ -469,9 +469,10 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase):
                 raise DrainRefusal("deployment drain changed or disappeared")
         statuses = db.execute("SELECT DISTINCT status FROM pods").fetchall()
         require(all(row["status"] in KNOWN for row in statuses), "unknown pod status in live database")
-        count = db.execute("SELECT count(*) FROM pods WHERE status IN (" +
-                           ",".join("?" for _ in BLOCKING) + ") AND status <> 'review_required'",
-                           BLOCKING).fetchone()[0]
+        blockers = db.execute("SELECT id,status,execution_target FROM pods WHERE status IN (" +
+                              ",".join("?" for _ in BLOCKING) + ") AND status <> 'review_required' "
+                              "ORDER BY id LIMIT 65", BLOCKING).fetchall()
+        require(len(blockers) <= 64, "too many restart blockers for a bounded observation")
         reviews = db.execute("""SELECT id,status,lifecycle_generation,container_id,execution_target,
             agent_mode,output_mode,output_target,worktree_path,branch,linked_pod_id,fix_pod_id,depends_on_pod_id,
             recovery_worktree_path,series_id,depends_on_pod_ids,require_sidecars,sidecar_container_ids,
@@ -482,12 +483,16 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase):
                 "API and live database disagree on review pods")
         candidates = []
         for pod in reviews:
-            if db.execute("""SELECT 1 FROM operator_disposal_intents WHERE pod_id=? OR
+            require(pod["execution_target"] in ("sandbox", "local"), "unknown review execution target")
+            # The disposal qualification below is Docker-only. A retained Azure
+            # sandbox is a known blocker, not an unknown fleet and not idle proof.
+            if pod["execution_target"] == "local" and db.execute("""
+                SELECT 1 FROM operator_disposal_intents WHERE pod_id=? OR
                 task_id=(SELECT task_id FROM task_executions WHERE pod_id=?) LIMIT 1""",
                           (pod["id"], pod["id"])).fetchone():
                 candidates.append(pod)
             else:
-                count += 1
+                blockers.append(pod)
         if candidates:
             require(start == service_config(pid, db_path, socket_path), "daemon changed during qualification")
             docker = Docker(socket_path)
@@ -527,7 +532,22 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase):
                 raise DrainRefusal("deployment drain expired before restart")
         require(db.execute("PRAGMA data_version").fetchone()[0] == version,
                 "database changed during qualification")
-        return count
+        require(len(blockers) <= 64, "too many restart blockers for a bounded observation")
+        for pod in sorted(blockers, key=lambda row: row["id"]):
+            require(POD_ID.fullmatch(pod["id"]) and pod["execution_target"] in ("local", "sandbox"),
+                    "malformed restart blocker identity")
+            print(f'Restart blocker: {pod["id"]} ({pod["status"]}, {pod["execution_target"]})',
+                  file=sys.stderr)
+        if forced_holds:
+            allowed = forced_holds.split(",")
+            require(len(set(allowed)) == len(allowed) and len(allowed) <= 64
+                    and all(POD_ID.fullmatch(pod_id) for pod_id in allowed), "invalid force scope")
+            for pod in blockers:
+                if pod["id"] not in allowed or pod["status"] not in (
+                    "review_required", "validated", "merge_pending"
+                ):
+                    raise Refusal(f'{pod["id"]}: restart blocker outside approved held-pod scope')
+        return len(blockers)
 
 
 try:

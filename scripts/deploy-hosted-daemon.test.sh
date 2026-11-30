@@ -317,13 +317,23 @@ for item in 'wrong-subject:does not bind the current exact human subject' \
   'foreign-validation:validation dispatch has an unknown or foreign engine' \
   'unbound-engine:no durable binding to the observed Docker engine' \
   'unbound-worker:legacy-replaced-one: historical container has no durable binding to the observed Docker engine' \
-  'sandbox:unsupported local task' 'sidecar:unsupported topology in require_sidecars' \
+  'sidecar:unsupported topology in require_sidecars' \
   'reviewer:open or external reviewer' 'external-reviewer:open or external reviewer' \
   'archived-ordinary:1 restart-blocking pod(s)' \
   'pipeline:pipeline action' 'missing-drain:deployment drain changed or disappeared'; do
   start_gate_fixture "${item%%:*}"
   refused_gate "${item#*:}"
 done
+start_gate_fixture sandbox
+refused_gate '1 restart-blocking pod(s)'
+grep -qF 'Restart blocker: inventory-held (review_required, sandbox)' "$tmp/real-gate-out"
+reset_fixture
+run_real_gate --force --force-only inventory-held >"$tmp/real-gate-out" 2>&1 || { cat "$tmp/real-gate-out" >&2; exit 1; }
+grep -qF 'Restart blocker: inventory-held (review_required, sandbox)' "$tmp/real-gate-out"
+grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
+refused_gate 'inventory-held: restart blocker outside approved held-pod scope' --force --force-only another-pod
+start_gate_fixture archived-ordinary
+refused_gate 'ordinary-archive: restart blocker outside approved held-pod scope' --force --force-only ordinary-archive
 echo 'Disposal-fenced restart safety checks passed.'
 
 # The release switch and restart can succeed while the proxy serves an error.
