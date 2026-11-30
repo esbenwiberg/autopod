@@ -17,6 +17,7 @@ public actor DaemonAPI {
   private let decoder: JSONDecoder
   private let encoder: JSONEncoder
   private let tokenProvider: DaemonAccessTokenProvider?
+  private var supportedLaunchDigests: [String] = []
 
   public init(baseURL: URL, token: String, session: URLSession = .shared) {
     self.baseURL = baseURL
@@ -262,6 +263,15 @@ public actor DaemonAPI {
     } else if preview.fields["delegationPreview"] != nil {
       throw DaemonError.decodingError("Unrequested delegation in launch preview")
     }
+    if let reason = LiveExecutionTarget.blockingReason(for: preview.executionTarget) {
+      throw DaemonError.badRequest(reason)
+    }
+    let digest = preview.delegation?.digest ?? preview.digest
+    if !digest.isEmpty {
+      supportedLaunchDigests.removeAll { $0 == digest }
+      supportedLaunchDigests.append(digest)
+      if supportedLaunchDigests.count > 128 { supportedLaunchDigests.removeFirst() }
+    }
     return preview
   }
   public func getLaunchConfiguration(_ podId: String) async throws -> EffectiveLaunchPreview {
@@ -273,6 +283,11 @@ public actor DaemonAPI {
     }
     try body.validateParentEnrollment()
     try body.validateSavedDelegation(requirePreview: true)
+    if body.overrides?.execution?["target"] == nil {
+      guard let digest = body.expectedDigest, supportedLaunchDigests.contains(digest) else {
+        throw DaemonError.badRequest("Preview the launch to verify its inherited execution target.")
+      }
+    }
     return try await request("POST", "/pods", body: encode(body),
       delegate: body.requireParentEnrollment == true || body.delegation != nil ? RefuseDaemonRedirect() : nil)
   }
@@ -502,8 +517,11 @@ public actor DaemonAPI {
     return res.counts
   }
 
-  public func createPod(_ body: CreateSessionRequest) async throws -> SessionResponse {
-    if let reason = LiveExecutionTarget.blockingReason(for: body.executionTarget) {
+  public func createPod(_ body: CreateSessionRequest, profileExecutionTarget: String? = nil) async throws -> SessionResponse {
+    guard let target = body.executionTarget ?? profileExecutionTarget else {
+      throw DaemonError.badRequest("Load the profile to verify its inherited execution target.")
+    }
+    if let reason = LiveExecutionTarget.blockingReason(for: target) {
       throw DaemonError.badRequest(reason)
     }
     return try await request("POST", "/pods", body: try encode(body))

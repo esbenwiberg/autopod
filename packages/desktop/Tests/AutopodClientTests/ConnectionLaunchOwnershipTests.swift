@@ -4,6 +4,24 @@ import AutopodClient
 @testable import AutopodDesktop
 
 @MainActor @Suite struct ConnectionLaunchOwnershipTests {
+  @Test func namedInheritedPreviewCannotAuthorizeComposableCreation() async throws {
+    try await withPodStoreLifetimeFixture { f in
+      var request = ComposableLaunchRequest(repositoryId: "repository", task: "Sample task")
+      request.expectedDigest = connectionDigest
+      let preview = f.track(Task { try? await f.apiA.resolveLaunch(request) })
+      try await f.next(f.a, "/launch/resolve").respond(
+        body: connectionLaunchConfiguration.replacingOccurrences(of: #""local""#, with: #""macbook""#))
+      #expect(await preview.value == nil)
+      do {
+        _ = try await f.apiA.launchPod(request)
+        Issue.record("A named inherited preview authorized creation")
+      } catch DaemonError.badRequest(let message) {
+        #expect(message.contains("inherited execution target"))
+      }
+      #expect(f.a.requests.count == 1)
+    }
+  }
+
   @Test(arguments: ["fork", "worker"], ["configuration", "resolve", "launch", "success"])
   func launchesFenceEachSuspensionAndKeepPrivateJournal(kind: String, stage: String) async throws {
     try await withPrivateConnectionJournal { root in
@@ -143,7 +161,7 @@ import AutopodClient
 }
 
 let connectionDigest = String(repeating: "a", count: 64)
-let connectionLaunchConfiguration = "{\"digest\":\"\(connectionDigest)\",\"repository\":{\"id\":\"repository\",\"setup\":{\"id\":\"setup\"}},\"profileId\":\"profile\"}"
+let connectionLaunchConfiguration = "{\"digest\":\"\(connectionDigest)\",\"repository\":{\"id\":\"repository\",\"setup\":{\"id\":\"setup\"}},\"profileId\":\"profile\",\"resolvedExecution\":{\"target\":\"local\"}}"
 
 @MainActor func withPrivateConnectionJournal(_ body: (URL) async throws -> Void) async throws {
   let directory = FileManager.default.temporaryDirectory.appendingPathComponent("autopod-connection-journal-\(UUID())", isDirectory: true)

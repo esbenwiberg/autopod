@@ -918,7 +918,7 @@ public final class ActionHandler {
       referenceRepos: (referenceRepos?.isEmpty ?? true) ? nil : referenceRepos
     )
     do {
-      let response = try await perform { try await api.createPod(req) }
+      let response = try await perform { try await api.createPod(req, profileExecutionTarget: profileTarget) }
       let pod = PodMapper.map(response)
       podStore.upsertSession(pod)
       lastCreatePodError = nil

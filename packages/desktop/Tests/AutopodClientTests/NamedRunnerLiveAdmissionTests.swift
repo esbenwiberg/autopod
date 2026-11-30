@@ -21,6 +21,13 @@ func namedAndUnknownTargetsFailBeforeLiveTransport(target: String) async throws 
     #expect(message == reason)
   }
   do {
+    let inherited = CreateSessionRequest(profileName: "sample", task: "sample")
+    _ = try await api.createPod(inherited, profileExecutionTarget: target)
+    Issue.record("Legacy creation accepted an unsupported inherited target")
+  } catch DaemonError.badRequest(let message) {
+    #expect(message == reason)
+  }
+  do {
     _ = try await api.resolveLaunch(composable)
     Issue.record("Composable preview accepted an unsupported execution target")
   } catch DaemonError.badRequest(let message) {
@@ -31,6 +38,27 @@ func namedAndUnknownTargetsFailBeforeLiveTransport(target: String) async throws 
     Issue.record("Composable creation accepted an unsupported execution target")
   } catch DaemonError.badRequest(let message) {
     #expect(message == reason)
+  }
+}
+
+@Test func launchWithoutPlacementEvidenceFailsBeforeTransport() async throws {
+  let configuration = URLSessionConfiguration.ephemeral
+  configuration.protocolClasses = [UnexpectedPlacementTransport.self]
+  let api = DaemonAPI(baseURL: URL(string: "https://placement-test.invalid")!, token: "synthetic",
+    session: URLSession(configuration: configuration))
+  do {
+    _ = try await api.createPod(CreateSessionRequest(profileName: "sample", task: "sample"))
+    Issue.record("Legacy creation accepted an unverified profile")
+  } catch DaemonError.badRequest(let message) {
+    #expect(message.contains("inherited execution target"))
+  }
+  do {
+    var request = ComposableLaunchRequest(profileId: "sample", task: "sample")
+    request.expectedDigest = String(repeating: "a", count: 64)
+    _ = try await api.launchPod(request)
+    Issue.record("Composable creation accepted an unverified inherited target")
+  } catch DaemonError.badRequest(let message) {
+    #expect(message.contains("inherited execution target"))
   }
 }
 
