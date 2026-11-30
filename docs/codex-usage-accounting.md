@@ -83,7 +83,11 @@ Historical missing receipts are not backfilled; see
 
 Previously incomplete usage is not made complete by a later successful invocation.
 Likewise, a new incomplete invocation can make a previously repaired pod partial;
-the older repair records and provider history remain preserved.
+the older repair records and provider history remain preserved. This carry-over is
+per pod: a fresh linked pod (PR fix or repair) starts with empty counters, so a
+parent's completed runs do not make its own complete run partial. A parent with
+unknown usage keeps its own row partial and still blocks budgeted runs and review
+for the whole task.
 
 ## Recover committed Docker source after a final-proof refusal
 
