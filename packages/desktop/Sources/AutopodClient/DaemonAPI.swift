@@ -17,6 +17,8 @@ public actor DaemonAPI {
   private let decoder: JSONDecoder
   private let encoder: JSONEncoder
   private let tokenProvider: DaemonAccessTokenProvider?
+  /// The daemon binds inherited placement to the preview digest at admission.
+  /// Keep recent proofs in this connection so exact-request retries can reuse them.
   private var supportedLaunchDigests: [String] = []
 
   public init(baseURL: URL, token: String, session: URLSession = .shared) {

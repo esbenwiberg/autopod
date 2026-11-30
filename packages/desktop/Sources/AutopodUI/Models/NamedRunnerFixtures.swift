@@ -85,6 +85,7 @@ public final class NamedRunnerFixtures {
     public struct Attempt: Identifiable {
         public let id: String
         public let preview: Preview
+        public let startedAt: Date
         public fileprivate(set) var state: NamedRunnerVectors.Event
         fileprivate var nextEvent = 1
     }
@@ -129,7 +130,7 @@ public final class NamedRunnerFixtures {
             return attempts.first { $0.id == existing && $0.preview == preview }?.id
         }
         let id = "sample-staging-\(attempts.count + 1)"
-        attempts.append(Attempt(id: id, preview: preview, state: initial))
+        attempts.append(Attempt(id: id, preview: preview, startedAt: Date(), state: initial))
         submittedKeys[key] = id
         return id
     }

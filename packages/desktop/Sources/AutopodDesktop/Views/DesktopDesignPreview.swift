@@ -122,7 +122,7 @@ public struct DesktopDesignPreview: View {
       case .finished: attempt.state.outcome == .failed ? .failed : .complete
       }
       return Pod(id: attempt.id, status: status, branch: "staging/sample", profileName: "Sample staging",
-        task: attempt.preview.check.id, model: "Fixed check", startedAt: Date(timeIntervalSince1970: 1_792_273_200))
+        task: attempt.preview.check.id, model: "Fixed check", startedAt: attempt.startedAt, updatedAt: attempt.startedAt)
     }
   }
 

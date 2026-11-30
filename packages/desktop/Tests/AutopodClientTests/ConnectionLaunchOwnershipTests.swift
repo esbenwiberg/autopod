@@ -4,6 +4,23 @@ import AutopodClient
 @testable import AutopodDesktop
 
 @MainActor @Suite struct ConnectionLaunchOwnershipTests {
+  @Test(arguments: ["local", "sandbox"])
+  func verifiedLegacyDefaultKeepsExecutionOverrideOmitted(target: String) async throws {
+    try await withPodStoreLifetimeFixture { f in
+      let request = CreateSessionRequest(profileName: "sample", task: "Sample task")
+      let creation = f.track(Task { try? await f.apiA.createPod(request, profileExecutionTarget: target) })
+      let post = try await f.next(f.a, "/pods")
+      let stream = try #require(post.request.httpBodyStream ?? post.request.httpBody.map { InputStream(data: $0) })
+      stream.open()
+      defer { stream.close() }
+      let wire = try JSONSerialization.jsonObject(with: stream) as? [String: Any]
+      #expect(wire?["profileName"] as? String == "sample")
+      #expect(wire?["executionTarget"] == nil)
+      post.respond(body: lifetimePod(id: "created"))
+      #expect(await creation.value?.id == "created")
+    }
+  }
+
   @Test func namedInheritedPreviewCannotAuthorizeComposableCreation() async throws {
     try await withPodStoreLifetimeFixture { f in
       var request = ComposableLaunchRequest(repositoryId: "repository", task: "Sample task")
