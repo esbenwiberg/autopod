@@ -3,9 +3,15 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { check, image, platform } from '../../experiments/named-runner-local/job.mjs';
 
-const vectors = JSON.parse(readFileSync(new URL(
-  '../../packages/desktop/Sources/AutopodUI/Resources/NamedRunnerDesktop-v1.json', import.meta.url,
-), 'utf8'));
+const vectors = JSON.parse(
+  readFileSync(
+    new URL(
+      '../../packages/desktop/Sources/AutopodUI/Resources/NamedRunnerDesktop-v1.json',
+      import.meta.url,
+    ),
+    'utf8',
+  ),
+);
 
 test('v1 Desktop vectors use the reviewed check identity', () => {
   assert.equal(vectors.version, 1);
@@ -22,7 +28,10 @@ test('inventory distinguishes offline, incompatible, revoked and unknown by stab
   assert.equal(byId.size, vectors.runners.length);
   const macbook = byId.get(vectors.submission.runnerId);
   assert.deepEqual(macbook, {
-    id: 'macbook', name: 'MacBook', availability: 'offline', compatibility: 'compatible',
+    id: 'macbook',
+    name: 'MacBook',
+    availability: 'offline',
+    compatibility: 'compatible',
   });
   assert.equal(byId.get('mini').compatibility, 'incompatible');
   assert.equal(byId.get('retired').availability, 'revoked');

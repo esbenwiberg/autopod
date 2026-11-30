@@ -7,18 +7,58 @@
     "image": "sha256:54600abfa346b54cc533e5b61b0aaf6fa9c992ec26bc2ef0a1e7204c2f53c7c2"
   },
   "runners": [
-    {"id":"macbook","name":"MacBook","availability":"offline","compatibility":"compatible"},
-    {"id":"mini","name":"Mini","availability":"online","compatibility":"incompatible"},
-    {"id":"retired","name":"Retired Mac","availability":"revoked","compatibility":"compatible"},
-    {"id":"unverified","name":"Unverified Mac","availability":"online","compatibility":"unknown"}
+    {
+      "id": "macbook",
+      "name": "MacBook",
+      "availability": "offline",
+      "compatibility": "compatible"
+    },
+    { "id": "mini", "name": "Mini", "availability": "online", "compatibility": "incompatible" },
+    {
+      "id": "retired",
+      "name": "Retired Mac",
+      "availability": "revoked",
+      "compatibility": "compatible"
+    },
+    {
+      "id": "unverified",
+      "name": "Unverified Mac",
+      "availability": "online",
+      "compatibility": "unknown"
+    }
   ],
   "unknownRunnerId": "unlisted-runner",
-  "rename": {"id":"macbook","name":"Travel MacBook"},
-  "submission": {"key":"sample-submit-1","runnerId":"macbook"},
+  "rename": { "id": "macbook", "name": "Travel MacBook" },
+  "submission": { "key": "sample-submit-1", "runnerId": "macbook" },
   "events": [
-    {"sequence":1,"status":"queued","availability":"offline","outcome":"pending","disk":"none"},
-    {"sequence":2,"status":"running","availability":"online","outcome":"pending","disk":"retained"},
-    {"sequence":3,"status":"finished","availability":"online","outcome":"failed","receipt":"sample-check-receipt-1","disk":"retained"},
-    {"sequence":2,"status":"running","availability":"online","outcome":"pending","disk":"retained"}
+    {
+      "sequence": 1,
+      "status": "queued",
+      "availability": "offline",
+      "outcome": "pending",
+      "disk": "none"
+    },
+    {
+      "sequence": 2,
+      "status": "running",
+      "availability": "online",
+      "outcome": "pending",
+      "disk": "retained"
+    },
+    {
+      "sequence": 3,
+      "status": "finished",
+      "availability": "online",
+      "outcome": "failed",
+      "receipt": "sample-check-receipt-1",
+      "disk": "retained"
+    },
+    {
+      "sequence": 2,
+      "status": "running",
+      "availability": "online",
+      "outcome": "pending",
+      "disk": "retained"
+    }
   ]
 }
