@@ -282,7 +282,14 @@ for api in complete unavailable partial malformed bad-row; do
   [ "$(sha256sum "$fixture_db" "$fixture_db-wal")" = "$fixture_digest" ]
 done
 
-for item in 'running:idle state is unverified' 'current-missing:current container missing' \
+printf 'stale-idle\n' >"$fixture_state"
+reset_fixture
+run_real_gate >"$tmp/real-gate-out" 2>&1 || { cat "$tmp/real-gate-out" >&2; exit 1; }
+grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
+[ "$(sha256sum "$fixture_db" "$fixture_db-wal")" = "$fixture_digest" ]
+
+for item in 'running:local Docker inventory contains non-exited work' 'current-missing:current container missing' \
+  'stale-live:does not confirm exited execution' 'stale-missing:Docker GET failed' \
   'truncated-inventory:inventory count conflicts' 'duplicate-inventory:invalid or duplicate ID' \
   'inspect-error:Docker GET failed' 'inspect-conflict:does not confirm exited execution' \
   'auto-restart:unsupported namespaces or restart policy'; do

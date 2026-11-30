@@ -127,11 +127,13 @@ def serve(database, socket_path, state_path):
                 inventory = {cid: "exited" for cid in PODS.values()}
                 if mode == "running":
                     inventory["e" * 64] = "running"
+                elif mode.startswith("stale-"):
+                    inventory["9" * 64] = "exited"
                 if mode == "current-missing":
                     inventory.pop(PODS["inventory-held"])
                 status = 200
                 if self.path == "/info":
-                    body = {"ID": ENGINE, "Containers": len(inventory), "ContainersRunning": int(mode == "running"),
+                    body = {"ID": ENGINE, "Containers": len(inventory), "ContainersRunning": int(mode == "running" or mode.startswith("stale-")),
                             "ContainersPaused": 0, "Swarm": {"LocalNodeState": "inactive"}}
                 elif self.path == "/containers/json?all=1":
                     body = [{"Id": cid, "State": state} for cid, state in inventory.items()]
@@ -142,7 +144,10 @@ def serve(database, socket_path, state_path):
                 else:
                     cid = self.path.split("/")[2]
                     owner = next((pid for pid, value in PODS.items() if value == cid), None)
-                    if cid not in inventory or not owner or mode == "inspect-error":
+                    if cid == "9" * 64 and mode.startswith("stale-") and mode != "stale-missing":
+                        body = {"Id": cid, "State": {"Status": "exited", "Pid": 99 if mode == "stale-live" else 0,
+                                "Running": mode == "stale-live", "Paused": False, "Restarting": False, "Dead": False}}
+                    elif cid not in inventory or not owner or mode == "inspect-error":
                         status = 404
                         body = {}
                     else:
