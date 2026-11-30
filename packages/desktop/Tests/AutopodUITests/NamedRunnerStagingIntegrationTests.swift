@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import AutopodUI
 
@@ -96,6 +97,55 @@ import Testing
         #expect(control.attempts.isEmpty)
     }
 
+    @Test
+    func realComposerPreviewsThenRunsAndPresentsVerifiedFailure() async throws {
+        let node = try #require(ProcessInfo.processInfo.environment["AUTOPOD_STAGING_TEST_NODE"])
+        let harness = try Harness(node: node, fail: false, real: true)
+        defer { harness.close() }
+        let path = try await harness.endpoint()
+        let staging = NamedRunnerStagingStore(adapter: NamedRunnerStagingAdapter(socketPath: path, real: true))
+        await staging.refresh()
+        _ = try #require(staging.target)
+        #expect(staging.attempts.isEmpty)
+
+        let fixture = LaunchComposerFixture()
+        var actions = fixture.actions
+        actions.namedRunnerStaging = staging
+        var created: String?
+        let composer = LaunchComposerHost(
+            ComposableCreatePodSheet(isPresented: fixture.presentation, actions: actions,
+                onCreated: { created = $0 }),
+            width: 1280)
+        defer { composer.close() }
+        try await composer.wait { composer.enabled("private-staging-preview") }
+        #expect(composer.containsText("This MacBook · Real Linux VM"))
+        #expect(!composer.enabled("private-staging-submit"))
+        try composer.press("private-staging-preview")
+        try await composer.wait { composer.has("private-staging-resolved") && composer.enabled("private-staging-submit") }
+        #expect(composer.containsText(NamedRunnerStagingAdapter.baseline))
+        #expect(composer.containsText(NamedRunnerStagingAdapter.config))
+        await staging.refresh()
+        #expect(staging.attempts.isEmpty)
+
+        try composer.press("private-staging-submit")
+        try await composer.wait { created != nil }
+        let attempt = try #require(created)
+        let delivered = try await wait(in: staging, for: attempt) { $0.canRelease }
+        #expect(staging.attempts.count == 1)
+        #expect(fixture.resolutions.isEmpty && fixture.launches.isEmpty)
+        #expect(delivered.checkResult?.exit == 17)
+        #expect(delivered.checkResult?.stderr.text == String(repeating: "b", count: 1024))
+        let submission = try #require(staging.attempts.first)
+        let receipt = try #require(delivered.status.receipt)
+        let detail = LaunchComposerHost(NamedRunnerStagingDetail(staging: staging, submission: submission), width: 1280)
+        defer { detail.close() }
+        try await detail.wait { detail.has("private-staging-exit") && detail.has("private-staging-receipt") }
+        #expect(detail.containsText("This MacBook · Real Linux VM"))
+        #expect(detail.containsText("Exit: 17"))
+        #expect(detail.containsText("Storage: Retained"))
+        #expect(detail.containsText(receipt))
+    }
+
     private func store(_ path: String) -> NamedRunnerStagingStore {
         NamedRunnerStagingStore(adapter: NamedRunnerStagingAdapter(socketPath: path))
     }
@@ -116,7 +166,7 @@ import Testing
         private let directory: URL
         private let output: URL
 
-        init(node: String, fail: Bool) throws {
+        init(node: String, fail: Bool, real: Bool = false) throws {
             let root = URL(fileURLWithPath: #filePath)
                 .deletingLastPathComponent().deletingLastPathComponent()
                 .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -129,9 +179,14 @@ import Testing
                 let writer = try FileHandle(forWritingTo: output)
                 defer { try? writer.close() }
                 process.executableURL = URL(fileURLWithPath: node)
-                process.arguments = [root.appendingPathComponent(
-                    "experiments/named-runner-local/staging-desktop-harness.mjs").path,
-                    fail ? "--fail" : "--pass"]
+                if real {
+                    process.arguments = [root.appendingPathComponent(
+                        "tests/named-runner-local/desktop-tart-fixture.mjs").path]
+                } else {
+                    process.arguments = [root.appendingPathComponent(
+                        "experiments/named-runner-local/staging-desktop-harness.mjs").path,
+                        fail ? "--fail" : "--pass"]
+                }
                 process.standardOutput = writer
                 try process.run()
             } catch {
