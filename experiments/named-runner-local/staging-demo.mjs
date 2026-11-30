@@ -21,7 +21,9 @@ if (process.argv.length !== 3 || !['--pass', '--fail'].includes(mode)) {
     await runner.call({ action: 'connect', path: controller.path });
     const request = (op, fields) => runner.call({ action: 'request', request: { op, ...fields } });
     const auth = await request('pair', { runner: pinnedJob.runner, code });
-    const { device: { id, generation } } = await controller.call({ op: 'device' });
+    const {
+      device: { id, generation },
+    } = await controller.call({ op: 'device' });
     const { attempt } = await controller.call({
       op: 'submit',
       key: 'demo',

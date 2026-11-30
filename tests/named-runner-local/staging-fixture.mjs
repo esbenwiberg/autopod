@@ -36,7 +36,9 @@ export async function staging(t) {
     request: (op, fields) => ctx.runnerCall({ action: 'request', request: { op, ...fields } }),
     issue: () => ctx.admin({ op: 'issue', runner: pinnedJob.runner }),
     target: async () => {
-      const { device: { id, generation } } = await ctx.admin({ op: 'device' });
+      const {
+        device: { id, generation },
+      } = await ctx.admin({ op: 'device' });
       return { id, generation };
     },
     submit: (key, target) => ctx.admin({ op: 'submit', key, job: pinnedJob, target }),

@@ -105,7 +105,10 @@ test('private socket, offline queue and independently denied enrollment paths', 
   const replacementTarget = await s.target();
   assert.notEqual(replacementTarget.generation, target.generation);
   assert.deepEqual(await s.claim(), { waiting: 'fenced' });
-  for (const [key, oldAttempt] of [['offline', attempt], ['next', next.attempt]]) {
+  for (const [key, oldAttempt] of [
+    ['offline', attempt],
+    ['next', next.attempt],
+  ]) {
     await assert.rejects(s.submit(key, replacementTarget), /conflicting submission target/);
     assert.deepEqual(await s.submit(key, target), { attempt: oldAttempt });
     const status = await s.status(oldAttempt);
