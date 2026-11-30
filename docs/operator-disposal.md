@@ -27,7 +27,9 @@ endpoint and never fall back to old destructive actions when it is unsupported.
 
 `cleanup_pending` means acceptance only, including refused ownership, unsupported
 backends/topology, partial removal and unknown stop outcomes. It must never be rendered
-as killed/deleted. `stopped` means independent physical observation confirmed the
+as killed/deleted. Azure sandbox receipts explicitly report `cleanupBlocker: sandbox_unsupported`;
+observation does not enqueue or retry cleanup. The request remains an execution fence, not
+proof of an idle sandbox. `stopped` means independent physical observation confirmed the
 recorded owned execution stopped; files remain. `discarded` means exact supported
 execution/network/worktree targets were independently observed absent. PRs, branches,
 shared Git stores and durable history are retained. Delete is an explicit later upgrade

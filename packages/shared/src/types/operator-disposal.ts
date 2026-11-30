@@ -26,6 +26,8 @@ export interface OperatorDisposalReceipt {
   acceptedAt: string;
   scope: 'exact-pod-unpublished-resources';
   state: 'cleanup_pending' | 'stopped' | 'discarded';
+  /** No automatic physical cleanup support; not evidence of stop or absence. */
+  cleanupBlocker?: 'sandbox_unsupported';
   diagnostics: string[];
   resources?: Array<{
     kind: string;
