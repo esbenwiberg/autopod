@@ -21,10 +21,20 @@ connection. It exchanges a one-use, 60-second code for a synthetic device ID
 and credential, then authenticates each connection. The controller stores hashes
 of the secrets, checks the device generation on every operation and disconnects
 revoked sessions. The harness keeps the credential in memory across child
-restarts. An admin can pair a replacement after revocation. The replacement
-gets a new generation and allocation for work without a recorded start.
-Already-started allocations hold the slot and stay fenced to their original
-generation. The production daemon does not load this experiment.
+restarts. The trusted parent reads the current enrollment through admin
+`device` and carries the selected `{ id, generation }` as `target` in admin
+`submit`, together with the pinned job and submit key. An enrolled device can
+receive queued work while offline. A fresh submission requires the exact active
+enrollment. Replaying the same key, job and target returns the same attempt.
+That key cannot select a different target.
+
+Pairing a replacement creates a distinct identity and generation, even under
+the same label. Keep the identity from the original selection when submitting
+from a preview. A stale selection is rejected. Both unclaimed and allocated
+attempts stay bound to their original target across reconnect and restart. The
+replacement claims only attempts explicitly submitted to it with fresh keys.
+Legacy rows without a submission target remain fenced and use `target: null`
+in status. The production daemon does not load this experiment.
 If a pairing reply is lost, the admin can read the current device ID through
 the inherited channel, revoke that exact device, and issue a fresh code.
 
@@ -33,18 +43,21 @@ The single admitted capability is the synthetic `macbook` fixture with fixed
 The source digest identifies fixed synthetic bytes. The executor uses a
 deterministic transcript and a simulated retained disk record in the runner's
 SQLite journal. No repository checkout or command execution occurs. The controller
-journal owns the queue, one-slot allocation, start fence, exact result bytes and
-receipt, release grant and deletion confirmation. A lost start grant blocks
+journal owns the bounded queue, one allocation slot per enrolled generation,
+start fence, exact result bytes and receipt, release grant and deletion
+confirmation. A lost start grant blocks
 automatic execution. A completed runner journal can replay its exact bytes
-until deletion. An unknown start holds the slot for the lifetime of this
-staging state. After release, the runner can replay its local deletion record
+until deletion. An unknown start holds the slot for that generation. Fenced
+rows still count toward the journal limit and preserve any existing receipt
+and custody state. After release, the runner can replay its local deletion record
 if the controller or runner interrupted confirmation.
 
 ### Status samples for desktop integration
 
 These are projections of the two demo `finished` snapshots onto
 NamedRunnerDesktop-v1 fields. Receipt IDs are illustrative. The full snapshots
-also include the allocation binding, `startUnresolved` and `releaseAuthorized`.
+also include the submission `target`, allocation binding, `startUnresolved`
+and `releaseAuthorized`.
 
 ```json
 {
@@ -73,7 +86,17 @@ runner executes, so disk none while running means custody is still unconfirmed.
 `startUnresolved` stays true until stop evidence arrives. A failed check can
 have a valid receipt. Release authorization leaves the displayed disk retained
 until the matching deletion confirmation commits. Availability describes the
-runner session independently of the outcome.
+selected device session independently of the outcome. A fenced attempt reports
+`revoked` even when a replacement is online.
+
+For synthetic replay on the parent's Mac, use Node 22.13+ from the reviewed
+commit. Set a short, canonical temporary path for the Unix socket:
+
+```sh
+TMPDIR=/private/tmp node --test tests/named-runner-local/staging-admission.test.mjs tests/named-runner-local/staging-recovery.test.mjs
+TMPDIR=/private/tmp node experiments/named-runner-local/staging-demo.mjs --pass
+TMPDIR=/private/tmp node experiments/named-runner-local/staging-demo.mjs --fail
+```
 
 The Linux proof covers local process crashes, bounded IPC, synthetic admission
 and controller-owned recovery. It trusts the local Unix user and the enrolled

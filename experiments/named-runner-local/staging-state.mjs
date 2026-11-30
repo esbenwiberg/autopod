@@ -42,6 +42,7 @@ const exact = (expected, supplied) =>
   supplied &&
   Object.keys(supplied).length === Object.keys(expected).length &&
   Object.entries(expected).every(([key, value]) => supplied[key] === value);
+const deviceTarget = (device) => ({ id: device.id, generation: device.generation });
 
 const requestFields = new Map([
   ['pair', ['runner', 'code']],
@@ -100,10 +101,21 @@ export function stagingController(root, { now = Date.now } = {}) {
               'unsupported submission',
             );
             const previous = state.jobs.find(({ key }) => key === request.key);
-            if (previous) return { attempt: previous.attempt };
+            if (previous) {
+              requireThat(
+                previous.target && exact(previous.target, request.target),
+                'conflicting submission target',
+              );
+              return { attempt: previous.attempt };
+            }
+            const device = state.device;
+            requireThat(
+              device && !device.revoked && exact(deviceTarget(device), request.target),
+              'submission target denied',
+            );
             requireThat(state.jobs.length < 64, 'staging journal full');
             const attempt = randomUUID();
-            state.jobs.push({ key: request.key, attempt });
+            state.jobs.push({ key: request.key, attempt, target: deviceTarget(device) });
             return { attempt };
           }
           case 'release': {
@@ -116,9 +128,13 @@ export function stagingController(root, { now = Date.now } = {}) {
               job.receipt && job.receipt.receipt === request.receipt && job.stopped,
               'release requires exact receipt and observed stop',
             );
-            authorize(
-              state,
-              state.device && { deviceId: state.device.id, generation: job.binding.generation },
+            const device = state.device;
+            requireThat(
+              device &&
+                !device.revoked &&
+                exact(deviceTarget(device), job.target) &&
+                job.binding.generation === device.generation,
+              'device session denied',
             );
             job.released = true;
             return { released: true };
@@ -126,11 +142,14 @@ export function stagingController(root, { now = Date.now } = {}) {
           case 'status': {
             const job = state.jobs.find(({ attempt }) => attempt === request.attempt);
             requireThat(job, 'unknown attempt');
-            const availability = state.device?.revoked ? 'revoked' : online ? 'online' : 'offline';
+            const device = state.device;
+            const active = device && !device.revoked && exact(deviceTarget(device), job.target);
+            const availability = active ? (online ? 'online' : 'offline') : 'revoked';
             return {
               sequence: ++state.sequence,
               status: job.receipt ? 'finished' : job.started ? 'running' : 'queued',
               availability,
+              target: job.target ?? null,
               outcome: job.receipt ? (job.exit === 0 ? 'passed' : 'failed') : 'pending',
               disk: job.deleted ? 'deleted' : job.stopped ? 'retained' : 'none',
               ...(job.receipt && { receipt: job.receipt.receipt }),
@@ -192,12 +211,11 @@ export function stagingController(root, { now = Date.now } = {}) {
         const device = authorize(state, session);
         if (request.op === 'claim') {
           requireThat(request.runner === pinnedJob.runner, 'runner identity mismatch');
-          const job = state.jobs.find((item) => !item.deleted);
-          if (!job) return { waiting: 'empty' };
-          if (job.binding && job.binding.generation !== device.generation) {
-            if (job.started) return { waiting: 'fenced' };
-            // An allocation without a committed start grant has no runner custody.
-            delete job.binding;
+          const target = deviceTarget(device);
+          const pending = state.jobs.filter((job) => !job.deleted);
+          const job = pending.find((item) => exact(target, item.target));
+          if (!job) {
+            return { waiting: pending.length ? 'fenced' : 'empty' };
           }
           const launch = jobLaunch(pinnedJob);
           job.binding ??= {
@@ -214,6 +232,7 @@ export function stagingController(root, { now = Date.now } = {}) {
         requireThat(
           job?.binding &&
             exact(job.binding, request.binding) &&
+            exact(deviceTarget(device), job.target) &&
             job.binding.generation === device.generation,
           'allocation identity mismatch',
         );
