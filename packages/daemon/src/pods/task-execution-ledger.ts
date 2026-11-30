@@ -696,7 +696,10 @@ export function createTaskExecutionLedger(db: Database.Database): TaskExecutionL
           count: number;
         }
       ).count,
-    hasPriorPodAgentUsageExposure: (podId) => hasPriorAgentUsageExposure(podId),
+    hasPriorPodAgentUsageExposure(podId) {
+      // Unknown membership cannot prove an empty history; fail closed.
+      return !membership(podId) || hasPriorAgentUsageExposure(podId);
+    },
     recordCodexSandboxNonDispatch: db.transaction((pod, providerOrdinal, boundary) => {
       if (pod.executionTarget !== 'sandbox' || !pod.containerId || !pod.finalization) return false;
       const run = db
