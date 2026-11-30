@@ -81,6 +81,7 @@ def verify_app():
     with (APP / 'Contents/Info.plist').open('rb') as stream:
         info = plistlib.load(stream)
     require(info['CFBundleIdentifier'] == 'com.autopod.desktop.preview' and
+            info.get('AutopodPreview') is True and
             info.get('AutopodDesignFixtures') == 'YES', 'The signed fixture preview is required.')
 
 

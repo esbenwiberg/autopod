@@ -74,6 +74,28 @@ import Testing
         }
     }
 
+    @Test
+    func realModeRejectsReachableSyntheticSocket() async throws {
+        let node = try #require(ProcessInfo.processInfo.environment["AUTOPOD_STAGING_TEST_NODE"])
+        let harness = try Harness(node: node, fail: false)
+        defer { harness.close() }
+        let path = try await harness.endpoint()
+        let control = store(path)
+        await control.refresh()
+        let target = try #require(control.target)
+        let real = NamedRunnerStagingAdapter(socketPath: path, real: true)
+        let local = NamedRunnerStagingStore(adapter: real)
+        #expect(local.placementLabel == "This MacBook · Real Linux VM")
+        #expect(control.placementLabel == "Private simulated check")
+        await #expect(throws: NamedRunnerStagingAdapter.Failure.invalidEvidence) {
+            try await real.preview(target: target, check: NamedRunnerStagingAdapter.check, placement: "named-runner")
+        }
+        await local.refresh()
+        #expect(local.target == nil)
+        #expect(local.errorMessage != nil)
+        #expect(control.attempts.isEmpty)
+    }
+
     private func store(_ path: String) -> NamedRunnerStagingStore {
         NamedRunnerStagingStore(adapter: NamedRunnerStagingAdapter(socketPath: path))
     }

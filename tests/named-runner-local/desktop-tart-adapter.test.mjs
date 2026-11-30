@@ -209,6 +209,10 @@ test('real bridge fences the fixed preview and replays one exact result across c
   assert.equal((await detail()).status.receipt, undefined);
   assert.ok(existsSync(f.disk));
   f.canObserve();
+  f.drop('stopped');
+  await assert.rejects(f.pump(), /disconnected/);
+  assert.equal((await detail()).status.receipt, undefined);
+  await f.reopen();
   f.drop('result');
   await assert.rejects(f.pump(), /disconnected/);
   const delivered = await detail();

@@ -113,7 +113,10 @@ public struct ComposableCreatePodSheet: View {
   private var composer: some View {
     LaunchComposerLayout(series: false, stage: $stage, locked: pendingRequest != nil, busy: busy,
       ready: stagingDraft.preview != nil || namedDraft.preview != nil || previewMatches, close: close,
-      subtitle: actions.namedRunnerStaging == nil ? nil : "Select the enrolled device, preview the pinned check, then submit.") {
+      subtitle: actions.namedRunnerStaging.map {
+        $0.isReal ? "Preview the fixed repository check, then choose Run." :
+          "Select the enrolled device, preview the pinned check, then submit."
+      }) {
       if let loadError = actions.loadError {
         Text(loadError).foregroundStyle(.red).textSelection(.enabled)
         Button("Reload configuration") { Task { await actions.reload() } }.disabled(busy)
@@ -160,9 +163,9 @@ public struct ComposableCreatePodSheet: View {
         }.disabled(busy)
       }
     } summary: {
-      if actions.namedRunnerStaging != nil {
+      if let staging = actions.namedRunnerStaging {
         VStack(alignment: .leading, spacing: 8) {
-          Text("Private simulated check").font(.headline)
+          Text(staging.placementLabel).font(.headline)
           Text(NamedRunnerStagingAdapter.check)
           Text(stagingDraft.preview == nil ? "Needs preview" : "Preview ready")
         }
@@ -188,7 +191,13 @@ public struct ComposableCreatePodSheet: View {
     .onChange(of: actions.documents) { _, _ in if pendingRequest == nil { invalidatePreview() } }
     .onChange(of: actions.capabilities) { _, _ in if pendingRequest == nil { invalidatePreview() } }
     .onChange(of: actions.namedRunnerStaging?.target) { _, target in
-      if stagingDraft.target != target { stagingDraft.target = nil }
+      if stagingDraft.target != target {
+        stagingDraft.target = actions.namedRunnerStaging?.isReal == true ? target : nil
+        if actions.namedRunnerStaging?.isReal == true { stage = .compose }
+      }
+    }
+    .onAppear {
+      if let staging = actions.namedRunnerStaging, staging.isReal { stagingDraft.target = staging.target }
     }
     .interactiveDismissDisabled(busy || dirty || jsonDirty || pendingRequest != nil)
     .confirmationDialog("Leave this launch draft?", isPresented: $confirmClose) {
@@ -210,6 +219,12 @@ public struct ComposableCreatePodSheet: View {
   @ViewBuilder private func stagingContent(_ staging: NamedRunnerStagingStore) -> some View {
     if stage == .review, let preview = stagingDraft.preview {
       NamedRunnerStagingPreview(preview: preview)
+    } else if staging.isReal {
+      Text(staging.placementLabel).font(.headline)
+      Text("Check: \(NamedRunnerStagingAdapter.check)")
+      if staging.target != nil && staging.readiness == nil {
+        Text("Ready to preview").foregroundStyle(.secondary)
+      }
     } else {
       Picker("Placement", selection: $stagingDraft.target) {
         Text("Select enrolled device").tag(nil as NamedRunnerStagingAdapter.Target?)
@@ -226,12 +241,12 @@ public struct ComposableCreatePodSheet: View {
   }
   private func privateStagingFooter(_ staging: NamedRunnerStagingStore) -> some View {
     VStack(alignment: .leading, spacing: 8) {
-      if let message = staging.errorMessage ?? error {
+      if let message = staging.errorMessage ?? staging.readiness ?? error {
         Text(message).foregroundStyle(.orange).accessibilityIdentifier("private-staging-error")
       }
       HStack {
         Spacer()
-        Button("Preview staging check") {
+        Button(staging.isReal ? "Preview" : "Preview staging check") {
           busy = true; error = nil
           Task {
             defer { busy = false }
@@ -242,9 +257,9 @@ public struct ComposableCreatePodSheet: View {
             } catch { self.error = error.localizedDescription }
           }
         }
-        .disabled(busy || stagingDraft.target == nil || stagingDraft.target != staging.target)
+        .disabled(busy || staging.readiness != nil || stagingDraft.target == nil || stagingDraft.target != staging.target)
         .accessibilityIdentifier("private-staging-preview")
-        Button("Submit staging check") {
+        Button(staging.isReal ? "Run" : "Submit staging check") {
           busy = true; error = nil
           Task {
             defer { busy = false }
@@ -258,6 +273,8 @@ public struct ComposableCreatePodSheet: View {
               if let existing = staging.attempts.first(where: { $0.key == stagingDraft.key }) {
                 isPresented = false
                 onCreated?(existing.id)
+              } else if staging.isReal, (error as? NamedRunnerStagingAdapter.Failure) == .disk {
+                self.error = error.localizedDescription
               } else {
                 self.error = "Submission unconfirmed. Retry this exact request or reopen to reconcile."
               }
@@ -265,7 +282,7 @@ public struct ComposableCreatePodSheet: View {
           }
         }
         .buttonStyle(.borderedProminent)
-        .disabled(busy || stage != .review || stagingDraft.preview == nil || stagingDraft.target != staging.target)
+        .disabled(busy || staging.readiness != nil || stage != .review || stagingDraft.preview == nil || stagingDraft.target != staging.target)
         .accessibilityIdentifier("private-staging-submit")
       }
     }
