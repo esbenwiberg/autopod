@@ -112,6 +112,12 @@ The `PendingRequestsMap` is shared between `PodManager` and `MCP handler` — do
 
 ### Recovery mode
 
+`POST /pods/:podId/extend-attempts` raises the limit and requests a checks-only
+retry on retained source. It does not pull the output branch, replace the
+worker, start coding rework or publish results. Normal validation retry
+admission still applies; a limit increase is not a retry authorization. Use
+the explicit Rework/Fix Review action for coding changes.
+
 `POST /pods/:podId/resume` acknowledges validation-only recovery after admission
 checks without waiting for the validation pipeline to finish. Follow pod state and
 events for the outcome; HTTP success is not a passing-validation receipt. In-flight

@@ -97,9 +97,10 @@ describe('final composed validation state lifetime', () => {
   }
   it('releases accepted attempt-extension state after its deferred recovery fails', async () => {
     const f = instance('review_required');
-    const gate = deferred();
+    const gate = deferred<Awaited<ReturnType<typeof f.manager.revalidateSession>>>();
     const failure = new Error('Synthetic accepted recovery failure');
-    f.manager.triggerValidation = vi.fn(() => gate.promise);
+    vi.spyOn(f.manager, 'assertCanRetryValidation').mockImplementation(() => {});
+    f.manager.revalidateSession = vi.fn(() => gate.promise);
     await f.manager.extendAttempts(f.pod.id, 1);
     expect(f.state.attemptExtensionRuns.has(f.pod.id)).toBe(true);
     gate.reject(failure);

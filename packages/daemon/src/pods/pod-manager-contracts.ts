@@ -437,7 +437,7 @@ export interface PodManager {
    *  findings. */
   revalidateSession(
     podId: string,
-    options?: { force?: boolean; checksOnly?: boolean },
+    options?: { force?: boolean; checksOnly?: boolean; continueAttempts?: boolean },
   ): Promise<{ newCommits: boolean; result: 'pass' | 'fail' }>;
   /** Create a linked workspace pod on the same branch as a failed worker pod for human fixes. */
   fixManually(

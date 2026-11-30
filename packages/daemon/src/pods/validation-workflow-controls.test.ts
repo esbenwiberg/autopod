@@ -21,7 +21,6 @@ import { validateTransition } from './state-machine.js';
 import { ValidationSupersededError } from './validation-ownership.js';
 import { createValidationWorkflowControls } from './validation-workflow-controls.js';
 import type {
-  ValidationWorkflowCalls,
   ValidationWorkflowDependencies,
   ValidationWorkflowLiveDependencies,
 } from './validation-workflow-ports.js';
@@ -259,12 +258,14 @@ describe('validation workflow controls', () => {
     await expect(f.owner.applyOverridesInstant('controls')).rejects.toMatchObject({
       code: 'INFRASTRUCTURE_BLOCKED',
     });
-    const triggerValidation = vi.fn(async () => {});
+    const revalidateSession = vi.fn();
+    const assertCanRetryValidation = vi.fn();
     await expect(
-      f.owner.extendAttempts.call({ triggerValidation }, 'controls', 1),
+      f.owner.extendAttempts.call({ assertCanRetryValidation, revalidateSession }, 'controls', 1),
     ).rejects.toMatchObject({ code: 'INFRASTRUCTURE_BLOCKED' });
     expect(f.pod()).toEqual(before);
-    expect(triggerValidation).not.toHaveBeenCalled();
+    expect(assertCanRetryValidation).not.toHaveBeenCalled();
+    expect(revalidateSession).not.toHaveBeenCalled();
   });
   it('constructs inertly and shares its abort registry with the existing consumers', () => {
     const f = fixture();
@@ -420,15 +421,23 @@ describe('validation workflow controls', () => {
     const held = new Promise<void>((done) => {
       release = done;
     });
-    const trigger = vi.fn(() => held);
-    const calls: Pick<ValidationWorkflowCalls, 'triggerValidation'> = {
-      triggerValidation: trigger,
+    const calls = {
+      assertCanRetryValidation: vi.fn(),
+      revalidateSession: vi.fn(async () => {
+        await held;
+        return { newCommits: false, result: 'pass' as const };
+      }),
     };
     try {
       await f.owner.extendAttempts.call(calls, 'controls', 1);
       await f.owner.extendAttempts.call(calls, 'controls', 1);
       expect(f.pod().maxValidationAttempts).toBe(4);
-      expect(trigger).toHaveBeenCalledOnce();
+      expect(calls.assertCanRetryValidation).toHaveBeenCalledExactlyOnceWith('controls');
+      expect(calls.revalidateSession).toHaveBeenCalledExactlyOnceWith('controls', {
+        force: true,
+        checksOnly: true,
+        continueAttempts: true,
+      });
       expect(f.state.attemptExtensionRuns.has('controls')).toBe(true);
     } finally {
       release();
@@ -439,14 +448,30 @@ describe('validation workflow controls', () => {
   it.each([
     ['running', 1],
     ['review_required', 8],
+    ['review_required', 0],
+    ['review_required', 1.5],
   ] as const)('rejects extension for %s and delta %s before dispatch', async (status, delta) => {
     const f = fixture(status);
-    const trigger = vi.fn();
-    await expect(
-      f.owner.extendAttempts.call({ triggerValidation: trigger }, 'controls', delta),
-    ).rejects.toMatchObject({ code: status === 'running' ? 'INVALID_STATE' : 'VALIDATION_ERROR' });
-    expect(trigger).not.toHaveBeenCalled();
+    const calls = { assertCanRetryValidation: vi.fn(), revalidateSession: vi.fn() };
+    await expect(f.owner.extendAttempts.call(calls, 'controls', delta)).rejects.toMatchObject({
+      code: status === 'running' ? 'INVALID_STATE' : 'VALIDATION_ERROR',
+    });
+    expect(calls.assertCanRetryValidation).not.toHaveBeenCalled();
+    expect(calls.revalidateSession).not.toHaveBeenCalled();
     expect(f.pod().maxValidationAttempts).toBe(3);
+  });
+  it('keeps the old limit and does not dispatch when checks-only recovery is unavailable', async () => {
+    const f = fixture('review_required');
+    const error = new Error('Retained validation resource unavailable');
+    const calls = {
+      assertCanRetryValidation: vi.fn(() => {
+        throw error;
+      }),
+      revalidateSession: vi.fn(),
+    };
+    await expect(f.owner.extendAttempts.call(calls, 'controls', 1)).rejects.toBe(error);
+    expect(f.pod().maxValidationAttempts).toBe(3);
+    expect(calls.revalidateSession).not.toHaveBeenCalled();
   });
   it('re-evaluates real queued dismissals against cached validation without engine dispatch', async () => {
     const f = fixture('review_required');
