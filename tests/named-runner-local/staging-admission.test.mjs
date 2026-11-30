@@ -16,30 +16,53 @@ test('private socket, offline queue and independently denied enrollment paths', 
   const { attempt } = await s.submit('offline');
   assert.deepEqual(await s.submit('offline'), { attempt });
   assert.deepEqual(await s.status(attempt), {
-    sequence: 1, status: 'queued', availability: 'offline', outcome: 'pending',
-    disk: 'none', startUnresolved: false, releaseAuthorized: false,
+    sequence: 1,
+    status: 'queued',
+    availability: 'offline',
+    outcome: 'pending',
+    disk: 'none',
+    startUnresolved: false,
+    releaseAuthorized: false,
   });
   for (const job of [
-    { runner: 'mini' }, { runner: 'unlisted-runner' }, { runner: 'MacBook' },
-    { command: 'shell' }, { target: 'linux/amd64' }, { config: 'latest' },
-    { sha: 'a'.repeat(40) }, { sourceDigest: 'a'.repeat(64) },
+    { runner: 'mini' },
+    { runner: 'unlisted-runner' },
+    { runner: 'MacBook' },
+    { command: 'shell' },
+    { target: 'linux/amd64' },
+    { config: 'latest' },
+    { sha: 'a'.repeat(40) },
+    { sourceDigest: 'a'.repeat(64) },
   ]) {
-    await assert.rejects(s.admin({ op: 'submit', key: 'offline', job: { ...pinnedJob, ...job } }),
-      /unsupported submission/);
+    await assert.rejects(
+      s.admin({ op: 'submit', key: 'offline', job: { ...pinnedJob, ...job } }),
+      /unsupported submission/,
+    );
   }
   await assert.rejects(s.claim(), /device session denied/);
   await assert.rejects(s.admin({ op: 'issue', runner: 'mini' }), /cannot pair/);
   const expired = await s.issue();
   await s.admin({ test: 'expire' });
-  await assert.rejects(s.request('pair', { code: expired.code, runner: 'macbook' }), /pairing denied/);
+  await assert.rejects(
+    s.request('pair', { code: expired.code, runner: 'macbook' }),
+    /pairing denied/,
+  );
   const { code } = await s.issue();
   await assert.rejects(s.request('pair', { code, runner: 'mini' }), /pairing denied/);
-  await assert.rejects(s.request('pair', { code: '0'.repeat(64), runner: 'macbook' }), /pairing denied/);
+  await assert.rejects(
+    s.request('pair', { code: '0'.repeat(64), runner: 'macbook' }),
+    /pairing denied/,
+  );
   const auth = await s.request('pair', { code, runner: 'macbook' });
   await assert.rejects(s.request('pair', { code, runner: 'macbook' }), /pairing denied/);
-  await assert.rejects(s.request('authenticate', { ...auth, deviceId: 'MacBook' }), /authentication denied/);
-  await assert.rejects(s.request('authenticate', { ...auth, credential: '0'.repeat(64) }),
-    /authentication denied/);
+  await assert.rejects(
+    s.request('authenticate', { ...auth, deviceId: 'MacBook' }),
+    /authentication denied/,
+  );
+  await assert.rejects(
+    s.request('authenticate', { ...auth, credential: '0'.repeat(64) }),
+    /authentication denied/,
+  );
   await s.request('authenticate', auth);
   await assert.rejects(s.request('claim', { runner: 'mini' }), /runner identity mismatch/);
   const assignment = await s.claim();
@@ -48,10 +71,15 @@ test('private socket, offline queue and independently denied enrollment paths', 
   await s.submit('next');
   assert.deepEqual(await s.claim(), assignment);
   for (const key of Object.keys(assignment.binding)) {
-    await assert.rejects(s.request('start', { binding: { ...assignment.binding, [key]: 'other' } }),
-      /allocation identity mismatch/);
+    await assert.rejects(
+      s.request('start', { binding: { ...assignment.binding, [key]: 'other' } }),
+      /allocation identity mismatch/,
+    );
   }
-  await assert.rejects(s.request('release', { binding: assignment.binding }), /unknown runner operation/);
+  await assert.rejects(
+    s.request('release', { binding: assignment.binding }),
+    /unknown runner operation/,
+  );
   await s.admin({ op: 'revoke', deviceId: auth.deviceId });
   await assert.rejects(s.claim(), /IPC disconnected/);
   await s.controller.crash();
@@ -74,7 +102,9 @@ test('reject malformed and oversized wire input without affecting another client
     const socket = createConnection(s.controller.path);
     const closed = once(socket, 'close');
     let reply = '';
-    socket.on('data', (chunk) => { reply += chunk; });
+    socket.on('data', (chunk) => {
+      reply += chunk;
+    });
     socket.write(input);
     await closed;
     assert.equal(reply, '');

@@ -27,7 +27,11 @@ if (process.argv.length !== 3 || !['--pass', '--fail'].includes(mode)) {
     await request('authenticate', auth);
     const assignment = await request('claim', { runner: pinnedJob.runner });
     const { binding } = assignment;
-    const { receipt } = await runner.call({ action: 'execute', assignment, fail: mode === '--fail' });
+    const { receipt } = await runner.call({
+      action: 'execute',
+      assignment,
+      fail: mode === '--fail',
+    });
     const finished = await status();
     await controller.call({ op: 'release', binding, receipt });
     await runner.call({ action: 'release', binding, receipt });

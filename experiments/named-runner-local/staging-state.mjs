@@ -4,11 +4,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { checkedResult, jobLaunch, jobSpec } from './job.mjs';
 import { digest, privateRoot, requireThat, transaction } from './store.mjs';
 
-export const pinnedJob = Object.freeze(jobSpec({
-  runner: 'macbook',
-  sha: '73928abd3900d2cbd8ae1777246d16e926de4876',
-  sourceDigest: digest('Gate 2 synthetic source v1'),
-}));
+export const pinnedJob = Object.freeze(
+  jobSpec({
+    runner: 'macbook',
+    sha: '73928abd3900d2cbd8ae1777246d16e926de4876',
+    sourceDigest: digest('Gate 2 synthetic source v1'),
+  }),
+);
 
 export function journal(root, name, initial) {
   const db = new DatabaseSync(join(privateRoot(root), name));
@@ -37,7 +39,8 @@ export function journal(root, name, initial) {
 const opaque = () => randomBytes(32).toString('hex');
 const secret = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const exact = (expected, supplied) =>
-  supplied && Object.keys(supplied).length === Object.keys(expected).length &&
+  supplied &&
+  Object.keys(supplied).length === Object.keys(expected).length &&
   Object.entries(expected).every(([key, value]) => supplied[key] === value);
 
 const requestFields = new Map([
@@ -57,7 +60,9 @@ export function stagingController(root, { now = Date.now } = {}) {
   function authorize(state, session) {
     const device = state.device;
     requireThat(
-      device && !device.revoked && session?.deviceId === device.id &&
+      device &&
+        !device.revoked &&
+        session?.deviceId === device.id &&
         session.generation === device.generation,
       'device session denied',
     );
@@ -70,8 +75,10 @@ export function stagingController(root, { now = Date.now } = {}) {
       return store.update((state) => {
         switch (request.op) {
           case 'issue': {
-            requireThat(request.runner === pinnedJob.runner &&
-              (!state.device || state.device.revoked), 'runner cannot pair');
+            requireThat(
+              request.runner === pinnedJob.runner && (!state.device || state.device.revoked),
+              'runner cannot pair',
+            );
             const code = opaque();
             state.offer = { hash: digest(code), expires: now() + 60_000 };
             return { code, expires: state.offer.expires };
@@ -87,7 +94,8 @@ export function stagingController(root, { now = Date.now } = {}) {
           }
           case 'submit': {
             requireThat(
-              typeof request.key === 'string' && /^[\w-]{1,80}$/.test(request.key) &&
+              typeof request.key === 'string' &&
+                /^[\w-]{1,80}$/.test(request.key) &&
                 exact(pinnedJob, request.job),
               'unsupported submission',
             );
@@ -100,10 +108,18 @@ export function stagingController(root, { now = Date.now } = {}) {
           }
           case 'release': {
             const job = state.jobs.find(({ attempt }) => attempt === request.binding?.attempt);
-            requireThat(job?.binding && exact(job.binding, request.binding), 'allocation identity mismatch');
-            requireThat(job.receipt && job.receipt.receipt === request.receipt && job.stopped,
-              'release requires exact receipt and observed stop');
-            authorize(state, state.device && { deviceId: state.device.id, generation: job.binding.generation });
+            requireThat(
+              job?.binding && exact(job.binding, request.binding),
+              'allocation identity mismatch',
+            );
+            requireThat(
+              job.receipt && job.receipt.receipt === request.receipt && job.stopped,
+              'release requires exact receipt and observed stop',
+            );
+            authorize(
+              state,
+              state.device && { deviceId: state.device.id, generation: job.binding.generation },
+            );
             job.released = true;
             return { released: true };
           }
@@ -136,14 +152,23 @@ export function stagingController(root, { now = Date.now } = {}) {
     runner(request, session) {
       const fields = requestFields.get(request?.op);
       requireThat(fields, 'unknown runner operation');
-      requireThat(Object.keys(request).length === fields.length + 1 &&
-        fields.every((field) => Object.hasOwn(request, field)), 'invalid runner request');
+      requireThat(
+        Object.keys(request).length === fields.length + 1 &&
+          fields.every((field) => Object.hasOwn(request, field)),
+        'invalid runner request',
+      );
       return store.update((state) => {
         if (request.op === 'pair') {
-          requireThat(!session && request.runner === pinnedJob.runner &&
-            (!state.device || state.device.revoked) &&
-            state.offer && now() < state.offer.expires && secret(request.code) &&
-            digest(request.code) === state.offer.hash, 'pairing denied');
+          requireThat(
+            !session &&
+              request.runner === pinnedJob.runner &&
+              (!state.device || state.device.revoked) &&
+              state.offer &&
+              now() < state.offer.expires &&
+              secret(request.code) &&
+              digest(request.code) === state.offer.hash,
+            'pairing denied',
+          );
           const credential = opaque();
           const deviceId = randomUUID();
           const generation = randomUUID();
@@ -153,8 +178,15 @@ export function stagingController(root, { now = Date.now } = {}) {
         }
         if (request.op === 'authenticate') {
           const device = state.device;
-          requireThat(!session && device && !device.revoked && request.deviceId === device.id &&
-            secret(request.credential) && digest(request.credential) === device.hash, 'device authentication denied');
+          requireThat(
+            !session &&
+              device &&
+              !device.revoked &&
+              request.deviceId === device.id &&
+              secret(request.credential) &&
+              digest(request.credential) === device.hash,
+            'device authentication denied',
+          );
           return { deviceId: device.id, generation: device.generation };
         }
         const device = authorize(state, session);
@@ -179,8 +211,12 @@ export function stagingController(root, { now = Date.now } = {}) {
           return { binding: job.binding, job: pinnedJob };
         }
         const job = state.jobs.find(({ attempt }) => attempt === request.binding?.attempt);
-        requireThat(job?.binding && exact(job.binding, request.binding) &&
-          job.binding.generation === device.generation, 'allocation identity mismatch');
+        requireThat(
+          job?.binding &&
+            exact(job.binding, request.binding) &&
+            job.binding.generation === device.generation,
+          'allocation identity mismatch',
+        );
         switch (request.op) {
           case 'start':
             requireThat(!job.started, 'start already recorded; execution may be uncertain');
@@ -195,7 +231,10 @@ export function stagingController(root, { now = Date.now } = {}) {
             const { exit } = checkedResult(request.bytes, pinnedJob, job.binding);
             const hash = digest(request.bytes);
             if (job.receipt) {
-              requireThat(job.bytes === request.bytes && job.receipt.digest === hash, 'conflicting result');
+              requireThat(
+                job.bytes === request.bytes && job.receipt.digest === hash,
+                'conflicting result',
+              );
               return job.receipt;
             }
             job.bytes = request.bytes;
@@ -207,7 +246,10 @@ export function stagingController(root, { now = Date.now } = {}) {
             requireThat(job.receipt?.receipt === request.receipt, 'release requires exact receipt');
             return { released: Boolean(job.released), deleted: Boolean(job.deleted) };
           case 'deleted':
-            requireThat(job.released && job.receipt.receipt === request.receipt, 'deletion confirmation denied');
+            requireThat(
+              job.released && job.receipt.receipt === request.receipt,
+              'deletion confirmation denied',
+            );
             job.deleted = true;
             return { deleted: true };
           default:

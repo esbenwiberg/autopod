@@ -7,14 +7,21 @@ import { requireThat } from './store.mjs';
 
 // The inherited child channel is the trusted local harness, never the runner socket.
 export async function spawnStaging(role, root) {
-  const child = fork(new URL('./staging-process.mjs', import.meta.url), ['--synthetic', role, root], {
-    stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
-  });
+  const child = fork(
+    new URL('./staging-process.mjs', import.meta.url),
+    ['--synthetic', role, root],
+    {
+      stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+    },
+  );
   const exited = once(child, 'exit');
-  const receive = async () => Promise.race([
-    once(child, 'message').then(([reply]) => reply),
-    exited.then(([code, signal]) => { throw new Error(`staging process exited: ${code ?? signal}`); }),
-  ]);
+  const receive = async () =>
+    Promise.race([
+      once(child, 'message').then(([reply]) => reply),
+      exited.then(([code, signal]) => {
+        throw new Error(`staging process exited: ${code ?? signal}`);
+      }),
+    ]);
   let ready;
   try {
     ready = await receive();

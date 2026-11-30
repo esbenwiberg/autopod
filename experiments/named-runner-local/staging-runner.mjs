@@ -46,9 +46,12 @@ export function syntheticRunner(root) {
       requireThat(status.released, 'explicit release required');
       store.update((state) => {
         const local = state.allocations[binding.allocation];
-        requireThat(local?.bytes && receipt === binding.allocation &&
-          JSON.stringify(JSON.parse(local.bytes).binding) === JSON.stringify(binding),
-          'local allocation mismatch');
+        requireThat(
+          local?.bytes &&
+            receipt === binding.allocation &&
+            JSON.stringify(JSON.parse(local.bytes).binding) === JSON.stringify(binding),
+          'local allocation mismatch',
+        );
         requireThat(local.disk || local.deleted, 'local disk custody uncertain');
         delete local.disk;
         local.deleted = true;

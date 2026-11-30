@@ -55,12 +55,23 @@ for (const fail of [false, true]) {
     assert.deepEqual(await s.request('result', { binding, bytes: local.bytes }), receipt);
     const conflict = JSON.stringify({ ...JSON.parse(local.bytes), exit: 2 });
     await assert.rejects(s.request('result', { binding, bytes: conflict }), /conflicting result/);
-    await assert.rejects(s.request('result', { binding, bytes: local.bytes + ' ' }), /framing mismatch/);
+    await assert.rejects(
+      s.request('result', { binding, bytes: local.bytes + ' ' }),
+      /framing mismatch/,
+    );
     await assert.rejects(s.admin({ ...release, receipt: 'wrong' }), /requires exact receipt/);
-    await assert.rejects(s.admin({ ...release, binding: { ...binding, allocation: 'wrong' } }),
-      /identity mismatch/);
-    await assert.rejects(s.request('deleted', { binding, receipt: receipt.receipt }), /confirmation denied/);
-    await assert.rejects(s.runnerCall({ action: 'release', ...release }), /explicit release required/);
+    await assert.rejects(
+      s.admin({ ...release, binding: { ...binding, allocation: 'wrong' } }),
+      /identity mismatch/,
+    );
+    await assert.rejects(
+      s.request('deleted', { binding, receipt: receipt.receipt }),
+      /confirmation denied/,
+    );
+    await assert.rejects(
+      s.runnerCall({ action: 'release', ...release }),
+      /explicit release required/,
+    );
     await s.admin(release);
     assert.equal((await s.status(attempt)).disk, 'retained');
     // A lost release permit leaves local custody intact.
@@ -69,8 +80,10 @@ for (const fail of [false, true]) {
     assert.ok((await s.runnerCall({ action: 'inspect' })).allocations[binding.allocation].disk);
     await s.connect();
     await s.request('authenticate', auth);
-    await assert.rejects(s.runnerCall({ action: 'release', ...release, crashAfterDelete: true }),
-      /exited: 72/);
+    await assert.rejects(
+      s.runnerCall({ action: 'release', ...release, crashAfterDelete: true }),
+      /exited: 72/,
+    );
     assert.equal((await s.status(attempt)).disk, 'retained');
     await s.restartRunner();
     await s.request('authenticate', auth);
@@ -100,16 +113,20 @@ for (const crashAfterStart of [false, true]) {
     const auth = await s.enroll();
     const assignment = await s.claim();
     if (!crashAfterStart) await s.admin({ test: 'drop', op: 'start' });
-    await assert.rejects(s.runnerCall({ action: 'execute', assignment, crashAfterStart }),
-      crashAfterStart ? /exited: 71/ : /IPC disconnected/);
+    await assert.rejects(
+      s.runnerCall({ action: 'execute', assignment, crashAfterStart }),
+      crashAfterStart ? /exited: 71/ : /IPC disconnected/,
+    );
     await s.runner.crash();
     await s.controller.crash();
     await s.restartController();
     await s.restartRunner();
     await s.request('authenticate', auth);
     assert.deepEqual(await s.claim(), assignment);
-    await assert.rejects(s.runnerCall({ action: 'execute', assignment }),
-      crashAfterStart ? /local execution uncertain/ : /start already recorded/);
+    await assert.rejects(
+      s.runnerCall({ action: 'execute', assignment }),
+      crashAfterStart ? /local execution uncertain/ : /start already recorded/,
+    );
     assert.equal((await s.runnerCall({ action: 'inspect' })).executions, 0);
     const status = await s.status(attempt);
     assert.equal(status.startUnresolved, true);

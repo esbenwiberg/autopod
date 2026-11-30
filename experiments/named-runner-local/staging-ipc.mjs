@@ -63,9 +63,10 @@ export async function listenStaging(root, controller, afterCommit = () => false)
   return {
     path,
     admin(request) {
-      const result = controller.admin(request, [...sessions].some(([socket, session]) =>
-        !socket.destroyed && session,
-      ));
+      const result = controller.admin(
+        request,
+        [...sessions].some(([socket, session]) => !socket.destroyed && session),
+      );
       if (request.op === 'revoke') {
         for (const [socket, session] of sessions) {
           if (session?.deviceId === request.deviceId) socket.destroy();
