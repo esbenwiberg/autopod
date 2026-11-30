@@ -1,5 +1,83 @@
 # Private named-runner prototype
 
+## Gate 2 synthetic staging transport
+
+From the repository root on Linux with Node 22.13+:
+
+```sh
+node experiments/named-runner-local/staging-demo.mjs --pass
+node experiments/named-runner-local/staging-demo.mjs --fail
+node --test tests/named-runner-local/staging-admission.test.mjs
+node --test tests/named-runner-local/staging-recovery.test.mjs
+node --test tests/named-runner-local/desktop-fixtures.test.mjs
+```
+
+The demo starts two child processes on demand in a temporary directory and
+cleans up when it exits. The controller uses an owner-only Unix socket (0600,
+inside a 0700 directory). Only the trusted parent can issue pairing codes,
+submit work, revoke a device, read status, or authorize release through the
+controller child's inherited IPC channel. The runner initiates the Unix
+connection. It exchanges a one-use, 60-second code for a synthetic device ID
+and credential, then authenticates each connection. The controller stores hashes
+of the secrets, checks the device generation on every operation and disconnects
+revoked sessions. The harness keeps the credential in memory across child
+restarts. The production daemon does not load this experiment.
+
+The single admitted capability is the synthetic `macbook` fixture with fixed
+`pr-test-report-v1`, ARM64 image digest and the commit from NamedRunnerDesktop-v1.
+The source digest identifies fixed synthetic bytes. The executor uses a
+deterministic transcript and a simulated retained disk record in the runner's
+SQLite journal. No repository checkout or command execution occurs. The controller
+journal owns the queue, one-slot allocation, start fence, exact result bytes and
+receipt, release grant and deletion confirmation. A lost start grant blocks
+automatic execution. A completed runner journal can replay its exact bytes
+until deletion. An unknown start holds the slot for the lifetime of this
+staging state. After release, the runner can replay its local deletion record
+if the controller or runner interrupted confirmation.
+
+### Status samples for desktop integration
+
+These are projections of the two demo `finished` snapshots onto
+NamedRunnerDesktop-v1 fields. Receipt IDs are illustrative. The full snapshots
+also include the allocation binding, `startUnresolved` and `releaseAuthorized`.
+
+```json
+{
+  "pass": {
+    "sequence": 2,
+    "status": "finished",
+    "availability": "online",
+    "outcome": "passed",
+    "disk": "retained",
+    "receipt": "bcc70fbe-0ec3-424c-b708-cb6275a9e8d8"
+  },
+  "fail": {
+    "sequence": 2,
+    "status": "finished",
+    "availability": "online",
+    "outcome": "failed",
+    "disk": "retained",
+    "receipt": "a26cc6de-3978-445b-9f0a-d8540a021391"
+  }
+}
+```
+
+Sequences increase within a controller journal across restarts. Offline
+submissions report queued, pending and disk none. Start is fenced before the
+runner executes, so disk none while running means custody is still unconfirmed.
+`startUnresolved` stays true until stop evidence arrives. A failed check can
+have a valid receipt. Release authorization leaves the displayed disk retained
+until the matching deletion confirmation commits. Availability describes the
+runner session independently of the outcome.
+
+The Linux proof covers local process crashes, bounded IPC, synthetic admission
+and controller-owned recovery. It trusts the local Unix user and the enrolled
+fixture process to report its fake execution and deletion honestly. It provides
+no hosted TLS or ACL evidence, real device enrollment, macOS integration,
+VM lifecycle proof, storage sanitization, or protection against host loss.
+
+## Local custody prototype
+
 From the repository root with Node 22.13+ on Linux, run:
 
 ```sh

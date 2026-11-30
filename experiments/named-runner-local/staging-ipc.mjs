@@ -45,7 +45,7 @@ export async function listenStaging(root, controller, afterCommit = () => false)
         reply = { error: error.message };
       }
       if (reply.ok && afterCommit(request.op)) socket.destroy();
-      else socket.write(frame(reply));
+      else if (!socket.write(frame(reply))) socket.destroy();
     });
   });
   server.maxConnections = 8;

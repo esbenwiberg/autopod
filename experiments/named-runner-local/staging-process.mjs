@@ -94,7 +94,9 @@ function runnerProcess(root) {
             if (message.crashAfterStart) process.exit(71);
           });
         case 'release':
-          return runner.release(client, message.binding, message.receipt);
+          return runner.release(client, message.binding, message.receipt, () => {
+            if (message.crashAfterDelete) process.exit(72);
+          });
         case 'request':
           return client.request(message.request);
         default:

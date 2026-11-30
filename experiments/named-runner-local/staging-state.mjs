@@ -40,6 +40,17 @@ const exact = (expected, supplied) =>
   supplied && Object.keys(supplied).length === Object.keys(expected).length &&
   Object.entries(expected).every(([key, value]) => supplied[key] === value);
 
+const requestFields = new Map([
+  ['pair', ['runner', 'code']],
+  ['authenticate', ['deviceId', 'credential']],
+  ['claim', ['runner']],
+  ['start', ['binding']],
+  ['stopped', ['binding']],
+  ['result', ['binding', 'bytes']],
+  ['release-status', ['binding', 'receipt']],
+  ['deleted', ['binding', 'receipt']],
+]);
+
 export function stagingController(root, { now = Date.now } = {}) {
   const store = journal(root, 'staging.sqlite', { jobs: [], sequence: 0 });
 
@@ -106,12 +117,21 @@ export function stagingController(root, { now = Date.now } = {}) {
               releaseAuthorized: Boolean(job.released),
             };
           }
+          case 'receipt': {
+            const job = state.jobs.find(({ attempt }) => attempt === request.attempt);
+            requireThat(job?.receipt, 'receipt unavailable');
+            return { ...job.receipt, bytes: job.bytes };
+          }
           default:
             throw new Error('unknown admin operation');
         }
       });
     },
     runner(request, session) {
+      const fields = requestFields.get(request?.op);
+      requireThat(fields, 'unknown runner operation');
+      requireThat(Object.keys(request).length === fields.length + 1 &&
+        fields.every((field) => Object.hasOwn(request, field)), 'invalid runner request');
       return store.update((state) => {
         if (request.op === 'pair') {
           requireThat(!session && request.runner === pinnedJob.runner && !state.device &&
@@ -172,6 +192,7 @@ export function stagingController(root, { now = Date.now } = {}) {
             return job.receipt;
           }
           case 'release-status':
+            requireThat(job.receipt?.receipt === request.receipt, 'release requires exact receipt');
             return { released: Boolean(job.released), deleted: Boolean(job.deleted) };
           case 'deleted':
             requireThat(job.released && job.receipt.receipt === request.receipt, 'deletion confirmation denied');

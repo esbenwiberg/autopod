@@ -41,8 +41,8 @@ export function syntheticRunner(root) {
       if (!local.deleted) await client.request({ op: 'stopped', binding });
       return client.request({ op: 'result', binding, bytes: local.bytes });
     },
-    async release(client, binding, receipt) {
-      const status = await client.request({ op: 'release-status', binding });
+    async release(client, binding, receipt, afterDelete = () => {}) {
+      const status = await client.request({ op: 'release-status', binding, receipt });
       requireThat(status.released, 'explicit release required');
       store.update((state) => {
         const local = state.allocations[binding.allocation];
@@ -53,6 +53,7 @@ export function syntheticRunner(root) {
         delete local.disk;
         local.deleted = true;
       });
+      afterDelete();
       return client.request({ op: 'deleted', binding, receipt });
     },
   };
