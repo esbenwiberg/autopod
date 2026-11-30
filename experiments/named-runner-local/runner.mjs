@@ -2,6 +2,7 @@ import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, rmSync } from 'no
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { leaseIsLive } from './clock.mjs';
+import { checkedResult, validateBinding } from './job.mjs';
 import { digest, exact, fixtureOutput, openStore, requireThat, transaction } from './store.mjs';
 
 function allocationPath(root, allocation) {
@@ -33,6 +34,7 @@ export async function supervise(path, enrollment, binding, driver, clock, durati
     'wrong runner identity',
   );
   requireThat(binding.launch === driver.launch, 'launch identity mismatch');
+  if (binding.launch.startsWith('local-check:')) validateBinding(driver.job, binding);
   requireThat(Number.isInteger(duration) && duration >= 300 && duration <= 120000, 'invalid lease');
   const { db, root } = openStore(path);
   db.exec('PRAGMA busy_timeout = 25');
@@ -100,7 +102,7 @@ export async function supervise(path, enrollment, binding, driver, clock, durati
       mkdirSync(disk, { mode: 0o700 });
       const diskId = diskIdentity(disk);
       db.prepare('UPDATE attempts SET disk = ? WHERE attempt = ?').run(diskId, binding.attempt);
-      await driver.prepare(disk);
+      await driver.prepare(disk, binding);
       // Keep the launch decision fenced against concurrent cancellation,
       // renewal and re-enrollment. The arm record is already durable.
       await journal(() => {
@@ -115,8 +117,9 @@ export async function supervise(path, enrollment, binding, driver, clock, durati
       });
       sealing = guest.result.then(
         async (bytes) => {
-          if (bytes !== fixtureOutput) return;
           try {
+            if (driver.job) checkedResult(bytes, driver.job, binding);
+            else if (bytes !== fixtureOutput) return;
             await journal(() => {
               if (stopping || !live(true)) return;
               db.prepare(

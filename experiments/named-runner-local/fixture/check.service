@@ -1,0 +1,15 @@
+[Unit]
+Description=Run the one local repository check
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -S /usr/local/lib/apnr/check.py
+ExecStopPost=/bin/systemctl --no-block poweroff
+TimeoutStartSec=95
+StandardInput=null
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
