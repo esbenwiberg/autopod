@@ -13,6 +13,14 @@ public struct ComposableCreatePodSheet: View {
   public var actions: LaunchConfigurationActions
   private var onCreated: (@MainActor (String) -> Void)?
   @State private var request = ComposableLaunchRequest()
+  @State private var namedDraft = NamedRunnerDraft()
+  private var namedSelection: Binding<String?> {
+    Binding(get: { namedDraft.runnerID }, set: { id in
+      namedDraft.runnerID = id
+      invalidatePreview()
+      dirty = true
+    })
+  }
   @State private var referenceFiles: [InputAttachment] = []
   @State private var preview: EffectiveLaunchPreview?
   @State private var previewRequest: ComposableLaunchRequest?
@@ -53,6 +61,14 @@ public struct ComposableCreatePodSheet: View {
   private var effectivePim: [[String: ConfigurationJSON]] { request.overrides?.pim ?? profile?.payload["pim"]?.array?.compactMap(\.object) ?? [] }
   private var launchAvailable: Bool { actions.capabilities["launchAvailable"]?.bool ?? false }
   private var executionTarget: String { request.overrides?.execution?["target"]?.string ?? profile?.payload["execution"]?["target"]?.string ?? "local" }
+  private func placementError(_ candidate: ComposableLaunchRequest) -> String? {
+    let repo = actions.list(.repository).first { $0.id == candidate.repositoryId }
+    let id = candidate.profileId ?? repo?.payload["usualProfileId"]?.string
+    let selectedProfile = actions.list(.profile).first { $0.id == id }
+    return LiveExecutionTarget.blockingReason(forField: candidate.overrides?.execution?["target"]
+      ?? selectedProfile?.payload["execution"]?["target"])
+  }
+  private var placementError: String? { placementError(pendingRequest ?? request) }
   private var backend: ConfigurationJSON? { actions.capabilities["execution"]?.array?.first { $0["target"]?.string == executionTarget } }
   private var nativeGoalAvailable: Bool {
     let main = LaunchComposerContext(request: request, actions: actions).details(.ai)["main"]
@@ -78,7 +94,7 @@ public struct ComposableCreatePodSheet: View {
     preview != nil && previewRequest == request && previewConnection == actions.connectionID && !jsonDirty
   }
   public var body: some View {
-    Group { if redesign { composer } else { legacyBody } }
+    Group { if redesign || actions.namedRunnerFixtures != nil { composer } else { legacyBody } }
       .onChange(of: actions.connectionID) { _, _ in invalidatePreview() }
       .task(id: delegationKey) { await loadDelegationPolicies() }
   }
@@ -92,7 +108,7 @@ public struct ComposableCreatePodSheet: View {
   }
   private var composer: some View {
     LaunchComposerLayout(series: false, stage: $stage, locked: pendingRequest != nil, busy: busy,
-      ready: previewMatches, close: close) {
+      ready: namedDraft.preview != nil || previewMatches, close: close) {
       if let loadError = actions.loadError {
         Text(loadError).foregroundStyle(.red).textSelection(.enabled)
         Button("Reload configuration") { Task { await actions.reload() } }.disabled(busy)
@@ -102,10 +118,28 @@ public struct ComposableCreatePodSheet: View {
       } else {
         Group {
           switch stage {
-          case .compose: taskComposer
-          case .configure: LaunchConfigurationEditor(request: $request, actions: actions, jsonDirty: $jsonDirty, advanced: $advanced)
+          case .compose:
+            if let fixtures = actions.namedRunnerFixtures {
+              NamedRunnerPlacementPicker(fixtures: fixtures, runnerID: namedSelection)
+            }
+            if namedDraft.runnerID == nil { taskComposer }
+            else { Text("Simulate \(actions.namedRunnerFixtures?.vectors.check.id ?? "") using sample data.") }
+          case .configure:
+            LaunchConfigurationEditor(request: $request, actions: actions, jsonDirty: $jsonDirty,
+              namedRunnerID: actions.namedRunnerFixtures == nil ? nil : namedSelection, advanced: $advanced)
           case .review:
-            if let preview, previewRequest == request, !jsonDirty {
+            if let fixtures = actions.namedRunnerFixtures, namedDraft.runnerID != nil {
+              if let resolved = namedDraft.preview {
+                NamedRunnerResolvedView(fixtures: fixtures, preview: resolved)
+                if let runner = fixtures.runners.first(where: { $0.id == resolved.runnerID }) {
+                  Text("Runner availability: \(runner.availability.rawValue.capitalized)")
+                  Text("Check compatibility: \(runner.compatibility.rawValue.capitalized)")
+                }
+                if fixtures.blockedReason(for: resolved.runnerID) == nil {
+                  Text("Submitting queues a sample attempt for this runner ID.")
+                }
+              } else { Text("Preview the staging check to resolve its placement and check inputs.") }
+            } else if let preview, previewRequest == request, !jsonDirty {
               LaunchResolvedReview(preview: preview)
               if let delegated = preview.delegation { delegationReview(delegated) }
               if enrolled { enrollmentSummary }
@@ -119,10 +153,20 @@ public struct ComposableCreatePodSheet: View {
         }.disabled(busy)
       }
     } summary: {
-      LaunchComposerSummary(context: .init(request: request, actions: actions, preview: previewRequest == request && !jsonDirty ? preview : nil),
-        status: pendingRequest != nil ? "Result unconfirmed" : preview != nil && previewRequest == request && !jsonDirty ? "Preview ready" : "Needs preview")
+      if let fixtures = actions.namedRunnerFixtures, let id = namedDraft.runnerID {
+        VStack(alignment: .leading, spacing: 8) {
+          Text("Sample staging check").font(.headline)
+          Text(fixtures.label(for: id)).textSelection(.enabled)
+          Text(namedDraft.preview == nil ? "Needs preview" : "Preview ready")
+        }
+      } else {
+        LaunchComposerSummary(context: .init(request: request, actions: actions, preview: previewRequest == request && !jsonDirty ? preview : nil),
+          status: pendingRequest != nil ? "Result unconfirmed" : preview != nil && previewRequest == request && !jsonDirty ? "Preview ready" : "Needs preview")
+      }
     } footer: {
-      composerFooter
+      if let fixtures = actions.namedRunnerFixtures, let id = namedDraft.runnerID {
+        stagingFooter(fixtures, runnerID: id)
+      } else { composerFooter }
     }
     .onChange(of: request) { _, _ in if previewRequest != request { invalidatePreview() }; dirty = true }
     .onChange(of: referenceFiles) { _, _ in invalidatePreview(); dirty = true }
@@ -145,11 +189,32 @@ public struct ComposableCreatePodSheet: View {
       }
     }
   }
+  private func stagingFooter(_ fixtures: NamedRunnerFixtures, runnerID: String) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      if let reason = fixtures.blockedReason(for: runnerID) { Text(reason).foregroundStyle(.orange) }
+      HStack {
+        Spacer()
+        Button("Preview staging check") {
+          namedDraft.resolve(using: fixtures)
+          stage = .review
+        }.accessibilityIdentifier("sample-staging-preview")
+        Button("Simulate submit") {
+          guard let id = namedDraft.submit(using: fixtures) else { return }
+          isPresented = false
+          onCreated?(id)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(namedDraft.preview == nil || fixtures.blockedReason(for: runnerID) != nil)
+        .accessibilityIdentifier("sample-staging-submit")
+      }
+    }
+  }
   private func invalidatePreview() { preview = nil; previewRequest = nil; previewConnection = nil; previewGeneration += 1 }
   private func close() { if dirty || jsonDirty || pendingRequest != nil { confirmClose = true } else { isPresented = false } }
   private var composerFooter: some View {
     VStack(alignment: .leading, spacing: 10) {
       if let error { Text(error).foregroundStyle(.red).font(.caption).textSelection(.enabled) }
+      if let placementError { Text(placementError).font(.caption).foregroundStyle(.orange) }
       if jsonDirty { Text("Apply or reload unapplied JSON before previewing or launching.").font(.caption).foregroundStyle(.orange) }
       if !launchAvailable { Text(actions.capabilities["launchUnavailableReason"]?.string ?? "Launch is unavailable until daemon configuration and execution checks are complete.").font(.caption).foregroundStyle(.secondary) }
       ViewThatFits(in: .horizontal) {
@@ -168,16 +233,16 @@ public struct ComposableCreatePodSheet: View {
     if pendingRequest != nil {
       if !enrolledSubmission {
         Button("Start a different launch") { confirmDifferent = true }.disabled(busy)
-        Button("Retry saved launch") { Task { await submit() } }.buttonStyle(.borderedProminent).disabled(busy)
+        Button("Retry saved launch") { Task { await submit() } }.buttonStyle(.borderedProminent).disabled(busy || placementError != nil)
           .accessibilityIdentifier("launch-retry")
       }
     } else {
       if stage == .compose { Button("Inspect configuration →") { stage = .configure }.disabled(busy) }
       if preview != nil && !enrolled && request.delegation == nil { Button("Save as profile…") { showSaveProfile = true }.disabled(busy || jsonDirty || previewRequest != request) }
       Button(preview == nil ? "Preview launch" : "Refresh preview") { Task { await resolve() } }
-        .disabled(busy || !canPreview || jsonDirty).accessibilityIdentifier("launch-preview")
+        .disabled(busy || !canPreview || jsonDirty || placementError != nil).accessibilityIdentifier("launch-preview")
       Button("Launch pod") { Task { await submit() } }.buttonStyle(.borderedProminent)
-        .disabled(busy || !previewMatches || !launchAvailable)
+        .disabled(busy || !previewMatches || !launchAvailable || placementError != nil)
         .accessibilityIdentifier("launch-submit")
     }
   }
@@ -308,6 +373,7 @@ public struct ComposableCreatePodSheet: View {
       Divider()
       VStack(alignment: .leading, spacing: 8) {
         if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+        if let placementError { Text(placementError).font(.caption).foregroundStyle(.orange) }
         if let preview {
           Text("\(preview.mainModel) · \(preview.executionTarget) · \(preview.memoryGb.map { ExecutionMemoryLabel.text(memoryGb: $0, backend: ExecutionMemoryLabel.backend(actions.capabilities, target: preview.executionTarget)) } ?? "default GB") · \(preview.intent.capitalized)")
           if enrolled { enrollmentSummary }
@@ -321,14 +387,14 @@ public struct ComposableCreatePodSheet: View {
           if pendingRequest != nil {
             if !enrolledSubmission {
               Button("Edit a different launch") { pendingRequest = nil; invalidatePreview() }
-              Button("Retry saved launch") { Task { await submit() } }.disabled(busy)
+              Button("Retry saved launch") { Task { await submit() } }.disabled(busy || placementError != nil)
             }
           } else {
             if !enrolled && request.delegation == nil { Button("Save as profile") { showSaveProfile = true }.disabled(busy || !previewMatches) }
-            Button("Preview") { Task { await resolve() } }.disabled(busy || !canPreview || jsonDirty)
+            Button("Preview") { Task { await resolve() } }.disabled(busy || !canPreview || jsonDirty || placementError != nil)
               .accessibilityIdentifier("launch-preview")
             Button("Launch pod") { Task { await submit() } }.buttonStyle(.borderedProminent)
-              .disabled(busy || !previewMatches || !launchAvailable)
+              .disabled(busy || !previewMatches || !launchAvailable || placementError != nil)
               .accessibilityIdentifier("launch-submit")
           }
         }
@@ -409,6 +475,10 @@ public struct ComposableCreatePodSheet: View {
           }
         })) {
           Text("Profile default").tag("")
+          if let target = request.overrides?.execution?["target"]?.string,
+             !target.isEmpty, !LiveExecutionTarget.supports(target) {
+            Text("Unsupported (\(target))").tag(target)
+          }
           ForEach(["local", "sandbox"], id: \.self) { target in
             Text(target == "local" ? "Docker" : "Hosted sandbox").tag(target).disabled(!(actions.capabilities["execution"]?.array?.first { $0["target"]?.string == target }?["available"]?.bool ?? false))
           }
@@ -552,7 +622,7 @@ public struct ComposableCreatePodSheet: View {
   }
   private func updateAdvanced() { let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; advanced = (try? String(decoding: encoder.encode(request), as: UTF8.self)) ?? "{}" }
   private func resolve() async {
-    guard !busy, !jsonDirty, canPreview else { return }
+    guard !busy, !jsonDirty, canPreview, placementError == nil else { return }
     if request.intent == "goal" && !nativeGoalAvailable { error = "Native Goal is not verified for this account and execution backend."; return }
     if enrolled && !referenceFiles.isEmpty {
       error = "Use the enrolled input references as supplied. This draft cannot upload new attachments."
@@ -576,6 +646,9 @@ public struct ComposableCreatePodSheet: View {
       guard request == source, referenceFiles == files, previewGeneration == generation, !jsonDirty else { return }
       let resolved = try await actions.resolve(candidate)
       guard request == source, referenceFiles == files, previewGeneration == generation, !jsonDirty else { return }
+      if let reason = LiveExecutionTarget.blockingReason(for: resolved.executionTarget) {
+        throw DaemonError.badRequest(reason)
+      }
       if candidate.requireParentEnrollment == true || candidate.delegation != nil {
         _ = try LaunchComposerJSON.submission(candidate, preview: resolved)
       }
@@ -586,7 +659,7 @@ public struct ComposableCreatePodSheet: View {
     }
   }
   private func submit() async {
-    guard !busy else { return }
+    guard !busy, placementError == nil else { return }
     guard !enrolledSubmission else { return }
     if pendingRequest == nil {
       guard previewMatches, launchAvailable, let preview else { return }

@@ -10,7 +10,7 @@ public enum ProfileMapper {
   public static func map(_ response: ProfileResponse) -> Profile {
     let template = StackTemplate(rawValue: response.template ?? "") ?? .custom
     let runtime = RuntimeType(rawValue: response.defaultRuntime ?? "") ?? .claude
-    let target = ExecutionTarget(rawValue: response.executionTarget ?? "") ?? .local
+    let target = response.executionTarget.map(ExecutionTarget.init(rawValue:)) ?? .local
     let provider = response.modelProvider.map(ModelProvider.init(rawValue:)) ?? .anthropic
     let prProvider = PRProvider(rawValue: response.prProvider ?? "") ?? .github
     let networkMode = response.networkPolicy.flatMap { NetworkPolicyMode(rawValue: $0.mode ?? "restricted") } ?? .restricted

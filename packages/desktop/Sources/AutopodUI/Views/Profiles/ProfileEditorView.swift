@@ -1849,7 +1849,7 @@ public struct ProfileEditorView: View {
         HStack(spacing: 24) {
             fieldRow("Run Environment", help: "Where containers are created. Local uses Docker on the host machine; Sandbox runs in Azure Container Apps Sandboxes.") {
                 Picker("", selection: $profile.executionTarget) {
-                    ForEach(ExecutionTarget.allCases, id: \.self) { t in
+                    ForEach(profile.executionTarget.editorChoices, id: \.self) { t in
                         Text(t.label).tag(t)
                     }
                 }
@@ -3312,7 +3312,7 @@ public struct ProfileEditorView: View {
         // MARK: Container
         case "executionTarget":
             enumCard(field, selection: $profile.executionTarget,
-                     options: ExecutionTarget.allCases.map { ($0, $0.label) },
+                     options: profile.executionTarget.editorChoices.map { ($0, $0.label) },
                      parent: editorPayload?.parent?.executionTarget ?? "")
         case "containerMemoryGb":
             nullableDoubleCard(field,

@@ -59,6 +59,10 @@ export function createAdmissionLegacy(
       if (existing) return podRepo.getOrThrow(existing);
     }
     const profile = profileStore.get(request.profileName);
+    const executionTarget = request.executionTarget ?? profile.executionTarget ?? 'local';
+    if (executionTarget !== 'local' && executionTarget !== 'sandbox') {
+      throw new AutopodError('Unsupported execution target', 'INVALID_CONFIGURATION', 400);
+    }
     assertNoExpiredPat(profile);
     const providerPreflight = resolveProviderPreflight(profile, request.runtime, request.model, {
       profileStore,
@@ -66,7 +70,6 @@ export function createAdmissionLegacy(
       manifest: providerCatalog,
     });
     const { runtime, model } = providerPreflight;
-    const executionTarget = request.executionTarget ?? profile.executionTarget ?? 'local';
     const skipValidation = request.skipValidation ?? false;
     const normalizedDependsOnPodIds =
       request.dependsOnPodIds && request.dependsOnPodIds.length > 0

@@ -6,6 +6,7 @@ import AutopodUI
 
 enum SettingsSection: Hashable {
     case connections
+    case runners
     case appearance
     case profiles
     case providerAccounts
@@ -18,6 +19,7 @@ enum SettingsSection: Hashable {
         switch self {
         case .appearance: "Appearance"
         case .connections:   "Connections"
+        case .runners:       "Runners"
         case .profiles:      "Profiles"
         case .providerAccounts: "Provider Accounts"
         case .podsitter:     "Podsitter"
@@ -31,6 +33,7 @@ enum SettingsSection: Hashable {
         switch self {
         case .appearance: "circle.lefthalf.filled"
         case .connections:   "server.rack"
+        case .runners:       "laptopcomputer"
         case .profiles:      "person.crop.rectangle.stack"
         case .providerAccounts: "person.2.badge.key"
         case .podsitter:     "shield.lefthalf.filled"
@@ -204,6 +207,7 @@ public struct SettingsView: View {
                 Spacer()
                 sidebarRow(.about)
             }
+            if configurationActions?.namedRunnerFixtures != nil { sidebarRow(.runners) }
             Spacer(minLength: 0)
         }
         .padding(redesign ? 16 : 10)
@@ -256,6 +260,23 @@ public struct SettingsView: View {
         switch selectedSection {
         case .appearance: DesktopAppearanceSettings()
         case .connections:   connectionsContent
+        case .runners:
+            if let fixtures = configurationActions?.namedRunnerFixtures {
+                Form {
+                    Section("Runners · Sample data") {
+                        ForEach(fixtures.runners) { runner in
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(fixtures.label(for: runner.id)).font(.headline)
+                                Text("\(runner.availability.rawValue.capitalized) · \(runner.compatibility.rawValue.capitalized)")
+                                if let reason = fixtures.blockedReason(for: runner.id) {
+                                    Text(reason).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        Button("Rename sample MacBook") { fixtures.renameSampleRunner() }
+                    }
+                }.formStyle(.grouped)
+            }
         case .profiles:      profilesContent
         case .providerAccounts:
             ProviderAccountsSettingsView(

@@ -11,11 +11,12 @@ public struct DesktopDesignPreview: View {
   @State private var simulateAnalyticsFailure = false
   @State private var scanFixtures = DesktopScanFixtures()
   @State private var recoveryFixtures = DesktopRecoveryFixtures()
+  @State private var namedRunnerFixtures = NamedRunnerFixtures.sample()
   @State private var selectedID: String? = ProcessInfo.processInfo.arguments.contains("--recovery-preview") ? "cleanup-demo" : "retry-demo"
   @State private var showSettings = false
   @State private var configurationDocuments = DesktopConfigurationFixtures.documents
   @State private var simulateConfigurationConflict = false
-  @State private var connectionManager = ConnectionManager(restoreConnection: false)
+  @State private var connectionManager = ConnectionManager(restoreConnection: false, allowLiveConnections: false)
   private let onConnect: () -> Void
   public init(onConnect: @escaping () -> Void = {}) { self.onConnect = onConnect }
   public var body: some View {
@@ -23,7 +24,7 @@ public struct DesktopDesignPreview: View {
       if usePerformanceFleet {
         DesktopPerformanceFixtures.mainView(selection: $performanceSelectedID)
       } else {
-    MainView(pods: Self.pods + (recoveryFixtures.continuationPod.map { [$0] } ?? []), managedPods: DesktopKnowledgeFixtures.managedPods, managedPodAPI: knowledge.api, selectedManagedPodId: $knowledge.selectedManagedID, scheduledJobs: scheduleFixtures.jobs, scheduledJobTemplates: scheduleFixtures.templates, selectedSessionId: $selectedID,
+    MainView(pods: Self.pods + (recoveryFixtures.continuationPod.map { [$0] } ?? []) + stagingPods, managedPods: DesktopKnowledgeFixtures.managedPods, managedPodAPI: knowledge.api, selectedManagedPodId: $knowledge.selectedManagedID, scheduledJobs: scheduleFixtures.jobs, scheduledJobTemplates: scheduleFixtures.templates, selectedSessionId: $selectedID,
       isConnected: true, connectionLabel: "Design fixtures", connectionState: "Sample data",
       actions: recoveryFixtures.applying(to: Self.fixtureActions),
       profileNames: MockProfiles.all.map(\.name), profileDetails: MockProfiles.all,
@@ -106,10 +107,23 @@ public struct DesktopDesignPreview: View {
         }
       }
       .sheet(isPresented: $showSettings) {
-        SettingsView(connectionManager: connectionManager, profiles: MockProfiles.all, isPresented: $showSettings)
+        SettingsView(connectionManager: connectionManager, profiles: MockProfiles.all,
+          configurationActions: configurationActions, isPresented: $showSettings)
       }
       .environment(\.controlActiveState, .key)
       .modifier(DesktopAppearanceModifier())
+  }
+
+  private var stagingPods: [Pod] {
+    namedRunnerFixtures.attempts.map { attempt in
+      let status: PodStatus = switch attempt.state.status {
+      case .queued: .queued
+      case .running: .running
+      case .finished: attempt.state.outcome == .failed ? .failed : .complete
+      }
+      return Pod(id: attempt.id, status: status, branch: "staging/sample", profileName: "Sample staging",
+        task: attempt.preview.check.id, model: "Fixed check", startedAt: attempt.startedAt, updatedAt: attempt.startedAt)
+    }
   }
 
   private var configurationActions: LaunchConfigurationActions {
@@ -142,6 +156,7 @@ public struct DesktopDesignPreview: View {
       discoverPim: { _ in throw unavailable },
       saveFromLaunch: { _ in throw unavailable }, listWatchers: { [] })
     actions.listDeployments = { [] }
+    actions.namedRunnerFixtures = namedRunnerFixtures
     return actions
   }
 

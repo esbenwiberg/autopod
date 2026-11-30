@@ -346,6 +346,15 @@ public struct DetailPanelView: View {
     }
 
     public var body: some View {
+        if let fixtures = configurationActions?.namedRunnerFixtures,
+           let attempt = fixtures.attempts.first(where: { $0.id == pod.id }) {
+            NamedRunnerAttemptDetail(fixtures: fixtures, attempt: attempt, onClose: onClose)
+        } else {
+            ordinaryDetail
+        }
+    }
+
+    private var ordinaryDetail: some View {
         VStack(spacing: 0) {
             // Pod header
             detailHeader

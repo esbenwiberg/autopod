@@ -7190,6 +7190,26 @@ describe('PodManager', () => {
     }
   });
 
+  describe('legacy execution target admission', () => {
+    it.each([
+      'macbook',
+      'future-target',
+      '',
+    ])('rejects unsupported inherited target %j before creating a pod', (target) => {
+      const ctx = createTestContext();
+      const profile = ctx.profileStore.get('test-profile');
+      vi.mocked(ctx.profileStore.get).mockReturnValue({
+        ...profile,
+        executionTarget: target as Profile['executionTarget'],
+      });
+      const manager = createPodManager(ctx.deps);
+      expect(() =>
+        manager.createSession({ profileName: 'test-profile', task: 'Needs a runner' }, 'user-1'),
+      ).toThrow('Unsupported execution target');
+      expect(ctx.podRepo.list()).toHaveLength(0);
+    });
+  });
+
   describe('sandbox warm image preflight', () => {
     it('rejects sandbox pods without an ACR warm image before creating a pod row', () => {
       const ctx = createTestContext(undefined, {

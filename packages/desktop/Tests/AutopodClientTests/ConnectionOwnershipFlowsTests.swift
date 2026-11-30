@@ -144,7 +144,7 @@ import AutopodUI
       let handler = ActionHandler(api: f.apiA, podStore: f.store, profileStore: ProfileStore())
       let task = f.startResult {
         switch kind {
-        case "create": return await handler.createPod(profileName: "fixture", task: "Synthetic", model: nil, pod: nil, baseBranch: nil)
+        case "create": return await handler.createPod(profileName: "fixture", task: "Synthetic", model: nil, pod: nil, executionTarget: "local", baseBranch: nil)
         default: await handler.approveFactWaiver("pod", factId: "fact", reason: nil); return nil
         }
       }
