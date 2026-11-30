@@ -22,6 +22,8 @@
 #   --yes                Skip the confirm-before-swap prompt (CI / unattended).
 #   --force              Explicitly restart despite a verified ordinary blocking count.
 #                        Requires the deployment drain and a verified final gate.
+#   --force-only IDS    Limit --force to named held pods (comma-separated IDs).
+#                       New blockers or active execution still refuse the switch.
 #   --full               Force clean clone + full `pnpm install` (no node_modules
 #                        reuse). Auto-selected when deps changed or live sha is
 #                        not present locally.
@@ -71,6 +73,7 @@ CODEX_CLI_NPM_PACKAGE="${CODEX_CLI_NPM_PACKAGE:-@openai/codex}"
 TARGET_REF=""
 ASSUME_YES=0
 FORCE=0
+FORCED_HOLDS=
 FULL=0
 # Additional releases kept beyond the always-protected current and previous-live.
 KEEP=2
@@ -90,6 +93,7 @@ while [ $# -gt 0 ]; do
     --target) TARGET_REF="${2:-}"; shift 2;;
     --yes|-y) ASSUME_YES=1; shift;;
     --force) FORCE=1; shift;;
+    --force-only) FORCED_HOLDS="${2:-}"; [ -n "$FORCED_HOLDS" ] || die '--force-only requires pod IDs'; shift 2;;
     --full) FULL=1; shift;;
     --keep) KEEP="${2:-}"; shift 2;;
     --stage-only) STAGE_ONLY=1; shift;;
@@ -110,6 +114,11 @@ esac
 case "$CODEX_CLI_NPM_PACKAGE" in
   *[!A-Za-z0-9@._/-]*|'') die "invalid CODEX_CLI_NPM_PACKAGE: $CODEX_CLI_NPM_PACKAGE";;
 esac
+
+if [ -n "$FORCED_HOLDS" ]; then
+  [[ "$FORCE" = 1 && -z "$ROLLBACK_SHA" && "$FORCED_HOLDS" =~ ^[a-zA-Z0-9_-]+(,[a-zA-Z0-9_-]+)*$ ]] ||
+    die '--force-only requires --force, exact comma-separated pod IDs, and a forward deploy'
+fi
 
 # Run a script block on the VM, returning its captured stdout/stderr message.
 remote() {
@@ -239,7 +248,7 @@ restart_safety_command() {
   printf '%s\n' "
 restart_safety() {
   gate_pid=\$(systemctl show $SERVICE --property=MainPID --value) || return 1
-  gate_result=\$(timeout 30s sudo -n -u $SERVICE_USER -H -- python3 -I -B - \"\$gate_pid\" /data/autopod/autopod.db /var/run/docker.sock '$review_ids' '$drain' '$phase' <<'PY_RESTART_SAFETY'
+  gate_result=\$(timeout 30s sudo -n -u $SERVICE_USER -H -- python3 -I -B - \"\$gate_pid\" /data/autopod/autopod.db /var/run/docker.sock '$review_ids' '$drain' '$phase' '$FORCED_HOLDS' <<'PY_RESTART_SAFETY'
 $RESTART_SAFETY_SOURCE
 PY_RESTART_SAFETY
   ) || return 1
@@ -264,7 +273,11 @@ restart_safety
     count="$(printf '%s\n' "$raw" | awk '
         /^RESTART_SAFETY=[0-9]+$/ { n++; sub(/^RESTART_SAFETY=/, ""); count=$0 }
         END { if (n == 1) print count; else print "?" }')"
-    if [ "$count" != '?' ]; then printf '%s\n' "$count"; return; fi
+    if [ "$count" != '?' ]; then
+      printf '%s\n' "$raw" | awk '/^Restart blocker: /' >&2
+      printf '%s\n' "$count"
+      return
+    fi
   fi
   printf '%s\n' "$raw" >&2
   if printf '%s\n' "$raw" | grep -qxF DEPLOY_DRAIN_UNVERIFIED; then
@@ -282,7 +295,7 @@ active_count() {
     note "WARN: no token/daemon URL" >&2
   fi
   if [[ "$count" =~ ^[0-9]+$ ]]; then
-    echo "$count"
+    if [ -n "$FORCED_HOLDS" ] && [ "$count" != 0 ]; then vm_db_active_count ""; else echo "$count"; fi
   elif [[ "$count" =~ ^review:[a-zA-Z0-9_,\-]+$ ]]; then
     note "checking review-held pods against the live VM DB and Docker engine" >&2
     vm_db_active_count "${count#review:}"

@@ -418,6 +418,47 @@ describe('agent event consumption owner', () => {
     expect(f.consumerCaptured.stopCommitPolling).not.toHaveBeenCalled();
     expect(f.pod().inputTokens).toBe(0);
   });
+  it('settles a first linked repair without inheriting the parent run as unmeasured usage', async () => {
+    const f = fixture();
+    f.running();
+    f.podRepo.update('prepare', { tokenBudget: 100 });
+    await f.consumer.consumeAgentEvents('prepare', agentEvents(syntheticComplete));
+    expect(f.pod().tokenTelemetryAccuracy).toBe('complete');
+    const parent = f.pod();
+    f.podRepo.insert({
+      id: 'repair',
+      profileName: parent.profileName,
+      task: 'Repair PR',
+      status: 'running',
+      model: parent.model,
+      runtime: parent.runtime,
+      executionTarget: parent.executionTarget,
+      branch: 'repair',
+      userId: parent.userId,
+      maxValidationAttempts: 3,
+      skipValidation: false,
+      outputMode: 'pr',
+      linkedPodId: parent.id,
+      providerAccountIdSnapshot: parent.providerAccountIdSnapshot,
+      providerIdSnapshot: parent.providerIdSnapshot,
+    });
+    f.podRepo.update('repair', { containerId: 'repair-container' });
+    const task = () => f.podRepo.taskExecutions?.snapshot('repair');
+    expect(task()).toMatchObject({ agentRunCount: 1, tokenBudget: 100 });
+    await f.consumer.consumeAgentEvents('repair', agentEvents(syntheticComplete));
+    expect(f.podRepo.getOrThrow('repair').tokenTelemetryAccuracy).toBe('complete');
+    expect(task()).toMatchObject({
+      agentRunCount: 2,
+      budgetCountedTokens: 10,
+      budgetCheck: { status: 'below_recorded_limit' },
+    });
+    f.podRepo.update('prepare', { tokenTelemetryAccuracy: 'partial' });
+    expect(task()?.budgetCheck).toMatchObject({
+      status: 'unavailable',
+      reason: expect.stringContaining('pod prepare provider attempt #1'),
+    });
+  });
+
   it('preserves terminal usage/provider/task history through private SQLite close and reopen', async () => {
     const f = fixture(true);
     f.running();

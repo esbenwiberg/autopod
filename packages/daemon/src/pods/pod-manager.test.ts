@@ -1326,7 +1326,7 @@ describe('PodManager', () => {
     expect(ledger?.snapshot(created.id).budgetCheck?.status).toBe(
       proven ? 'below_recorded_limit' : 'unavailable',
     );
-    expect(ledger?.hasPriorAgentUsageExposure?.(created.id)).toBe(!proven);
+    expect(ledger?.hasPriorPodAgentUsageExposure?.(created.id)).toBe(!proven);
     if (!proven) {
       expect(ctx.podRepo.workerRetries?.state(created.id).retryFailure).toBe('unknown');
       expect(ctx.podRepo.getOrThrow(created.id)).toMatchObject({
@@ -1406,7 +1406,7 @@ describe('PodManager', () => {
       { ordinal: 1, outcome: 'failed' },
       { ordinal: 2, outcome: 'failed' },
     ]);
-    expect(ledger?.hasPriorAgentUsageExposure?.(created.id)).toBe(false);
+    expect(ledger?.hasPriorPodAgentUsageExposure?.(created.id)).toBe(false);
     expect(ctx.podRepo.getOrThrow(created.id)).toMatchObject({
       status: 'failed',
       infrastructureRecoveryCount: 1,

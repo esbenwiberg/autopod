@@ -2,7 +2,10 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { AutopodError, type Pod } from '@autopod/shared';
 import type { ContainerManager, WorktreeManager } from '../interfaces/index.js';
-import { APPROVAL_SNAPSHOT_EXCLUDES } from './approval-policy.js';
+import {
+  APPROVAL_REPORT_EXPORT_TIMEOUT_MS,
+  APPROVAL_SNAPSHOT_EXCLUDES,
+} from './approval-policy.js';
 import { collectArtifactSnapshot } from './artifact-preservation.js';
 import { verifyApprovalSnapshotBinding } from './artifact-snapshot-receipt.js';
 import type { PodRepository } from './pod-repository.js';
@@ -136,6 +139,7 @@ export function preserveApprovalReportSnapshot(
       },
       excludes: APPROVAL_SNAPSHOT_EXCLUDES,
       wakeupTimeoutMs: 150_000,
+      timeoutMs: APPROVAL_REPORT_EXPORT_TIMEOUT_MS,
       onStage: input.onStage,
     }).catch((error: unknown) => {
       // Keep supersession distinct from a copy failure even when the collector

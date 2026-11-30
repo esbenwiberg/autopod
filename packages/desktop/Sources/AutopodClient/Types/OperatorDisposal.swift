@@ -8,6 +8,7 @@ public struct OperatorDisposalReceipt: Codable, Sendable {
   public let intent: String
   public let acceptedAt: String
   public let state: String
+  public let cleanupBlocker: String?
   public let diagnostics: [String]
   public let resources: [OperatorDisposalResource]?
 }

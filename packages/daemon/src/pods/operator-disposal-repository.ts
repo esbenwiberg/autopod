@@ -26,6 +26,11 @@ export function assertNoOperatorDisposal(db: Database.Database, podId: string): 
       'Operator disposal fences this task. Read its History/Recovery receipt; no retry, start, publication or dependent release is authorized.',
     );
 }
+const SANDBOX_CLEANUP_UNSUPPORTED =
+  'Azure sandbox cleanup is not supported. The request is recorded and fenced; no stop or delete was dispatched by this request. Retrying will not release the sandbox.';
+const LEGACY_UNSUPPORTED =
+  'Backend lacks independently verified exact cleanup support. Intent is durable; cleanup remains pending.';
+
 export function createOperatorDisposalRepository(db: Database.Database) {
   type Row = {
     pod_id: string;
@@ -69,6 +74,10 @@ export function createOperatorDisposalRepository(db: Database.Database) {
     const targets = [...selectedTargets, ...stopTargets].filter(
       (t, i, all) => all.findIndex((q) => q.kind === t.kind && q.id === t.id) === i,
     );
+    const sandboxUnsupported = !complete && JSON.parse(r.subject).execution_target === 'sandbox';
+    const diagnostics = events
+      .filter((e) => e.kind === 'diagnostic')
+      .map((e) => JSON.parse(e.evidence).message);
     return {
       contract: 'operator-disposal-v1',
       podId: id,
@@ -79,9 +88,10 @@ export function createOperatorDisposalRepository(db: Database.Database) {
       acceptedAt: r.accepted_at,
       scope: 'exact-pod-unpublished-resources',
       state: complete ? JSON.parse(complete.evidence).state : 'cleanup_pending',
-      diagnostics: events
-        .filter((e) => e.kind === 'diagnostic')
-        .map((e) => JSON.parse(e.evidence).message),
+      ...(sandboxUnsupported && { cleanupBlocker: 'sandbox_unsupported' as const }),
+      diagnostics: sandboxUnsupported
+        ? [SANDBOX_CLEANUP_UNSUPPORTED, ...diagnostics.filter((m) => m !== LEGACY_UNSUPPORTED)]
+        : diagnostics,
       resources: targets.map((t) => ({
         kind: t.kind,
         id: t.id,

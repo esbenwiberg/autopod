@@ -80,8 +80,13 @@ bounded retry window is a deployment failure.
 - **`--force` means explicit interruption authority.** Use it only after the
   user explicitly approves restarting despite the exact restart-blocking pods.
   It overrides a verified ordinary lifecycle count with loud warnings. Unknown
-  counts, unverified disposal candidates and an unavailable drain still stop the deploy. Build,
-  reviewer/browser prewarm, bundle verification and service health still apply.
+  counts, unverified local Docker disposal candidates and an unavailable drain still stop
+  the deploy. Azure sandboxes in `review_required` count as named restart blockers even
+  with accepted disposal; the Docker-only exception cannot prove they are idle. Use
+  `--force --force-only <id>,<id>` to limit approval to exact named held pods. A new
+  blocker or a pod that leaves `review_required`, `validated` or `merge_pending` for
+  another blocking state stops that deploy. Build, reviewer/browser prewarm, bundle
+  verification and service health still apply.
 - **Deps changed = different deploy.** If `package.json`/`pnpm-lock.yaml` moved
   between live and target, the node_modules-reuse shortcut is invalid. The script
   auto-detects this and switches to `--full` (clean clone + `pnpm install`). Trust

@@ -81,8 +81,8 @@ export interface TaskExecutionLedger
   hasActiveRun(podId: string): boolean;
   /** Worker runs recorded for this pod alone (not the whole logical task). */
   podRunCount?(podId: string): number;
-  /** Task-wide historical run/attempt exposure, excluding exact non-dispatch receipts. */
-  hasPriorAgentUsageExposure?(podId: string): boolean;
+  /** Historical run/attempt exposure for this pod, excluding exact non-dispatch receipts. */
+  hasPriorPodAgentUsageExposure?(podId: string): boolean;
   recordCodexSandboxNonDispatch?(
     pod: Pod,
     providerOrdinal: number,
@@ -696,14 +696,7 @@ export function createTaskExecutionLedger(db: Database.Database): TaskExecutionL
           count: number;
         }
       ).count,
-    hasPriorAgentUsageExposure(podId) {
-      const identity = membership(podId);
-      if (!identity) return true;
-      const members = db
-        .prepare('SELECT pod_id AS podId FROM retained_task_executions WHERE task_id=?')
-        .all(identity.taskId) as Array<{ podId: string }>;
-      return members.some((member) => hasPriorAgentUsageExposure(member.podId));
-    },
+    hasPriorPodAgentUsageExposure: (podId) => hasPriorAgentUsageExposure(podId),
     recordCodexSandboxNonDispatch: db.transaction((pod, providerOrdinal, boundary) => {
       if (pod.executionTarget !== 'sandbox' || !pod.containerId || !pod.finalization) return false;
       const run = db

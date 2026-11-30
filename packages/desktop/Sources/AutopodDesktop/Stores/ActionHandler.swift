@@ -644,7 +644,9 @@ public final class ActionHandler {
       let receipt = try await perform { try await api.requestOperatorDisposal(podId, generation: generation, intent: intent, requestKey: key) }
       podStore.recordOperatorDisposal(receipt)
       await podStore.refreshSession(podId)
-      if receipt.state == "cleanup_pending" {
+      if receipt.cleanupBlocker == "sandbox_unsupported" {
+        lastError = "\(intent.capitalized) accepted for \(podId), but Autopod cannot clean up Azure sandboxes. Retrying won’t release it. Read History/Recovery. Request \(key)."
+      } else if receipt.state == "cleanup_pending" {
         lastError = "\(intent.capitalized) accepted for \(podId). Cleanup pending; physical completion is unconfirmed. Read History/Recovery. Request \(key)."
       }
     } catch {
