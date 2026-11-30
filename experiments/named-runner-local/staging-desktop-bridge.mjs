@@ -1,9 +1,10 @@
-import { chmodSync, mkdirSync, realpathSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmdirSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
-import { frames } from './staging-ipc.mjs';
+import { desktopTartAdapter, diskError } from './desktop-tart-adapter.mjs';
+import { connectStaging, frames, listenStaging } from './staging-ipc.mjs';
 import { spawnStaging } from './staging-process.mjs';
-import { pinnedJob } from './staging-state.mjs';
+import { pinnedJob, stagingController } from './staging-state.mjs';
 import { bodyLimit, privateRoot, requireThat } from './store.mjs';
 
 const placement = 'named-runner';
@@ -29,13 +30,17 @@ function validate(request) {
 // Owns the experiment processes independently of all desktop connections.
 export async function startDesktopStaging(
   directory,
-  { fail = false, auto = true, evidence = () => {} } = {},
+  { fail = false, auto = true, evidence = () => {}, real } = {},
 ) {
   const root = privateRoot(realpathSync(directory));
   const runnerRoot = join(root, 'runner');
-  mkdirSync(runnerRoot, { mode: 0o700 });
-  const controller = await spawnStaging('controller', root);
-  const path = join(root, 'desktop.sock');
+  mkdirSync(runnerRoot, { mode: 0o700, recursive: Boolean(real) });
+  const job = real?.job ?? pinnedJob;
+  const endpoint = real ? mkdtempSync(join(real.endpointRoot ?? root, 'ui-')) : root;
+  const path = join(endpoint, 'desktop.sock');
+  let controller;
+  let ipc;
+  let adapter;
   const sockets = new Set();
   let runner;
   let timer;
@@ -51,7 +56,12 @@ export async function startDesktopStaging(
   const detail = async (attempt) => {
     const status = await admin({ op: 'status', attempt });
     const result = status.receipt ? await admin({ op: 'receipt', attempt }) : null;
-    return { attempt, status, result };
+    return {
+      attempt,
+      status,
+      result,
+      ...(real && { mode: 'real', infrastructure: adapter.describe(status.binding, status) }),
+    };
   };
   let auth;
   const run = async () => {
@@ -60,7 +70,26 @@ export async function startDesktopStaging(
       const { status } = await detail(attempt);
       if (status.disk === 'deleted' || status.availability === 'revoked') continue;
       if (status.receipt && !status.releaseAuthorized) continue;
-      if (status.startUnresolved) continue;
+      if (!real && status.startUnresolved) continue;
+      if (real) {
+        const client = await connectStaging(ipc.path);
+        try {
+          await client.request({ op: 'authenticate', ...auth });
+          const assignment = await client.request({ op: 'claim', runner: job.runner });
+          if (assignment.binding?.attempt !== attempt) return;
+          if (status.releaseAuthorized) {
+            await adapter.release(client, assignment.binding, status.receipt);
+          } else {
+            const current = await admin({ op: 'status', attempt });
+            await adapter.execute(client, assignment, current.target, current);
+          }
+          const after = await detail(attempt);
+          if (after.status.receipt || after.infrastructure) evidence({ key, ...after });
+        } finally {
+          await client.close();
+        }
+        return;
+      }
       await runner.call({ action: 'connect', path: controller.path });
       const request = (op, args) => runner.call({ action: 'request', request: { op, ...args } });
       await request('authenticate', auth);
@@ -83,7 +112,10 @@ export async function startDesktopStaging(
     validate(request);
     switch (request.op) {
       case 'device':
-        return admin(request);
+        return {
+          ...(await admin(request)),
+          ...(real && { mode: 'real', readiness: adapter.preflight() }),
+        };
       case 'attempts': {
         requireThat(Number.isSafeInteger(request.offset) && request.offset >= 0, 'invalid offset');
         const attempts = await admin({ op: 'attempts' });
@@ -96,7 +128,7 @@ export async function startDesktopStaging(
       case 'preview':
       case 'submit': {
         requireThat(
-          request.placement === placement && request.check === pinnedJob.command,
+          request.placement === placement && request.check === job.command,
           'only the pinned named-runner check is supported',
         );
         const { device } = await admin({ op: 'device' });
@@ -110,8 +142,14 @@ export async function startDesktopStaging(
             device.generation === target.generation,
           'selected device or generation changed',
         );
-        if (request.op === 'preview') return { target, job: pinnedJob };
-        return admin({ op: 'submit', key: request.key, job: pinnedJob, target });
+        if (real) {
+          const replay =
+            request.op === 'submit' &&
+            (await admin({ op: 'attempts' })).some(({ key }) => key === request.key);
+          if (!replay) requireThat(!adapter.preflight(), diskError);
+        }
+        if (request.op === 'preview') return { target, job, ...(real && { mode: 'real' }) };
+        return admin({ op: 'submit', key: request.key, job, target });
       }
       case 'detail':
         return detail(request.attempt);
@@ -133,9 +171,14 @@ export async function startDesktopStaging(
         let reply;
         try {
           reply = { ok: await dispatch(request) };
-        } catch {
+        } catch (error) {
           // Never forward internal errors or runner credentials to the fixture app.
-          reply = { error: 'Private staging request denied or controller unavailable.' };
+          reply = {
+            error:
+              real && error.message === diskError
+                ? diskError
+                : 'Private staging request denied or controller unavailable.',
+          };
         }
         if (reply.ok && request.op === 'submit' && dropSubmit) {
           dropSubmit = false;
@@ -156,11 +199,24 @@ export async function startDesktopStaging(
     if (server.listening) await new Promise((resolve) => server.close(resolve));
     await tail;
     await runner?.close();
-    await controller.close();
+    await ipc?.close();
+    await controller?.close();
+    adapter?.close();
+    if (real) rmdirSync(endpoint);
   };
   try {
-    auth = await admin({ test: 'seed-desktop-device' });
-    runner = await spawnStaging('runner', runnerRoot);
+    if (real) {
+      adapter = desktopTartAdapter(runnerRoot, job, real.native);
+      const state = stagingController(root, { fixedJob: job });
+      controller = { close: state.close };
+      ipc = await listenStaging(root, state, real.afterCommit, real.endpointRoot);
+      controller.call = ipc.admin;
+      auth = state.seedDesktopDevice();
+    } else {
+      controller = await spawnStaging('controller', root);
+      auth = await admin({ test: 'seed-desktop-device' });
+      runner = await spawnStaging('runner', runnerRoot);
+    }
     await new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(path, resolve);
@@ -175,7 +231,11 @@ export async function startDesktopStaging(
         try {
           await serialize(run);
         } catch {
-          evidence({ error: 'Synthetic runner reconciliation unavailable.' });
+          evidence({
+            error: real
+              ? 'Real VM reconciliation unavailable.'
+              : 'Synthetic runner reconciliation unavailable.',
+          });
         } finally {
           busy = false;
         }

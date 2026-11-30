@@ -53,9 +53,17 @@ const env = (root) => ({
   PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
 });
 
-function observeStopped(disk) {
+function imageIdentity(image) {
+  const stat = lstatSync(image, { bigint: true });
+  requireLocal(stat.isFile(), 'Tart disk missing');
+  return `${stat.dev}:${stat.ino}`;
+}
+
+export function observeStopped(disk, exactImage = false) {
   const image = join(disk, 'tart', 'vms', vm, 'disk.img');
-  requireLocal(lstatSync(image).isFile(), 'retained Tart disk missing');
+  const observed = imageIdentity(image);
+  if (exactImage)
+    requireLocal(readJson(join(disk, 'image.json')) === observed, 'Tart disk identity changed');
   const state = JSON.parse(
     execFileSync(tart, ['get', vm, '--format', 'json'], {
       env: env(disk),
@@ -63,9 +71,10 @@ function observeStopped(disk) {
     }),
   );
   requireLocal(state.State === 'stopped' && state.Running === false, 'Tart stop unconfirmed');
+  requireLocal(imageIdentity(image) === observed, 'Tart disk identity changed during observation');
 }
 
-function builderIdentity(root) {
+export function builderIdentity(root) {
   const disk = lstatSync(join(root, 'preparer/tart/vms/local-build/disk.img'), { bigint: true });
   requireLocal(disk.isFile(), 'local builder disk missing');
   return `${disk.dev}:${disk.ino}`;
@@ -138,6 +147,7 @@ function nativeDriver(root, serial, job) {
           lstatSync(sourceDisk, { bigint: true }).ino === original.ino,
         'builder disk identity changed',
       );
+      if (job.recipe) writeJson(join(disk, 'image.json'), imageIdentity(join(copy, 'disk.img')));
       const seed = join(disk, 'bind-seed');
       mkdirSync(seed, { mode: 0o700 });
       writeJson(join(seed, 'request.json'), { job, binding });
@@ -200,9 +210,9 @@ function nativeDriver(root, serial, job) {
 
 async function main([op, root, ...args]) {
   if (op === 'select') {
-    const [checkout, runner, sha, command] = args;
+    const [checkout, runner, sha, command, recipe] = args;
     const source = selectSource(checkout, sha);
-    const job = jobSpec({ runner, sha, command, sourceDigest: source.sourceDigest });
+    const job = jobSpec({ runner, sha, command, recipe, sourceDigest: source.sourceDigest });
     stageSource(source, job, join(root, 'inputs'));
     writeJson(join(root, 'job.json'), job);
     return;
@@ -329,7 +339,9 @@ async function main([op, root, ...args]) {
   }
 }
 
-main(process.argv.slice(2)).catch((error) => {
-  console.error(`Infrastructure error: ${error.message}`);
-  process.exitCode = 1;
-});
+if (process.argv[1] === script) {
+  main(process.argv.slice(2)).catch((error) => {
+    console.error(`Infrastructure error: ${error.message}`);
+    process.exitCode = 1;
+  });
+}
