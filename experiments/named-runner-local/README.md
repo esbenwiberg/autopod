@@ -25,6 +25,8 @@ restarts. An admin can pair a replacement after revocation. The replacement
 gets a new generation and allocation for work without a recorded start.
 Already-started allocations hold the slot and stay fenced to their original
 generation. The production daemon does not load this experiment.
+If a pairing reply is lost, the admin can read the current device ID through
+the inherited channel, revoke that exact device, and issue a fresh code.
 
 The single admitted capability is the synthetic `macbook` fixture with fixed
 `pr-test-report-v1`, ARM64 image digest and the commit from NamedRunnerDesktop-v1.

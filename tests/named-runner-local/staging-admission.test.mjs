@@ -82,3 +82,20 @@ test('reject malformed and oversized wire input without affecting another client
   await s.enroll();
   assert.deepEqual(await s.claim(), { waiting: 'empty' });
 });
+
+test('lost pairing reply is recoverable by exact admin revocation', async (t) => {
+  const s = await staging(t);
+  const { code } = await s.issue();
+  await s.admin({ test: 'drop', op: 'pair' });
+  await assert.rejects(s.request('pair', { code, runner: 'macbook' }), /IPC disconnected/);
+  await s.controller.crash();
+  await s.restartController();
+  const { device } = await s.admin({ op: 'device' });
+  assert.deepEqual(Object.keys(device).sort(), ['generation', 'id', 'revoked']);
+  assert.equal(device.revoked, false);
+  await s.admin({ op: 'revoke', deviceId: device.id });
+  await s.connect();
+  await assert.rejects(s.request('pair', { code, runner: 'macbook' }), /pairing denied/);
+  const replacement = await s.enroll();
+  assert.notEqual(replacement.deviceId, device.id);
+});

@@ -80,6 +80,11 @@ export function stagingController(root, { now = Date.now } = {}) {
             requireThat(state.device?.id === request.deviceId && state.device, 'unknown device');
             state.device.revoked = true;
             return { revoked: true };
+          case 'device': {
+            if (!state.device) return { device: null };
+            const { id, generation, revoked = false } = state.device;
+            return { device: { id, generation, revoked } };
+          }
           case 'submit': {
             requireThat(
               typeof request.key === 'string' && /^[\w-]{1,80}$/.test(request.key) &&
