@@ -165,13 +165,11 @@ export function createAgentEventConsumption(
     let localClaudeCursor: { sessionId?: string; total: number } | undefined;
     let claudeResultObserved = false;
     let claudeTokensIncomplete = false;
-    // This pod's own history only. A fresh linked pod (PR fix, repair) starts at the
-    // default 'partial' with zero counters; its parent's runs live on the parent row
-    // and the task snapshot still holds the gate if they are incomplete.
-    const ledger = podRepo.taskExecutions;
+    // Accuracy describes this pod's counters. Task-wide admission separately
+    // checks every member, including the parent of a first-run PR fix pod.
     const priorRunOrAttemptExposure =
-      ledger?.hasPriorAgentUsageExposure?.(podId) ??
-      ((ledger?.podRunCount?.(podId) ?? ledger?.snapshot(podId).agentRunCount ?? 0) > 0 ||
+      podRepo.taskExecutions?.hasPriorPodAgentUsageExposure?.(podId) ??
+      ((podRepo.taskExecutions?.podRunCount?.(podId) ?? 0) > 0 ||
         (deps.providerAttemptRepo?.listRaw(podId).some((p) => p.endedAt !== null) ?? false));
     const priorUsageIncomplete =
       initialPod.tokenTelemetryAccuracy === 'partial' &&

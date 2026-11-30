@@ -113,6 +113,7 @@ export function jobSpec({
   command = check,
   target = platform,
   config = image,
+  recipe,
 }) {
   requireJob(
     ['macbook', 'mini'].includes(runner) &&
@@ -122,10 +123,11 @@ export function jobSpec({
       /^[a-f0-9]{64}$/.test(sourceDigest) &&
       command === check &&
       target === platform &&
-      config === image,
+      config === image &&
+      (recipe === undefined || (typeof recipe === 'string' && /^[a-f0-9]{64}$/.test(recipe))),
     'unsupported job inputs',
   );
-  return { runner, sha, sourceDigest, command, target, config };
+  return { runner, sha, sourceDigest, command, target, config, ...(recipe && { recipe }) };
 }
 
 export const jobLaunch = (spec) => `local-check:${sha256(JSON.stringify(jobSpec(spec)))}`;
@@ -135,6 +137,7 @@ export function validateBinding(spec, binding) {
     binding.runner === spec.runner &&
       binding.launch === jobLaunch(spec) &&
       binding.input === jobLaunch(spec).slice('local-check:'.length) &&
+      (!spec.recipe || (Object.keys(binding).length === 7 && uuid.test(binding.deviceId))) &&
       [binding.attempt, binding.generation, binding.allocation].every((id) => uuid.test(id)),
     'job binding mismatch',
   );

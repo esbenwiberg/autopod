@@ -78,7 +78,7 @@ def verify_archive(path):
         require(not metadata['config'].get('Volumes'), 'image declares writable volumes')
 
 
-def prepare(root, env):
+def prepare(root, env, offline=None):
     build = root / 'build'
     build.mkdir()
     archive = build / 'image.tar'
@@ -91,9 +91,14 @@ def prepare(root, env):
                env=env, stdout=output, check=True, timeout=240, preexec_fn=bounded_save)
     verify_archive(archive)
     static = build / 'docker.tgz'
-    sp.run(['/usr/bin/curl', '-q', '--fail', '--proto', '=https', '--max-time', '120',
-            '--max-filesize', str(100 * 1024**2), '--output', static, DOCKER_TGZ],
-           env=env, check=True, timeout=125)
+    if offline is None:
+        sp.run(['/usr/bin/curl', '-q', '--fail', '--proto', '=https', '--max-time', '120',
+                '--max-filesize', str(100 * 1024**2), '--output', static, DOCKER_TGZ],
+               env=env, check=True, timeout=125)
+    else:
+        distribution = offline / 'docker-28.5.2.tgz'
+        require(distribution.stat().st_size <= 100 * 1024**2, 'Docker distribution too large')
+        shutil.copyfile(distribution, static)
     require(static.stat().st_size <= 100 * 1024**2, 'Docker distribution too large')
     with static.open('rb') as stream:
         hashed = hashlib.sha256()
@@ -105,7 +110,11 @@ def prepare(root, env):
     media = root / 'build.ext4'
     ext4(build, media, 'APNR_BUILD',
          archive.stat().st_size + static.stat().st_size + 512 * 1024**2, env)
-    sp.run([TART, 'clone', BASE, 'local-build'], env=env, check=True, timeout=600)
+    if offline is None:
+        sp.run([TART, 'clone', BASE, 'local-build'], env=env, check=True, timeout=600)
+    else:
+        sp.run([TART, 'import', str(offline / 'debian-base.tar.gz'), 'local-build'],
+               env=env, check=True, timeout=600)
     master, slave = pty.openpty()
     tty.setraw(slave)
     try:

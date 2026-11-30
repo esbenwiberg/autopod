@@ -81,13 +81,8 @@ export interface TaskExecutionLedger
   hasActiveRun(podId: string): boolean;
   /** Worker runs recorded for this pod alone (not the whole logical task). */
   podRunCount?(podId: string): number;
-  /**
-   * Historical run/attempt exposure of this pod alone, excluding exact non-dispatch
-   * receipts. Pod-scoped on purpose: it decides whether this pod row's own counters
-   * can become complete. Linked pods (PR fixes, repairs) keep their own rows, and
-   * `snapshot()` still blocks the whole task on any member's incomplete usage.
-   */
-  hasPriorAgentUsageExposure?(podId: string): boolean;
+  /** Historical run/attempt exposure for this pod, excluding exact non-dispatch receipts. */
+  hasPriorPodAgentUsageExposure?(podId: string): boolean;
   recordCodexSandboxNonDispatch?(
     pod: Pod,
     providerOrdinal: number,
@@ -701,13 +696,9 @@ export function createTaskExecutionLedger(db: Database.Database): TaskExecutionL
           count: number;
         }
       ).count,
-    hasPriorAgentUsageExposure(podId) {
+    hasPriorPodAgentUsageExposure(podId) {
       // Unknown membership cannot prove an empty history; fail closed.
-      if (!membership(podId)) return true;
-      // A parent's completed runs are not missing telemetry in a fresh linked pod.
-      // Counting them here left every PR-fix pod partial after a complete run,
-      // which blocked independent review under a hard task limit.
-      return hasPriorAgentUsageExposure(podId);
+      return !membership(podId) || hasPriorAgentUsageExposure(podId);
     },
     recordCodexSandboxNonDispatch: db.transaction((pod, providerOrdinal, boundary) => {
       if (pod.executionTarget !== 'sandbox' || !pod.containerId || !pod.finalization) return false;

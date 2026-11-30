@@ -14,6 +14,7 @@ import type { SandboxApiClient } from './sandbox-api-client.js';
 // Each readFile response is buffered by the data-plane client. Never download an
 // unbounded archive, or use buffered exec stdout to transport binary contents.
 const CHUNK_BYTES = 8 * 1024 * 1024;
+const CHUNK_PREFETCH = 4;
 
 /**
  * Full workspace export avoids one remote request per dependency/source file.
@@ -128,13 +129,31 @@ export async function exportSandboxWorkspace(
       void entry.then(() => pendingEntries.delete(entry));
     });
     async function* chunks() {
-      for (const part of parts) {
+      // Pipeline in archive order, with bounded read-ahead to overlap Azure
+      // request latency with unpacking. Observe errors even for out-of-order reads.
+      const pending = new Map<number, Promise<Buffer>>();
+      const enqueue = (index: number) => {
+        const part = parts[index];
+        if (part === undefined) return;
         assertDirectoryExtractionCurrent(options);
-        const content = await client.readFile(sandboxId, `${remote}/${part}`);
-        if (content.length === 0 || content.length > CHUNK_BYTES) {
-          throw new Error('Invalid sandbox archive chunk size');
+        const read = client.readFile(sandboxId, `${remote}/${part}`);
+        pending.set(index, read);
+        void read.catch(() => {});
+      };
+      try {
+        for (let i = 0; i < CHUNK_PREFETCH; i++) enqueue(i);
+        for (let i = 0; i < parts.length; i++) {
+          const content = await pending.get(i);
+          assertDirectoryExtractionCurrent(options);
+          if (!content || content.length === 0 || content.length > CHUNK_BYTES) {
+            throw new Error('Invalid sandbox archive chunk size');
+          }
+          yield content;
+          pending.delete(i);
+          enqueue(i + CHUNK_PREFETCH);
         }
-        yield content;
+      } finally {
+        await Promise.allSettled(pending.values());
       }
     }
     try {

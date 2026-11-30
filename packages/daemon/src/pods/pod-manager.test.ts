@@ -1326,7 +1326,7 @@ describe('PodManager', () => {
     expect(ledger?.snapshot(created.id).budgetCheck?.status).toBe(
       proven ? 'below_recorded_limit' : 'unavailable',
     );
-    expect(ledger?.hasPriorAgentUsageExposure?.(created.id)).toBe(!proven);
+    expect(ledger?.hasPriorPodAgentUsageExposure?.(created.id)).toBe(!proven);
     if (!proven) {
       expect(ctx.podRepo.workerRetries?.state(created.id).retryFailure).toBe('unknown');
       expect(ctx.podRepo.getOrThrow(created.id)).toMatchObject({
@@ -1406,7 +1406,7 @@ describe('PodManager', () => {
       { ordinal: 1, outcome: 'failed' },
       { ordinal: 2, outcome: 'failed' },
     ]);
-    expect(ledger?.hasPriorAgentUsageExposure?.(created.id)).toBe(false);
+    expect(ledger?.hasPriorPodAgentUsageExposure?.(created.id)).toBe(false);
     expect(ctx.podRepo.getOrThrow(created.id)).toMatchObject({
       status: 'failed',
       infrastructureRecoveryCount: 1,
@@ -7188,6 +7188,26 @@ describe('PodManager', () => {
       expect(manager.getSession(pod.id)).toMatchObject({ status: 'failed' });
       expect(ctx.enqueuedSessions).toEqual([]);
     }
+  });
+
+  describe('legacy execution target admission', () => {
+    it.each([
+      'macbook',
+      'future-target',
+      '',
+    ])('rejects unsupported inherited target %j before creating a pod', (target) => {
+      const ctx = createTestContext();
+      const profile = ctx.profileStore.get('test-profile');
+      vi.mocked(ctx.profileStore.get).mockReturnValue({
+        ...profile,
+        executionTarget: target as Profile['executionTarget'],
+      });
+      const manager = createPodManager(ctx.deps);
+      expect(() =>
+        manager.createSession({ profileName: 'test-profile', task: 'Needs a runner' }, 'user-1'),
+      ).toThrow('Unsupported execution target');
+      expect(ctx.podRepo.list()).toHaveLength(0);
+    });
   });
 
   describe('sandbox warm image preflight', () => {

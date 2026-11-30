@@ -4,6 +4,15 @@ import Testing
 @testable import AutopodDesktop
 import AutopodUI
 
+@Test(arguments: [nil, "local", "sandbox", "macbook", "", "future-target"] as [String?])
+func profileMapperOnlyDefaultsOmittedExecutionTargets(target: String?) throws {
+  var response = try decodeMapperProfile(advisoryBrowserQaFragment: "")
+  response.executionTarget = target
+  let profile = ProfileMapper.map(response)
+  #expect(profile.executionTarget.rawValue == (target ?? "local"))
+  #expect(ProfileMapper.mapToFields(profile)["executionTarget"] as? String == (target ?? "local"))
+}
+
 @Test func profileMapperMapsNilAdvisoryBrowserQa() throws {
   let profile = try decodeMapperProfile(advisoryBrowserQaFragment: "")
 

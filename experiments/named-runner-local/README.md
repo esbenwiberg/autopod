@@ -1,5 +1,111 @@
 # Private named-runner prototype
 
+## Gate 2 synthetic staging transport
+
+From the repository root on Linux with Node 22.13+:
+
+```sh
+node experiments/named-runner-local/staging-demo.mjs --pass
+node experiments/named-runner-local/staging-demo.mjs --fail
+node --test tests/named-runner-local/staging-admission.test.mjs
+node --test tests/named-runner-local/staging-recovery.test.mjs
+node --test tests/named-runner-local/desktop-fixtures.test.mjs
+```
+
+The demo starts two child processes on demand in a temporary directory and
+cleans up when it exits. The controller uses an owner-only Unix socket (0600,
+inside a 0700 directory). Only the trusted parent can issue pairing codes,
+submit work, revoke a device, read status, or authorize release through the
+controller child's inherited IPC channel. The runner initiates the Unix
+connection. It exchanges a one-use, 60-second code for a synthetic device ID
+and credential, then authenticates each connection. The controller stores hashes
+of the secrets, checks the device generation on every operation and disconnects
+revoked sessions. The harness keeps the credential in memory across child
+restarts. The trusted parent reads the current enrollment through admin
+`device` and carries the selected `{ id, generation }` as `target` in admin
+`submit`, together with the pinned job and submit key. An enrolled device can
+receive queued work while offline. A fresh submission requires the exact active
+enrollment. Replaying the same key, job and target returns the same attempt.
+That key cannot select a different target.
+
+Pairing a replacement creates a distinct identity and generation, even under
+the same label. Keep the identity from the original selection when submitting
+from a preview. A stale selection is rejected. Both unclaimed and allocated
+attempts stay bound to their original target across reconnect and restart. The
+replacement claims only attempts explicitly submitted to it with fresh keys.
+Legacy rows without a submission target remain fenced and use `target: null`
+in status. The production daemon does not load this experiment.
+If a pairing reply is lost, the admin can read the current device ID through
+the inherited channel, revoke that exact device, and issue a fresh code.
+
+The single admitted capability is the synthetic `macbook` fixture with fixed
+`pr-test-report-v1`, ARM64 image digest and the commit from NamedRunnerDesktop-v1.
+The source digest identifies fixed synthetic bytes. The executor uses a
+deterministic transcript and a simulated retained disk record in the runner's
+SQLite journal. No repository checkout or command execution occurs. The controller
+journal owns the bounded queue, one allocation slot per enrolled generation,
+start fence, exact result bytes and receipt, release grant and deletion
+confirmation. A lost start grant blocks
+automatic execution. A completed runner journal can replay its exact bytes
+until deletion. An unknown start holds the slot for that generation. Fenced
+rows still count toward the journal limit and preserve any existing receipt
+and custody state. After release, the runner can replay its local deletion record
+if the controller or runner interrupted confirmation.
+
+### Status samples for desktop integration
+
+These are projections of the two demo `finished` snapshots onto
+NamedRunnerDesktop-v1 fields. Receipt IDs are illustrative. The full snapshots
+also include the submission `target`, allocation binding, `startUnresolved`
+and `releaseAuthorized`.
+
+```json
+{
+  "pass": {
+    "sequence": 2,
+    "status": "finished",
+    "availability": "online",
+    "outcome": "passed",
+    "disk": "retained",
+    "receipt": "bcc70fbe-0ec3-424c-b708-cb6275a9e8d8"
+  },
+  "fail": {
+    "sequence": 2,
+    "status": "finished",
+    "availability": "online",
+    "outcome": "failed",
+    "disk": "retained",
+    "receipt": "a26cc6de-3978-445b-9f0a-d8540a021391"
+  }
+}
+```
+
+Sequences increase within a controller journal across restarts. Offline
+submissions report queued, pending and disk none. Start is fenced before the
+runner executes, so disk none while running means custody is still unconfirmed.
+`startUnresolved` stays true until stop evidence arrives. A failed check can
+have a valid receipt. Release authorization leaves the displayed disk retained
+until the matching deletion confirmation commits. Availability describes the
+selected device session independently of the outcome. A fenced attempt reports
+`revoked` even when a replacement is online.
+
+For synthetic replay on the parent's Mac, use Node 22.13+ from the reviewed
+commit. Set a short, canonical temporary path for the Unix socket:
+
+```sh
+TMPDIR=/private/tmp node --test tests/named-runner-local/staging-admission.test.mjs tests/named-runner-local/staging-recovery.test.mjs
+TMPDIR=/private/tmp node experiments/named-runner-local/staging-demo.mjs --pass
+TMPDIR=/private/tmp node experiments/named-runner-local/staging-demo.mjs --fail
+```
+
+The Linux proof covers local process crashes, bounded IPC, synthetic admission
+and controller-owned recovery. It trusts the local Unix user and the enrolled
+fixture process to report its fake execution and deletion honestly. It provides
+no hosted TLS or ACL evidence, real device enrollment, macOS integration,
+VM lifecycle proof, storage sanitization, or protection against host loss.
+
+## Local custody prototype
+
 From the repository root with Node 22.13+ on Linux, run:
 
 ```sh
@@ -115,7 +221,135 @@ are outside the portable results. The Linux clock reads boot ID and
 `/proc/uptime`. The Mac clock helper uses the boot session UUID and
 `mach_continuous_time`. Both keep lease arithmetic within a single host boot.
 
-## Opt-in repository check on Apple silicon
+## Real Linux VM from Autopod Desktop Preview
+
+On the prepared Mac, open Terminal in the preview checkout and run:
+
+```bash
+/usr/bin/python3 -I -S experiments/named-runner-local/desktop-tart-preview.py
+```
+
+The launcher checks storage and prepares the offline Linux template on first
+use, then opens the signed **Autopod Preview** bundle. In **Local VM Check →
+New check…**, confirm **This MacBook · Real Linux VM**, click **Preview**,
+and then click **Run**. The first launch can spend several minutes preparing
+the template. The selected repository check starts only after **Run**.
+The detail shows the actual exit and bounded stdout/stderr after a verified
+result arrives. A nonzero exit has a receipt too. An infrastructure message
+leaves the check outcome pending.
+
+The launcher keeps the private controller running after you quit Desktop.
+Run the same command to reopen the app and recover the same attempt. Its
+**Local VM Check** menu lists earlier and incomplete attempts. If storage is
+low, free at least **24 GiB** on the volume holding your home directory and
+try again. Existing allocations stay in place. A previously prepared preview
+can reopen for evidence and release even when new runs are blocked by disk space.
+
+### Prepare and qualify the Mac
+
+The preview provider supplies an Apple silicon Mac with APFS, Tart 2.42.0,
+Homebrew Node with `node:sqlite`, Homebrew e2fsprogs, Xcode and its command
+line tools, and Docker Desktop with the pinned Linux/arm64 pilot image already
+present locally. Use the existing preview signing setup and pre-resolved
+Desktop build dependencies. Prepare the checkout and signed bundle before
+handing the command above to the operator.
+
+Stage these provider-verified files in `~/.autopod-tart-preview/offline`
+under the operator's home directory. The state directory must be owned by the
+operator and mode 0700. Use the provider's reviewed offline artifacts.
+
+| File | Required identity |
+|---|---|
+| `debian-base.tar.gz` | Tart export of `ghcr.io/cirruslabs/debian@sha256:78ed2f9e2f330015e7d5c0aa46dc33b4cbf39e4b14bf50f4a97917ccd24a07f1`, with provenance verified by the provider |
+| `debian-base.sha256` | Provider-verified lowercase SHA-256 of that exact export, as one line |
+| `docker-28.5.2.tgz` | Docker's Linux/aarch64 static archive, SHA-256 `9e4f82996ab790724094475ebed33a736434bfe5d45231b676fef22ffb80044d` |
+
+The launcher imports the local export and saves the already present
+`autopod-pilot/node22-pw:c424d5a21-arm64-1795979803` from the Mac's Docker
+Desktop over its Unix socket. It verifies the immutable image config before
+preparing the template. The job VM receives read-only input and binding
+media through Tart. The guest has an unserviced network link and no host
+shares, clipboard, Mac credentials or host Docker socket. The two controller
+sockets are private Unix sockets. The launcher performs no downloads.
+
+Record the candidate SHA before building. The supplied development checkout
+for this change started at `d4b579297f70d6fb7e492c5525020867e06e48ee`.
+The fixed source tree for the check is
+`73928abd3900d2cbd8ae1777246d16e926de4876`. Both Git objects must be
+available locally. From the candidate checkout:
+
+```bash
+git rev-parse HEAD
+swift test --package-path packages/desktop --no-parallel --filter NamedRunnerRealPreviewTests
+AUTOPOD_STAGING_TEST_NODE=/opt/homebrew/bin/node swift test --package-path packages/desktop \
+  --no-parallel --filter NamedRunnerStagingIntegrationTests
+scripts/build-desktop-preview.sh --fixtures
+APP="packages/desktop/build-preview/Build/Products/Debug/Autopod Preview.app"
+codesign --verify --deep --strict "$APP"
+codesign -dv --verbose=4 "$APP"
+/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Print :AutopodDesignFixtures' "$APP/Contents/Info.plist"
+```
+
+Expect `com.autopod.desktop.preview` and `YES`. Record the signing identity
+and preserve the bundle in this checkout. Perform these checks in the actual
+signed app:
+
+1. Use the launcher above. Before **Run**, confirm the private controller has
+   no new attempt in the **Local VM Check** menu. Open **New check… → Preview**. Record
+   the real-VM label, device ID, generation, full baseline SHA, source digest,
+   recipe digest, `pr-test-report-v1`, `linux/arm64`, and config
+   `sha256:54600abfa346b54cc533e5b61b0aaf6fa9c992ec26bc2ef0a1e7204c2f53c7c2`.
+2. Click **Run** once. Record the request key, attempt, allocation and
+   `local-check:` launch identity. Quit Desktop while the attempt proceeds.
+   Reopen with the same launcher and check that the same attempt appears.
+   Wait for the receipt. Compare the UI's exact exit, transcripts and result
+   digest with the retained record for that attempt in
+   `~/.autopod-tart-preview/controller.log`. The record includes the original
+   authenticated JSON in `result.bytes` with base64 stdout and stderr. Confirm
+   the receipt and allocation in the record match the UI.
+3. With the actual allocation from the detail, check the stopped Tart VM and
+   record both disk identities. The VM state must be `stopped` with
+   `Running: false`, and the two identities must differ.
+
+   ```bash
+   STATE="$HOME/.autopod-tart-preview"
+   ATTEMPT='<attempt from the detail>'
+   ALLOCATION='<allocation from the detail>'
+   VM="$STATE/runner/$ATTEMPT/$ALLOCATION"
+   BUILDER="$STATE/prepared/preparer/tart/vms/local-build/disk.img"
+   TART_HOME="$VM/tart" TART_NO_AUTO_PRUNE=1 /opt/homebrew/bin/tart get selected-check --format json
+   stat -f '%d:%i' "$VM/tart/vms/selected-check/disk.img" "$BUILDER"
+   ```
+
+4. Quit Desktop again. Read the controller PID from `$STATE/ready.json`
+   and confirm with `ps -p PID -o command=` that it belongs to
+   `desktop-tart-preview.mjs` with this state directory. Send that exact PID
+   `kill -TERM PID`, then use the same launcher. Check the same receipt and
+   digest, and confirm the same stopped allocation disk still exists.
+5. In that attempt, choose **Release retained storage…** and verify its
+   receipt and attempt in the confirmation. Click **Authorize deletion**.
+   Wait for **Storage: Deleted · Controller confirmed**. Compare the log
+   record with the earlier receipt and digest. Verify `test ! -e "$VM"`
+   and repeat `stat -f '%d:%i' "$BUILDER"` to confirm the original builder
+   disk still exists with the same identity.
+6. With less than 24 GiB available on a separate qualification Mac or test
+   volume, verify the first-run launcher stops before template preparation.
+   For an already prepared preview with low storage, verify the composer
+   shows the disk message and blocks Preview and Run. Keep existing data.
+
+If a run loses its connection or VM stop cannot be proven, reopen from the
+same checkout. The controller can reconcile a surviving authenticated result
+against the exact stopped disk. For an unresolved attempt, record the
+attempt and allocation when available and give the preview provider
+`controller.log` and the path to the private state directory for inspection.
+Keep that directory and the original checkout. An unresolved allocation
+cannot be run again or released by the app without its verified receipt.
+If template preparation was interrupted before any attempt was possible,
+the provider should inspect and preserve the incomplete `prepared` directory
+before moving it aside for a fresh preparation.
+
+## Standalone repository check on Apple silicon
 
 Install the reviewed candidate outside the selected checkout. Run its
 `local-check.py` from the supplied local Git checkout with exactly one runner
@@ -220,3 +454,103 @@ bytes and receipt, and confirm Tart reports stopped with the disk present.
 Delete checks exact disk absence and retained builder disk identity. The Linux
 tests use a process fixture. Native Tart and live guest Docker qualification
 requires the two smoke attempts on the owner's Mac.
+
+## Desktop private synthetic staging
+
+The supplied checkout for `lengthy-koala` was
+`1c0d058e97ddc86768f86816f456072b06b22513`, matching the expected published main.
+The parent should run these checks from the exact published candidate and record
+its full SHA. Desktop staging uses the signed design-fixture preview app, a
+same-user Unix socket, and the existing synthetic executor. Both modes use the
+same pinned job and differ only in the executor's exit and bounded transcript.
+
+### Linux process evidence
+
+```bash
+node --test tests/named-runner-local/staging-desktop-bridge.test.mjs
+node --test --test-concurrency=1 \
+  tests/named-runner-local/staging-admission.test.mjs \
+  tests/named-runner-local/staging-recovery.test.mjs \
+  tests/named-runner-local/desktop-fixtures.test.mjs
+```
+
+The bridge test forks the real staging controller and runner. It drops the
+desktop submit reply after the controller commits, reconnects and retries the
+same key, verifies controller receipt bytes and exit, then checks exact release
+and runner journal deletion. It also checks fencing on changed or missing
+placement, an ordinary task and controller loss.
+
+### macOS model checks
+
+Use Node 22 with built-in SQLite, the repository's supported Xcode, and its
+existing preview signing setup. Run from the candidate checkout root:
+
+```bash
+git rev-parse HEAD
+AUTOPOD_STAGING_TEST_NODE="$(command -v node)" swift test --package-path packages/desktop \
+  --no-parallel --filter NamedRunnerStagingIntegrationTests
+swift test --package-path packages/desktop --no-parallel --filter NamedRunnerFixtureTests
+swift test --package-path packages/desktop --no-parallel \
+  --filter 'namedAndUnknownTargetsFailBeforeLiveTransport|launchWithoutPlacementEvidenceFailsBeforeTransport|liveAdmissionDistinguishesOmissionFromExplicitInvalidValues|verifiedLegacyDefaultKeepsExecutionOverrideOmitted|namedInheritedPreviewCannotAuthorizeComposableCreation|profileMapperOnlyDefaultsOmittedExecutionTargets'
+scripts/build-desktop-preview.sh --fixtures
+```
+
+The integration suite starts its own private harness for both modes and
+reopens the adapter/store used by SwiftUI. These are model and transport checks.
+Record actual app observations separately using the following steps.
+
+### macOS app observation
+
+1. In a terminal, start a fresh pass-mode harness from the candidate root.
+   Save its JSON lines as controller evidence. Keep it running through both app
+   launches and release.
+
+   ```bash
+   umask 077
+   EVIDENCE="$(mktemp -d /tmp/ap-desktop-evidence.XXXXXX)"
+   node experiments/named-runner-local/staging-desktop-harness.mjs --pass |
+     tee "$EVIDENCE/pass.jsonl"
+   ```
+
+2. Copy the `path` value from the ready line into `STAGING_SOCKET` in a second
+   terminal. Start the signed app's executable directly to pass the opt-in flag.
+
+   ```bash
+   APP="packages/desktop/build-preview/Build/Products/Debug/Autopod Preview.app"
+   codesign --verify --deep --strict "$APP"
+   "$APP/Contents/MacOS/Autopod Preview" --private-staging-socket="$STAGING_SOCKET"
+   ```
+
+3. In **Private staging → New staging check**, select the enrolled device.
+   Choose **Preview staging check**. Record the device ID, generation and pinned
+   job from Review. Choose **Submit staging check** explicitly, then record the
+   request key and attempt from the pod detail. The named runner is the exact
+   enrolled ID and generation shown in the preview.
+4. Quit the app with Cmd-Q before authorizing release. Keep the harness
+   running. Repeat the same app launch command. The app opens the latest
+   controller attempt, also accessible under **Private staging → Open …**.
+   Check the same attempt, request key, device and generation. Compare exit,
+   stdout/stderr, receipt and result digest with the harness JSON. Confirm the
+   storage remains retained. A failed check still delivers a receipt.
+5. Choose **Release retained storage…**, review the exact attempt and receipt,
+   then **Authorize deletion**. Wait for **Deleted · Controller confirmed**.
+   Match the harness's second evidence line for that attempt with
+   `status.disk === "deleted"` and the same result digest and receipt. The runner
+   confirms removal of the synthetic retained allocation from its local journal.
+6. Quit the app and stop the harness with Ctrl-C. Repeat from step 1 with
+   `--fail` and `fail.jsonl` in a fresh evidence directory. Expect exit 0 and
+   “Synthetic check passed” on stdout for the pass harness, and exit 1 and
+   “Synthetic check failed” on stderr for the fail harness. The evidence lines
+   carry the request key, attempt, exact binding, receipt, digest and raw result
+   JSON with base64 transcript bytes.
+7. For the controller-loss check, stop a harness with its app still open.
+   Observe that the detail reports unavailable evidence and the composer
+   blocks preview and submit. Quit and open the fixture app without the flag
+   to check the existing sample-data flow.
+
+Capture the candidate SHA, result IDs and controller lines alongside observed
+screens for preview, reopened receipt and confirmed deletion in both modes.
+The socket and controller are retired when the harness exits. App termination
+leaves them running. The harness seeds a synthetic enrollment internally and
+keeps runner authentication on its runner channel. Its desktop socket accepts
+only the private fixture operations.

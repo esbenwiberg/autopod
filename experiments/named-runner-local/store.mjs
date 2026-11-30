@@ -54,6 +54,9 @@ export function openStore(path) {
       receipt TEXT NOT NULL UNIQUE, digest TEXT NOT NULL, bytes TEXT NOT NULL,
       state TEXT NOT NULL CHECK (state = 'pending')
     );
+    CREATE TABLE IF NOT EXISTS desktop_grants (
+      attempt TEXT PRIMARY KEY REFERENCES attempts(attempt), device TEXT NOT NULL
+    );
   `);
   return { root, db };
 }
@@ -82,6 +85,8 @@ export function exact(db, binding, { allowDeleted = false } = {}) {
     'allocation identity mismatch',
   );
   const enrollment = db.prepare('SELECT * FROM runners WHERE id = ?').get(row.runner);
+  const grant = db.prepare('SELECT device FROM desktop_grants WHERE attempt = ?').get(row.attempt);
+  requireThat(grant?.device === binding.deviceId, 'allocation device mismatch');
   requireThat(enrollment?.generation === row.generation, 'runner generation revoked');
   requireThat(
     row.phase !== 'retired' && (allowDeleted || row.phase !== 'deleted'),

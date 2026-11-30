@@ -27,7 +27,8 @@ let package = Package(
                 .product(name: "MarkdownUI", package: "swift-markdown-ui"),
             ],
             path: "Sources/AutopodUI",
-            resources: [.copy("Resources/Village"), .copy("Resources/ConfigurationHelp")]
+            resources: [.copy("Resources/Village"), .copy("Resources/ConfigurationHelp"),
+                        .copy("Resources/NamedRunnerDesktop-v1.json")]
         ),
         .target(
             name: "AutopodClient",

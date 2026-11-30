@@ -43,8 +43,12 @@ private func launchRequestBody(_ request: URLRequest) throws -> Data {
         let actions = configuration.actions(selectingIn: f.store)
         let request = try ComposableLaunchRequest.decodeJSON(Data(#"{"emptyWorkspace":true,"profileId":"fictional","task":"Fictional enrolled Task","intent":"task","requestId":"5ecff8d3-de82-48cb-961a-dc06dc506533","expectedDigest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","requireParentEnrollment":true}"#.utf8))
         let result = f.startResult {
-          do { return try await actions.launch(request) } catch { return nil }
+          do {
+            _ = try await actions.resolve(request)
+            return try await actions.launch(request)
+          } catch { return nil }
         }
+        try await f.next(f.a, "/launch/resolve").respond(body: connectionLaunchConfiguration)
         let post = try await f.a.next()
         #expect(post.request.httpMethod == "POST" && post.request.url?.path == "/pods")
         let wired = try launchRequestBody(post.request)
@@ -59,7 +63,7 @@ private func launchRequestBody(_ request: URLRequest) throws -> Data {
         reopened.configure(api: f.apiA)
         do { _ = try await reopened.actions(selectingIn: f.store).launch(request); Issue.record("An enrolled launch was resent") }
         catch { #expect(error.localizedDescription.contains("already recorded")) }
-        #expect(f.a.requests.count == 1 && f.b.requests.isEmpty)
+        #expect(f.a.requests.count == 2 && f.b.requests.isEmpty)
       }
     }
   }
@@ -73,6 +77,8 @@ private func launchRequestBody(_ request: URLRequest) throws -> Data {
         var request = ComposableLaunchRequest(repositoryId: "repo", task: "Synthetic launch navigation")
         request.requestId = UUID().uuidString
         request.expectedDigest = String(repeating: "a", count: 64)
+        request.overrides = LaunchOverrides()
+        request.overrides?.execution = ["target": .string("local")]
         let task = f.startResult {
           do { return try await actions.launch(request) } catch { return nil }
         }

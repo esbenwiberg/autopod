@@ -3,6 +3,8 @@ import Foundation
 
 @MainActor
 public struct LaunchConfigurationActions {
+  public var namedRunnerFixtures: NamedRunnerFixtures? = nil
+  public var namedRunnerStaging: NamedRunnerStagingStore? = nil
   public var connectionID: String? = nil
   public var listDelegationPolicies: (String) async throws -> [LaunchDelegationPolicy] = { _ in [] }
   public var readInputFile: (InputBundleReference, Int) async throws -> Data = { _, _ in throw DaemonError.badRequest("Reference attachments unavailable") }

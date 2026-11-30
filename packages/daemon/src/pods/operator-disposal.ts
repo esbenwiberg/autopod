@@ -31,7 +31,8 @@ export function createOperatorDisposal(deps: {
   };
   async function reconcile(id: string, key: string): Promise<OperatorDisposalReceipt> {
     const receipt = store.receipt(id, key) ?? pending('No disposal receipt exists.');
-    if (receipt.state !== 'cleanup_pending') return receipt;
+    if (receipt.state !== 'cleanup_pending' || receipt.cleanupBlocker === 'sandbox_unsupported')
+      return receipt;
     const subject = store.subject(id, key);
     const guard = () => {
       if (store.receipt(id)?.requestKey !== key)

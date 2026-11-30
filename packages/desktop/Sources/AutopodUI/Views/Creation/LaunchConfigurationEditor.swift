@@ -8,6 +8,7 @@ struct LaunchConfigurationEditor: View {
   @Binding var jsonDirty: Bool
   var selectionOnly = false
   var followUpSelectionOnly = false
+  var namedRunnerID: Binding<String?>? = nil
   @State private var section: LaunchConfigurationSection?
   @Binding var advanced: String
   @State private var error: String?
@@ -33,7 +34,11 @@ struct LaunchConfigurationEditor: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 20) {
-      if let section {
+      if let fixtures = actions.namedRunnerFixtures, let namedRunnerID, namedRunnerID.wrappedValue != nil {
+        Text("Execution and placement").font(.title2.weight(.semibold))
+        NamedRunnerPlacementPicker(fixtures: fixtures, runnerID: namedRunnerID)
+        Text("The staging check uses the reviewed \(fixtures.vectors.check.platform) image.").foregroundStyle(.secondary)
+      } else if let section {
         Button("← All configuration") { self.section = nil }.buttonStyle(.plain).foregroundStyle(DesktopTheme.accent)
         Text(section.rawValue).font(.title2.weight(.semibold))
         ConfigurationContextHelp(topicID: "launch.sections.\(section.id)")
@@ -187,6 +192,9 @@ struct LaunchConfigurationEditor: View {
   private var selectedToolPacks: [String] { request.selections?.toolPackIds ?? profile?.payload["toolPackIds"]?.array?.compactMap(\.string) ?? [] }
   private var executionRow: some View {
     VStack(alignment: .leading, spacing: 12) {
+      if let fixtures = actions.namedRunnerFixtures, let namedRunnerID {
+        NamedRunnerPlacementPicker(fixtures: fixtures, runnerID: namedRunnerID)
+      }
       VStack(alignment: .leading) {
         Picker("Run in", selection: Binding(get: { request.overrides?.execution?["target"]?.string ?? "" }, set: { value in
           if request.overrides == nil { request.overrides = LaunchOverrides() }
@@ -198,6 +206,10 @@ struct LaunchConfigurationEditor: View {
           }
         })) {
           Text("Profile default").tag("")
+          if let target = request.overrides?.execution?["target"]?.string,
+             !target.isEmpty, !LiveExecutionTarget.supports(target) {
+            Text("Unsupported (\(target))").tag(target)
+          }
           ForEach(["local", "sandbox"], id: \.self) { target in
             Text(target == "local" ? "Docker" : "Hosted sandbox").tag(target).disabled(!(actions.capabilities["execution"]?.array?.first { $0["target"]?.string == target }?["available"]?.bool ?? false))
           }

@@ -11,20 +11,25 @@ public struct DesktopDesignPreview: View {
   @State private var simulateAnalyticsFailure = false
   @State private var scanFixtures = DesktopScanFixtures()
   @State private var recoveryFixtures = DesktopRecoveryFixtures()
+  @State private var namedRunnerFixtures = NamedRunnerFixtures.sample()
   @State private var selectedID: String? = ProcessInfo.processInfo.arguments.contains("--recovery-preview") ? "cleanup-demo" : "retry-demo"
   @State private var showSettings = false
   @State private var configurationDocuments = DesktopConfigurationFixtures.documents
   @State private var simulateConfigurationConflict = false
-  @State private var connectionManager = ConnectionManager(restoreConnection: false)
+  @State private var connectionManager = ConnectionManager(restoreConnection: false, allowLiveConnections: false)
   private let onConnect: () -> Void
-  public init(onConnect: @escaping () -> Void = {}) { self.onConnect = onConnect }
+  private let staging: NamedRunnerStagingStore?
+  public init(onConnect: @escaping () -> Void = {}, staging: NamedRunnerStagingStore? = nil) {
+    self.onConnect = onConnect
+    self.staging = staging
+  }
   public var body: some View {
     Group {
       if usePerformanceFleet {
         DesktopPerformanceFixtures.mainView(selection: $performanceSelectedID)
       } else {
-    MainView(pods: Self.pods + (recoveryFixtures.continuationPod.map { [$0] } ?? []), managedPods: DesktopKnowledgeFixtures.managedPods, managedPodAPI: knowledge.api, selectedManagedPodId: $knowledge.selectedManagedID, scheduledJobs: scheduleFixtures.jobs, scheduledJobTemplates: scheduleFixtures.templates, selectedSessionId: $selectedID,
-      isConnected: true, connectionLabel: "Design fixtures", connectionState: "Sample data",
+    MainView(pods: visiblePods, managedPods: DesktopKnowledgeFixtures.managedPods, managedPodAPI: knowledge.api, selectedManagedPodId: $knowledge.selectedManagedID, scheduledJobs: scheduleFixtures.jobs, scheduledJobTemplates: scheduleFixtures.templates, selectedSessionId: $selectedID,
+      isConnected: true, connectionLabel: "Design fixtures", connectionState: staging?.isReal == true ? "Private local VM" : staging == nil ? "Sample data" : "Private staging",
       actions: recoveryFixtures.applying(to: Self.fixtureActions),
       profileNames: MockProfiles.all.map(\.name), profileDetails: MockProfiles.all,
       configurationActions: configurationActions,
@@ -78,8 +83,9 @@ public struct DesktopDesignPreview: View {
       .toolbar {
         ToolbarItem(placement: .principal) {
         HStack {
-          Text("Design fixtures · sample data").font(.caption)
-          Menu("Fixture options") {
+          Text(staging?.isReal == true ? "This MacBook · Real Linux VM" :
+            staging == nil ? "Design fixtures · sample data" : "Design fixtures · private staging").font(.caption)
+          if staging?.isReal != true { Menu("Fixture options") {
             Menu("Recovery scenario") {
               ForEach(DesktopRecoveryFixtures.Scenario.allCases) { scenario in
                 Button(scenario.rawValue) {
@@ -96,7 +102,7 @@ public struct DesktopDesignPreview: View {
             Toggle("Simulate schedule save failure", isOn: $scheduleFixtures.failWrites)
             Toggle("Simulate memory save failure", isOn: $knowledge.failWrites)
             Toggle("Simulate analytics load failure", isOn: $simulateAnalyticsFailure)
-          }.menuStyle(.borderlessButton).fixedSize()
+          }.menuStyle(.borderlessButton).fixedSize() }
         }.foregroundStyle(.secondary)
       }
       ToolbarItem(placement: .primaryAction) {
@@ -106,10 +112,54 @@ public struct DesktopDesignPreview: View {
         }
       }
       .sheet(isPresented: $showSettings) {
-        SettingsView(connectionManager: connectionManager, profiles: MockProfiles.all, isPresented: $showSettings)
+        SettingsView(connectionManager: connectionManager, profiles: MockProfiles.all,
+          configurationActions: configurationActions, isPresented: $showSettings)
       }
       .environment(\.controlActiveState, .key)
       .modifier(DesktopAppearanceModifier())
+      .task {
+        guard let staging else { return }
+        var openedOnRelaunch = false
+        while !Task.isCancelled {
+          await staging.refresh()
+          if !openedOnRelaunch {
+            if let latest = staging.attempts.last { selectedID = latest.id }
+            openedOnRelaunch = staging.errorMessage == nil
+          }
+          try? await Task.sleep(for: .seconds(1))
+        }
+      }
+  }
+
+  private var visiblePods: [Pod] {
+    if staging?.isReal == true { return stagingPods }
+    return Self.pods + (recoveryFixtures.continuationPod.map { [$0] } ?? []) + stagingPods
+  }
+
+  private var stagingPods: [Pod] {
+    if let staging {
+      return staging.attempts.map { attempt in
+        // This row is a projection for navigation. The detail renders controller evidence.
+        let status: PodStatus = switch staging.details[attempt.id]?.status.status {
+        case .some(.queued): .queued
+        case .some(.running): .running
+        case .some(.finished): .complete
+        case nil: .awaitingInput
+        }
+        let created = Date(timeIntervalSince1970: attempt.createdAt / 1000)
+        return Pod(id: attempt.id, status: status, branch: "staging/private", profileName: "Private staging",
+          task: NamedRunnerStagingAdapter.check, model: "Fixed check", startedAt: created, updatedAt: created)
+      }
+    }
+    return namedRunnerFixtures.attempts.map { attempt in
+      let status: PodStatus = switch attempt.state.status {
+      case .queued: .queued
+      case .running: .running
+      case .finished: attempt.state.outcome == .failed ? .failed : .complete
+      }
+      return Pod(id: attempt.id, status: status, branch: "staging/sample", profileName: "Sample staging",
+        task: attempt.preview.check.id, model: "Fixed check", startedAt: attempt.startedAt, updatedAt: attempt.startedAt)
+    }
   }
 
   private var configurationActions: LaunchConfigurationActions {
@@ -142,6 +192,8 @@ public struct DesktopDesignPreview: View {
       discoverPim: { _ in throw unavailable },
       saveFromLaunch: { _ in throw unavailable }, listWatchers: { [] })
     actions.listDeployments = { [] }
+    actions.namedRunnerFixtures = staging == nil ? namedRunnerFixtures : nil
+    actions.namedRunnerStaging = staging
     return actions
   }
 

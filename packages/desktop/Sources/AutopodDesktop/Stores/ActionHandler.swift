@@ -644,7 +644,9 @@ public final class ActionHandler {
       let receipt = try await perform { try await api.requestOperatorDisposal(podId, generation: generation, intent: intent, requestKey: key) }
       podStore.recordOperatorDisposal(receipt)
       await podStore.refreshSession(podId)
-      if receipt.state == "cleanup_pending" {
+      if receipt.cleanupBlocker == "sandbox_unsupported" {
+        lastError = "\(intent.capitalized) accepted for \(podId), but Autopod cannot clean up Azure sandboxes. Retrying won’t release it. Read History/Recovery. Request \(key)."
+      } else if receipt.state == "cleanup_pending" {
         lastError = "\(intent.capitalized) accepted for \(podId). Cleanup pending; physical completion is unconfirmed. Read History/Recovery. Request \(key)."
       }
     } catch {
@@ -892,13 +894,18 @@ public final class ActionHandler {
     referenceRepos: [ReferenceRepoRequest]? = nil,
     briefMetadata: BriefPodMetadata? = nil
   ) async -> String? {
+    let profileTarget = profileStore.profiles.first { $0.name == profileName }?.executionTarget.rawValue
+    if let reason = LiveExecutionTarget.blockingReason(for: executionTarget ?? profileTarget) {
+      lastCreatePodError = reason
+      return nil
+    }
     pendingAction = "create"
     lastCreatePodError = nil
     let req = CreateSessionRequest(
       profileName: profileName,
       task: task,
       model: model?.isEmpty == true ? nil : model,
-      executionTarget: executionTarget?.isEmpty == true ? nil : executionTarget,
+      executionTarget: executionTarget,
       contract: briefMetadata?.contract,
       briefTitle: briefMetadata?.briefTitle,
       touches: briefMetadata?.touches,
@@ -913,7 +920,7 @@ public final class ActionHandler {
       referenceRepos: (referenceRepos?.isEmpty ?? true) ? nil : referenceRepos
     )
     do {
-      let response = try await perform { try await api.createPod(req) }
+      let response = try await perform { try await api.createPod(req, profileExecutionTarget: profileTarget) }
       let pod = PodMapper.map(response)
       podStore.upsertSession(pod)
       lastCreatePodError = nil

@@ -382,7 +382,7 @@ import Testing
   }
 }
 
-@Observable @MainActor private final class LaunchComposerFixture {
+@Observable @MainActor final class LaunchComposerFixture {
   var documentRevision = 1
   var holdResolve = false
   var heldResolution: CheckedContinuation<Void, Never>?

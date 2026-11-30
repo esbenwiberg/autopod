@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Security
 import AutopodUI
 import AutopodClient
 import AutopodDesktop
@@ -20,6 +21,7 @@ struct AutopodXcodeApp: App {
   @State private var terminalManager: TerminalManager?
   @State private var showSetup = false
   @State private var designFixtures = DesktopIdentity.usesDesignFixtures
+  @State private var staging = AutopodXcodeApp.privateStaging()
   @State private var wiringGate = DesktopConnectionWiringGate()
 
   private var activeConnectionIdentity: DesktopConnectionIdentity? {
@@ -29,8 +31,11 @@ struct AutopodXcodeApp: App {
 
   var body: some Scene {
     Window(DesktopIdentity.displayName, id: "main") {
-      if designFixtures {
-        DesktopDesignPreview(onConnect: { designFixtures = false })
+      if DesktopIdentity.isPreview && Self.realPreviewRequested && staging == nil {
+        ContentUnavailableView("Local VM preview unavailable", systemImage: "exclamationmark.triangle",
+          description: Text("Reopen the signed fixture preview with the local VM launcher."))
+      } else if designFixtures {
+        DesktopDesignPreview(onConnect: { designFixtures = false }, staging: staging)
       } else {
       AppRootView(
         connectionManager: connectionManager,
@@ -95,6 +100,25 @@ struct AutopodXcodeApp: App {
         .background(MainWindowOpenTrigger())
     }
     .menuBarExtraStyle(.window)
+  }
+
+  private static var realPreviewRequested: Bool {
+    ProcessInfo.processInfo.arguments.contains("--private-staging-real")
+  }
+
+  @MainActor private static func privateStaging() -> NamedRunnerStagingStore? {
+    let prefix = "--private-staging-socket="
+    let flags = ProcessInfo.processInfo.arguments.filter { $0.hasPrefix(prefix) }
+    guard !flags.isEmpty, DesktopIdentity.isPreview,
+          Bundle.main.bundleIdentifier == "com.autopod.desktop.preview",
+          Bundle.main.object(forInfoDictionaryKey: "AutopodDesignFixtures") as? String == "YES"
+    else { return nil }
+    var code: SecCode?
+    let options = SecCSFlags(rawValue: 0)
+    guard SecCodeCopySelf(options, &code) == errSecSuccess, let code,
+          SecCodeCheckValidity(code, options, nil) == errSecSuccess else { return nil }
+    let path = flags.count == 1 ? String(flags[0].dropFirst(prefix.count)) : ""
+    return NamedRunnerStagingStore(adapter: NamedRunnerStagingAdapter(socketPath: path, real: realPreviewRequested))
   }
 
   /// Configure stores and start streaming once the daemon connection is live.

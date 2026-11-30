@@ -548,14 +548,21 @@ public enum RuntimeType: String, CaseIterable, Sendable {
     case claude, codex, copilot, pi
 }
 
-public enum ExecutionTarget: String, CaseIterable, Sendable {
-    case local, sandbox
+public struct ExecutionTarget: RawRepresentable, Hashable, CaseIterable, Sendable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public static let local = Self(rawValue: "local")
+    public static let sandbox = Self(rawValue: "sandbox")
+    public static let allCases: [Self] = [.local, .sandbox]
+
     public var label: String {
         switch self {
         case .local:   "Local (Docker)"
         case .sandbox: "Azure Container Apps Sandboxes"
+        default:       "Unsupported (\(rawValue))"
         }
     }
+    var editorChoices: [Self] { Self.allCases.contains(self) ? Self.allCases : [self] + Self.allCases }
 }
 
 public struct ModelProvider: RawRepresentable, Hashable, Codable, Sendable {

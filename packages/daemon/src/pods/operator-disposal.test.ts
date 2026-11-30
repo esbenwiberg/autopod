@@ -185,6 +185,36 @@ async function fixture(podId = 'ordinary-fixture') {
 }
 
 describe('exact operator disposal', () => {
+  it.each([
+    'kill',
+    'delete',
+  ] as const)('reports unsupported Azure %s without attempting cleanup or growing diagnostics', async (intent) => {
+    const f = await fixture();
+    f.db
+      .prepare("UPDATE pods SET execution_target='sandbox',status='review_required' WHERE id=?")
+      .run(f.podId);
+    const disposal = f.service();
+    const receipt = disposal.submit(f.podId, f.request(intent), actor);
+    expect(receipt).toMatchObject({
+      state: 'cleanup_pending',
+      cleanupBlocker: 'sandbox_unsupported',
+      resources: [],
+    });
+    expect(receipt.diagnostics).toEqual([
+      expect.stringContaining('Retrying will not release the sandbox'),
+    ]);
+    expect(await disposal.observe(f.podId, receipt.requestKey)).toEqual(receipt);
+    f.pods.operatorDisposals?.event(f.podId, receipt.requestKey, 'diagnostic', {
+      message:
+        'Backend lacks independently verified exact cleanup support. Intent is durable; cleanup remains pending.',
+    });
+    expect(await disposal.observe(f.podId, receipt.requestKey)).toEqual(receipt);
+    expect(f.db.prepare('SELECT count(*) AS count FROM operator_disposal_events').get()).toEqual({
+      count: 1,
+    });
+    expect(() => assertSourceDeliveryAllowed(f.db, f.podId)).toThrow('Operator disposal fences');
+    expect(await readFile(path.join(f.worktree, 'README'), 'utf8')).toBe('unpublished fixture');
+  });
   it('journals before effects, clears attention, fences late callbacks and preserves outcome/files for Kill', async () => {
     const f = await fixture();
     const s = f.service();
