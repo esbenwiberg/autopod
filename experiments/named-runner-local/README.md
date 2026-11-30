@@ -21,7 +21,10 @@ connection. It exchanges a one-use, 60-second code for a synthetic device ID
 and credential, then authenticates each connection. The controller stores hashes
 of the secrets, checks the device generation on every operation and disconnects
 revoked sessions. The harness keeps the credential in memory across child
-restarts. The production daemon does not load this experiment.
+restarts. An admin can pair a replacement after revocation. The replacement
+gets a new generation and allocation for work without a recorded start.
+Already-started allocations hold the slot and stay fenced to their original
+generation. The production daemon does not load this experiment.
 
 The single admitted capability is the synthetic `macbook` fixture with fixed
 `pr-test-report-v1`, ARM64 image digest and the commit from NamedRunnerDesktop-v1.

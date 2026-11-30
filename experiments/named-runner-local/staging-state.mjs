@@ -70,7 +70,8 @@ export function stagingController(root, { now = Date.now } = {}) {
       return store.update((state) => {
         switch (request.op) {
           case 'issue': {
-            requireThat(request.runner === pinnedJob.runner && !state.device, 'runner cannot pair');
+            requireThat(request.runner === pinnedJob.runner &&
+              (!state.device || state.device.revoked), 'runner cannot pair');
             const code = opaque();
             state.offer = { hash: digest(code), expires: now() + 60_000 };
             return { code, expires: state.offer.expires };
@@ -134,7 +135,8 @@ export function stagingController(root, { now = Date.now } = {}) {
         fields.every((field) => Object.hasOwn(request, field)), 'invalid runner request');
       return store.update((state) => {
         if (request.op === 'pair') {
-          requireThat(!session && request.runner === pinnedJob.runner && !state.device &&
+          requireThat(!session && request.runner === pinnedJob.runner &&
+            (!state.device || state.device.revoked) &&
             state.offer && now() < state.offer.expires && secret(request.code) &&
             digest(request.code) === state.offer.hash, 'pairing denied');
           const credential = opaque();
@@ -155,6 +157,11 @@ export function stagingController(root, { now = Date.now } = {}) {
           requireThat(request.runner === pinnedJob.runner, 'runner identity mismatch');
           const job = state.jobs.find((item) => !item.deleted);
           if (!job) return { waiting: 'empty' };
+          if (job.binding && job.binding.generation !== device.generation) {
+            if (job.started) return { waiting: 'fenced' };
+            // An allocation without a committed start grant has no runner custody.
+            delete job.binding;
+          }
           const launch = jobLaunch(pinnedJob);
           job.binding ??= {
             attempt: job.attempt,

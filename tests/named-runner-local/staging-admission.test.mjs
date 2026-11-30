@@ -59,6 +59,13 @@ test('private socket, offline queue and independently denied enrollment paths', 
   await s.connect();
   await assert.rejects(s.request('authenticate', auth), /authentication denied/);
   assert.equal((await s.status(attempt)).availability, 'revoked');
+  const replacement = await s.enroll();
+  assert.notEqual(replacement.deviceId, auth.deviceId);
+  const reassigned = await s.claim();
+  assert.equal(reassigned.binding.attempt, attempt);
+  assert.notEqual(reassigned.binding.generation, assignment.binding.generation);
+  assert.notEqual(reassigned.binding.allocation, assignment.binding.allocation);
+  await assert.rejects(s.request('start', { binding: assignment.binding }), /identity mismatch/);
 });
 
 test('reject malformed and oversized wire input without affecting another client', async (t) => {

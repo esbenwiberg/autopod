@@ -115,5 +115,10 @@ for (const crashAfterStart of [false, true]) {
     assert.equal(status.startUnresolved, true);
     assert.equal(status.outcome, 'pending');
     assert.equal(status.receipt, undefined);
+    await s.admin({ op: 'revoke', deviceId: auth.deviceId });
+    await s.connect();
+    await s.enroll();
+    assert.deepEqual(await s.claim(), { waiting: 'fenced' });
+    await assert.rejects(s.request('start', { binding: assignment.binding }), /identity mismatch/);
   });
 }
