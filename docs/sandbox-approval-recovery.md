@@ -62,7 +62,8 @@ response. A dropped connection does not cancel daemon work.
 
 Activity distinguishes preparation, waking the retained sandbox, and preserving
 workspace reports. Wakeup has a 150-second preservation budget (Azure resume
-reconciliation is bounded at 145 seconds); export then gets its own 120 seconds.
+reconciliation is bounded at 145 seconds); approval report export then gets its own
+300 seconds. Archive parts download in order with bounded read-ahead.
 The existing desktop request budget remains 300 seconds, which also includes
 readiness and publication. These are stage bounds, not a promise that all delivery
 work fits inside the desktop request budget.
@@ -92,7 +93,7 @@ response evidence. Obtain the original provider outcome using the retained
 request ID; a stopped state alone does not prove rejection. There is no blind
 replay or manual-clear recovery action.
 
-For a non-timeout export failure, the delivery reason identifies the last operation
+For an export failure or timeout, the delivery reason identifies the last operation
 (e.g. archive creation, part listing, download and unpack, host mirror, or snapshot
 inventory and receipt). It does not include provider responses, report contents or
 private paths. The operation identifies where to investigate, not why it failed.

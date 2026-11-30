@@ -15,7 +15,10 @@ import {
 import { assertMergeRepository, mergeReconciliation } from '../worktrees/merge-source-identity.js';
 import type { ApprovalDeliveryPreparationCaptured } from './approval-contracts.js';
 import { reconcileExternalApproval } from './approval-external-delivery.js';
-import { APPROVAL_SNAPSHOT_EXCLUDES } from './approval-policy.js';
+import {
+  APPROVAL_REPORT_EXPORT_TIMEOUT_MS,
+  APPROVAL_SNAPSHOT_EXCLUDES,
+} from './approval-policy.js';
 import {
   verifiedApprovalReportSnapshot,
   waitForApprovalReportSnapshot,
@@ -294,6 +297,7 @@ export function createApprovalDeliveryPreparation(captured: ApprovalDeliveryPrep
             isCurrent,
             excludes: APPROVAL_SNAPSHOT_EXCLUDES,
             wakeupTimeoutMs: 150_000,
+            timeoutMs: APPROVAL_REPORT_EXPORT_TIMEOUT_MS,
             onStage: (stage) =>
               emitActivityStatus(
                 podId,

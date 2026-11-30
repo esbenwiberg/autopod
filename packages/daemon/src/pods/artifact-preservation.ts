@@ -61,7 +61,7 @@ export async function collectArtifactSnapshot(options: {
             ? 'Retained sandbox wakeup timed out while waiting for Running; check for a lock or transition.'
             : 'Retained sandbox wakeup failed; check sandbox availability.'
           : timedOut
-            ? 'Workspace report export timed out.'
+            ? `Workspace report export timed out during ${exportStep}.`
             : `Workspace report export failed during ${exportStep}.`;
       error.message = `${detail} Original resources retained; retry approval after resolving preservation.`;
     }

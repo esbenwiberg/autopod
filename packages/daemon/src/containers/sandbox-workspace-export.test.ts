@@ -117,8 +117,26 @@ it('streams multiple bounded chunks and preserves executable modes and dependenc
       },
     ]),
   );
+  const loadPart = fake.read.getMockImplementation();
+  let releaseFirst!: () => void;
+  const firstPart = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  fake.read.mockImplementationOnce(async (id, path) => {
+    await firstPart;
+    if (!loadPart) throw new Error('Missing fixture downloader');
+    return loadPart(id, path);
+  });
   const onExportStep = vi.fn();
-  await exportSandboxWorkspace(fake.client, 'sandbox', '/workspace', root, { onExportStep });
+  const exporting = exportSandboxWorkspace(fake.client, 'sandbox', '/workspace', root, {
+    onExportStep,
+  });
+  try {
+    await vi.waitFor(() => expect(fake.read).toHaveBeenCalledTimes(2));
+  } finally {
+    releaseFirst();
+    await exporting;
+  }
   expect(onExportStep.mock.calls.flat()).toEqual([
     'archive creation',
     'part listing',

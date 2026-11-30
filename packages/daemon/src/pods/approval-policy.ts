@@ -12,6 +12,9 @@ import type { ApprovalReadiness, ApproveSessionOptions } from './approval-contra
 import { failedFactIds, failedValidationPhases } from './validation-workflow-policy.js';
 import { WORKSPACE_SYNC_EXCLUDES } from './workspace-mirror.js';
 
+// This budget spans archive creation, transfer, extraction and the host mirror.
+export const APPROVAL_REPORT_EXPORT_TIMEOUT_MS = 300_000;
+
 export const APPROVAL_SNAPSHOT_EXCLUDES = [
   ...WORKSPACE_SYNC_EXCLUDES,
   '.pnpm-store',
