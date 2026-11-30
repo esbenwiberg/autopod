@@ -165,9 +165,11 @@ export function createAgentEventConsumption(
     let localClaudeCursor: { sessionId?: string; total: number } | undefined;
     let claudeResultObserved = false;
     let claudeTokensIncomplete = false;
+    // Accuracy describes this pod's counters. Task-wide admission separately
+    // checks every member, including the parent of a first-run PR fix pod.
     const priorRunOrAttemptExposure =
-      podRepo.taskExecutions?.hasPriorAgentUsageExposure?.(podId) ??
-      ((podRepo.taskExecutions?.snapshot(podId).agentRunCount ?? 0) > 0 ||
+      podRepo.taskExecutions?.hasPriorPodAgentUsageExposure?.(podId) ??
+      ((podRepo.taskExecutions?.podRunCount?.(podId) ?? 0) > 0 ||
         (deps.providerAttemptRepo?.listRaw(podId).some((p) => p.endedAt !== null) ?? false));
     const priorUsageIncomplete =
       initialPod.tokenTelemetryAccuracy === 'partial' &&

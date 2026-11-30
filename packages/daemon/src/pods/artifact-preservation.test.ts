@@ -180,7 +180,10 @@ describe('artifact snapshot publication', () => {
     vi.mocked(config.containerManager.extractDirectoryFromContainer).mockImplementation(
       async (_id, _src, target, _exclude, extraction) => {
         await writeFile(path.join(target, 'partial.txt'), 'unpublished');
-        if (stage === 'export') extraction?.onExportStarted?.();
+        if (stage === 'export') {
+          extraction?.onExportStarted?.();
+          extraction?.onExportStep?.('download and unpack');
+        }
         started();
         await delayed;
       },
@@ -191,7 +194,7 @@ describe('artifact snapshot publication', () => {
     ).rejects.toMatchObject({
       code: 'ARTIFACT_PRESERVATION_FAILED',
       message: expect.stringContaining(
-        stage === 'wakeup' ? 'wakeup timed out' : 'export timed out',
+        stage === 'wakeup' ? 'wakeup timed out' : 'export timed out during download and unpack',
       ),
     });
     await ready;
