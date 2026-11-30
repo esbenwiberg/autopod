@@ -5,7 +5,8 @@ set -euo pipefail
 script="$(cd "$(dirname "$0")" && pwd)/deploy-hosted-daemon.sh"
 python3 "$(dirname "$script")/test-inspection-env.py"
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+fixture_pid=""
+trap 'if [ -n "$fixture_pid" ]; then kill "$fixture_pid"; wait "$fixture_pid" || true; fi; rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin" "$tmp/home/.autopod"
 mkdir -p "$tmp/releases/deadbeef/packages/daemon"
 mkdir -p "$tmp/releases/cafebabe/packages/daemon/dist"
@@ -31,14 +32,19 @@ cat >"$tmp/bin/curl" <<'EOF'
 case "$*" in
   *'/pods'*)
     if [ "${DEPLOY_TEST_PODS_FAIL:-0}" = 1 ]; then echo 'curl: (28) timed out' >&2; exit 28; fi
+    if [ -n "${DEPLOY_TEST_PODS_RAW:-}" ]; then echo "$DEPLOY_TEST_PODS_RAW"; exit 0; fi
     # The daemon excludes fleet-archived pods unless archive=include is requested.
-    if [[ "$*" == *'archive=include'* ]]; then
-      echo "${DEPLOY_TEST_PODS_JSON:-[]}"
+    if [[ "$*" == *'archive=include'*'page=true'* ]]; then
+      printf '{"pods":%s,"nextCursor":null}\n' "${DEPLOY_TEST_PODS_JSON:-[]}"
     else
-      echo "${DEPLOY_TEST_UNARCHIVED_PODS_JSON:-[]}"
+      exit 1
     fi ;;
   *'hosted-deploy-drain'*)
     if [[ "$*" == *'-X DELETE'* ]]; then echo removed >"$DEPLOY_TEST_DRAIN_REMOVED"; fi
+    if [[ "$*" == *'-X POST'* && "${DEPLOY_TEST_DRAIN_FAIL:-0}" = 1 ]]; then exit 22; fi
+    if [[ "$*" == *'-X POST'* && -n "${DEPLOY_TEST_POST_DRAIN_DOCKER:-}" ]]; then
+      echo "$DEPLOY_TEST_POST_DRAIN_DOCKER" >"$DEPLOY_TEST_DOCKER_STATE"
+    fi
     echo '{"active":{"expiresAt":"2099-01-01T00:00:00.000Z"}}' ;;
   *'127.0.0.1:3100/health'*)
     count=$(cat "$DEPLOY_TEST_HEALTH_COUNT" 2>/dev/null || echo 0)
@@ -79,6 +85,10 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 [ -n "${remote_script:-}" ] || { echo 'missing remote script' >&2; exit 1; }
+if [ -n "${DEPLOY_TEST_FIXTURE_PID:-}" ]; then
+  remote_script="${remote_script//\/data\/autopod\/autopod.db/$DEPLOY_TEST_FIXTURE_DB}"
+  remote_script="${remote_script//\/var\/run\/docker.sock/$DEPLOY_TEST_FIXTURE_SOCKET}"
+fi
 case "$remote_script" in
   *'echo live:'*)
     printf 'live:deadbeef\nactive\n'
@@ -111,15 +121,26 @@ case "$remote_script" in
   *'VERIFY_MARKER='*) sh -c "$remote_script" ;;
   *'FINAL_ACTIVE='*)
     # Like Run Command: transport success even when the guest script exits 1.
+    if [ -n "${DEPLOY_TEST_FINAL_DOCKER:-}" ]; then
+      echo "$DEPLOY_TEST_FINAL_DOCKER" >"$DEPLOY_TEST_DOCKER_STATE"
+    fi
+    if [ "${DEPLOY_TEST_FINAL_DRAIN_CHANGED:-0}" = 1 ]; then
+      python3 - "$DEPLOY_TEST_FIXTURE_DB" <<'PYDRAIN'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE hosted_deploy_drain SET expires_at='2099-01-02T00:00:00.000Z'")
+PYDRAIN
+    fi
+    export DEPLOY_TEST_GATE_FINAL=1
     if [ "${DEPLOY_TEST_TRUNCATE_REMOTE:-0}" = 1 ]; then
       { sh -c "$remote_script" || true; } | tail -c 512
     else
       sh -c "$remote_script" || true
     fi
     ;;
-  *'select count(*) as n from pods'*)
+  *'restart_safety() {'*)
     echo db-preflight >>"$DEPLOY_TEST_DB_PREFLIGHT"
-    if [ "${DEPLOY_TEST_DB_FAIL:-0}" = 1 ]; then echo 'node: better-sqlite3 failed'; else echo "${DEPLOY_TEST_DB_ACTIVE:-0}"; fi
+    sh -c "$remote_script" || true
     ;;
   *'keep_set='*) echo 'keep (protected): cafebabe' ;;
   *) echo "unexpected VM command $count" >&2; exit 1 ;;
@@ -127,12 +148,26 @@ esac
 EOF
 cat >"$tmp/bin/sudo" <<'EOF'
 #!/usr/bin/env bash
-echo "${DEPLOY_TEST_FINAL_ACTIVE:-0}"
+if [ -n "${DEPLOY_TEST_FIXTURE_PID:-}" ]; then
+  while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+  shift
+  [ "$1" = python3 ] || exit 1
+  exec "$@"
+fi
+if [ "${DEPLOY_TEST_GATE_FINAL:-0}" = 1 ]; then
+  echo "RESTART_SAFETY=${DEPLOY_TEST_FINAL_ACTIVE:-0}"
+elif [ "${DEPLOY_TEST_DB_FAIL:-0}" = 1 ]; then
+  echo 'fixture: SQLite failed' >&2
+  exit 1
+else
+  echo "RESTART_SAFETY=${DEPLOY_TEST_DB_ACTIVE:-0}"
+fi
 EOF
 cat >"$tmp/bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
 if [ "$1" = restart ]; then echo reached >"$DEPLOY_TEST_RESTART_MARKER"; fi
 if [ "$1" = is-active ]; then echo active; fi
+if [ "$1" = show ]; then echo "${DEPLOY_TEST_FIXTURE_PID:-123}"; fi
 exit 0
 EOF
 cat >"$tmp/bin/sleep" <<'EOF'
@@ -177,6 +212,112 @@ reset_fixture() {
   ln -sfn "$tmp/releases/deadbeef" "$tmp/current"
   rm -f "$tmp/restarted" "$tmp/az-count" "$tmp/health-count" "$tmp/drain-removed" "$tmp/db-preflight"
 }
+
+# Run the real VM helper against the admitted SQL migrations and an isolated
+# Docker Unix API. Neither the service process nor the DB lives on the VM.
+gate_fixture="$(dirname "$script")/hosted-restart-safety-fixture.py"
+fixture_db="$tmp/restart.db"
+fixture_socket="$tmp/docker.sock"
+fixture_state="$tmp/docker-state"
+review_page='[{"id":"inventory-held","status":"review_required","fleetArchivedAt":"2026-01-01T00:00:00Z"},{"id":"legacy-replaced-one","status":"review_required"},{"id":"legacy-replaced-two","status":"review_required"}]'
+
+start_gate_fixture() {
+  local mode="$1" i
+  if [ -n "$fixture_pid" ]; then
+    kill "$fixture_pid"
+    wait "$fixture_pid" 2>/dev/null || true
+    fixture_pid=""
+  fi
+  rm -f "$fixture_db" "$fixture_socket"
+  printf 'idle\n' >"$fixture_state"
+  python3 "$gate_fixture" seed "$fixture_db" "$mode"
+  (
+    cd /
+    settings=(PATH="$PATH" DB_PATH="$fixture_db")
+    if [ "$mode" = remote-host ]; then settings+=(DOCKER_HOST=tcp://remote.example:2376); fi
+    exec env -i "${settings[@]}" python3 "$gate_fixture" serve "$fixture_db" "$fixture_socket" "$fixture_state"
+  ) &
+  fixture_pid=$!
+  for ((i=0; i<100; i++)); do
+    [ ! -S "$fixture_socket" ] || break
+    /bin/sleep 0.02
+  done
+  [ -S "$fixture_socket" ]
+}
+
+run_real_gate() {
+  DEPLOY_TEST_FIXTURE_PID="$fixture_pid" DEPLOY_TEST_FIXTURE_DB="$fixture_db" \
+    DEPLOY_TEST_FIXTURE_SOCKET="$fixture_socket" DEPLOY_TEST_DOCKER_STATE="$fixture_state" \
+    DEPLOY_TEST_PODS_JSON="$review_page" run_deploy "$@"
+}
+
+refused_gate() {
+  local diagnostic="$1"
+  shift
+  reset_fixture
+  if run_real_gate "$@" >"$tmp/real-gate-out" 2>&1; then
+    echo "unexpected switch, expected diagnostic '$diagnostic'" >&2
+    cat "$tmp/real-gate-out" >&2
+    exit 1
+  fi
+  grep -qF "$diagnostic" "$tmp/real-gate-out" || { cat "$tmp/real-gate-out" >&2; exit 1; }
+  [ ! -e "$tmp/restarted" ]
+  [ "$(readlink "$tmp/current")" = "$tmp/releases/deadbeef" ]
+}
+
+start_gate_fixture idle
+fixture_digest="$(sha256sum "$fixture_db" "$fixture_db-wal")"
+for api in complete unavailable partial malformed bad-row; do
+  reset_fixture
+  case "$api" in
+    complete) run_real_gate >"$tmp/real-gate-out" 2>&1 ;;
+    unavailable) DEPLOY_TEST_PODS_FAIL=1 run_real_gate >"$tmp/real-gate-out" 2>&1 ;;
+    partial) DEPLOY_TEST_PODS_RAW='{"pods":[],"nextCursor":"more"}' run_real_gate >"$tmp/real-gate-out" 2>&1 ;;
+    malformed) DEPLOY_TEST_PODS_RAW='{"items":[]}' run_real_gate >"$tmp/real-gate-out" 2>&1 ;;
+    bad-row) DEPLOY_TEST_PODS_RAW='{"pods":[{"id":"odd","status":"unknown"}],"nextCursor":null}' \
+      run_real_gate >"$tmp/real-gate-out" 2>&1 ;;
+  esac || { cat "$tmp/real-gate-out" >&2; exit 1; }
+  grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
+  [ "$(wc -l <"$tmp/db-preflight")" -eq 2 ]
+  [ "$(sha256sum "$fixture_db" "$fixture_db-wal")" = "$fixture_digest" ]
+done
+
+for item in 'running:idle state is unverified' 'current-missing:current container missing' \
+  'truncated-inventory:inventory count conflicts' 'duplicate-inventory:invalid or duplicate ID' \
+  'inspect-error:Docker GET failed' 'inspect-conflict:does not confirm exited execution' \
+  'auto-restart:unsupported namespaces or restart policy'; do
+  printf '%s\n' "${item%%:*}" >"$fixture_state"
+  DEPLOY_TEST_PODS_RAW='{"pods":[],"nextCursor":"more"}' refused_gate "${item#*:}"
+done
+printf 'idle\n' >"$fixture_state"
+DEPLOY_TEST_POST_DRAIN_DOCKER=running refused_gate 'after drain activation'
+[ -e "$tmp/drain-removed" ]
+printf 'idle\n' >"$fixture_state"
+DEPLOY_TEST_FINAL_DOCKER=running refused_gate 'final gate refused before the release switch'
+[ -e "$tmp/drain-removed" ]
+printf 'idle\n' >"$fixture_state"
+DEPLOY_TEST_FINAL_DOCKER=inspect-error refused_gate 'final gate refused before the release switch' --force
+[ -e "$tmp/drain-removed" ]
+printf 'idle\n' >"$fixture_state"
+review_page='[{"id":"not-in-db","status":"review_required"}]' refused_gate 'API and live database disagree'
+DEPLOY_TEST_DRAIN_FAIL=1 refused_gate 'cannot verify the hosted deployment drain' --force
+[ ! -e "$tmp/drain-removed" ]
+DEPLOY_TEST_FINAL_DRAIN_CHANGED=1 refused_gate 'deployment drain changed or disappeared' --force
+[ ! -e "$tmp/drain-removed" ]
+
+for item in 'wrong-subject:does not bind the current exact human subject' \
+  'foreign-engine:unknown or foreign engine' 'remote-host:not the supported local socket' \
+  'foreign-validation:validation dispatch has an unknown or foreign engine' \
+  'unbound-engine:no durable binding to the observed Docker engine' \
+  'unbound-worker:legacy-replaced-one: historical container has no durable binding to the observed Docker engine' \
+  'sandbox:unsupported local task' 'sidecar:unsupported topology in require_sidecars' \
+  'reviewer:open or external reviewer' 'external-reviewer:open or external reviewer' \
+  'archived-ordinary:1 restart-blocking pod(s)' \
+  'pipeline:pipeline action' 'missing-drain:deployment drain changed or disappeared'; do
+  start_gate_fixture "${item%%:*}"
+  refused_gate "${item#*:}"
+done
+echo 'Disposal-fenced restart safety checks passed.'
 
 # The release switch and restart can succeed while the proxy serves an error.
 for code in 503 302 200; do
@@ -248,12 +389,12 @@ if grep -qF 'ROLL BACK' "$tmp/out"; then echo 'final-gate refusal advised a roll
 # must request archived pods and refuse before any build is staged.
 reset_fixture
 if DEPLOY_TEST_PODS_JSON='[{"id":"archived-pod","status":"review_required","fleetArchivedAt":"2026-01-01T00:00:00Z"}]' \
-  run_deploy >"$tmp/archived-out" 2>&1; then
+  DEPLOY_TEST_DB_ACTIVE=1 run_deploy >"$tmp/archived-out" 2>&1; then
   echo 'deployment ignored a fleet-archived restart-blocking pod' >&2
   exit 1
 fi
 grep -qxF 'ERROR: 1 restart-blocking pod(s) — restart would interrupt them (use --force to override)' "$tmp/archived-out"
-[ "$(cat "$tmp/az-count")" = 1 ]
+[ "$(cat "$tmp/az-count")" = 2 ]
 [ ! -e "$tmp/restarted" ]
 
 # A failed pod query must yield one value and fall back to the VM DB count,
@@ -378,7 +519,7 @@ for mode in wrong dirty missing unavailable; do
 done
 # A known pre-swap refusal can release the drain without opening a failed release.
 reset_fixture
-if DEPLOY_TEST_PODS_JSON='[{"status":"running"}]' run_deploy --verify-release >"$tmp/release-blocked-out" 2>&1; then exit 1; fi
+if DEPLOY_TEST_PODS_JSON='[{"id":"running-pod","status":"running"}]' run_deploy --verify-release >"$tmp/release-blocked-out" 2>&1; then exit 1; fi
 [ ! -e "$tmp/restarted" ]
 echo 'Hosted deployment release verification tests passed.'
 
