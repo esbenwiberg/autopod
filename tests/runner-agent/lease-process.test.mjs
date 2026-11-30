@@ -4,9 +4,9 @@ import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 
 const packageDir = fileURLToPath(new URL('../../packages/runner-agent/', import.meta.url));
 const fixtureSource = fileURLToPath(new URL('./fixture.c', import.meta.url));
@@ -110,7 +110,7 @@ test('independent lease process boundary', { timeout: 30000 }, async (t) => {
   const retained = (cwd) =>
     assert.deepEqual(readFileSync(join(cwd, 'retained-disk')), Buffer.from([0, 25, 255]));
 
-  await t.test('deadline expires while submitter is stopped and leaves a peer alive', async (ctx) => {
+  await t.test('expiry stops the guest while the submitter is frozen', async (ctx) => {
     const cwd = slot(ctx);
     const submitter = submit(ctx, cwd);
     const first = grant({ duration: 1800 });
@@ -176,7 +176,7 @@ test('independent lease process boundary', { timeout: 30000 }, async (t) => {
     }
   });
 
-  await t.test('old, replacement and ambiguous claims cannot start or clear a slot', async (ctx) => {
+  await t.test('stale and ambiguous claims cannot start or clear a slot', async (ctx) => {
     const cwd = slot(ctx);
     const submitter = submit(ctx, cwd);
     const first = grant({ duration: 6000 });
