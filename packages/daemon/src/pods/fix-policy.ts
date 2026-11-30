@@ -84,8 +84,17 @@ export function buildPrFixTask(
   const sections: string[] = [
     `[PR FIX] The pull request at ${prUrl} needs fixes (attempt ${attempt}${iterationLabel}).`,
     '',
+    '## Repair checkout source',
+    pod.startCommitSha
+      ? `Before editing, verify that \`git rev-parse HEAD\` matches \`${pod.startCommitSha}\`, the daemon-recorded starting commit for this fix pod. If it differs, stop and call \`report_blocker\` with the expected and actual SHAs.`
+      : 'No starting commit is recorded for this fix pod. Record the actual HEAD of the supplied repair checkout and follow the worker source safeguards.',
+    '',
+    '## Original task context',
+    'Use the original brief or series description for its goals and applicable scope and permission limits. Historical checkout and starting-HEAD instructions applied to the original launch only. The repair checkout source section governs the initial HEAD for this repair.',
+    '',
     `Original task: ${rootTask}`,
     '',
+    '## Repair instructions',
     'Evaluate the failures below, fix the ones that make engineering sense, and commit to the existing branch. The daemon validates and publishes your changes; do not push.',
     'Treat CI failures as objective unless you can show they are unrelated or flaky.',
     'Treat reviewer comments as feedback to assess: fix valid comments; for stale, incorrect, harmful, or out-of-scope comments, leave the code unchanged and explain why.',
