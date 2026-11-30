@@ -1504,9 +1504,12 @@ export function podRoutes(
     return result;
   });
 
-  // POST /pods/:podId/extend-attempts — add more validation attempts to a review_required pod
+  // POST /pods/:podId/extend-attempts — add attempts and retry checks without agent rework
   app.post('/pods/:podId/extend-attempts', async (request, reply) => {
     const { podId } = request.params as { podId: string };
+    durableRework.assertIdle(podId);
+    if (reworkRuns.has(podId) || validationRecovery.isActive(podId))
+      throw new AutopodError('Recovery is already running.', 'RECOVERY_IN_PROGRESS', 409);
     const body = (request.body ?? {}) as { additionalAttempts?: number };
     const additionalAttempts = body.additionalAttempts ?? 3;
     await podManager.extendAttempts(podId, additionalAttempts);

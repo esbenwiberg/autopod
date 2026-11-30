@@ -779,7 +779,7 @@ public final class ActionHandler {
     pendingAction = "extend-\(podId)"
     do {
       try await perform { try await api.extendAttempts(podId, additionalAttempts: additionalAttempts) }
-      // Status will be updated via WebSocket event (back to running/validating)
+      // Status will be updated via WebSocket when the checks-only retry begins.
     } catch {
       lastError = error.localizedDescription
     }

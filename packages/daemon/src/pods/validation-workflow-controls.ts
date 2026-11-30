@@ -6,6 +6,7 @@ import {
   requiresCheckedDelivery,
 } from './checked-delivery-policy.js';
 import { assertNoInfrastructureBlocker } from './escalation-coordinator.js';
+import type { PodManager } from './pod-manager-contracts.js';
 import { captureValidationOwnership } from './validation-ownership.js';
 import {
   assertValidationExecutionSettled,
@@ -182,7 +183,7 @@ export function createValidationWorkflowControls(
   }
 
   async function extendAttempts(
-    this: Pick<ValidationWorkflowCalls, 'triggerValidation'>,
+    this: Pick<PodManager, 'assertCanRetryValidation' | 'revalidateSession'>,
     podId: string,
     additionalAttempts: number,
   ): Promise<void> {
@@ -200,6 +201,12 @@ export function createValidationWorkflowControls(
         409,
       );
     }
+    if (!Number.isInteger(additionalAttempts) || additionalAttempts < 1)
+      throw new AutopodError(
+        'Additional attempts must be a positive integer',
+        'VALIDATION_ERROR',
+        400,
+      );
     const newMax = pod.maxValidationAttempts + additionalAttempts;
     if (newMax > 10) {
       throw new AutopodError(
@@ -208,16 +215,26 @@ export function createValidationWorkflowControls(
         400,
       );
     }
+    this.assertCanRetryValidation(podId);
     podRepo.update(podId, { maxValidationAttempts: newMax });
     logger.info(
       { podId, oldMax: pod.maxValidationAttempts, newMax, additionalAttempts },
       'Extended validation attempts',
     );
-    emitActivityStatus(podId, `Validation attempts extended to ${newMax} — resuming validation`);
-    // Recovery can spend minutes preserving a hosted workspace and provisioning Azure.
-    // Detach it from the HTTP acknowledgement and keep one authoritative run per pod so a
-    // client retry after an ambiguous timeout cannot increment the budget or race cleanup.
-    const recovery = this.triggerValidation(podId, { force: true })
+    emitActivityStatus(
+      podId,
+      `Validation attempts extended to ${newMax} — checks-only retry requested`,
+    );
+    // Detach checks from the HTTP acknowledgement and coalesce overlapping submissions.
+    // A failed check or unavailable resource must not fall back to agent Rework.
+    const recovery = Promise.resolve()
+      .then(async () => {
+        await this.revalidateSession(podId, {
+          force: true,
+          checksOnly: true,
+          continueAttempts: true,
+        });
+      })
       .catch((err: unknown) => {
         logger.warn({ err, podId }, 'Attempt-extension recovery failed after acceptance');
         emitActivityStatus(
@@ -452,6 +469,15 @@ export function createValidationWorkflowControls(
   }
 
   return {
+    assertAttemptExtensionIdle(podId: string) {
+      if (attemptExtensionRuns.has(podId)) {
+        throw new AutopodError(
+          'An attempt extension is already retrying checks.',
+          'RECOVERY_IN_PROGRESS',
+          409,
+        );
+      }
+    },
     runUpdateFromBaseAfterAbort,
     applySkipValidationDecision,
     claimValidation,

@@ -1028,7 +1028,9 @@ public struct SessionCardFinal: View {
                                 isInfrastructureResumePending = true
                                 defer { isInfrastructureResumePending = false }
                                 await actions.resume(pod.id)
-                            case .fixReview, .extendAttempts:
+                            case .fixReview:
+                                await actions.rework(pod.id)
+                            case .extendAttempts:
                                 await actions.extendAttempts(pod.id, 2)
                             }
                         }
