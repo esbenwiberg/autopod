@@ -221,7 +221,135 @@ are outside the portable results. The Linux clock reads boot ID and
 `/proc/uptime`. The Mac clock helper uses the boot session UUID and
 `mach_continuous_time`. Both keep lease arithmetic within a single host boot.
 
-## Opt-in repository check on Apple silicon
+## Real Linux VM from Autopod Desktop Preview
+
+On the prepared Mac, open Terminal in the preview checkout and run:
+
+```bash
+/usr/bin/python3 -I -S experiments/named-runner-local/desktop-tart-preview.py
+```
+
+The launcher checks storage and prepares the offline Linux template on first
+use, then opens the signed **Autopod Preview** bundle. In **Local VM Check →
+New check…**, confirm **This MacBook · Real Linux VM**, click **Preview**,
+and then click **Run**. The first launch can spend several minutes preparing
+the template. The selected repository check starts only after **Run**.
+The detail shows the actual exit and bounded stdout/stderr after a verified
+result arrives. A nonzero exit has a receipt too. An infrastructure message
+leaves the check outcome pending.
+
+The launcher keeps the private controller running after you quit Desktop.
+Run the same command to reopen the app and recover the same attempt. Its
+**Local VM Check** menu lists earlier and incomplete attempts. If storage is
+low, free at least **24 GiB** on the volume holding your home directory and
+try again. Existing allocations stay in place. A previously prepared preview
+can reopen for evidence and release even when new runs are blocked by disk space.
+
+### Prepare and qualify the Mac
+
+The preview provider supplies an Apple silicon Mac with APFS, Tart 2.42.0,
+Homebrew Node with `node:sqlite`, Homebrew e2fsprogs, Xcode and its command
+line tools, and Docker Desktop with the pinned Linux/arm64 pilot image already
+present locally. Use the existing preview signing setup and pre-resolved
+Desktop build dependencies. Prepare the checkout and signed bundle before
+handing the command above to the operator.
+
+Stage these provider-verified files in `~/.autopod-tart-preview/offline`
+under the operator's home directory. The state directory must be owned by the
+operator and mode 0700. Use the provider's reviewed offline artifacts.
+
+| File | Required identity |
+|---|---|
+| `debian-base.tar.gz` | Tart export of `ghcr.io/cirruslabs/debian@sha256:78ed2f9e2f330015e7d5c0aa46dc33b4cbf39e4b14bf50f4a97917ccd24a07f1`, with provenance verified by the provider |
+| `debian-base.sha256` | Provider-verified lowercase SHA-256 of that exact export, as one line |
+| `docker-28.5.2.tgz` | Docker's Linux/aarch64 static archive, SHA-256 `9e4f82996ab790724094475ebed33a736434bfe5d45231b676fef22ffb80044d` |
+
+The launcher imports the local export and saves the already present
+`autopod-pilot/node22-pw:c424d5a21-arm64-1795979803` from the Mac's Docker
+Desktop over its Unix socket. It verifies the immutable image config before
+preparing the template. The job VM receives read-only input and binding
+media through Tart. The guest has an unserviced network link and no host
+shares, clipboard, Mac credentials or host Docker socket. The two controller
+sockets are private Unix sockets. The launcher performs no downloads.
+
+Record the candidate SHA before building. The supplied development checkout
+for this change started at `d4b579297f70d6fb7e492c5525020867e06e48ee`.
+The fixed source tree for the check is
+`73928abd3900d2cbd8ae1777246d16e926de4876`. Both Git objects must be
+available locally. From the candidate checkout:
+
+```bash
+git rev-parse HEAD
+swift test --package-path packages/desktop --no-parallel --filter NamedRunnerRealPreviewTests
+AUTOPOD_STAGING_TEST_NODE=/opt/homebrew/bin/node swift test --package-path packages/desktop \
+  --no-parallel --filter NamedRunnerStagingIntegrationTests
+scripts/build-desktop-preview.sh --fixtures
+APP="packages/desktop/build-preview/Build/Products/Debug/Autopod Preview.app"
+codesign --verify --deep --strict "$APP"
+codesign -dv --verbose=4 "$APP"
+/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Print :AutopodDesignFixtures' "$APP/Contents/Info.plist"
+```
+
+Expect `com.autopod.desktop.preview` and `YES`. Record the signing identity
+and preserve the bundle in this checkout. Perform these checks in the actual
+signed app:
+
+1. Use the launcher above. Before **Run**, confirm the private controller has
+   no new attempt in the **Local VM Check** menu. Open **New check… → Preview**. Record
+   the real-VM label, device ID, generation, full baseline SHA, source digest,
+   recipe digest, `pr-test-report-v1`, `linux/arm64`, and config
+   `sha256:54600abfa346b54cc533e5b61b0aaf6fa9c992ec26bc2ef0a1e7204c2f53c7c2`.
+2. Click **Run** once. Record the request key, attempt, allocation and
+   `local-check:` launch identity. Quit Desktop while the attempt proceeds.
+   Reopen with the same launcher and check that the same attempt appears.
+   Wait for the receipt. Compare the UI's exact exit, transcripts and result
+   digest with the retained record for that attempt in
+   `~/.autopod-tart-preview/controller.log`. The record includes the original
+   authenticated JSON in `result.bytes` with base64 stdout and stderr. Confirm
+   the receipt and allocation in the record match the UI.
+3. With the actual allocation from the detail, check the stopped Tart VM and
+   record both disk identities. The VM state must be `stopped` with
+   `Running: false`, and the two identities must differ.
+
+   ```bash
+   STATE="$HOME/.autopod-tart-preview"
+   ATTEMPT='<attempt from the detail>'
+   ALLOCATION='<allocation from the detail>'
+   VM="$STATE/runner/$ATTEMPT/$ALLOCATION"
+   BUILDER="$STATE/prepared/preparer/tart/vms/local-build/disk.img"
+   TART_HOME="$VM/tart" TART_NO_AUTO_PRUNE=1 /opt/homebrew/bin/tart get selected-check --format json
+   stat -f '%d:%i' "$VM/tart/vms/selected-check/disk.img" "$BUILDER"
+   ```
+
+4. Quit Desktop again. Read the controller PID from `$STATE/ready.json`
+   and confirm with `ps -p PID -o command=` that it belongs to
+   `desktop-tart-preview.mjs` with this state directory. Send that exact PID
+   `kill -TERM PID`, then use the same launcher. Check the same receipt and
+   digest, and confirm the same stopped allocation disk still exists.
+5. In that attempt, choose **Release retained storage…** and verify its
+   receipt and attempt in the confirmation. Click **Authorize deletion**.
+   Wait for **Storage: Deleted · Controller confirmed**. Compare the log
+   record with the earlier receipt and digest. Verify `test ! -e "$VM"`
+   and repeat `stat -f '%d:%i' "$BUILDER"` to confirm the original builder
+   disk still exists with the same identity.
+6. With less than 24 GiB available on a separate qualification Mac or test
+   volume, verify the first-run launcher stops before template preparation.
+   For an already prepared preview with low storage, verify the composer
+   shows the disk message and blocks Preview and Run. Keep existing data.
+
+If a run loses its connection or VM stop cannot be proven, reopen from the
+same checkout. The controller can reconcile a surviving authenticated result
+against the exact stopped disk. For an unresolved attempt, record the
+attempt and allocation when available and give the preview provider
+`controller.log` and the path to the private state directory for inspection.
+Keep that directory and the original checkout. An unresolved allocation
+cannot be run again or released by the app without its verified receipt.
+If template preparation was interrupted before any attempt was possible,
+the provider should inspect and preserve the incomplete `prepared` directory
+before moving it aside for a fresh preparation.
+
+## Standalone repository check on Apple silicon
 
 Install the reviewed candidate outside the selected checkout. Run its
 `local-check.py` from the supplied local Git checkout with exactly one runner

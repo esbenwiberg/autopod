@@ -31,7 +31,10 @@ struct AutopodXcodeApp: App {
 
   var body: some Scene {
     Window(DesktopIdentity.displayName, id: "main") {
-      if designFixtures {
+      if DesktopIdentity.isPreview && Self.realPreviewRequested && staging == nil {
+        ContentUnavailableView("Local VM preview unavailable", systemImage: "exclamationmark.triangle",
+          description: Text("Reopen the signed fixture preview with the local VM launcher."))
+      } else if designFixtures {
         DesktopDesignPreview(onConnect: { designFixtures = false }, staging: staging)
       } else {
       AppRootView(
@@ -99,6 +102,10 @@ struct AutopodXcodeApp: App {
     .menuBarExtraStyle(.window)
   }
 
+  private static var realPreviewRequested: Bool {
+    ProcessInfo.processInfo.arguments.contains("--private-staging-real")
+  }
+
   @MainActor private static func privateStaging() -> NamedRunnerStagingStore? {
     let prefix = "--private-staging-socket="
     let flags = ProcessInfo.processInfo.arguments.filter { $0.hasPrefix(prefix) }
@@ -111,7 +118,7 @@ struct AutopodXcodeApp: App {
     guard SecCodeCopySelf(options, &code) == errSecSuccess, let code,
           SecCodeCheckValidity(code, options, nil) == errSecSuccess else { return nil }
     let path = flags.count == 1 ? String(flags[0].dropFirst(prefix.count)) : ""
-    return NamedRunnerStagingStore(adapter: NamedRunnerStagingAdapter(socketPath: path))
+    return NamedRunnerStagingStore(adapter: NamedRunnerStagingAdapter(socketPath: path, real: realPreviewRequested))
   }
 
   /// Configure stores and start streaming once the daemon connection is live.

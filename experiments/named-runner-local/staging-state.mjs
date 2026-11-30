@@ -4,10 +4,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { checkedResult, jobLaunch, jobSpec } from './job.mjs';
 import { digest, privateRoot, requireThat, transaction } from './store.mjs';
 
+export const baseline = '73928abd3900d2cbd8ae1777246d16e926de4876';
 export const pinnedJob = Object.freeze(
   jobSpec({
     runner: 'macbook',
-    sha: '73928abd3900d2cbd8ae1777246d16e926de4876',
+    sha: baseline,
     sourceDigest: digest('Gate 2 synthetic source v1'),
   }),
 );
@@ -55,8 +56,24 @@ const requestFields = new Map([
   ['deleted', ['binding', 'receipt']],
 ]);
 
-export function stagingController(root, { now = Date.now } = {}) {
-  const store = journal(root, 'staging.sqlite', { jobs: [], sequence: 0 });
+export function stagingController(root, { now = Date.now, fixedJob = pinnedJob } = {}) {
+  const real = Boolean(fixedJob.recipe);
+  const store = journal(root, real ? 'desktop-tart.sqlite' : 'staging.sqlite', {
+    jobs: [],
+    sequence: 0,
+    ...(real && { fixedJob }),
+  });
+  if (real) {
+    try {
+      requireThat(
+        store.update((state) => exact(state.fixedJob, fixedJob)),
+        'frozen job changed',
+      );
+    } catch (error) {
+      store.close();
+      throw error;
+    }
+  }
 
   function authorize(state, session) {
     const device = state.device;
@@ -75,6 +92,10 @@ export function stagingController(root, { now = Date.now } = {}) {
     // Fixture bootstrap via the inherited harness channel. No pairing exchange.
     seedDesktopDevice() {
       return store.update((state) => {
+        if (real && state.desktopAuth) {
+          requireThat(!state.device.revoked, 'private preview device revoked');
+          return state.desktopAuth;
+        }
         requireThat(
           (!state.device || state.device.revoked) && !state.offer,
           'fixture requires an empty device slot',
@@ -82,7 +103,9 @@ export function stagingController(root, { now = Date.now } = {}) {
         const credential = opaque();
         const deviceId = randomUUID();
         state.device = { id: deviceId, generation: randomUUID(), hash: digest(credential) };
-        return { deviceId, credential };
+        const auth = { deviceId, credential };
+        if (real) state.desktopAuth = auth;
+        return auth;
       });
     },
     admin(request, online) {
@@ -90,7 +113,9 @@ export function stagingController(root, { now = Date.now } = {}) {
         switch (request.op) {
           case 'issue': {
             requireThat(
-              request.runner === pinnedJob.runner && (!state.device || state.device.revoked),
+              !real &&
+                request.runner === fixedJob.runner &&
+                (!state.device || state.device.revoked),
               'runner cannot pair',
             );
             const code = opaque();
@@ -110,7 +135,7 @@ export function stagingController(root, { now = Date.now } = {}) {
             requireThat(
               typeof request.key === 'string' &&
                 /^[\w-]{1,80}$/.test(request.key) &&
-                exact(pinnedJob, request.job),
+                exact(fixedJob, request.job),
               'unsupported submission',
             );
             const previous = state.jobs.find(({ key }) => key === request.key);
@@ -169,7 +194,13 @@ export function stagingController(root, { now = Date.now } = {}) {
               availability,
               target: job.target ?? null,
               outcome: job.receipt ? (job.exit === 0 ? 'passed' : 'failed') : 'pending',
-              disk: job.deleted ? 'deleted' : job.stopped ? 'retained' : 'none',
+              disk: job.deleted
+                ? 'deleted'
+                : job.stopped
+                  ? 'retained'
+                  : real && job.started
+                    ? 'unknown'
+                    : 'none',
               ...(job.receipt && { receipt: job.receipt.receipt }),
               binding: job.binding,
               startUnresolved: Boolean(job.started && !job.stopped),
@@ -194,7 +225,8 @@ export function stagingController(root, { now = Date.now } = {}) {
       });
     },
     runner(request, session) {
-      const fields = requestFields.get(request?.op);
+      const fields =
+        real && request?.op === 'claim' ? ['runner', 'attempt'] : requestFields.get(request?.op);
       requireThat(fields, 'unknown runner operation');
       requireThat(
         Object.keys(request).length === fields.length + 1 &&
@@ -204,7 +236,8 @@ export function stagingController(root, { now = Date.now } = {}) {
       return store.update((state) => {
         if (request.op === 'pair') {
           requireThat(
-            !session &&
+            !real &&
+              !session &&
               request.runner === pinnedJob.runner &&
               (!state.device || state.device.revoked) &&
               state.offer &&
@@ -235,23 +268,26 @@ export function stagingController(root, { now = Date.now } = {}) {
         }
         const device = authorize(state, session);
         if (request.op === 'claim') {
-          requireThat(request.runner === pinnedJob.runner, 'runner identity mismatch');
+          requireThat(request.runner === fixedJob.runner, 'runner identity mismatch');
           const target = deviceTarget(device);
           const pending = state.jobs.filter((job) => !job.deleted);
-          const job = pending.find((item) => exact(target, item.target));
+          const job = pending.find(
+            (item) => exact(target, item.target) && (!real || item.attempt === request.attempt),
+          );
           if (!job) {
             return { waiting: pending.length ? 'fenced' : 'empty' };
           }
-          const launch = jobLaunch(pinnedJob);
+          const launch = jobLaunch(fixedJob);
           job.binding ??= {
             attempt: job.attempt,
             allocation: randomUUID(),
-            runner: pinnedJob.runner,
+            runner: fixedJob.runner,
             generation: device.generation,
             input: launch.slice('local-check:'.length),
             launch,
+            ...(real && { deviceId: device.id }),
           };
-          return { binding: job.binding, job: pinnedJob };
+          return { binding: job.binding, job: fixedJob };
         }
         const job = state.jobs.find(({ attempt }) => attempt === request.binding?.attempt);
         requireThat(
@@ -264,6 +300,10 @@ export function stagingController(root, { now = Date.now } = {}) {
         switch (request.op) {
           case 'start':
             requireThat(!job.started, 'start already recorded; execution may be uncertain');
+            requireThat(
+              !real || !state.jobs.some((item) => item.started && !item.receipt),
+              'another Tart attempt is still in custody without a receipt',
+            );
             job.started = true;
             return { granted: true };
           case 'stopped':
@@ -272,7 +312,7 @@ export function stagingController(root, { now = Date.now } = {}) {
             return { stopped: true };
           case 'result': {
             requireThat(job.stopped && !job.deleted, 'result requires retained stopped allocation');
-            const { exit } = checkedResult(request.bytes, pinnedJob, job.binding);
+            const { exit } = checkedResult(request.bytes, fixedJob, job.binding);
             const hash = digest(request.bytes);
             if (job.receipt) {
               requireThat(

@@ -5,7 +5,7 @@ struct NamedRunnerStagingPreview: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Resolved private staging check").font(.headline)
+            Text(preview.mode == "real" ? "This MacBook · Real Linux VM" : "Resolved private staging check").font(.headline)
             Text("Device ID: \(preview.target.id)")
             Text("Generation: \(preview.target.generation)")
             Text("Check: \(preview.job.command)")
@@ -13,6 +13,7 @@ struct NamedRunnerStagingPreview: View {
             Text("Commit: \(preview.job.sha)")
             Text("Source digest: \(preview.job.sourceDigest)")
             Text("Image config: \(preview.job.config)")
+            if let recipe = preview.job.recipe { Text("Trusted recipe: \(recipe)") }
         }
         .textSelection(.enabled)
         .accessibilityIdentifier("private-staging-resolved")
@@ -31,7 +32,7 @@ struct NamedRunnerStagingDetail: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    Text("Private staging check").font(.title2.weight(.semibold))
+                    Text(staging.isReal ? staging.placementLabel : "Private staging check").font(.title2.weight(.semibold))
                     Spacer()
                     if let onClose { Button("Close", systemImage: "xmark", action: onClose) }
                 }
@@ -65,10 +66,26 @@ struct NamedRunnerStagingDetail: View {
 
     @ViewBuilder private func evidence(_ detail: NamedRunnerStagingAdapter.Detail) -> some View {
         let status = detail.status
-        Text("Runner availability: \(status.availability.rawValue.capitalized)")
+        if let binding = status.binding, staging.isReal {
+            Text("Allocation: \(binding.allocation)").textSelection(.enabled)
+            Text("Launch: \(binding.launch)").textSelection(.enabled)
+        }
+        if staging.isReal {
+            Text(status.availability == .revoked ? "Device revoked" : "Private controller connected")
+        } else {
+            Text("Runner availability: \(status.availability.rawValue.capitalized)")
+        }
         Text("Attempt status: \(status.status.rawValue.capitalized) · Controller sequence \(status.sequence)")
-        Text("Check outcome: \(status.outcome.rawValue.capitalized)")
+        if let infrastructure = detail.infrastructure {
+            Text("Infrastructure error · \(infrastructure)").foregroundStyle(.orange)
+        } else {
+            Text("Check outcome: \(status.outcome.rawValue.capitalized)")
+        }
         if let result = detail.checkResult {
+            if staging.isReal {
+                Text("Commit: \(result.job.sha)").textSelection(.enabled)
+                Text("Source digest: \(result.job.sourceDigest)").textSelection(.enabled)
+            }
             Text("Exit: \(result.exit)").accessibilityIdentifier("private-staging-exit")
             transcript("Standard output", result.stdout)
             transcript("Standard error", result.stderr)
@@ -78,6 +95,7 @@ struct NamedRunnerStagingDetail: View {
         if let digest = detail.digest { Text("Result digest: \(digest)").textSelection(.enabled) }
         switch status.disk {
         case .none: Text("Storage: No stopped allocation observed")
+        case .unknown: Text("Storage: Stop unconfirmed · Allocation kept if created")
         case .retained:
             Text(status.releaseAuthorized ? "Storage: Retained · Awaiting deletion confirmation" : "Storage: Retained")
         case .deleted: Text("Storage: Deleted · Controller confirmed")

@@ -28,8 +28,8 @@ public struct DesktopDesignPreview: View {
       if usePerformanceFleet {
         DesktopPerformanceFixtures.mainView(selection: $performanceSelectedID)
       } else {
-    MainView(pods: Self.pods + (recoveryFixtures.continuationPod.map { [$0] } ?? []) + stagingPods, managedPods: DesktopKnowledgeFixtures.managedPods, managedPodAPI: knowledge.api, selectedManagedPodId: $knowledge.selectedManagedID, scheduledJobs: scheduleFixtures.jobs, scheduledJobTemplates: scheduleFixtures.templates, selectedSessionId: $selectedID,
-      isConnected: true, connectionLabel: "Design fixtures", connectionState: staging == nil ? "Sample data" : "Private staging",
+    MainView(pods: visiblePods, managedPods: DesktopKnowledgeFixtures.managedPods, managedPodAPI: knowledge.api, selectedManagedPodId: $knowledge.selectedManagedID, scheduledJobs: scheduleFixtures.jobs, scheduledJobTemplates: scheduleFixtures.templates, selectedSessionId: $selectedID,
+      isConnected: true, connectionLabel: "Design fixtures", connectionState: staging?.isReal == true ? "Private local VM" : staging == nil ? "Sample data" : "Private staging",
       actions: recoveryFixtures.applying(to: Self.fixtureActions),
       profileNames: MockProfiles.all.map(\.name), profileDetails: MockProfiles.all,
       configurationActions: configurationActions,
@@ -83,8 +83,9 @@ public struct DesktopDesignPreview: View {
       .toolbar {
         ToolbarItem(placement: .principal) {
         HStack {
-          Text(staging == nil ? "Design fixtures · sample data" : "Design fixtures · private staging").font(.caption)
-          Menu("Fixture options") {
+          Text(staging?.isReal == true ? "This MacBook · Real Linux VM" :
+            staging == nil ? "Design fixtures · sample data" : "Design fixtures · private staging").font(.caption)
+          if staging?.isReal != true { Menu("Fixture options") {
             Menu("Recovery scenario") {
               ForEach(DesktopRecoveryFixtures.Scenario.allCases) { scenario in
                 Button(scenario.rawValue) {
@@ -101,7 +102,7 @@ public struct DesktopDesignPreview: View {
             Toggle("Simulate schedule save failure", isOn: $scheduleFixtures.failWrites)
             Toggle("Simulate memory save failure", isOn: $knowledge.failWrites)
             Toggle("Simulate analytics load failure", isOn: $simulateAnalyticsFailure)
-          }.menuStyle(.borderlessButton).fixedSize()
+          }.menuStyle(.borderlessButton).fixedSize() }
         }.foregroundStyle(.secondary)
       }
       ToolbarItem(placement: .primaryAction) {
@@ -128,6 +129,11 @@ public struct DesktopDesignPreview: View {
           try? await Task.sleep(for: .seconds(1))
         }
       }
+  }
+
+  private var visiblePods: [Pod] {
+    if staging?.isReal == true { return stagingPods }
+    return Self.pods + (recoveryFixtures.continuationPod.map { [$0] } ?? []) + stagingPods
   }
 
   private var stagingPods: [Pod] {

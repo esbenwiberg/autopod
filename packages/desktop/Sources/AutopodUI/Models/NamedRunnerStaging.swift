@@ -5,9 +5,20 @@ import Observation
 
 public struct NamedRunnerStagingAdapter: Sendable {
     public static let check = "pr-test-report-v1"
+    static let baseline = "73928abd3900d2cbd8ae1777246d16e926de4876"
+    static let config = "sha256:54600abfa346b54cc533e5b61b0aaf6fa9c992ec26bc2ef0a1e7204c2f53c7c2"
+    static let diskError = "Free at least 24 GiB on the preview volume, then try again. Existing disks were kept."
     private let socketPath: String
+    let real: Bool
 
-    public init(socketPath: String) { self.socketPath = socketPath }
+    public init(socketPath: String, real: Bool = false) {
+        self.socketPath = socketPath
+        self.real = real
+    }
+
+    static func matchesMode(_ mode: String?, real: Bool) -> Bool {
+        real ? mode == "real" : mode == nil
+    }
 
     public struct Target: Codable, Hashable, Sendable {
         public let id, generation: String
@@ -21,11 +32,22 @@ public struct NamedRunnerStagingAdapter: Sendable {
 
     public struct Job: Decodable, Equatable, Sendable {
         public let runner, sha, sourceDigest, command, target, config: String
+        public let recipe: String?
+        var isRealCheck: Bool {
+            func digest(_ value: String?) -> Bool {
+                guard let value, value.utf8.count == 64 else { return false }
+                return value.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil
+            }
+            return runner == "macbook" && sha == NamedRunnerStagingAdapter.baseline
+                && command == NamedRunnerStagingAdapter.check && target == "linux/arm64"
+                && config == NamedRunnerStagingAdapter.config && digest(recipe) && digest(sourceDigest)
+        }
     }
 
     public struct Preview: Decodable, Equatable, Sendable {
         public let target: Target
         public let job: Job
+        let mode: String?
     }
 
     public struct Submission: Decodable, Identifiable, Sendable {
@@ -37,11 +59,12 @@ public struct NamedRunnerStagingAdapter: Sendable {
 
     struct Binding: Codable, Equatable, Sendable {
         let attempt, allocation, runner, generation, input, launch: String
+        let deviceId: String?
     }
 
     public struct Status: Decodable, Sendable {
         public enum Phase: String, Decodable, Sendable { case queued, running, finished }
-        public enum Disk: String, Decodable, Sendable { case none, retained, deleted }
+        public enum Disk: String, Decodable, Sendable { case none, unknown, retained, deleted }
         public enum Outcome: String, Decodable, Sendable { case pending, passed, failed }
         public enum Availability: String, Decodable, Sendable { case online, offline, revoked }
         public let sequence: Int
@@ -80,6 +103,8 @@ public struct NamedRunnerStagingAdapter: Sendable {
         }
         public let attempt: String
         public let status: Status
+        let mode: String?
+        let infrastructure: String?
         let result: Delivered?
         public var digest: String? { result?.digest }
         public var checkResult: CheckResult? {
@@ -91,6 +116,7 @@ public struct NamedRunnerStagingAdapter: Sendable {
             guard hash == result.digest,
                   let decoded = try? JSONDecoder().decode(CheckResult.self, from: bytes),
                   decoded.binding == binding, decoded.job.command == NamedRunnerStagingAdapter.check,
+                  mode != "real" || (decoded.job.isRealCheck && binding.deviceId == status.target.id),
                   (0...255).contains(decoded.exit), decoded.stdout.valid, decoded.stderr.valid,
                   status.status == .finished,
                   status.outcome == (decoded.exit == 0 ? .passed : .failed) else { return nil }
@@ -98,17 +124,18 @@ public struct NamedRunnerStagingAdapter: Sendable {
         }
         public var canRelease: Bool {
             status.disk == .retained && !status.startUnresolved && !status.releaseAuthorized
-                && status.availability != .revoked && checkResult != nil
+                && status.availability != .revoked && infrastructure == nil && checkResult != nil
         }
     }
 
-    enum Failure: LocalizedError {
-        case unavailable, denied, invalidEvidence
+    enum Failure: LocalizedError, Equatable {
+        case unavailable, denied, invalidEvidence, disk
         var errorDescription: String? {
             switch self {
             case .unavailable: "Private staging controller unavailable."
             case .denied: "Private staging request denied. Check the selected device and generation."
             case .invalidEvidence: "Private staging returned inconsistent evidence."
+            case .disk: NamedRunnerStagingAdapter.diskError
             }
         }
     }
@@ -128,20 +155,28 @@ public struct NamedRunnerStagingAdapter: Sendable {
         let error: String?
     }
 
-    func device() async throws -> Target? {
-        struct Response: Decodable, Sendable { let device: Device? }
+    func device() async throws -> (target: Target?, readiness: String?) {
+        struct Response: Decodable, Sendable {
+            let device: Device?
+            let mode, readiness: String?
+        }
         let response: Response = try await send(Request(op: "device"))
-        return response.device?.target
+        guard Self.matchesMode(response.mode, real: real) else { throw Failure.invalidEvidence }
+        return (response.device?.target, response.readiness)
     }
 
     func preview(target: Target, check: String, placement: String) async throws -> Preview {
         let response: Preview = try await send(
             Request(op: "preview", placement: placement, check: check, target: target))
-        guard response.target == target, response.job.command == Self.check else { throw Failure.invalidEvidence }
+        guard response.target == target, response.job.command == Self.check,
+              Self.matchesMode(response.mode, real: real),
+              !real || response.job.isRealCheck else { throw Failure.invalidEvidence }
         return response
     }
 
     func submit(_ preview: Preview, key: String) async throws -> String {
+        guard Self.matchesMode(preview.mode, real: real),
+              !real || preview.job.isRealCheck else { throw Failure.invalidEvidence }
         struct Response: Decodable, Sendable { let attempt: String }
         let response: Response = try await send(Request(op: "submit", placement: "named-runner",
             check: preview.job.command, target: preview.target, key: key))
@@ -167,8 +202,10 @@ public struct NamedRunnerStagingAdapter: Sendable {
     func detail(_ submission: Submission) async throws -> Detail {
         let response: Detail = try await send(Request(op: "detail", attempt: submission.attempt))
         guard response.attempt == submission.attempt, response.status.target == submission.target,
+              Self.matchesMode(response.mode, real: real),
               response.status.binding.map({
                   $0.attempt == response.attempt && $0.generation == submission.target.generation
+                    && (!real || $0.deviceId == submission.target.id)
               }) ?? true,
               (response.status.status != .finished && response.status.receipt == nil && response.result == nil)
                 || response.checkResult != nil,
@@ -191,6 +228,7 @@ public struct NamedRunnerStagingAdapter: Sendable {
             let bytes = try JSONEncoder().encode(request) + Data([10])
             let reply = try JSONDecoder().decode(Reply<Value>.self, from: exchange(bytes))
             guard let value = reply.ok else {
+                if real && reply.error == Self.diskError { throw Failure.disk }
                 throw reply.error == nil ? Failure.invalidEvidence : Failure.denied
             }
             return value
@@ -282,6 +320,11 @@ public final class NamedRunnerStagingStore {
     public private(set) var attempts: [Adapter.Submission] = []
     public private(set) var details: [String: Adapter.Detail] = [:]
     public private(set) var errorMessage: String?
+    private(set) var readiness: String?
+    public var isReal: Bool { adapter.real }
+    public var placementLabel: String {
+        isReal ? "This MacBook · Real Linux VM" : "Private simulated check"
+    }
 
     public init(adapter: Adapter) { self.adapter = adapter }
 
@@ -294,13 +337,15 @@ public final class NamedRunnerStagingStore {
             var refreshed: [String: Adapter.Detail] = [:]
             for attempt in submissions { refreshed[attempt.id] = try await adapter.detail(attempt) }
             guard generation == refreshGeneration else { return }
-            target = device
+            target = device.target
+            readiness = device.readiness
             attempts = submissions
             details = refreshed
             errorMessage = nil
         } catch {
             guard generation == refreshGeneration else { return }
             target = nil
+            readiness = nil
             details = [:]
             errorMessage = "Private staging evidence unavailable. Waiting to reconnect."
         }

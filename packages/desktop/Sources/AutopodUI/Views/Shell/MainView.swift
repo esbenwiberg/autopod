@@ -747,8 +747,8 @@ public struct MainView: View {
         .toolbar {
             if let staging = configurationActions?.namedRunnerStaging {
                 ToolbarItem(placement: .primaryAction) {
-                    Menu("Private staging") {
-                        Button("New staging check…") { showCreateSheet = true }
+                    Menu(staging.isReal ? "Local VM Check" : "Private staging") {
+                        Button(staging.isReal ? "New check…" : "New staging check…") { showCreateSheet = true }
                             .accessibilityIdentifier("private-staging-new")
                         ForEach(staging.attempts) { attempt in
                             Button("Open \(attempt.id)") { openFleetPod(attempt.id) }

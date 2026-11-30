@@ -10,7 +10,7 @@ function allocationPath(root, allocation) {
   return join(root, allocation);
 }
 
-function diskIdentity(path) {
+export function diskIdentity(path) {
   try {
     const stat = lstatSync(path, { bigint: true });
     requireThat(

@@ -26,8 +26,13 @@ export function frames(socket, receive) {
 
 const frame = (value) => `${JSON.stringify(value)}\n`;
 
-export async function listenStaging(root, controller, afterCommit = () => false) {
-  const endpoint = mkdtempSync(join(privateRoot(root), 'stage-'));
+export async function listenStaging(
+  root,
+  controller,
+  afterCommit = () => false,
+  endpointRoot = root,
+) {
+  const endpoint = mkdtempSync(join(privateRoot(endpointRoot), 'stage-'));
   const path = join(endpoint, 'socket');
   const sessions = new Map();
   const server = createServer((socket) => {
@@ -104,6 +109,9 @@ export async function connectStaging(path) {
     socket.once('error', reject);
   });
   return {
+    get connected() {
+      return !socket.destroyed;
+    },
     request(value) {
       if (socket.destroyed) return Promise.reject(new Error('IPC disconnected'));
       if (pending) return Promise.reject(new Error('IPC request already pending'));
