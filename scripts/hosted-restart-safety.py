@@ -189,11 +189,12 @@ class Docker(http.client.HTTPConnection):
         info = self.get("/info")
         require(isinstance(info, dict) and isinstance(info.get("ID"), str) and ENGINE_ID.fullmatch(info["ID"])
                 and type(info.get("Containers")) is int and 0 <= info["Containers"] <= 4096
-                and type(info.get("ContainersRunning")) is int and info["ContainersRunning"] == 0
+                and type(info.get("ContainersRunning")) is int
+                and 0 <= info["ContainersRunning"] <= info["Containers"]
                 and type(info.get("ContainersPaused")) is int and info["ContainersPaused"] == 0
                 and info["Swarm"]["LocalNodeState"] == "inactive",
                 "Docker engine identity or idle state is unverified")
-        return (st.st_dev, st.st_ino, info["ID"]), info["Containers"]
+        return (st.st_dev, st.st_ino, info["ID"]), info["Containers"], info["ContainersRunning"]
 
     def inventory(self):
         rows = self.get("/containers/json?all=1")
@@ -207,14 +208,19 @@ class Docker(http.client.HTTPConnection):
             ids.add(row["Id"])
         return ids
 
-    def check_exited(self, cid, pid):
+    def inspect_exited(self, cid):
         live = self.get("/containers/" + cid + "/json")
         require(isinstance(live, dict) and live.get("Id") == cid,
                 "Docker inspect does not match the exact container")
-        state, config, host = live["State"], live["Config"], live["HostConfig"]
+        state = live["State"]
         require(state["Status"] == "exited" and type(state["Pid"]) is int and state["Pid"] == 0
                 and all(state[key] is False for key in ("Running", "Paused", "Restarting", "Dead")),
                 "Docker inspect does not confirm exited execution")
+        return live
+
+    def check_exited(self, cid, pid):
+        live = self.inspect_exited(cid)
+        config, host = live["Config"], live["HostConfig"]
         labels = config["Labels"] if config["Labels"] is not None else {}
         require(isinstance(config["Env"], list)
                 and [v for v in config["Env"] if v.startswith("POD_ID=")] == ["POD_ID=" + pid]
@@ -500,6 +506,13 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase):
                 except (Refusal, KeyError, TypeError, ValueError) as error:
                     reason = str(error) if isinstance(error, Refusal) else "malformed execution evidence"
                     raise Refusal(f'{pod["id"]}: {reason}') from error
+            if identity[2]:
+                # A stale /info running count must not hide real work. The complete
+                # inventory must agree with exact inspect for every remaining ID.
+                # Claimed IDs already passed inspect and stronger ownership checks.
+                require(len(inventory) <= 128, "too many containers to verify a conflicting running count")
+                for cid in sorted(inventory - claimed):
+                    docker.inspect_exited(cid)
             require(docker.inventory() == inventory and docker.identity() == identity,
                     "Docker inventory or engine changed during qualification")
         db.rollback()
