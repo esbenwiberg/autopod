@@ -118,14 +118,20 @@ export function admission(db, request, launch, job) {
       if (job) {
         const spec = jobSpec(job);
         requireThat(
-          request.os === 'linux' && request.runner === spec.runner &&
-            JSON.stringify(request.job) === JSON.stringify(spec) && launch === jobLaunch(spec),
+          request.os === 'linux' &&
+            request.runner === spec.runner &&
+            JSON.stringify(request.job) === JSON.stringify(spec) &&
+            launch === jobLaunch(spec),
           'incompatible job dispatch',
         );
         input = launch.slice('local-check:'.length);
       } else {
-        requireThat(request.os === 'linux' && request.fixture === fixture &&
-          !launch.startsWith('local-check:'), 'incompatible guest');
+        requireThat(
+          request.os === 'linux' &&
+            request.fixture === fixture &&
+            !launch.startsWith('local-check:'),
+          'incompatible guest',
+        );
       }
       requireThat(runnerIds.includes(request.runner), 'unknown runner');
       requireThat(
