@@ -63,6 +63,10 @@ internal enum LaunchComposerJSON {
   }
 
   static func submission(_ request: ComposableLaunchRequest, preview: EffectiveLaunchPreview) throws -> ComposableLaunchRequest {
+    if let reason = LiveExecutionTarget.blockingReason(forField: request.overrides?.execution?["target"])
+        ?? LiveExecutionTarget.blockingReason(forField: preview.fields["resolvedExecution"]?["target"]) {
+      throw LaunchJSONError.invalid(reason)
+    }
     try request.validateParentEnrollment()
     guard !preview.digest.isEmpty else { throw LaunchJSONError.invalid("A fresh launch preview is required.") }
     if request.requireParentEnrollment == true {

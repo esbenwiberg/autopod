@@ -145,9 +145,9 @@ public final class NamedRunnerFixtures {
 
     public func nextEventLabel(for attempt: Attempt) -> String? {
         guard vectors.events.indices.contains(attempt.nextEvent) else { return nil }
-        switch vectors.events[attempt.nextEvent].status {
-        case _ where vectors.events[attempt.nextEvent].sequence <= attempt.state.sequence:
-            return "Replay stale sample event"
+        let event = vectors.events[attempt.nextEvent]
+        if event.sequence <= attempt.state.sequence { return "Replay stale sample event" }
+        switch event.status {
         case .running: return "Simulate runner coming online and starting"
         case .finished: return "Simulate check result"
         case .queued: return "Simulate queue event"

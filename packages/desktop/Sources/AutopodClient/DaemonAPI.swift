@@ -248,6 +248,9 @@ public actor DaemonAPI {
   }
 
   public func resolveLaunch(_ body: ComposableLaunchRequest) async throws -> EffectiveLaunchPreview {
+    if let reason = LiveExecutionTarget.blockingReason(forField: body.overrides?.execution?["target"]) {
+      throw DaemonError.badRequest(reason)
+    }
     try body.validateSavedDelegation(requirePreview: false)
     let preview: EffectiveLaunchPreview = try await request("POST", "/launch/resolve", body: encode(body),
       delegate: body.delegation == nil ? nil : RefuseDaemonRedirect())
@@ -265,6 +268,9 @@ public actor DaemonAPI {
     try await request("GET", "/pods/\(podId)/configuration")
   }
   public func launchPod(_ body: ComposableLaunchRequest) async throws -> SessionResponse {
+    if let reason = LiveExecutionTarget.blockingReason(forField: body.overrides?.execution?["target"]) {
+      throw DaemonError.badRequest(reason)
+    }
     try body.validateParentEnrollment()
     try body.validateSavedDelegation(requirePreview: true)
     return try await request("POST", "/pods", body: encode(body),
@@ -497,7 +503,10 @@ public actor DaemonAPI {
   }
 
   public func createPod(_ body: CreateSessionRequest) async throws -> SessionResponse {
-    try await request("POST", "/pods", body: try encode(body))
+    if let reason = LiveExecutionTarget.blockingReason(for: body.executionTarget) {
+      throw DaemonError.badRequest(reason)
+    }
+    return try await request("POST", "/pods", body: try encode(body))
   }
 
   static let approvalTimeout: TimeInterval = 300

@@ -74,6 +74,7 @@ public struct CreateSessionSheet: View {
         if executionTarget != "profile" { return executionTarget }
         return selectedProfileDetail?.executionTarget.rawValue ?? "local"
     }
+    private var placementError: String? { LiveExecutionTarget.blockingReason(for: effectiveExecutionTarget) }
     private let agentModes = [("auto", "Agent"), ("interactive", "Interactive")]
     private let outputTargets = [
         ("pr", "Pull Request"),
@@ -90,7 +91,7 @@ public struct CreateSessionSheet: View {
 
     private var isInteractive: Bool { agentMode == "interactive" }
     private var canCreate: Bool {
-        if isSubmitting || selectedProfile.isEmpty { return false }
+        if isSubmitting || selectedProfile.isEmpty || placementError != nil { return false }
         if isInteractive { return true }
         switch taskSource {
         case .manual:
@@ -483,6 +484,9 @@ public struct CreateSessionSheet: View {
             Divider()
 
             // Actions
+            if let placementError {
+                Text(placementError).font(.caption).foregroundStyle(.orange).padding(.horizontal, 16)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { isPresented = false }
@@ -719,6 +723,7 @@ public struct CreateSessionSheet: View {
     }
 
     private func submit() async {
+        guard canCreate else { return }
         isSubmitting = true
         errorMessage = nil
         defer { isSubmitting = false }

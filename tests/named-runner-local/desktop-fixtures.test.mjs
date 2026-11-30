@@ -36,9 +36,11 @@ test('inventory distinguishes offline, incompatible, revoked and unknown by stab
 test('failed result has a receipt and retained disk, followed by an older event', () => {
   const [queued, running, failed, stale] = vectors.events;
   assert.equal(queued.status, 'queued');
+  assert.equal(queued.availability, 'offline');
   assert.equal(queued.outcome, 'pending');
   assert.equal(queued.disk, 'none');
   assert.equal(running.status, 'running');
+  assert.equal(running.availability, 'online');
   assert.ok(running.sequence > queued.sequence);
   assert.ok(failed.sequence > running.sequence);
   assert.equal(failed.status, 'finished');

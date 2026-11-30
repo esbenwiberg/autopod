@@ -206,6 +206,10 @@ struct LaunchConfigurationEditor: View {
           }
         })) {
           Text("Profile default").tag("")
+          if let target = request.overrides?.execution?["target"]?.string,
+             !target.isEmpty, !LiveExecutionTarget.supports(target) {
+            Text("Unsupported (\(target))").tag(target)
+          }
           ForEach(["local", "sandbox"], id: \.self) { target in
             Text(target == "local" ? "Docker" : "Hosted sandbox").tag(target).disabled(!(actions.capabilities["execution"]?.array?.first { $0["target"]?.string == target }?["available"]?.bool ?? false))
           }
