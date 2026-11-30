@@ -225,7 +225,8 @@ export function stagingController(root, { now = Date.now, fixedJob = pinnedJob }
       });
     },
     runner(request, session) {
-      const fields = requestFields.get(request?.op);
+      const fields =
+        real && request?.op === 'claim' ? ['runner', 'attempt'] : requestFields.get(request?.op);
       requireThat(fields, 'unknown runner operation');
       requireThat(
         Object.keys(request).length === fields.length + 1 &&
@@ -270,7 +271,9 @@ export function stagingController(root, { now = Date.now, fixedJob = pinnedJob }
           requireThat(request.runner === fixedJob.runner, 'runner identity mismatch');
           const target = deviceTarget(device);
           const pending = state.jobs.filter((job) => !job.deleted);
-          const job = pending.find((item) => exact(target, item.target));
+          const job = pending.find(
+            (item) => exact(target, item.target) && (!real || item.attempt === request.attempt),
+          );
           if (!job) {
             return { waiting: pending.length ? 'fenced' : 'empty' };
           }
@@ -297,6 +300,10 @@ export function stagingController(root, { now = Date.now, fixedJob = pinnedJob }
         switch (request.op) {
           case 'start':
             requireThat(!job.started, 'start already recorded; execution may be uncertain');
+            requireThat(
+              !real || !state.jobs.some((item) => item.started && !item.receipt),
+              'another Tart attempt is still in custody without a receipt',
+            );
             job.started = true;
             return { granted: true };
           case 'stopped':

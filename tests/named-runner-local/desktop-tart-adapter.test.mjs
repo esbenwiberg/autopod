@@ -107,7 +107,7 @@ test('a disconnected start grant stays uncertain after restart and never starts 
   await assert.rejects(f.pump(), /disconnected/);
   await f.reopen();
   assert.deepEqual(await f.request('submit', f.draft), { attempt });
-  await assert.rejects(f.pump(), /allocation identity mismatch/);
+  await assert.rejects(f.pump(), /ENOENT/);
   const detail = await f.request('detail', { attempt });
   assert.equal(detail.status.startUnresolved, true);
   assert.equal(detail.status.outcome, 'pending');
@@ -154,4 +154,38 @@ test('a sealed result interrupted before the stop commit can only be recovered a
   assert.equal(recovered.result.bytes, f.bytes);
   assert.equal(recovered.status.disk, 'retained');
   assert.equal(f.starts, 1);
+});
+
+test('a later attempt can run while a received disk stays retained, and release targets only its own disk', async (t) => {
+  const f = await fixture(t);
+  const first = await f.request('submit', f.draft);
+  const second = await f.request('submit', { ...f.draft, key: 'next-explicit-run' });
+  const detail = ({ attempt }) => f.request('detail', { attempt });
+  await f.pump();
+  await f.pump();
+  assert.equal((await detail(second)).status.status, 'queued');
+  assert.equal(f.starts, 1);
+  await f.finish();
+  await f.pump();
+  const firstDisk = f.disk;
+  const firstResult = await detail(first);
+  assert.equal(firstResult.status.disk, 'retained');
+  await f.pump();
+  await f.finish();
+  await f.pump();
+  const secondResult = await detail(second);
+  assert.equal(secondResult.status.disk, 'retained');
+  const secondDisk = f.disk;
+  assert.notEqual(firstDisk, secondDisk);
+  assert.ok(existsSync(firstDisk) && existsSync(secondDisk));
+  assert.equal(f.starts, 2);
+  await f.request('release', {
+    ...first,
+    binding: firstResult.status.binding,
+    receipt: firstResult.status.receipt,
+  });
+  await f.pump();
+  assert.equal((await detail(first)).status.disk, 'deleted');
+  assert.ok(!existsSync(firstDisk) && existsSync(secondDisk));
+  assert.deepEqual((await detail(second)).result, secondResult.result);
 });

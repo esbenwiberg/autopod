@@ -1,9 +1,9 @@
-import { statfsSync } from 'node:fs';
+import { mkdirSync, statfsSync } from 'node:fs';
 import { join } from 'node:path';
 import { jobSpec, validateBinding } from './job.mjs';
 import { diskIdentity, exportResult, removeReleased } from './runner.mjs';
 import { baseline } from './staging-state.mjs';
-import { exact, openStore, requireThat, transaction } from './store.mjs';
+import { exact, openStore, privateRoot, requireThat, transaction } from './store.mjs';
 
 const minimum = 24n * 1024n ** 3n;
 export const diskError =
@@ -22,12 +22,21 @@ export function desktopTartAdapter(path, job, native) {
       JSON.stringify(job) === JSON.stringify(jobSpec(job)),
     'unexpected real preview job',
   );
-  const { root, db } = openStore(path);
+  const root = privateRoot(path);
   const pending = new Map();
   const failed = new Set();
-  const read = (binding) => transaction(db, () => exact(db, binding, { allowDeleted: true }));
+  const custody = (binding) => join(root, binding.attempt);
+  const journal = (binding, work) => {
+    const { db } = openStore(custody(binding));
+    try {
+      return transaction(db, () => work(db));
+    } finally {
+      db.close();
+    }
+  };
+  const read = (binding) => journal(binding, (db) => exact(db, binding, { allowDeleted: true }));
   const enroll = ({ runner, generation }) => ({ runner, generation });
-  const disk = (binding) => join(root, binding.allocation);
+  const disk = (binding) => join(custody(binding), binding.allocation);
   const stopped = async (binding, row) => {
     requireThat(
       row.disk && diskIdentity(disk(binding)) === row.disk,
@@ -45,7 +54,6 @@ export function desktopTartAdapter(path, job, native) {
   }
   return {
     preflight,
-    close: () => db.close(),
     async execute(client, assignment, target, status) {
       const { binding, job: assigned } = assignment;
       validateBinding(job, binding);
@@ -61,15 +69,13 @@ export function desktopTartAdapter(path, job, native) {
         const grant = await client.request({ op: 'start', binding });
         requireThat(grant.granted === true && client.connected, 'live start grant required');
         requireThat(!preflight(), diskError);
-        transaction(db, () => {
-          db.prepare('INSERT OR IGNORE INTO runners VALUES (?, ?, 1)').run(
+        // Each attempt keeps its own supervisor journal and disk. The
+        // controller serializes execution while older received disks remain.
+        mkdirSync(custody(binding), { mode: 0o700 });
+        journal(binding, (db) => {
+          db.prepare('INSERT INTO runners VALUES (?, ?, 1)').run(
             binding.runner,
             binding.generation,
-          );
-          requireThat(
-            db.prepare('SELECT generation FROM runners WHERE id = ?').get(binding.runner)
-              ?.generation === binding.generation && !diskIdentity(disk(binding)),
-            'native generation or allocation changed',
           );
           db.prepare(`
             INSERT INTO attempts(attempt, allocation, runner, generation, input, launch, phase)
@@ -89,7 +95,7 @@ export function desktopTartAdapter(path, job, native) {
         });
         const run = Promise.resolve().then(() => {
           requireThat(client.connected, 'live start grant required');
-          return native.start(root, enroll(binding), binding);
+          return native.start(custody(binding), enroll(binding), binding);
         });
         pending.set(binding.attempt, run);
         void run
@@ -115,7 +121,7 @@ export function desktopTartAdapter(path, job, native) {
         return;
       }
       if (recoverable) {
-        transaction(db, () => {
+        journal(binding, (db) => {
           const current = exact(db, binding);
           requireThat(
             ['running', 'stopped'].includes(current.phase) && current.seal === row.seal,
@@ -129,7 +135,7 @@ export function desktopTartAdapter(path, job, native) {
       failed.delete(binding.attempt);
       await client.request({ op: 'stopped', binding });
       if (!row.seal) return;
-      const bytes = exportResult(root, enroll(binding), binding);
+      const bytes = exportResult(custody(binding), enroll(binding), binding);
       return client.request({ op: 'result', binding, bytes });
     },
     describe(binding, status) {
@@ -149,12 +155,13 @@ export function desktopTartAdapter(path, job, native) {
       return 'Start or stop is unconfirmed. Keep the allocation for recovery.';
     },
     async release(client, binding, receipt) {
+      validateBinding(job, binding);
       const status = await client.request({ op: 'release-status', binding, receipt });
       requireThat(status.released && receipt === binding.allocation, 'exact release required');
       const row = read(binding);
       if (row.phase !== 'deleted') {
         if (row.phase !== 'deleting' || diskIdentity(disk(binding))) await stopped(binding, row);
-        transaction(db, () => {
+        journal(binding, (db) => {
           const current = exact(db, binding);
           requireThat(
             current.seal && ['stopped', 'deleting'].includes(current.phase),
@@ -162,7 +169,7 @@ export function desktopTartAdapter(path, job, native) {
           );
           db.prepare('UPDATE attempts SET released = 1 WHERE attempt = ?').run(binding.attempt);
         });
-        removeReleased(root, enroll(binding), binding);
+        removeReleased(custody(binding), enroll(binding), binding);
       }
       return client.request({ op: 'deleted', binding, receipt });
     },

@@ -314,8 +314,9 @@ signed app:
 
    ```bash
    STATE="$HOME/.autopod-tart-preview"
+   ATTEMPT='<attempt from the detail>'
    ALLOCATION='<allocation from the detail>'
-   VM="$STATE/runner/$ALLOCATION"
+   VM="$STATE/runner/$ATTEMPT/$ALLOCATION"
    BUILDER="$STATE/prepared/preparer/tart/vms/local-build/disk.img"
    TART_HOME="$VM/tart" TART_NO_AUTO_PRUNE=1 /opt/homebrew/bin/tart get selected-check --format json
    stat -f '%d:%i' "$VM/tart/vms/selected-check/disk.img" "$BUILDER"

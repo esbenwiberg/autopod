@@ -40,10 +40,16 @@ def private(path):
     return path
 
 
+def disk_warning(root):
+    if shutil.disk_usage(root).free < 24 * 1024**3:
+        return (f'Free at least 24 GiB on the volume containing {root}, then try again. '
+                'Existing disks were kept.')
+    return None
+
+
 def disk_check(root):
-    require(shutil.disk_usage(root).free >= 24 * 1024**3,
-            f'Free at least 24 GiB on the volume containing {root}, then run this command again. '
-            'Existing disks were kept.')
+    warning = disk_warning(root)
+    require(warning is None, warning)
 
 
 def sha(path):
@@ -194,7 +200,12 @@ def main(args):
     verify_app()
     sp.run(['/usr/bin/open', '-n', '-a', APP, '--args',
             f'--private-staging-socket={path}', '--private-staging-real'], check=True)
-    print(f'Ready: This MacBook · Real Linux VM. Choose Preview in Autopod Preview.\nEvidence: {root}')
+    warning = disk_warning(root)
+    if warning:
+        print(f'Autopod Preview opened for existing attempts. {warning}')
+    else:
+        print('Ready: This MacBook · Real Linux VM. Choose Preview in Autopod Preview.')
+    print(f'Evidence: {root}')
     return 0
 
 

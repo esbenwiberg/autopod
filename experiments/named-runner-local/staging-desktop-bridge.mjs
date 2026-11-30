@@ -75,7 +75,7 @@ export async function startDesktopStaging(
         const client = await connectStaging(ipc.path);
         try {
           await client.request({ op: 'authenticate', ...auth });
-          const assignment = await client.request({ op: 'claim', runner: job.runner });
+          const assignment = await client.request({ op: 'claim', runner: job.runner, attempt });
           if (assignment.binding?.attempt !== attempt) return;
           if (status.releaseAuthorized) {
             await adapter.release(client, assignment.binding, status.receipt);
@@ -201,7 +201,6 @@ export async function startDesktopStaging(
     await runner?.close();
     await ipc?.close();
     await controller?.close();
-    adapter?.close();
     if (real) rmdirSync(endpoint);
   };
   try {

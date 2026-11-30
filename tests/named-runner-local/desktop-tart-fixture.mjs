@@ -14,6 +14,7 @@ import { digest, openStore } from '../../experiments/named-runner-local/store.mj
 export async function desktopTartFixture(root, { invalidFrame = false, auto = false } = {}) {
   let bridge;
   const runs = [];
+  const disks = new Set();
   const job = jobSpec({
     runner: 'macbook',
     sha: baseline,
@@ -40,7 +41,7 @@ export async function desktopTartFixture(root, { invalidFrame = false, auto = fa
       availableBytes: () => free,
       clock,
       observeStopped(path) {
-        assert.equal(path, disk);
+        assert.ok(disks.has(path));
         assert.ok(observations && existsSync(join(path, 'disk.img')));
       },
       start(state, enrollment, binding) {
@@ -58,6 +59,7 @@ export async function desktopTartFixture(root, { invalidFrame = false, auto = fa
             prepare(path, grant) {
               assert.deepEqual(grant, binding);
               disk = path;
+              disks.add(path);
               writeFileSync(join(path, 'disk.img'), 'retained Tart disk placeholder');
             },
             start() {
@@ -149,7 +151,7 @@ export async function desktopTartFixture(root, { invalidFrame = false, auto = fa
       return booted;
     },
     interruptedAfterSeal(attempt) {
-      const { db } = openStore(join(root, 'runner'));
+      const { db } = openStore(join(root, 'runner', attempt));
       try {
         const row = db.prepare('SELECT phase, seal FROM attempts WHERE attempt = ?').get(attempt);
         assert.ok(row.phase === 'stopped' && row.seal);
