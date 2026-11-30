@@ -1,4 +1,4 @@
-import { mkdirSync, realpathSync } from 'node:fs';
+import { chmodSync, mkdirSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { frames } from './staging-ipc.mjs';
@@ -11,7 +11,7 @@ const fields = {
   device: [],
   preview: ['placement', 'check', 'target'],
   submit: ['placement', 'check', 'target', 'key'],
-  attempts: [],
+  attempts: ['offset'],
   detail: ['attempt'],
   release: ['attempt', 'binding', 'receipt'],
 };
@@ -53,7 +53,7 @@ export async function startDesktopStaging(directory, { fail = false, auto = true
   let auth;
   const run = async () => {
     const attempts = await admin({ op: 'attempts' });
-    for (const { attempt } of attempts) {
+    for (const { key, attempt } of attempts) {
       const { status } = await detail(attempt);
       if (status.disk === 'deleted' || status.availability === 'revoked') continue;
       if (status.receipt && !status.releaseAuthorized) continue;
@@ -68,7 +68,7 @@ export async function startDesktopStaging(directory, { fail = false, auto = true
       } else {
         await runner.call({ action: 'execute', assignment, fail });
       }
-      evidence(await detail(attempt));
+      evidence({ key, ...(await detail(attempt)) });
       return;
     }
   };
@@ -76,8 +76,16 @@ export async function startDesktopStaging(directory, { fail = false, auto = true
     validate(request);
     switch (request.op) {
       case 'device':
-      case 'attempts':
         return admin(request);
+      case 'attempts': {
+        requireThat(Number.isSafeInteger(request.offset) && request.offset >= 0, 'invalid offset');
+        const attempts = await admin({ op: 'attempts' });
+        const end = request.offset + 16;
+        return {
+          submissions: attempts.slice(request.offset, end),
+          nextOffset: end < attempts.length ? end : null,
+        };
+      }
       case 'preview':
       case 'submit': {
         requireThat(request.placement === placement && request.check === pinnedJob.command,
@@ -142,6 +150,7 @@ export async function startDesktopStaging(directory, { fail = false, auto = true
       server.once('error', reject);
       server.listen(path, resolve);
     });
+    chmodSync(path, 0o600);
     server.maxConnections = 8;
     if (auto) {
       let busy = false;

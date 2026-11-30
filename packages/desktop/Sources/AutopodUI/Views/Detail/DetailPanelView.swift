@@ -346,7 +346,10 @@ public struct DetailPanelView: View {
     }
 
     public var body: some View {
-        if let fixtures = configurationActions?.namedRunnerFixtures,
+        if let staging = configurationActions?.namedRunnerStaging,
+           let submission = staging.attempts.first(where: { $0.id == pod.id }) {
+            NamedRunnerStagingDetail(staging: staging, submission: submission, onClose: onClose)
+        } else if let fixtures = configurationActions?.namedRunnerFixtures,
            let attempt = fixtures.attempts.first(where: { $0.id == pod.id }) {
             NamedRunnerAttemptDetail(fixtures: fixtures, attempt: attempt, onClose: onClose)
         } else {

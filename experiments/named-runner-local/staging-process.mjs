@@ -15,13 +15,20 @@ export async function spawnStaging(role, root) {
     },
   );
   const exited = once(child, 'exit');
-  const receive = async () =>
-    Promise.race([
-      once(child, 'message').then(([reply]) => reply),
-      exited.then(([code, signal]) => {
-        throw new Error(`staging process exited: ${code ?? signal}`);
-      }),
-    ]);
+  const receive = async () => {
+    const abort = new AbortController();
+    const { signal } = abort;
+    try {
+      return await Promise.race([
+        once(child, 'message', { signal }).then(([reply]) => reply),
+        once(child, 'exit', { signal }).then(([code, exitSignal]) => {
+          throw new Error(`staging process exited: ${code ?? exitSignal}`);
+        }),
+      ]);
+    } finally {
+      abort.abort();
+    }
+  };
   let ready;
   try {
     ready = await receive();

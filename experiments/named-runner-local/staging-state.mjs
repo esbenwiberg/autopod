@@ -126,7 +126,7 @@ export function stagingController(root, { now = Date.now } = {}) {
             );
             requireThat(state.jobs.length < 64, 'staging journal full');
             const attempt = randomUUID();
-            state.jobs.push({ key: request.key, attempt, target: deviceTarget(device) });
+            state.jobs.push({ key: request.key, attempt, target: deviceTarget(device), createdAt: now() });
             return { attempt };
           }
           case 'release': {
@@ -170,7 +170,7 @@ export function stagingController(root, { now = Date.now } = {}) {
             };
           }
           case 'attempts':
-            return state.jobs.map(({ key, attempt, target }) => ({ key, attempt, target }));
+            return state.jobs.map(({ key, attempt, target, createdAt }) => ({ key, attempt, target, createdAt }));
           case 'receipt': {
             const job = state.jobs.find(({ attempt }) => attempt === request.attempt);
             requireThat(job?.receipt, 'receipt unavailable');

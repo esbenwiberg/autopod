@@ -23,20 +23,21 @@ async function fixture(t, fail = false) {
   const { device: { id, generation } } = await request('device');
   const selection = { placement: 'named-runner', check: 'pr-test-report-v1',
     target: { id, generation } };
-  return { bridge, request, selection };
+  const attempts = async () => (await request('attempts', { offset: 0 })).submissions;
+  return { bridge, request, selection, attempts };
 }
 
 for (const fail of [false, true]) {
   test(`desktop reopens and reconciles the ${fail ? 'failed' : 'passed'} real attempt`, async (t) => {
-    const { bridge, request, selection } = await fixture(t, fail);
+    const { bridge, request, selection, attempts } = await fixture(t, fail);
     const preview = await request('preview', selection);
     assert.deepEqual(preview, { target: selection.target, job: pinnedJob });
     const submission = { ...selection, target: preview.target, key: 'stable-desktop-request' };
     bridge.dropNextSubmitReply();
     await assert.rejects(request('submit', submission), /disconnected/);
-    const [{ attempt }] = await request('attempts');
+    const [{ attempt }] = await attempts();
     assert.deepEqual(await request('submit', submission), { attempt });
-    assert.equal((await request('attempts')).length, 1);
+    assert.equal((await attempts()).length, 1);
     assert.equal((await request('detail', { attempt })).status.status, 'queued');
     await assert.rejects(request('release', { attempt, binding: { attempt }, receipt: 'wrong' }));
 
@@ -72,7 +73,7 @@ for (const fail of [false, true]) {
 }
 
 test('missing, unknown and changed placement and dead controller fail closed', async (t) => {
-  const { bridge, request, selection } = await fixture(t);
+  const { bridge, request, selection, attempts } = await fixture(t);
   const submit = { ...selection, key: 'untouched' };
   const { target, ...missing } = submit;
   await assert.rejects(request('submit', missing));
@@ -84,10 +85,10 @@ test('missing, unknown and changed placement and dead controller fail closed', a
   await request('preview', selection);
   await bridge.replaceDevice();
   await assert.rejects(request('submit', submit));
-  assert.deepEqual(await request('attempts'), []);
+  assert.deepEqual(await attempts(), []);
   assert.equal((await bridge.inspectRunner()).executions, 0);
   await bridge.crashController();
   await assert.rejects(request('preview', selection));
   await assert.rejects(request('submit', submit));
-  await assert.rejects(request('attempts'));
+  await assert.rejects(attempts());
 });
