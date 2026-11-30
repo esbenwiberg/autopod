@@ -46,7 +46,7 @@ def environment(root):
 
 def ext4(seed, image, label, size, env):
     with image.open('xb') as output:
-        output.truncate(size)
+        output.truncate(((size + 4095) // 4096) * 4096)
     sp.run([MKFS, '-q', '-F', '-t', 'ext4', '-m', '0', '-E', 'root_owner=0:0',
             '-L', label, '-d', seed, image], env=env, check=True, timeout=240)
 
