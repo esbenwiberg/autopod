@@ -19,15 +19,18 @@ const fields = {
 function validate(request) {
   const keys = Object.hasOwn(fields, request?.op) && fields[request.op];
   requireThat(
-    keys && Object.keys(request).length === keys.length + 1 &&
+    keys &&
+      Object.keys(request).length === keys.length + 1 &&
       keys.every((key) => Object.hasOwn(request, key)),
     'unsupported desktop operation',
   );
 }
 
 // Owns the experiment processes independently of all desktop connections.
-export async function startDesktopStaging(directory, { fail = false, auto = true,
-  evidence = () => {} } = {}) {
+export async function startDesktopStaging(
+  directory,
+  { fail = false, auto = true, evidence = () => {} } = {},
+) {
   const root = privateRoot(realpathSync(directory));
   const runnerRoot = join(root, 'runner');
   mkdirSync(runnerRoot, { mode: 0o700 });
@@ -64,7 +67,11 @@ export async function startDesktopStaging(directory, { fail = false, auto = true
       const assignment = await request('claim', { runner: pinnedJob.runner });
       if (assignment.binding?.attempt !== attempt) return;
       if (status.releaseAuthorized) {
-        await runner.call({ action: 'release', binding: assignment.binding, receipt: status.receipt });
+        await runner.call({
+          action: 'release',
+          binding: assignment.binding,
+          receipt: status.receipt,
+        });
       } else {
         await runner.call({ action: 'execute', assignment, fail });
       }
@@ -88,13 +95,21 @@ export async function startDesktopStaging(directory, { fail = false, auto = true
       }
       case 'preview':
       case 'submit': {
-        requireThat(request.placement === placement && request.check === pinnedJob.command,
-          'only the pinned named-runner check is supported');
+        requireThat(
+          request.placement === placement && request.check === pinnedJob.command,
+          'only the pinned named-runner check is supported',
+        );
         const { device } = await admin({ op: 'device' });
         const target = request.target;
-        requireThat(device && !device.revoked && target && Object.keys(target).length === 2 &&
-          device.id === target.id && device.generation === target.generation,
-          'selected device or generation changed');
+        requireThat(
+          device &&
+            !device.revoked &&
+            target &&
+            Object.keys(target).length === 2 &&
+            device.id === target.id &&
+            device.generation === target.generation,
+          'selected device or generation changed',
+        );
         if (request.op === 'preview') return { target, job: pinnedJob };
         return admin({ op: 'submit', key: request.key, job: pinnedJob, target });
       }
@@ -129,7 +144,7 @@ export async function startDesktopStaging(directory, { fail = false, auto = true
         }
         const bytes = JSON.stringify(reply);
         if (Buffer.byteLength(bytes) > bodyLimit) socket.destroy();
-        else socket.end(bytes + '\n');
+        else socket.end(`${bytes}\n`);
       });
     });
   });
@@ -157,22 +172,30 @@ export async function startDesktopStaging(directory, { fail = false, auto = true
       timer = setInterval(async () => {
         if (busy) return;
         busy = true;
-        try { await serialize(run); }
-        catch { evidence({ error: 'Synthetic runner reconciliation unavailable.' }); }
-        finally { busy = false; }
+        try {
+          await serialize(run);
+        } catch {
+          evidence({ error: 'Synthetic runner reconciliation unavailable.' });
+        } finally {
+          busy = false;
+        }
       }, 750);
     }
     return {
-      path, close,
+      path,
+      close,
       pump: () => serialize(run),
-      dropNextSubmitReply: () => { dropSubmit = true; },
+      dropNextSubmitReply: () => {
+        dropSubmit = true;
+      },
       inspectRunner: () => serialize(() => runner.call({ action: 'inspect' })),
       controllerStatus: (attempt) => serialize(() => detail(attempt)),
-      replaceDevice: async () => serialize(async () => {
-        const { device } = await admin({ op: 'device' });
-        await admin({ op: 'revoke', deviceId: device.id });
-        auth = await admin({ test: 'seed-desktop-device' });
-      }),
+      replaceDevice: async () =>
+        serialize(async () => {
+          const { device } = await admin({ op: 'device' });
+          await admin({ op: 'revoke', deviceId: device.id });
+          auth = await admin({ test: 'seed-desktop-device' });
+        }),
       crashController: () => serialize(() => controller.crash()),
     };
   } catch (error) {

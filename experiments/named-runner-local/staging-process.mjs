@@ -43,7 +43,9 @@ export async function spawnStaging(role, root) {
     async call(message) {
       requireThat(child.connected, 'staging process disconnected');
       const response = receive();
-      child.send(message, (error) => { if (error) child.kill(); });
+      child.send(message, (error) => {
+        if (error) child.kill();
+      });
       const reply = await response;
       if (reply.error) throw new Error(reply.error);
       return reply.ok;

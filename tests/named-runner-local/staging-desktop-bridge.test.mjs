@@ -10,19 +10,30 @@ async function fixture(t, fail = false) {
   const root = mkdtempSync('/tmp/ap-bridge-');
   let bridge;
   t.after(async () => {
-    try { await bridge?.close(); }
-    finally { rmSync(root, { recursive: true, force: true }); }
+    try {
+      await bridge?.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
   bridge = await startDesktopStaging(root, { fail, auto: false });
   // Every operation opens a new connection, like Desktop.
   const request = async (op, fields = {}) => {
     const connection = await connectStaging(bridge.path);
-    try { return await connection.request({ op, ...fields }); }
-    finally { await connection.close(); }
+    try {
+      return await connection.request({ op, ...fields });
+    } finally {
+      await connection.close();
+    }
   };
-  const { device: { id, generation } } = await request('device');
-  const selection = { placement: 'named-runner', check: 'pr-test-report-v1',
-    target: { id, generation } };
+  const {
+    device: { id, generation },
+  } = await request('device');
+  const selection = {
+    placement: 'named-runner',
+    check: 'pr-test-report-v1',
+    target: { id, generation },
+  };
   const attempts = async () => (await request('attempts', { offset: 0 })).submissions;
   return { bridge, request, selection, attempts };
 }
@@ -52,12 +63,16 @@ for (const fail of [false, true]) {
     const { receipt, bytes } = delivered.result;
     const result = JSON.parse(bytes);
     assert.equal(result.exit, fail ? 1 : 0);
-    assert.equal(Buffer.from(result[fail ? 'stderr' : 'stdout'].base64, 'base64').toString(),
-      fail ? 'Synthetic check failed\n' : 'Synthetic check passed\n');
+    assert.equal(
+      Buffer.from(result[fail ? 'stderr' : 'stdout'].base64, 'base64').toString(),
+      fail ? 'Synthetic check failed\n' : 'Synthetic check passed\n',
+    );
     assert.equal(digest(bytes), delivered.result.digest);
     const { binding } = delivered.status;
     await assert.rejects(request('release', { attempt, binding, receipt: 'wrong' }));
-    await assert.rejects(request('release', { attempt, binding: { ...binding, generation: 'wrong' }, receipt }));
+    await assert.rejects(
+      request('release', { attempt, binding: { ...binding, generation: 'wrong' }, receipt }),
+    );
     await bridge.pump();
     assert.ok((await bridge.inspectRunner()).allocations[binding.allocation].disk);
     await request('release', { attempt, binding, receipt });
@@ -78,8 +93,11 @@ test('missing, unknown and changed placement and dead controller fail closed', a
   const { target, ...missing } = submit;
   await assert.rejects(request('submit', missing));
   for (const invalid of [
-    { placement: 'local' }, { check: 'ordinary coding task' }, { target: { ...target, id: 'macbook' } },
-  ]) await assert.rejects(request('submit', { ...submit, ...invalid }));
+    { placement: 'local' },
+    { check: 'ordinary coding task' },
+    { target: { ...target, id: 'macbook' } },
+  ])
+    await assert.rejects(request('submit', { ...submit, ...invalid }));
   await assert.rejects(request('authenticate', {}));
   await assert.rejects(request('revoke', {}));
   await request('preview', selection);

@@ -24,7 +24,7 @@ export function frames(socket, receive) {
   });
 }
 
-const frame = (value) => JSON.stringify(value) + '\n';
+const frame = (value) => `${JSON.stringify(value)}\n`;
 
 export async function listenStaging(root, controller, afterCommit = () => false) {
   const endpoint = mkdtempSync(join(privateRoot(root), 'stage-'));
