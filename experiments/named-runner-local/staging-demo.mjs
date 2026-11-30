@@ -16,14 +16,20 @@ if (process.argv.length !== 3 || !['--pass', '--fail'].includes(mode)) {
   try {
     mkdirSync(runnerRoot, { mode: 0o700 });
     controller = await spawnStaging('controller', root);
-    const { attempt } = await controller.call({ op: 'submit', key: 'demo', job: pinnedJob });
-    const status = () => controller.call({ op: 'status', attempt });
-    const queued = await status();
     const { code } = await controller.call({ op: 'issue', runner: pinnedJob.runner });
     runner = await spawnStaging('runner', runnerRoot);
     await runner.call({ action: 'connect', path: controller.path });
     const request = (op, fields) => runner.call({ action: 'request', request: { op, ...fields } });
     const auth = await request('pair', { runner: pinnedJob.runner, code });
+    const { device: { id, generation } } = await controller.call({ op: 'device' });
+    const { attempt } = await controller.call({
+      op: 'submit',
+      key: 'demo',
+      job: pinnedJob,
+      target: { id, generation },
+    });
+    const status = () => controller.call({ op: 'status', attempt });
+    const queued = await status();
     await request('authenticate', auth);
     const assignment = await request('claim', { runner: pinnedJob.runner });
     const { binding } = assignment;

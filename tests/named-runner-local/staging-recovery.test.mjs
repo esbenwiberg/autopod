@@ -6,14 +6,16 @@ import { staging } from './staging-fixture.mjs';
 for (const fail of [false, true]) {
   test(`${fail ? 'failed' : 'passed'} check survives lost receipt and release replies`, async (t) => {
     const s = await staging(t);
-    const { attempt } = await s.submit('retained');
-    const next = await s.submit('next');
+    const auth = await s.enroll();
+    const target = await s.target();
+    const { attempt } = await s.submit('retained', target);
+    const next = await s.submit('next', target);
     await s.controller.crash();
     await s.restartController();
-    assert.deepEqual(await s.submit('retained'), { attempt });
+    assert.deepEqual(await s.submit('retained', target), { attempt });
     assert.equal((await s.status(attempt)).status, 'queued');
     await s.connect();
-    const auth = await s.enroll();
+    await s.request('authenticate', auth);
     await s.admin({ test: 'drop', op: 'claim' });
     await assert.rejects(s.claim(), /IPC disconnected/);
     await s.connect();
@@ -106,11 +108,41 @@ for (const fail of [false, true]) {
   });
 }
 
+test('replacement cannot release an earlier retained disk and can claim its own work', async (t) => {
+  const s = await staging(t);
+  const auth = await s.enroll();
+  const target = await s.target();
+  const { attempt } = await s.submit('retained', target);
+  const assignment = await s.claim();
+  const { binding } = assignment;
+  const { receipt } = await s.runnerCall({ action: 'execute', assignment, fail: false });
+  const release = { op: 'release', binding, receipt };
+  const durable = await s.admin({ op: 'receipt', attempt });
+  await s.admin({ op: 'revoke', deviceId: auth.deviceId });
+  await s.controller.crash();
+  await s.restartController();
+  await s.connect();
+  await s.enroll();
+  assert.deepEqual(await s.claim(), { waiting: 'fenced' });
+  await assert.rejects(s.admin(release), /device session denied/);
+  await assert.rejects(s.runnerCall({ action: 'release', ...release }), /identity mismatch/);
+  const fresh = await s.submit('replacement', await s.target());
+  assert.equal((await s.claim()).binding.attempt, fresh.attempt);
+  const status = await s.status(attempt);
+  assert.deepEqual(status.target, target);
+  assert.equal(status.availability, 'revoked');
+  assert.equal(status.outcome, 'passed');
+  assert.equal(status.disk, 'retained');
+  assert.equal(status.releaseAuthorized, false);
+  assert.deepEqual(await s.admin({ op: 'receipt', attempt }), durable);
+  assert.ok((await s.runnerCall({ action: 'inspect' })).allocations[binding.allocation].disk);
+});
+
 for (const crashAfterStart of [false, true]) {
   test(`uncertain start fences execution (${crashAfterStart ? 'runner crash' : 'lost grant'})`, async (t) => {
     const s = await staging(t);
-    const { attempt } = await s.submit('uncertain');
     const auth = await s.enroll();
+    const { attempt } = await s.submit('uncertain', await s.target());
     const assignment = await s.claim();
     if (!crashAfterStart) await s.admin({ test: 'drop', op: 'start' });
     await assert.rejects(

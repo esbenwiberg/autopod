@@ -22,6 +22,7 @@ export async function staging(t) {
     return worker;
   };
   const ctx = {
+    root,
     async restartController() {
       ctx.controller = await spawn('controller', root);
     },
@@ -34,7 +35,11 @@ export async function staging(t) {
     connect: () => ctx.runnerCall({ action: 'connect', path: ctx.controller.path }),
     request: (op, fields) => ctx.runnerCall({ action: 'request', request: { op, ...fields } }),
     issue: () => ctx.admin({ op: 'issue', runner: pinnedJob.runner }),
-    submit: (key) => ctx.admin({ op: 'submit', key, job: pinnedJob }),
+    target: async () => {
+      const { device: { id, generation } } = await ctx.admin({ op: 'device' });
+      return { id, generation };
+    },
+    submit: (key, target) => ctx.admin({ op: 'submit', key, job: pinnedJob, target }),
     claim: () => ctx.request('claim', { runner: pinnedJob.runner }),
     status: (attempt) => ctx.admin({ op: 'status', attempt }),
     async enroll() {
