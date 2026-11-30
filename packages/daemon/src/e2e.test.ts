@@ -467,7 +467,11 @@ describe('E2E: max retries exhausted', () => {
     expect(ctx.validationEngine.validate).toHaveBeenCalledTimes(1);
   });
 
-  it('extends attempts on review_required pod and retries', async () => {
+  it.each([
+    'pass',
+    'fail',
+    'not authorized',
+  ] as const)('extends attempts without agent rework (%s)', async (outcome) => {
     const runtime = createMockRuntime({
       spawn: vi.fn(async function* (): AsyncIterable<AgentEvent> {
         yield completeEvent('Initial attempt');
@@ -483,8 +487,8 @@ describe('E2E: max retries exhausted', () => {
       attempt: number;
     }): ValidationResult => {
       callCount++;
-      // First call fails, second passes
-      if (callCount <= 1) {
+      // The first call parks the pod. Cover both outcomes of the explicit retry.
+      if (callCount <= 1 || outcome === 'fail') {
         return createFailingValidationResult(config.podId, config.attempt);
       }
       return createPassingValidationResult(config.podId, config.attempt);
@@ -506,14 +510,39 @@ describe('E2E: max retries exhausted', () => {
     expect(mid.status).toBe('review_required');
     expect(mid.maxValidationAttempts).toBe(1);
 
-    // Extend attempts and retry
+    const ledger = ctx.podRepo.taskRetries;
+    if (!ledger) throw new Error('Expected the durable validation retry ledger');
+    const authorized = outcome !== 'not authorized';
+    if (authorized)
+      ledger.authorize(pod.id, 'extend-once', 'Recheck the unchanged candidate once', {
+        type: 'human',
+        userId: 'user-1',
+      });
+    const retry = vi.spyOn(manager, 'revalidateSession');
     await manager.extendAttempts(pod.id, 2);
+    await retry.mock.results[0]?.value;
 
-    expect(manager.getSession(pod.id).maxValidationAttempts).toBe(3);
-    // Acceptance is immediate; recovery continues asynchronously.
-    await vi.waitFor(() => {
-      expect(manager.getSession(pod.id).status).not.toBe('review_required');
+    expect(manager.getSession(pod.id)).toMatchObject({
+      status: outcome === 'pass' ? 'validated' : authorized ? 'failed' : 'review_required',
+      maxValidationAttempts: 3,
+      lifecycleGeneration: mid.lifecycleGeneration,
+      containerId: mid.containerId,
+      validationAttempts: authorized ? 2 : 1,
+      reworkCount: mid.reworkCount,
+      lastValidationResult: {
+        overall: outcome === 'pass' ? 'pass' : 'fail',
+        attempt: authorized ? 2 : 1,
+      },
     });
+    expect(ledger.state(pod.id).executedCount).toBe(authorized ? 2 : 1);
+    if (authorized) expect(ledger.state(pod.id).authorizations[0]?.usedByAttemptId).toBeTruthy();
+    expect(ctx.validationEngine.validate).toHaveBeenCalledTimes(authorized ? 2 : 1);
+    expect(runtime.spawn).toHaveBeenCalledOnce();
+    expect(runtime.resume).not.toHaveBeenCalled();
+    expect(ctx.containerManager.spawn).toHaveBeenCalledOnce();
+    expect(ctx.containerManager.kill).not.toHaveBeenCalled();
+    expect(ctx.worktreeManager.pullBranch).not.toHaveBeenCalled();
+    expect(ctx.worktreeManager.pushBranch).not.toHaveBeenCalled();
   });
 });
 

@@ -17277,10 +17277,10 @@ describe('PodManager', () => {
         executionTarget: 'sandbox',
         warmImageTag: 'autopod.azurecr.io/node22:test',
       });
-      const statusGate = deferred<'running'>();
-      vi.mocked(ctx.containerManager.getStatus).mockReturnValue(statusGate.promise);
+      const startGate = deferred<void>();
+      vi.mocked(ctx.containerManager.start).mockReturnValue(startGate.promise);
       const manager = createPodManager(ctx.deps);
-      const validation = vi.spyOn(manager, 'triggerValidation');
+      const validation = vi.spyOn(manager, 'revalidateSession');
 
       const pod = manager.createSession(
         { profileName: 'test-profile', task: 'Add feature' },
@@ -17291,18 +17291,26 @@ describe('PodManager', () => {
         containerId: 'ctr-1',
         worktreePath: '/tmp/wt',
         maxValidationAttempts: 3,
+        lastValidationResult: makeValidationResult(ordinaryTestFailureResult()),
       });
+      const initialQueue = [...ctx.enqueuedSessions];
 
       await manager.extendAttempts(pod.id, 2);
       await manager.extendAttempts(pod.id, 2);
 
       expect(manager.getSession(pod.id).maxValidationAttempts).toBe(5);
-      expect(ctx.containerManager.getStatus).toHaveBeenCalledTimes(1);
+      await waitForAssertion(() => expect(ctx.containerManager.start).toHaveBeenCalledOnce());
+      expect(() => manager.assertCanRework(pod.id)).toThrow(
+        expect.objectContaining({ code: 'RECOVERY_IN_PROGRESS' }),
+      );
+      expect(() => manager.assertCanRetryValidation(pod.id)).toThrow(
+        expect.objectContaining({ code: 'RECOVERY_IN_PROGRESS' }),
+      );
 
-      statusGate.resolve('running');
-      await waitForAssertion(() => expect(ctx.enqueuedSessions).toEqual([pod.id]));
-      expect(validation).toHaveBeenCalledTimes(1);
+      startGate.resolve();
       await validation.mock.results[0]?.value;
+      expect(ctx.enqueuedSessions).toEqual(initialQueue);
+      expect(validation).toHaveBeenCalledTimes(1);
     });
 
     it('passes setup command into validation and summarizes setup failures first', async () => {
@@ -32447,25 +32455,31 @@ describe('validation workflow compatibility', () => {
   });
   it('coalesces active attempt extensions and uses the current validation method after recovery settles', async () => {
     const f = fixture('review_required');
-    const hold = deferred<void>();
+    const hold = deferred<Awaited<ReturnType<typeof f.manager.revalidateSession>>>();
     const first = vi.fn(() => hold.promise);
-    const next = vi.fn(async () => {});
-    f.manager.triggerValidation = first;
+    const result = { newCommits: false, result: 'pass' as const };
+    const next = vi.fn(async () => result);
+    vi.spyOn(f.manager, 'assertCanRetryValidation').mockImplementation(() => {});
+    f.manager.revalidateSession = first;
     const initial = f.manager.getSession(f.pod.id).maxValidationAttempts;
     try {
       await f.manager.extendAttempts(f.pod.id, 1);
-      f.manager.triggerValidation = next;
+      f.manager.revalidateSession = next;
       await f.manager.extendAttempts(f.pod.id, 1);
       expect(first).toHaveBeenCalledOnce();
       expect(next).not.toHaveBeenCalled();
       expect(f.manager.getSession(f.pod.id).maxValidationAttempts).toBe(initial + 1);
-      hold.resolve();
+      hold.resolve(result);
       await new Promise((resolve) => setImmediate(resolve));
       await f.manager.extendAttempts(f.pod.id, 1);
-      expect(next).toHaveBeenCalledWith(f.pod.id, { force: true });
+      expect(next).toHaveBeenCalledWith(f.pod.id, {
+        force: true,
+        checksOnly: true,
+        continueAttempts: true,
+      });
       expect(f.manager.getSession(f.pod.id).maxValidationAttempts).toBe(initial + 2);
     } finally {
-      hold.resolve();
+      hold.resolve(result);
       await new Promise((resolve) => setImmediate(resolve));
       f.ctx.db.close();
     }

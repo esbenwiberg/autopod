@@ -91,6 +91,7 @@ export function createValidationRevalidationWorkflow(
     options?: {
       force?: boolean;
       checksOnly?: boolean;
+      continueAttempts?: boolean;
       adoptedSource?: AdoptedSourceValidationRequest;
     },
   ): Promise<{ newCommits: boolean; result: 'pass' | 'fail' }> {
@@ -176,6 +177,7 @@ export function createValidationRevalidationWorkflow(
     }
     const revalidationWorktreePath = pod.worktreePath;
     let newCommits = false;
+    const continueAttempts = options?.checksOnly && options.continueAttempts;
     const requeueValidationOnly = (message: string): { newCommits: boolean; result: 'fail' } => {
       if (options?.checksOnly)
         throw new AutopodError(
@@ -216,7 +218,7 @@ export function createValidationRevalidationWorkflow(
       adopted.claimInvocation();
       await adopted.verify();
       newCommits = true;
-    } else {
+    } else if (!continueAttempts) {
       emitActivityStatus(podId, 'Pulling latest changes from remote branch…');
       try {
         assertPreflight();
@@ -256,7 +258,7 @@ export function createValidationRevalidationWorkflow(
     }
 
     // Reset validation attempts for the fresh human-driven validation
-    if (!adopted) podRepo.update(podId, { validationAttempts: 0 });
+    if (!adopted && !continueAttempts) podRepo.update(podId, { validationAttempts: 0 });
 
     // Pre-push security scan: human-pushed fixes also need to clear the gate.
     await preflight(() => runPushCheckpointScan(pod, profile));
@@ -272,7 +274,7 @@ export function createValidationRevalidationWorkflow(
     assertPreflight = capturePreflight(validationPod);
 
     // Re-run validation (force=true restarts container, but we don't want agent retry on failure)
-    const attempt = adopted ? pod.validationAttempts + 1 : 1;
+    const attempt = adopted || continueAttempts ? pod.validationAttempts + 1 : 1;
     podRepo.update(podId, { validationAttempts: attempt });
 
     // Reset the desktop Validation tab chips for this fresh attempt — without this,
@@ -595,7 +597,12 @@ export function createValidationRevalidationWorkflow(
           emitActivityStatus(podId, `  → ${issue}`);
         }
       }
-      emitActivityStatus(podId, 'Revalidation failed — human fix did not resolve all issues');
+      emitActivityStatus(
+        podId,
+        options?.checksOnly
+          ? 'Checks failed — agent rework was not started'
+          : 'Revalidation failed — human fix did not resolve all issues',
+      );
       transition(s2, 'failed', {
         failureReason: `Revalidation failed — ${summarizeValidationPhases(result)}`,
       });
@@ -649,7 +656,7 @@ export function createValidationRevalidationWorkflow(
   function revalidateSession(
     this: Pick<ValidationWorkflowCalls, 'approveSession'>,
     podId: string,
-    options?: { force?: boolean; checksOnly?: boolean },
+    options?: { force?: boolean; checksOnly?: boolean; continueAttempts?: boolean },
   ) {
     return executeRevalidation.call(this, podId, options);
   }

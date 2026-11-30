@@ -1112,7 +1112,9 @@ public struct DetailPanelView: View {
                             isInfrastructureResumePending = true
                             defer { isInfrastructureResumePending = false }
                             if redesign { repairKind = .resume } else { await actions.resume(pod.id) }
-                        case .fixReview, .extendAttempts:
+                        case .fixReview:
+                            routeRepair(.rework)
+                        case .extendAttempts:
                             await actions.extendAttempts(pod.id, 2)
                         }
                     }
@@ -1131,8 +1133,8 @@ public struct DetailPanelView: View {
                 .help(reviewRequiredAction == .resumeValidation
                     ? "Retry validation only without changing attempt budget or rerunning the agent."
                     : shouldFixReviewFindings
-                        ? "Add retry budget and re-run the agent with the failed review findings as feedback."
-                        : "Add retry budget and re-run validation.")
+                        ? "Start agent rework with the failed review findings as feedback."
+                        : "Add validation attempts and retry checks without starting a coding agent.")
                 Button {
                     routeRepair(.manual)
                 } label: {

@@ -1,0 +1,548 @@
+"""Read-only hosted deploy gate, streamed to the VM by deploy-hosted-daemon.sh."""
+
+import http.client
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sqlite3
+import stat
+import sys
+
+
+BLOCKING = (
+    "provisioning running awaiting_input paused validating validated review_required "
+    "approved merging merge_pending killing"
+).split()
+KNOWN = set(BLOCKING + "research_ready queued failed complete handoff killed".split())
+DOCKER_ID = re.compile(r"[a-f0-9]{64}")
+ENGINE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9:._-]{0,255}")
+POD_ID = re.compile(r"[a-zA-Z0-9_-]{1,128}")
+MAX_BODY = 8 * 1024 * 1024
+
+
+class Refusal(Exception):
+    pass
+
+
+class DrainRefusal(Refusal):
+    pass
+
+
+def require(condition, reason):
+    if not condition:
+        raise Refusal(reason)
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def decode(raw):
+    require(isinstance(raw, (str, bytes)) and len(raw) <= MAX_BODY, "invalid JSON observation")
+    return json.loads(raw, object_pairs_hook=unique_object)
+
+
+def object_of(raw):
+    value = decode(raw)
+    require(isinstance(value, dict), "expected a JSON object")
+    return value
+
+
+def api_count():
+    # One explicit compact page. A continuation, undocumented shape, duplicate,
+    # or invalid row sends the whole observation to the authoritative VM path.
+    page = object_of(sys.stdin.buffer.read(MAX_BODY + 1))
+    require(set(page) == {"pods", "nextCursor"} and page["nextCursor"] is None,
+            "incomplete API pod page")
+    require(isinstance(page["pods"], list), "invalid API pod list")
+    ids = set()
+    review_ids = []
+    count = 0
+    for pod in page["pods"]:
+        require(isinstance(pod, dict) and isinstance(pod.get("id"), str)
+                and POD_ID.fullmatch(pod["id"]) and pod["id"] not in ids
+                and pod.get("status") in KNOWN, "invalid API pod row")
+        ids.add(pod["id"])
+        if pod["status"] == "review_required":
+            review_ids.append(pod["id"])
+        elif pod["status"] in BLOCKING:
+            count += 1
+    if not review_ids:
+        return count
+    require(len(review_ids) <= 64, "too many API review candidates")
+    return "review:" + ",".join(review_ids)
+
+
+def drain_expiry():
+    active = object_of(sys.stdin.buffer.read(MAX_BODY + 1))["active"]
+    expiry = active["expiresAt"]
+    require(isinstance(expiry, str) and re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", expiry
+    ) and datetime.fromisoformat(expiry.replace("Z", "+00:00")) > datetime.now(timezone.utc),
+        "drain expiry unavailable")
+    return expiry
+
+
+def file_identity(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino
+
+
+def service_config(pid, db_path, socket_path=None):
+    require(re.fullmatch(r"[1-9][0-9]*", pid), "daemon MainPID unavailable")
+    proc = Path("/proc") / pid
+    with (proc / "environ").open("rb") as stream:
+        env = stream.read(MAX_BODY + 1)
+    require(len(env) <= MAX_BODY and env.endswith(b"\0"), "daemon environment unavailable")
+    settings = {}
+    for entry in env.split(b"\0"):
+        key, _, value = entry.partition(b"=")
+        if key == b"DB_PATH" or key.startswith(b"DOCKER_") or key == b"AUTOPOD_MOCK_DOCKER":
+            require(key not in settings, "ambiguous daemon configuration")
+            settings[key] = os.fsdecode(value)
+    require(stat.S_ISREG(db_path.stat().st_mode), "hosted database is not a regular file")
+    db_identity = file_identity(db_path)
+    require(any(same_file(fd, db_identity) for fd in (proc / "fd").iterdir()),
+            "daemon does not have the hosted database open")
+    if b"DB_PATH" in settings:
+        configured = Path(settings[b"DB_PATH"])
+        daemon_path = (proc / "root" / configured.relative_to("/") if configured.is_absolute()
+                       else proc / "cwd" / configured)
+        require(same_file(daemon_path, db_identity), "daemon configured database differs from hosted database")
+    # /proc/environ shows exec-time settings. The daemon can also load .env
+    # before creating Dockerode. Accept the default only in a stable launch
+    # directory without a competing dotenv Docker configuration.
+    start = (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
+    if socket_path is None:
+        return start
+    boot = next(line.split()[1] for line in Path("/proc/stat").read_text().splitlines()
+                if line.startswith("btime "))
+    started = int(boot) + int(start) / os.sysconf("SC_CLK_TCK")
+    workdir = proc / "cwd"
+    local = (
+        settings.get(b"AUTOPOD_MOCK_DOCKER") != "true"
+        and settings.get(b"DOCKER_HOST", "unix://" + str(socket_path)) == "unix://" + str(socket_path)
+        and not any(key.startswith(b"DOCKER_") and key != b"DOCKER_HOST" for key in settings)
+        and same_file(proc / "root" / socket_path.relative_to("/"), file_identity(socket_path))
+        and default_docker_dotenv(workdir, started)
+    )
+    require(local, "configured daemon Docker endpoint is not the supported local socket")
+    return start
+
+
+def same_file(path, identity):
+    try:
+        return file_identity(path) == identity
+    except FileNotFoundError:
+        return False
+
+
+def default_docker_dotenv(workdir, started):
+    # A newer directory or dotenv file could hide a removed or changed launch
+    # setting. Refuse to reconstruct historical configuration in that case.
+    if workdir.stat().st_ctime >= started:
+        return False
+    dotenv = workdir / ".env"
+    try:
+        info = dotenv.lstat()
+    except FileNotFoundError:
+        return True
+    if not stat.S_ISREG(info.st_mode) or info.st_ctime >= started or info.st_size > MAX_BODY:
+        return False
+    with dotenv.open("rb") as stream:
+        data = stream.read(MAX_BODY + 1)
+    return len(data) == info.st_size and b"DOCKER_" not in data
+
+
+class Docker(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=3)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(str(self.path))
+
+    def get(self, route):
+        try:
+            self.request("GET", route)
+            response = self.getresponse()
+            require(response.status == 200, "Docker GET failed for " + route)
+            length = response.length
+            body = response.read(MAX_BODY + 1)
+            require(length is None or len(body) == length, "Docker response body is incomplete")
+            return decode(body)
+        finally:
+            self.close()
+
+    def identity(self):
+        st = self.path.stat()
+        require(stat.S_ISSOCK(st.st_mode), "configured Docker endpoint is not a socket")
+        info = self.get("/info")
+        require(isinstance(info, dict) and isinstance(info.get("ID"), str) and ENGINE_ID.fullmatch(info["ID"])
+                and type(info.get("Containers")) is int and 0 <= info["Containers"] <= 4096
+                and type(info.get("ContainersRunning")) is int
+                and 0 <= info["ContainersRunning"] <= info["Containers"]
+                and type(info.get("ContainersPaused")) is int and info["ContainersPaused"] == 0
+                and info["Swarm"]["LocalNodeState"] == "inactive",
+                "Docker engine identity or idle state is unverified")
+        return (st.st_dev, st.st_ino, info["ID"]), info["Containers"], info["ContainersRunning"]
+
+    def inventory(self):
+        rows = self.get("/containers/json?all=1")
+        require(isinstance(rows, list), "Docker inventory is malformed")
+        ids = set()
+        for row in rows:
+            require(isinstance(row, dict) and isinstance(row.get("Id"), str)
+                    and DOCKER_ID.fullmatch(row["Id"]) and row["Id"] not in ids,
+                    "Docker inventory contains an invalid or duplicate ID")
+            require(row.get("State") == "exited", "local Docker inventory contains non-exited work")
+            ids.add(row["Id"])
+        return ids
+
+    def inspect_exited(self, cid):
+        live = self.get("/containers/" + cid + "/json")
+        require(isinstance(live, dict) and live.get("Id") == cid,
+                "Docker inspect does not match the exact container")
+        state = live["State"]
+        require(state["Status"] == "exited" and type(state["Pid"]) is int and state["Pid"] == 0
+                and all(state[key] is False for key in ("Running", "Paused", "Restarting", "Dead")),
+                "Docker inspect does not confirm exited execution")
+        return live
+
+    def check_exited(self, cid, pid):
+        live = self.inspect_exited(cid)
+        config, host = live["Config"], live["HostConfig"]
+        labels = config["Labels"] if config["Labels"] is not None else {}
+        require(isinstance(config["Env"], list)
+                and [v for v in config["Env"] if v.startswith("POD_ID=")] == ["POD_ID=" + pid]
+                and labels.get("com.autopod.pod-id", pid) == pid,
+                "Docker container has conflicting or missing pod identity")
+        require(host["Privileged"] is False and host["VolumesFrom"] in (None, [])
+                and host["RestartPolicy"]["Name"] in ("", "no")
+                and all(isinstance(host[key], str) and host[key] != "host"
+                        and not host[key].startswith("container:")
+                        for key in ("PidMode", "IpcMode", "NetworkMode")),
+                "Docker execution uses unsupported namespaces or restart policy")
+
+
+# These are execution/admission ledgers, not cleanup receipts. Narrowly exclude
+# auxiliary or unsettled work that a stopped Docker guest cannot account for.
+UNSUPPORTED = {
+    "open provider attempt": "provider_attempts WHERE pod_id=:pod AND ended_at IS NULL",
+    "open retry admission": "task_retry_attempts WHERE pod_id=:pod AND ended_at IS NULL",
+    "open or external reviewer": """isolated_reviewer_runs WHERE pod_id=:pod
+        AND (execution_target IS NOT 'local' OR state NOT IN ('completed','failed') OR cleanup IS NOT 'clean')""",
+    "managed execution": "managed_pods WHERE pod_id=:pod",
+    "native Goal execution": "pod_goals WHERE pod_id=:pod",
+    "external delivery": "external_delivery_observations WHERE pod_id=:pod",
+    "pipeline action": """action_audit WHERE pod_id=:pod
+        AND action_name IN ('ado.run_test_pipeline','ado_run_test_pipeline')""",
+    "unsettled GitHub operation": "github_operations WHERE pod_id=:pod AND state IN ('sending','uncertain')",
+    "unsettled source publication": """source_publication_intents i WHERE pod_id=:pod AND NOT EXISTS
+        (SELECT 1 FROM source_publication_receipts r WHERE r.intent_id=i.id)""",
+    "admitted merge": "merge_intents WHERE pod_id=:pod",
+    "source rewrite": "approval_source_rewrites WHERE pod_id=:pod",
+    "checkpoint recovery": "retained_checkpoint_recoveries WHERE pod_id=:pod",
+    "stalled worker recovery": "stalled_worker_recoveries WHERE pod_id=:pod",
+    "coding continuation": "retained_coding_continuations WHERE pod_id=:pod",
+    "sandbox wakeup": "sandbox_wakeup_intents WHERE pod_id=:pod",
+    "sandbox recovery": "sandbox_recovery_requests WHERE pod_id=:pod",
+    "artifact checks recovery": "artifact_checks_recoveries WHERE pod_id=:pod",
+    "source adoption": "source_adoptions WHERE pod_id=:pod",
+    "recovery fork": "recovery_forks WHERE parent_pod_id=:pod",
+    "saved-work draft PR": "saved_work_draft_pr_operations WHERE pod_id=:pod",
+    "fresh handoff": "fresh_handoff_preparations WHERE pod_id=:pod",
+    "separate retained finalization": "retained_finalizations WHERE pod_id=:pod",
+    "separate retained cleanup admission": "retained_cleanup_requests WHERE pod_id=:pod",
+    "separate deletion admission": "deletion_cleanup_intents WHERE pod_id=:pod",
+    "open source preservation": """validation_preservation_attempts p
+        JOIN validation_dispatches d ON d.id=p.dispatch_id WHERE d.pod_id=:pod AND p.settled_at IS NULL""",
+    "linked pod or dependent": """pods WHERE id<>:pod AND (
+        linked_pod_id=:pod OR fix_pod_id=:pod OR depends_on_pod_id=:pod OR
+        EXISTS(SELECT 1 FROM json_each(depends_on_pod_ids) WHERE value=:pod))""",
+}
+
+
+def check_profile(db, pod):
+    snapshot = db.execute("SELECT digest,payload FROM pod_launch_snapshots WHERE pod_id=?",
+                          (pod["id"],)).fetchone()
+    if snapshot or pod["launch_config_digest"] is not None:
+        require(snapshot and snapshot["digest"] == pod["launch_config_digest"],
+                "launch snapshot unavailable or uses a changed phase")
+        launch = object_of(snapshot["payload"])
+        execution = launch["resolvedExecution"]
+        require(launch["digest"] == snapshot["digest"]
+                and launch["intent"] == "task" and launch["worker"] is None
+                and "derivation" not in launch and launch["requiredSidecarIds"] == []
+                and launch["execution"]["target"] == execution["target"] == "local"
+                and execution["sidecars"] == {}, "unsupported launch snapshot topology")
+    else:
+        # Legacy execution settings can still come from the live profile.
+        name = pod["profile_name"]
+        for _ in range(6):
+            profile = db.execute("SELECT extends,test_pipeline FROM profiles WHERE name=?", (name,)).fetchone()
+            require(profile is not None and (profile["test_pipeline"] is None
+                    or decode(profile["test_pipeline"]) is None), "live legacy profile or pipeline is unsupported")
+            name = profile["extends"]
+            if name is None:
+                break
+        else:
+            raise Refusal("unsupported legacy profile inheritance")
+        frozen = object_of(pod["profile_snapshot"])
+        require(frozen["name"] == pod["profile_name"]
+                and frozen["executionTarget"] in (None, "local") and frozen["testPipeline"] is None,
+                "legacy profile snapshot has unsupported topology")
+
+
+def execution_claims(db, pod, engine):
+    pid, generation, cid = (pod[key] for key in ("id", "lifecycle_generation", "container_id"))
+    require(pod["execution_target"] == "local" and pod["agent_mode"] == "auto"
+            and pod["output_mode"] == "pr" and pod["output_target"] in ("pr", "branch")
+            and isinstance(pod["worktree_path"], str) and pod["worktree_path"].startswith("/")
+            and isinstance(pod["branch"], str) and pod["branch"] and isinstance(cid, str)
+            and DOCKER_ID.fullmatch(cid) and type(generation) is int and generation >= 0,
+            "unsupported local task or missing exact container identity")
+    task = db.execute("""
+        SELECT e.task_id,e.execution_id FROM task_executions e JOIN logical_tasks t ON t.id=e.task_id
+        WHERE e.pod_id=? AND t.root_pod_id=e.pod_id AND e.parent_pod_id IS NULL
+        AND NOT EXISTS(SELECT 1 FROM task_executions x WHERE x.task_id=e.task_id AND x.pod_id<>e.pod_id)
+    """, (pid,)).fetchone()
+    require(task is not None, "task membership is missing or not a singleton")
+    intents = db.execute("""SELECT * FROM operator_disposal_intents
+        WHERE pod_id=? OR task_id=? ORDER BY rowid LIMIT 3""", (pid, task["task_id"])).fetchall()
+    require(0 < len(intents) <= 2, "exact operator disposal fence unavailable")
+    prior_intent = None
+    keys = {}
+    for intent in intents:
+        request, actor, subject = (object_of(intent[key]) for key in ("request", "actor", "subject"))
+        require(intent["pod_id"] == pid and intent["task_id"] == task["task_id"]
+                and intent["generation"] == generation and request.get("expectedGeneration") == generation
+                and type(request["expectedGeneration"]) is int
+                and isinstance(intent["request_key"], str)
+                and re.fullmatch(r"[a-zA-Z0-9-]{1,64}", intent["request_key"])
+                and request.get("requestKey") == intent["request_key"]
+                and request.get("intent") in ("kill", "delete")
+                and set(request) <= {"requestKey", "expectedGeneration", "intent", "acknowledgeDataLoss"}
+                and ("acknowledgeDataLoss" not in request or request["acknowledgeDataLoss"] is True)
+                and (request["intent"] != "delete" or request.get("acknowledgeDataLoss") is True)
+                and (prior_intent is None or (prior_intent, request["intent"]) == ("kill", "delete"))
+                and actor.get("type") == "human" and isinstance(actor.get("userId"), str)
+                and actor["userId"].strip() and intent["accepted_at"]
+                and subject.get("scope") == "exact-pod-unpublished-resources"
+                and subject.get("id") == pid and subject.get("lifecycle_generation") == generation
+                and all(key in subject and subject[key] == pod[key] for key in
+                        ("status", "container_id", "execution_target", "worktree_path", "branch")),
+                "operator disposal does not bind the current exact human subject")
+        prior_intent = request["intent"]
+        keys[intent["request_key"]] = prior_intent
+
+    require(not any(pod[key] is not None for key in (
+        "linked_pod_id", "fix_pod_id", "depends_on_pod_id", "recovery_worktree_path", "series_id"
+    )), "pod has linked, series or recovery execution")
+    for key, empty in (("depends_on_pod_ids", []), ("require_sidecars", []),
+                       ("sidecar_container_ids", {}), ("test_run_branches", [])):
+        require(pod[key] is None or decode(pod[key]) == empty, "unsupported topology in " + key)
+    check_profile(db, pod)
+    for reason, query in UNSUPPORTED.items():
+        require(db.execute("SELECT 1 FROM " + query + " LIMIT 1", {"pod": pid}).fetchone() is None, reason)
+
+    ids = {cid}
+    engine_bound = set()
+    for event in db.execute("""SELECT e.* FROM operator_disposal_events e
+        WHERE e.pod_id=? ORDER BY e.sequence""", (pid,)):
+        kind, evidence = event["kind"], decode(event["evidence"])
+        require(event["request_key"] in keys, "unbound disposal evidence")
+        if kind == "targets":
+            require(isinstance(evidence, list), "invalid disposal target inventory")
+            targets = evidence
+        elif kind.startswith(("stop:", "stopped:", "remove:")):
+            target = evidence["target"]
+            # The cleanup workflow also records a stopped exact ID without an engine.
+            if kind.startswith("stopped:") and target == kind.removeprefix("stopped:"):
+                require(DOCKER_ID.fullmatch(target), "invalid disposal stop evidence")
+                ids.add(target)
+                continue
+            require(isinstance(target, dict) and target.get("id") == kind.split(":", 1)[1],
+                    "disposal evidence disagrees with the exact target")
+            targets = [target]
+        else:
+            require(kind in ("diagnostic", "complete") or kind.startswith("absent:"),
+                    "unknown disposal evidence")
+            require(isinstance(evidence, dict), "invalid disposal evidence")
+            if kind == "diagnostic":
+                require(isinstance(evidence.get("message"), str), "invalid disposal diagnostic")
+            elif kind == "complete":
+                require(keys[event["request_key"]] == "kill" and evidence.get("state") == "stopped",
+                        "disposal outcome conflicts with the retained current container")
+            else:
+                require(evidence.get("target") == kind.split(":", 1)[1] != "",
+                        "invalid disposal absence evidence")
+                require(evidence["target"] != cid, "disposal absence conflicts with the current container")
+            continue
+        for target in targets:
+            require(isinstance(target, dict), "invalid disposal target")
+            if target.get("kind") in ("host_worktree", "host_prepared_root"):
+                require(isinstance(target.get("id"), str) and target["id"].startswith("/")
+                        and isinstance(target.get("namespace"), str) and target["namespace"],
+                        "invalid host cleanup target reference")
+                continue
+            require(target.get("kind") in ("docker_container", "docker_bridge")
+                    and target.get("namespace") == engine and isinstance(target.get("id"), str)
+                    and DOCKER_ID.fullmatch(target["id"]), "disposal target has an unknown or foreign engine")
+            if target["kind"] == "docker_container":
+                ids.add(target["id"])
+                engine_bound.add(target["id"])
+
+    for run in db.execute("SELECT * FROM task_agent_runs WHERE pod_id=?", (pid,)):
+        binding = object_of(run["binding"])["resource"]
+        require(run["ended_at"] and run["outcome"] in ("completed", "failed", "paused", "stopped")
+                and run["generation"] == generation and binding["executionTarget"] == "local"
+                and DOCKER_ID.fullmatch(binding["containerId"]), "open or unsupported worker run")
+        ids.add(binding["containerId"])
+    for dispatch in db.execute("SELECT * FROM validation_dispatches WHERE pod_id=?", (pid,)):
+        binding = object_of(dispatch["binding"])
+        require(dispatch["generation"] == binding["generation"] == generation
+                and dispatch["task_id"] == binding["taskId"] == task["task_id"]
+                and binding["podId"] == pid and binding["admissionId"] == dispatch["admission_id"]
+                and binding["cycle"] == dispatch["cycle"] and binding["executionTarget"] == "local"
+                and binding["worktreePath"] == pod["worktree_path"]
+                and DOCKER_ID.fullmatch(binding["containerId"]), "unsupported validation execution binding")
+        require(decode(binding["resourceScope"]) == ["docker", engine, binding["containerId"]],
+                "validation dispatch has an unknown or foreign engine")
+        ids.add(binding["containerId"])
+        engine_bound.add(binding["containerId"])
+    for allocation in db.execute("""SELECT a.*,f.kind,f.evidence FROM retained_allocation_attempts a
+        LEFT JOIN retained_allocation_facts f ON f.attempt_id=a.id AND f.kind<>'create-reply'
+        WHERE a.pod_id=? OR a.task_id=?""", (pid, task["task_id"])):
+        require(allocation["pod_id"] == pid and allocation["execution_id"] == task["execution_id"]
+                and allocation["task_id"] == task["task_id"] and allocation["generation"] == generation
+                and allocation["recovery_id"] is None and allocation["kind"] == "owned"
+                and allocation["role"] in ("container", "bridge", "original-worktree"),
+                "unverified or unsupported allocation")
+        evidence = object_of(allocation["evidence"])
+        if allocation["role"] in ("container", "bridge"):
+            require(evidence.get("engineId") == engine and DOCKER_ID.fullmatch(evidence["id"]),
+                    "allocation has an unknown or foreign engine")
+        if allocation["role"] == "container":
+            ids.add(evidence["id"])
+            engine_bound.add(evidence["id"])
+    require(cid in engine_bound, "current container has no durable binding to the observed Docker engine")
+    # A worker binding's local target identifies a backend, not an engine.
+    # An exact ID must be anchored before this engine can establish its absence.
+    require(ids <= engine_bound, "historical container has no durable binding to the observed Docker engine")
+    require(db.execute("""WITH ids AS (SELECT value FROM json_each(:ids))
+        SELECT 1 FROM pods WHERE id<>:pod AND container_id IN ids
+        UNION ALL SELECT 1 FROM task_agent_runs WHERE pod_id<>:pod
+            AND json_extract(binding,'$.resource.containerId') IN ids
+        UNION ALL SELECT 1 FROM validation_dispatches WHERE pod_id<>:pod
+            AND json_extract(binding,'$.containerId') IN ids
+        UNION ALL SELECT 1 FROM retained_finalization_resources WHERE pod_id<>:pod AND container_id IN ids
+        LIMIT 1""", {"pod": pid, "ids": json.dumps(sorted(ids))}).fetchone() is None,
+        "another pod claims an exact container")
+    return ids
+
+
+def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase):
+    require(phase in ("preflight", "post-drain", "switch"), "unknown gate phase")
+    if not drain and phase != "preflight":
+        raise DrainRefusal("deployment drain is required for this gate")
+    db_path, socket_path = Path(db_name), Path(socket_name)
+    start = service_config(pid, db_path)
+    db_identity = file_identity(db_path)
+    with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=1) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        version = db.execute("PRAGMA data_version").fetchone()[0]
+        db.execute("BEGIN")
+        if drain:
+            row = db.execute("SELECT expires_at FROM hosted_deploy_drain WHERE singleton=1").fetchone()
+            if row is None or row["expires_at"] != drain:
+                raise DrainRefusal("deployment drain changed or disappeared")
+        statuses = db.execute("SELECT DISTINCT status FROM pods").fetchall()
+        require(all(row["status"] in KNOWN for row in statuses), "unknown pod status in live database")
+        count = db.execute("SELECT count(*) FROM pods WHERE status IN (" +
+                           ",".join("?" for _ in BLOCKING) + ") AND status <> 'review_required'",
+                           BLOCKING).fetchone()[0]
+        reviews = db.execute("""SELECT id,status,lifecycle_generation,container_id,execution_target,
+            agent_mode,output_mode,output_target,worktree_path,branch,linked_pod_id,fix_pod_id,depends_on_pod_id,
+            recovery_worktree_path,series_id,depends_on_pod_ids,require_sidecars,sidecar_container_ids,
+            test_run_branches,profile_name,profile_snapshot,launch_config_digest
+            FROM pods WHERE status='review_required' LIMIT 65""").fetchall()
+        require(len(reviews) <= 64, "too many review pods for a bounded qualification")
+        require(not expected_reviews or set(expected_reviews.split(",")) <= {p["id"] for p in reviews},
+                "API and live database disagree on review pods")
+        candidates = []
+        for pod in reviews:
+            if db.execute("""SELECT 1 FROM operator_disposal_intents WHERE pod_id=? OR
+                task_id=(SELECT task_id FROM task_executions WHERE pod_id=?) LIMIT 1""",
+                          (pod["id"], pod["id"])).fetchone():
+                candidates.append(pod)
+            else:
+                count += 1
+        if candidates:
+            require(start == service_config(pid, db_path, socket_path), "daemon changed during qualification")
+            docker = Docker(socket_path)
+            identity, inventory = docker.identity(), docker.inventory()
+            require(identity[1] == len(inventory), "Docker inventory count conflicts with engine info")
+            claimed = set()
+            for pod in candidates:
+                require(POD_ID.fullmatch(pod["id"]), "malformed pod ID")
+                try:
+                    ids = execution_claims(db, pod, identity[0][2])
+                    require(not ids & claimed, "conflicting container claims across review pods")
+                    claimed.update(ids)
+                    require(pod["container_id"] in inventory, "current container missing from Docker inventory")
+                    for cid in sorted(ids & inventory):
+                        docker.check_exited(cid, pod["id"])
+                except (Refusal, KeyError, TypeError, ValueError) as error:
+                    reason = str(error) if isinstance(error, Refusal) else "malformed execution evidence"
+                    raise Refusal(f'{pod["id"]}: {reason}') from error
+            if identity[2]:
+                # A stale /info running count must not hide real work. The complete
+                # inventory must agree with exact inspect for every remaining ID.
+                # Claimed IDs already passed inspect and stronger ownership checks.
+                require(len(inventory) <= 128, "too many containers to verify a conflicting running count")
+                for cid in sorted(inventory - claimed):
+                    docker.inspect_exited(cid)
+            require(docker.inventory() == inventory and docker.identity() == identity,
+                    "Docker inventory or engine changed during qualification")
+        db.rollback()
+        require(file_identity(db_path) == db_identity
+                and service_config(pid, db_path, socket_path if candidates else None) == start,
+                "daemon or database changed during qualification")
+        if drain:
+            row = db.execute("SELECT expires_at FROM hosted_deploy_drain WHERE singleton=1").fetchone()
+            if row is None or row["expires_at"] != drain:
+                raise DrainRefusal("deployment drain changed or disappeared")
+            if datetime.fromisoformat(drain.replace("Z", "+00:00")) <= datetime.now(timezone.utc):
+                raise DrainRefusal("deployment drain expired before restart")
+        require(db.execute("PRAGMA data_version").fetchone()[0] == version,
+                "database changed during qualification")
+        return count
+
+
+try:
+    if sys.argv[1:] == ["api"]:
+        print(api_count())
+    elif sys.argv[1:] == ["statuses"]:
+        print(",".join(BLOCKING))
+    elif sys.argv[1:] == ["drain"]:
+        print(drain_expiry())
+    else:
+        print("RESTART_SAFETY=" + str(vm_count(*sys.argv[1:])))
+except (Refusal, OSError, sqlite3.Error, ValueError, KeyError, TypeError, http.client.HTTPException) as error:
+    # Only controlled refusal text is printed. SQLite, Docker and config may contain secrets.
+    reason = str(error) if isinstance(error, Refusal) else type(error).__name__
+    print("Restart safety unverified: " + reason, file=sys.stderr)
+    if isinstance(error, DrainRefusal):
+        print("DEPLOY_DRAIN_UNVERIFIED", file=sys.stderr)
+    sys.exit(1)

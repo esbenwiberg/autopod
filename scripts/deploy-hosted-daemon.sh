@@ -20,9 +20,8 @@
 #
 #   --target <sha|ref>   Commit/ref to deploy (default: origin/main HEAD).
 #   --yes                Skip the confirm-before-swap prompt (CI / unattended).
-#   --force              Explicitly restart despite active restart-blocking pods and,
-#                        when an older daemon cannot serve the drain endpoint, audibly
-#                        bootstrap this feature. All non-pod safety gates still apply.
+#   --force              Explicitly restart despite a verified ordinary blocking count.
+#                        Requires the deployment drain and a verified final gate.
 #   --full               Force clean clone + full `pnpm install` (no node_modules
 #                        reuse). Auto-selected when deps changed or live sha is
 #                        not present locally.
@@ -67,12 +66,6 @@ SERVICE_USER="ewi"
 SYSTEMD_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 CLAUDE_CLI_NPM_PACKAGE="${CLAUDE_CLI_NPM_PACKAGE:-@anthropic-ai/claude-code}"
 CODEX_CLI_NPM_PACKAGE="${CODEX_CLI_NPM_PACKAGE:-@openai/codex}"
-# Pods in these states may own live work or be mid-transition. Queued pods have
-# no running workload and intentionally survive daemon restarts, so they do not
-# block deployment. Explicit --force is operator authorization to restart even
-# when a restart-blocking pod remains active.
-RESTART_BLOCKING="provisioning running awaiting_input paused validating validated review_required approved merging merge_pending killing"
-RESTART_BLOCKING_QUERY="${RESTART_BLOCKING// /,}"
 
 # ---- args -----------------------------------------------------------------
 TARGET_REF=""
@@ -227,53 +220,84 @@ else
 fi
 
 # ---- preflight: restart-blocking pods ------------------------------------
-# Each counter prints exactly one value: a count, or "?" when unknown.
-# Fleet-archived pods still own work, so the API query must include them
-# (GET /pods excludes archived pods by default).
+# An API page can settle ordinary statuses. Review-held candidates require the
+# same live VM observation used in the final switch shell.
+RESTART_SAFETY_PY="$REPO_ROOT/scripts/hosted-restart-safety.py"
+RESTART_SAFETY_SOURCE="$(cat "$RESTART_SAFETY_PY")"
+RESTART_BLOCKING_QUERY="$(python3 "$RESTART_SAFETY_PY" statuses)"
 api_active_count() {
-  local body count
-  body="$(curl -sS --fail --max-time 10 "$DAEMON/pods?status=$RESTART_BLOCKING_QUERY&archive=include&compact=true" \
-    -H "Authorization: Bearer $TOKEN" 2>/dev/null)" || { echo '?'; return 0; }
-  count="$(printf '%s' "$body" | RESTART_BLOCKING="$RESTART_BLOCKING" python3 -c '
-import sys, json, os
-nt = set(os.environ["RESTART_BLOCKING"].split())
-try:
-    d = json.load(sys.stdin)
-except Exception:
-    print("?"); sys.exit(0)
-pods = d if isinstance(d, list) else d.get("pods", d.get("items", []))
-print(sum(1 for p in pods if isinstance(p, dict) and p.get("status") in nt))
-' 2>/dev/null)" || count='?'
-  [[ "$count" =~ ^[0-9]+$ ]] || count='?'
-  echo "$count"
+  curl -sS --fail --max-time 10 --max-filesize 8388608 \
+    "$DAEMON/pods?status=$RESTART_BLOCKING_QUERY&archive=include&compact=true&page=true" \
+    -H "Authorization: Bearer $TOKEN" 2>/dev/null |
+    python3 "$RESTART_SAFETY_PY" api
 }
+
+# Stream the checked-out helper over Run Command. The live release need only
+# have the existing schema. No files are installed or copied into its tree.
+restart_safety_command() {
+  local review_ids="$1" drain="$2" phase="$3"
+  printf '%s\n' "
+restart_safety() {
+  gate_pid=\$(systemctl show $SERVICE --property=MainPID --value) || return 1
+  gate_result=\$(timeout 30s sudo -n -u $SERVICE_USER -H -- python3 -I -B - \"\$gate_pid\" /data/autopod/autopod.db /var/run/docker.sock '$review_ids' '$drain' '$phase' <<'PY_RESTART_SAFETY'
+$RESTART_SAFETY_SOURCE
+PY_RESTART_SAFETY
+  ) || return 1
+  [ \"\$(systemctl show $SERVICE --property=MainPID --value)\" = \"\$gate_pid\" ] || return 1
+  case \"\$gate_result\" in
+    RESTART_SAFETY=*) gate_count=\${gate_result#RESTART_SAFETY=} ;;
+    *) return 1 ;;
+  esac
+  case \"\$gate_count\" in *[!0-9]*|'') return 1 ;; esac
+  printf '%s\\n' \"\$gate_result\"
+}"
+}
+
 vm_db_active_count() {
   local raw
-  raw="$(remote "
+  if raw="$(remote "
 set -eu
-cd $CURRENT_LINK/packages/daemon
-sudo -u ewi -H env RESTART_BLOCKING='$RESTART_BLOCKING' node -e \"const Database = require('better-sqlite3'); const db = new Database('/data/autopod/autopod.db', { readonly: true }); const statuses = process.env.RESTART_BLOCKING.split(/\\\\s+/).filter(Boolean); const placeholders = statuses.map(() => '?').join(','); const row = db.prepare('select count(*) as n from pods where status in (' + placeholders + ')').get(...statuses); console.log(row.n);\"
-" 2>/dev/null || true)"
-  printf '%s\n' "$raw" | awk '/^[0-9]+$/ { value = $0 } END { if (value != "") print value; else print "?" }'
+$(restart_safety_command "$1" "$DRAIN_EXPIRY" "$GATE_PHASE")
+restart_safety
+")"; then
+    local count
+    count="$(printf '%s\n' "$raw" | awk '
+        /^RESTART_SAFETY=[0-9]+$/ { n++; sub(/^RESTART_SAFETY=/, ""); count=$0 }
+        END { if (n == 1) print count; else print "?" }')"
+    if [ "$count" != '?' ]; then printf '%s\n' "$count"; return; fi
+  fi
+  printf '%s\n' "$raw" >&2
+  if printf '%s\n' "$raw" | grep -qxF DEPLOY_DRAIN_UNVERIFIED; then
+    echo 'drain?'
+  else
+    echo '?'
+  fi
 }
-# API first; an unknown API answer falls back to the VM DB rather than proceeding.
+
 active_count() {
   local count='?'
   if [ -n "$TOKEN" ] && [ -n "$DAEMON" ]; then
-    count="$(api_active_count)"
-    [ "$count" != '?' ] ||
-      note "WARN: daemon pod query failed or was unparseable — falling back to VM DB count" >&2
+    count="$(api_active_count)" || count='?'
   else
-    note "WARN: no token/daemon URL — falling back to VM DB active-pods count" >&2
+    note "WARN: no token/daemon URL" >&2
   fi
-  [ "$count" != '?' ] || count="$(vm_db_active_count)"
-  echo "$count"
+  if [[ "$count" =~ ^[0-9]+$ ]]; then
+    echo "$count"
+  elif [[ "$count" =~ ^review:[a-zA-Z0-9_,\-]+$ ]]; then
+    note "checking review-held pods against the live VM DB and Docker engine" >&2
+    vm_db_active_count "${count#review:}"
+  else
+    note "WARN: daemon pod observation unavailable or incomplete — falling back to VM DB count" >&2
+    vm_db_active_count ""
+  fi
 }
 
 note "checking for restart-blocking pods"
 TOKEN="$(ap token 2>/dev/null || true)"
 DAEMON="$(grep -E '^daemon:' "$HOME/.autopod/config.yaml" | awk '{print $2}')"
 DRAIN_RESPONSE=""
+DRAIN_EXPIRY=""
+GATE_PHASE=preflight
 ACTIVE="$(active_count)"
 note "active (restart-blocking) pods: $ACTIVE"
 if [ "$ACTIVE" != "0" ] && [ "$ACTIVE" != "?" ]; then
@@ -283,8 +307,7 @@ if [ "$ACTIVE" != "0" ] && [ "$ACTIVE" != "?" ]; then
   note "FORCE: proceeding with $ACTIVE restart-blocking pod(s) active at preflight"
 fi
 if [ "$ACTIVE" = "?" ]; then
-  [ "$FORCE" -eq 1 ] || die "could not determine active pods from API or VM DB (use --force only after manual verification)"
-  note "FORCE: active pod count unknown at preflight; final VM-database gate remains mandatory"
+  die "could not determine active pods from API or VM DB — refusing deployment"
 fi
 
 # ---- preflight: Docker network capacity (read-only, warning only) --------
@@ -320,8 +343,7 @@ esac
 # ---- deployment drain -----------------------------------------------------
 # The initial active-pod snapshot is not enough: a pod can be created while the
 # staged release builds. A durable daemon-owned drain closes admission, then we
-# take a second snapshot before proceeding. An explicit --force is the sole
-# auditable bootstrap path for an older daemon that cannot expose this endpoint.
+# take a second snapshot before proceeding.
 DEPLOY_DRAIN_ACTIVE=0
 release_hosted_deploy_drain() {
   if [ "$DEPLOY_DRAIN_ACTIVE" -eq 1 ]; then
@@ -336,30 +358,31 @@ release_hosted_deploy_drain() {
 }
 
 if [ -n "$TOKEN" ] && [ -n "$DAEMON" ]; then
-  DRAIN_RESPONSE="$(curl -sS --max-time 10 -X POST "$DAEMON/maintenance/hosted-deploy-drain" \
+  DRAIN_RESPONSE="$(curl -sS --fail --max-time 10 -X POST "$DAEMON/maintenance/hosted-deploy-drain" \
     -H "Authorization: Bearer $TOKEN" \
     -H 'Content-Type: application/json' \
     --data '{"ttlSeconds":1800}')" || DRAIN_RESPONSE=""
 fi
 
-if echo "$DRAIN_RESPONSE" | grep -q '"expiresAt"'; then
-  DEPLOY_DRAIN_ACTIVE=1
-  trap release_hosted_deploy_drain EXIT
-  note "hosted deployment drain active"
+DRAIN_EXPIRY="$(printf '%s' "$DRAIN_RESPONSE" | python3 "$RESTART_SAFETY_PY" drain 2>/dev/null)" ||
+  die "cannot verify the hosted deployment drain — refusing deployment"
+DEPLOY_DRAIN_ACTIVE=1
+trap release_hosted_deploy_drain EXIT
+note "hosted deployment drain active"
 
-  ACTIVE_AFTER_DRAIN="$(active_count)"
-  [ "$ACTIVE_AFTER_DRAIN" != "?" ] || [ "$FORCE" -eq 1 ] ||
-    die "could not determine active pods after drain activation — refusing deployment"
-  if [ "$ACTIVE_AFTER_DRAIN" != "0" ]; then
-    if [ "$FORCE" -eq 0 ]; then
-      die "${ACTIVE_AFTER_DRAIN} restart-blocking pod(s) remain after drain activation — refusing deployment"
-    fi
-    note "FORCE: $ACTIVE_AFTER_DRAIN restart-blocking pod(s) still active after drain"
+GATE_PHASE=post-drain
+ACTIVE_AFTER_DRAIN="$(active_count)"
+if [ "$ACTIVE_AFTER_DRAIN" = 'drain?' ]; then
+  DEPLOY_DRAIN_ACTIVE=0 # the drain no longer matches this deployment
+  die "could not verify the drain after activation — refusing deployment"
+fi
+[ "$ACTIVE_AFTER_DRAIN" != "?" ] ||
+  die "could not determine active pods after drain activation — refusing deployment"
+if [ "$ACTIVE_AFTER_DRAIN" != "0" ]; then
+  if [ "$FORCE" -eq 0 ]; then
+    die "${ACTIVE_AFTER_DRAIN} restart-blocking pod(s) remain after drain activation — refusing deployment"
   fi
-elif [ "$FORCE" -eq 1 ]; then
-  note "FORCE BOOTSTRAP: drain endpoint unavailable or rejected; final VM-database active-pod gate remains mandatory"
-else
-  die "cannot activate hosted deployment drain; refusing unprotected rollout (use --force only for audited bootstrap)"
+  note "FORCE: $ACTIVE_AFTER_DRAIN restart-blocking pod(s) still active after drain"
 fi
 
 # ---- confirm --------------------------------------------------------------
@@ -584,15 +607,16 @@ if [ "$STAGE_ONLY" -eq 1 ]; then
 fi
 
 # ---- final restart-blocking-pod gate + atomic swap ------------------------
-# The drain blocks new admission for ordinary deployments. The forced bootstrap
-# path still gets this last check, but cannot provide the same admission guarantee.
-# Query SQLite on the VM rather than relying on an access token that may have
-# expired during build/prewarm. The assertion and restart deliberately share
-# one remote shell so forced bootstrap has no admission window between them.
+# The drain blocks new admission. Query the VM instead of relying on an access
+# token that may have expired during build/prewarm. The assertion and restart share
+# one remote shell to minimize the interval between observation and switch.
 note "swapping symlink + restarting $SERVICE"
 final_gate_refused() {
   if printf '%s\n' "$SWAP_OUT" | grep -qxF FINAL_GATE_REFUSED; then
     SWAP_ATTEMPTED=0 # explicit pre-switch refusal: the maintenance drain may be released
+    if printf '%s\n' "$SWAP_OUT" | grep -qxF DEPLOY_DRAIN_UNVERIFIED; then
+      DEPLOY_DRAIN_ACTIVE=0
+    fi
     die "final gate refused before the release switch — live release $LIVE_SHA unchanged, nothing to roll back"
   fi
 }
@@ -607,7 +631,13 @@ if [ \"\$(basename \"\$PREV\")\" != '$LIVE_SHA' ]; then
   exit 1
 fi
 FORCE=$FORCE
-FINAL_ACTIVE=\$(sudo -u ewi -H env RESTART_BLOCKING='$RESTART_BLOCKING' node -e \"const Database = require('better-sqlite3'); const db = new Database('/data/autopod/autopod.db', { readonly: true }); const statuses = process.env.RESTART_BLOCKING.split(/\\\\s+/).filter(Boolean); const placeholders = statuses.map(() => '?').join(','); const row = db.prepare('select count(*) as n from pods where status in (' + placeholders + ')').get(...statuses); console.log(row.n);\") || FINAL_ACTIVE='?'
+$(restart_safety_command "" "$DRAIN_EXPIRY" switch)
+if ! FINAL_RESULT=\$(restart_safety) || [ \"\$(readlink $CURRENT_LINK)\" != \"\$PREV\" ]; then
+  echo 'Final restart safety or live release identity could not be verified'
+  echo FINAL_GATE_REFUSED
+  exit 1
+fi
+FINAL_ACTIVE=\${FINAL_RESULT#RESTART_SAFETY=}
 if [ \"\$FINAL_ACTIVE\" != 0 ]; then
   if [ \"\$FORCE\" != 1 ]; then
     echo \"\$FINAL_ACTIVE active pod(s) at final restart gate — refusing deployment\"

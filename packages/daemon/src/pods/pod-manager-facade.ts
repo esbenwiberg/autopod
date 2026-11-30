@@ -720,11 +720,13 @@ export function createPodManagerFacade(captured: PodFacadeOwners) {
       return workspaceRecoveryCommands.cleanupPodResourcesForRecovery(podId);
     },
     assertCanRetryValidation(podId: string): void {
+      validationWorkflowControls.assertAttemptExtensionIdle(podId);
       continuationControls.assertCanRetryValidation(podId);
     },
     assertCanRework(
       podId: string,
     ): ReturnType<PodFacadeOwners['continuationControls']['assertCanRework']> {
+      validationWorkflowControls.assertAttemptExtensionIdle(podId);
       return continuationControls.assertCanRework(podId);
     },
     triggerValidation(
@@ -741,10 +743,11 @@ export function createPodManagerFacade(captured: PodFacadeOwners) {
         options,
       );
     },
-    revalidateSession(
+    async revalidateSession(
       podId: string,
-      options?: { force?: boolean; checksOnly?: boolean },
+      options?: { force?: boolean; checksOnly?: boolean; continueAttempts?: boolean },
     ): Promise<{ newCommits: boolean; result: 'pass' | 'fail' }> {
+      if (!options?.continueAttempts) validationWorkflowControls.assertAttemptExtensionIdle(podId);
       return validationRevalidationWorkflow.revalidateSession.call(
         { approveSession: (...args) => this.approveSession(...args) },
         podId,
@@ -883,7 +886,10 @@ export function createPodManagerFacade(captured: PodFacadeOwners) {
     },
     extendAttempts(podId: string, additionalAttempts: number): Promise<void> {
       return validationWorkflowControls.extendAttempts.call(
-        { triggerValidation: (...args) => this.triggerValidation(...args) },
+        {
+          assertCanRetryValidation: (id) => this.assertCanRetryValidation(id),
+          revalidateSession: (...args) => this.revalidateSession(...args),
+        },
         podId,
         additionalAttempts,
       );

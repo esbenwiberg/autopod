@@ -43,22 +43,45 @@ bounded retry window is a deployment failure.
 
 ## Judgment the script can't make for you
 
-- **Queued pods do not block restarts.** They own no running workload and remain
-  queued across a daemon restart. Provisioning, running, validating, paused, and
-  other mid-lifecycle states do block ordinary deploys, **including fleet-archived
-  pods** (the preflight queries with `archive=include`). A stale archived pod in
-  such a state needs a supported release first, e.g. `ap finalize-retained <pod>`
-  (inspect, then `--apply --stop-retain`), not a habitual `--force`.
-- **Unknown counts fall back, they don't proceed.** If the daemon pod query fails,
-  the script counts from the VM database instead. If both are unknown it refuses
-  unless `--force`.
+- **Queued pods survive restarts.** Provisioning, running, validating, paused and
+  other active lifecycle states block ordinary deploys, including fleet-archived
+  pods. The API preflight requests `archive=include` and accepts a complete
+  compact page. Failed, malformed or paginated observations fall back to the
+  live VM database. Review-held pods also use the VM check.
+- **A narrow restart exception applies to disposal-fenced local tasks.** The
+  gate looks for an exact accepted human Kill or Delete for the current
+  generation and subject of an ordinary `review_required` Docker task. It
+  checks execution history and auxiliary admissions, verifies a durable binding
+  for each exact current and historical container to the configured local engine,
+  and requires a complete, stable engine inventory with every container exited.
+  An exact validation dispatch scope, Docker allocation record, or disposal
+  target can establish the engine binding. A worker record marked `local` alone
+  leaves its engine unknown and blocks restart. Containers present in the
+  inventory must independently inspect as owned and exited. An earlier,
+  engine-bound container can be absent from the idle inventory while legacy
+  discard still lacks historical ownership or closure proof.
+- **Restart qualification leaves cleanup pending.** Worktrees, bridges, receipts,
+  review history and custody can remain. A stopped receipt by itself cannot
+  qualify a pod. Missing or stale fences, a missing current container, conflicting
+  or foreign engine evidence, any live Docker work, open retries or provider
+  attempts, unsupported review or pipeline execution, linked/recovery work and
+  incomplete observations still block. The VM check requires the systemd
+  daemon's open hosted database and supports the standard local Docker Unix
+  socket with verifiable launch configuration. Inspect the refusal and the exact
+  pod's History/Recovery receipt for the outstanding evidence.
+- **The last observation runs beside the switch.** The script checks again after
+  enabling drain and reads SQLite and Docker afresh in the same VM shell as the
+  switch and restart. A drain that changed, disappeared or expired also blocks
+  the switch. The VM qualification uses the shipped disposal schema and works
+  before the new daemon release is installed.
 - **A final-gate refusal is not a failed deploy.** "final gate refused before the
   release switch … nothing to roll back" means `current` was never switched. Do
   not run `--rollback`; resolve the blocking pod and redeploy.
 - **`--force` means explicit interruption authority.** Use it only after the
   user explicitly approves restarting despite the exact restart-blocking pods.
-  It bypasses the pod-count gates with loud warnings; build, reviewer/browser
-  prewarm, bundle verification, service health, and rollback gates still apply.
+  It overrides a verified ordinary lifecycle count with loud warnings. Unknown
+  counts, unverified disposal candidates and an unavailable drain still stop the deploy. Build,
+  reviewer/browser prewarm, bundle verification and service health still apply.
 - **Deps changed = different deploy.** If `package.json`/`pnpm-lock.yaml` moved
   between live and target, the node_modules-reuse shortcut is invalid. The script
   auto-detects this and switches to `--full` (clean clone + `pnpm install`). Trust
@@ -112,9 +135,9 @@ on the box (pruning always protects both current and previous-live, on top of th
 ## Before you run
 
 - `az login` done, on the right subscription.
-- You can mint a daemon token (`ap token`) — needed for the active-pods preflight.
-  Without it the script warns and skips that gate; then **you** must confirm no
-  pods are running before proceeding.
+- You can mint a daemon token (`ap token`) for the API observation and drain.
+  Without it the preflight uses the VM database and deployment stops at drain
+  acquisition.
 - You're deploying a commit that's actually pushed to `origin` — the VM clones
   from GitHub, not from your laptop's working tree. Uncommitted local changes
   will NOT ship.
