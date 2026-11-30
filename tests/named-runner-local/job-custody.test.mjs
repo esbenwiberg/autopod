@@ -7,7 +7,11 @@ import { hostClock } from '../../experiments/named-runner-local/clock.mjs';
 import { listen, rpc } from '../../experiments/named-runner-local/control.mjs';
 import { jobSpec, selectSource } from '../../experiments/named-runner-local/job.mjs';
 import { interruptUpload } from '../../experiments/named-runner-local/main.mjs';
-import { exportResult, removeReleased, supervise } from '../../experiments/named-runner-local/runner.mjs';
+import {
+  exportResult,
+  removeReleased,
+  supervise,
+} from '../../experiments/named-runner-local/runner.mjs';
 import { checkout, processDriver, scratch } from './job-fixture.mjs';
 
 test('reconnect replays the exact result and preserves disk until an exact release', async (t) => {
@@ -24,7 +28,12 @@ test('reconnect replays the exact result and preserves disk until an exact relea
   server = await listen(root, driver.launch, { job, clock });
   const send = (op, fields) => rpc(server.path, { op, ...fields });
   const enrollment = await send('enroll', { runner: job.runner });
-  const { binding } = await send('claim', { ...enrollment, os: 'linux', job, attempt: randomUUID() });
+  const { binding } = await send('claim', {
+    ...enrollment,
+    os: 'linux',
+    job,
+    attempt: randomUUID(),
+  });
   const disk = join(root, binding.allocation);
   const request = (op, extra) => send(op, { binding, ...extra });
   await assert.rejects(request('release'), /receipt or cancellation/);
@@ -38,9 +47,12 @@ test('reconnect replays the exact result and preserves disk until an exact relea
   server = await listen(root, driver.launch, { job, clock });
   assert.deepEqual(await request('accept', { bytes }), first);
   await assert.rejects(request('accept', { bytes: bytes + ' ' }), /mismatch/);
-  await assert.rejects(request('release', {
-    binding: { ...binding, generation: randomUUID() },
-  }), /identity/);
+  await assert.rejects(
+    request('release', {
+      binding: { ...binding, generation: randomUUID() },
+    }),
+    /identity/,
+  );
   await assert.rejects(supervise(root, enrollment, binding, driver, clock), /already attempted/);
   assert.equal((await request('status')).phase, 'stopped');
   assert.throws(() => removeReleased(root, enrollment, binding), /release/);

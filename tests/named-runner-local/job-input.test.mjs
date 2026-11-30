@@ -5,21 +5,31 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { listen, rpc } from '../../experiments/named-runner-local/control.mjs';
 import {
-  files, jobLaunch, jobSpec, selectSource, stageSource,
+  files,
+  jobLaunch,
+  jobSpec,
+  selectSource,
+  stageSource,
 } from '../../experiments/named-runner-local/job.mjs';
 import { checkout, scratch } from './job-fixture.mjs';
 
 test('selects only fixed ordinary committed blobs and detects mutated bytes', (t) => {
   const repo = checkout(t);
   const source = selectSource(repo.root, repo.baseline);
-  assert.deepEqual(source.blobs.map((blob) => blob.path), files);
+  assert.deepEqual(
+    source.blobs.map((blob) => blob.path),
+    files,
+  );
   assert.equal(files.length, 13);
   writeFileSync(join(repo.root, 'scripts/test-pr.sh'), 'dirty');
   writeFileSync(join(repo.root, 'untracked'), 'untracked data');
   writeFileSync(join(repo.root, '.gitattributes'), '* export-ignore');
   assert.deepEqual(selectSource(repo.root, repo.baseline), source);
   const changed = selectSource(repo.root, repo.commit());
-  assert.deepEqual(changed.blobs.map((blob) => blob.path), files);
+  assert.deepEqual(
+    changed.blobs.map((blob) => blob.path),
+    files,
+  );
   assert.notEqual(changed.sourceDigest, source.sourceDigest);
   assert.throws(() => selectSource(repo.root, repo.baseline.slice(0, 12)), /full commit/);
   const disguisedRef = 'a'.repeat(40);
@@ -56,10 +66,16 @@ test('claim and replay refuse incompatible inputs, other runners and stale gener
   const first = await request('claim', claim);
   assert.deepEqual(await request('claim', claim), first);
   for (const changes of [
-    { sha: 'a'.repeat(40) }, { sourceDigest: 'b'.repeat(64) }, { command: 'shell' },
-    { target: 'linux/amd64' }, { config: 'sha256:' + 'c'.repeat(64) },
+    { sha: 'a'.repeat(40) },
+    { sourceDigest: 'b'.repeat(64) },
+    { command: 'shell' },
+    { target: 'linux/amd64' },
+    { config: 'sha256:' + 'c'.repeat(64) },
   ]) {
-    await assert.rejects(request('claim', { ...claim, job: { ...job, ...changes } }), /incompatible/);
+    await assert.rejects(
+      request('claim', { ...claim, job: { ...job, ...changes } }),
+      /incompatible/,
+    );
   }
   await assert.rejects(request('claim', { ...claim, ...peer }), /incompatible/);
   await assert.rejects(request('claim', { ...claim, generation: randomUUID() }), /revoked/);

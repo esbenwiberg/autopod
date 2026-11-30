@@ -13,7 +13,8 @@ import {
 } from './store.mjs';
 
 function operation(db, request, launch, clock, job) {
-  if (['enroll', 'online', 'claim'].includes(request.op)) return admission(db, request, launch, job);
+  if (['enroll', 'online', 'claim'].includes(request.op))
+    return admission(db, request, launch, job);
 
   const row = exact(db, request.binding ?? {}, { allowDeleted: request.op === 'status' });
   const receipt = db
