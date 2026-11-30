@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, fork, spawn } from 'node:child_process';
+import { execFileSync, fork, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -52,6 +52,16 @@ test('independent lease process boundary', { timeout: 30000 }, async (t) => {
     fixture,
   ]);
   const product = join(build, 'autopod-runner-watchdog');
+  const refusal = spawnSync(product, [], { encoding: 'utf8' });
+  assert.equal(refusal.status, 1);
+  assert.match(refusal.stderr, /no qualified Tart lifecycle linked/);
+
+  const peer = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+  const peerExit = once(peer, 'exit');
+  t.after(async () => {
+    peer.kill('SIGKILL');
+    await peerExit;
+  });
 
   function grant({ identity = binding, sequence = 1, duration = 1500, age = 0 } = {}) {
     const sample = execFileSync(product, ['--check-clock'], { encoding: 'utf8' });
@@ -103,12 +113,6 @@ test('independent lease process boundary', { timeout: 30000 }, async (t) => {
   await t.test('deadline expires while submitter is stopped and leaves a peer alive', async (ctx) => {
     const cwd = slot(ctx);
     const submitter = submit(ctx, cwd);
-    const peer = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
-    const peerExit = once(peer, 'exit');
-    ctx.after(async () => {
-      peer.kill('SIGKILL');
-      await peerExit;
-    });
     const first = grant({ duration: 1800 });
     submitter.send(first);
     const pid = await started(cwd);
@@ -149,6 +153,27 @@ test('independent lease process boundary', { timeout: 30000 }, async (t) => {
     await submitter.finished(0);
     assert.equal(readFileSync(marker(cwd), 'utf8'), `${pid}\n`);
     retained(cwd);
+  });
+
+  await t.test('cancellation and a foreign boot stop an owned child', async (ctx) => {
+    for (const command of ['cancel', 'foreign boot']) {
+      const cwd = slot(ctx);
+      const submitter = submit(ctx, cwd);
+      submitter.send(grant({ duration: 10000 }));
+      const pid = await started(cwd);
+      assert.equal(alive(pid), true);
+      const frame =
+        command === 'cancel'
+          ? 'CANCEL\n'
+          : grant({ sequence: 2, duration: 11000 }).replace(
+              / [\da-f-]{36} /i,
+              ' 00000000-0000-0000-0000-000000000000 ',
+            );
+      submitter.send(frame);
+      await eventually(() => !alive(pid));
+      await submitter.finished(0);
+      retained(cwd);
+    }
   });
 
   await t.test('old, replacement and ambiguous claims cannot start or clear a slot', async (ctx) => {
@@ -194,5 +219,6 @@ test('independent lease process boundary', { timeout: 30000 }, async (t) => {
     assert.equal(existsSync(arm(expired)), false);
     assert.equal(existsSync(marker(expired)), false);
     retained(expired);
+    assert.equal(alive(peer.pid), true);
   });
 });
