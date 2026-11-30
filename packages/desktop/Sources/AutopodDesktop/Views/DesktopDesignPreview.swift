@@ -18,14 +18,18 @@ public struct DesktopDesignPreview: View {
   @State private var simulateConfigurationConflict = false
   @State private var connectionManager = ConnectionManager(restoreConnection: false, allowLiveConnections: false)
   private let onConnect: () -> Void
-  public init(onConnect: @escaping () -> Void = {}) { self.onConnect = onConnect }
+  private let staging: NamedRunnerStagingStore?
+  public init(onConnect: @escaping () -> Void = {}, staging: NamedRunnerStagingStore? = nil) {
+    self.onConnect = onConnect
+    self.staging = staging
+  }
   public var body: some View {
     Group {
       if usePerformanceFleet {
         DesktopPerformanceFixtures.mainView(selection: $performanceSelectedID)
       } else {
     MainView(pods: Self.pods + (recoveryFixtures.continuationPod.map { [$0] } ?? []) + stagingPods, managedPods: DesktopKnowledgeFixtures.managedPods, managedPodAPI: knowledge.api, selectedManagedPodId: $knowledge.selectedManagedID, scheduledJobs: scheduleFixtures.jobs, scheduledJobTemplates: scheduleFixtures.templates, selectedSessionId: $selectedID,
-      isConnected: true, connectionLabel: "Design fixtures", connectionState: "Sample data",
+      isConnected: true, connectionLabel: "Design fixtures", connectionState: staging == nil ? "Sample data" : "Private staging",
       actions: recoveryFixtures.applying(to: Self.fixtureActions),
       profileNames: MockProfiles.all.map(\.name), profileDetails: MockProfiles.all,
       configurationActions: configurationActions,
@@ -79,7 +83,7 @@ public struct DesktopDesignPreview: View {
       .toolbar {
         ToolbarItem(placement: .principal) {
         HStack {
-          Text("Design fixtures · sample data").font(.caption)
+          Text(staging == nil ? "Design fixtures · sample data" : "Design fixtures · private staging").font(.caption)
           Menu("Fixture options") {
             Menu("Recovery scenario") {
               ForEach(DesktopRecoveryFixtures.Scenario.allCases) { scenario in
@@ -112,10 +116,36 @@ public struct DesktopDesignPreview: View {
       }
       .environment(\.controlActiveState, .key)
       .modifier(DesktopAppearanceModifier())
+      .task {
+        guard let staging else { return }
+        var openedOnRelaunch = false
+        while !Task.isCancelled {
+          await staging.refresh()
+          if !openedOnRelaunch {
+            if let latest = staging.attempts.last { selectedID = latest.id }
+            openedOnRelaunch = staging.errorMessage == nil
+          }
+          try? await Task.sleep(for: .seconds(1))
+        }
+      }
   }
 
   private var stagingPods: [Pod] {
-    namedRunnerFixtures.attempts.map { attempt in
+    if let staging {
+      return staging.attempts.map { attempt in
+        // This row is a projection for navigation. The detail renders controller evidence.
+        let status: PodStatus = switch staging.details[attempt.id]?.status.status {
+        case .some(.queued): .queued
+        case .some(.running): .running
+        case .some(.finished): .complete
+        case nil: .awaitingInput
+        }
+        let created = Date(timeIntervalSince1970: attempt.createdAt / 1000)
+        return Pod(id: attempt.id, status: status, branch: "staging/private", profileName: "Private staging",
+          task: NamedRunnerStagingAdapter.check, model: "Fixed check", startedAt: created, updatedAt: created)
+      }
+    }
+    return namedRunnerFixtures.attempts.map { attempt in
       let status: PodStatus = switch attempt.state.status {
       case .queued: .queued
       case .running: .running
@@ -156,7 +186,8 @@ public struct DesktopDesignPreview: View {
       discoverPim: { _ in throw unavailable },
       saveFromLaunch: { _ in throw unavailable }, listWatchers: { [] })
     actions.listDeployments = { [] }
-    actions.namedRunnerFixtures = namedRunnerFixtures
+    actions.namedRunnerFixtures = staging == nil ? namedRunnerFixtures : nil
+    actions.namedRunnerStaging = staging
     return actions
   }
 

@@ -326,3 +326,103 @@ bytes and receipt, and confirm Tart reports stopped with the disk present.
 Delete checks exact disk absence and retained builder disk identity. The Linux
 tests use a process fixture. Native Tart and live guest Docker qualification
 requires the two smoke attempts on the owner's Mac.
+
+## Desktop private synthetic staging
+
+The supplied checkout for `lengthy-koala` was
+`1c0d058e97ddc86768f86816f456072b06b22513`, matching the expected published main.
+The parent should run these checks from the exact published candidate and record
+its full SHA. Desktop staging uses the signed design-fixture preview app, a
+same-user Unix socket, and the existing synthetic executor. Both modes use the
+same pinned job and differ only in the executor's exit and bounded transcript.
+
+### Linux process evidence
+
+```bash
+node --test tests/named-runner-local/staging-desktop-bridge.test.mjs
+node --test --test-concurrency=1 \
+  tests/named-runner-local/staging-admission.test.mjs \
+  tests/named-runner-local/staging-recovery.test.mjs \
+  tests/named-runner-local/desktop-fixtures.test.mjs
+```
+
+The bridge test forks the real staging controller and runner. It drops the
+desktop submit reply after the controller commits, reconnects and retries the
+same key, verifies controller receipt bytes and exit, then checks exact release
+and runner journal deletion. It also checks fencing on changed or missing
+placement, an ordinary task and controller loss.
+
+### macOS model checks
+
+Use Node 22 with built-in SQLite, the repository's supported Xcode, and its
+existing preview signing setup. Run from the candidate checkout root:
+
+```bash
+git rev-parse HEAD
+AUTOPOD_STAGING_TEST_NODE="$(command -v node)" swift test --package-path packages/desktop \
+  --no-parallel --filter NamedRunnerStagingIntegrationTests
+swift test --package-path packages/desktop --no-parallel --filter NamedRunnerFixtureTests
+swift test --package-path packages/desktop --no-parallel \
+  --filter 'namedAndUnknownTargetsFailBeforeLiveTransport|launchWithoutPlacementEvidenceFailsBeforeTransport|liveAdmissionDistinguishesOmissionFromExplicitInvalidValues|verifiedLegacyDefaultKeepsExecutionOverrideOmitted|namedInheritedPreviewCannotAuthorizeComposableCreation|profileMapperOnlyDefaultsOmittedExecutionTargets'
+scripts/build-desktop-preview.sh --fixtures
+```
+
+The integration suite starts its own private harness for both modes and
+reopens the adapter/store used by SwiftUI. These are model and transport checks.
+Record actual app observations separately using the following steps.
+
+### macOS app observation
+
+1. In a terminal, start a fresh pass-mode harness from the candidate root.
+   Save its JSON lines as controller evidence. Keep it running through both app
+   launches and release.
+
+   ```bash
+   umask 077
+   EVIDENCE="$(mktemp -d /tmp/ap-desktop-evidence.XXXXXX)"
+   node experiments/named-runner-local/staging-desktop-harness.mjs --pass |
+     tee "$EVIDENCE/pass.jsonl"
+   ```
+
+2. Copy the `path` value from the ready line into `STAGING_SOCKET` in a second
+   terminal. Start the signed app's executable directly to pass the opt-in flag.
+
+   ```bash
+   APP="packages/desktop/build-preview/Build/Products/Debug/Autopod Preview.app"
+   codesign --verify --deep --strict "$APP"
+   "$APP/Contents/MacOS/Autopod Preview" --private-staging-socket="$STAGING_SOCKET"
+   ```
+
+3. In **Private staging → New staging check**, select the enrolled device.
+   Choose **Preview staging check**. Record the device ID, generation and pinned
+   job from Review. Choose **Submit staging check** explicitly, then record the
+   request key and attempt from the pod detail. The named runner is the exact
+   enrolled ID and generation shown in the preview.
+4. Quit the app with Cmd-Q before authorizing release. Keep the harness
+   running. Repeat the same app launch command. The app opens the latest
+   controller attempt, also accessible under **Private staging → Open …**.
+   Check the same attempt, request key, device and generation. Compare exit,
+   stdout/stderr, receipt and result digest with the harness JSON. Confirm the
+   storage remains retained. A failed check still delivers a receipt.
+5. Choose **Release retained storage…**, review the exact attempt and receipt,
+   then **Authorize deletion**. Wait for **Deleted · Controller confirmed**.
+   Match the harness's second evidence line for that attempt with
+   `status.disk === "deleted"` and the same result digest and receipt. The runner
+   confirms removal of the synthetic retained allocation from its local journal.
+6. Quit the app and stop the harness with Ctrl-C. Repeat from step 1 with
+   `--fail` and `fail.jsonl` in a fresh evidence directory. Expect exit 0 and
+   “Synthetic check passed” on stdout for the pass harness, and exit 1 and
+   “Synthetic check failed” on stderr for the fail harness. The evidence lines
+   carry the request key, attempt, exact binding, receipt, digest and raw result
+   JSON with base64 transcript bytes.
+7. For the controller-loss check, stop a harness with its app still open.
+   Observe that the detail reports unavailable evidence and the composer
+   blocks preview and submit. Quit and open the fixture app without the flag
+   to check the existing sample-data flow.
+
+Capture the candidate SHA, result IDs and controller lines alongside observed
+screens for preview, reopened receipt and confirmed deletion in both modes.
+The socket and controller are retired when the harness exits. App termination
+leaves them running. The harness seeds a synthetic enrollment internally and
+keeps runner authentication on its runner channel. Its desktop socket accepts
+only the private fixture operations.
