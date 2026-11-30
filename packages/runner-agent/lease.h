@@ -43,12 +43,23 @@ enum ap_guard_result {
 
 int ap_clock_read(struct ap_clock *sample);
 
-/* Call once in the dedicated watchdog process. control is the read end of an
- * anonymous pipe, or the watchdog side of an unnamed Unix stream socketpair.
- * The peer is owned exclusively by the local supervisor. custody is an
+/* Call once in the dedicated watchdog process. control is the watchdog side
+ * of an inherited unnamed Unix stream socketpair. The peer is held
+ * exclusively by the local supervisor. custody is an
  * open, private resource-slot directory. Both descriptors are borrowed. */
 enum ap_guard_result ap_guard_tart(int control, int custody,
                                   const struct ap_allocation *expected,
                                   const struct ap_tart_lifecycle *tart);
+
+/* Trusted link-time bootstrap for the executable. Populate only from
+ * supervisor-pinned local state. Return failure if fail-stop is unqualified. */
+struct ap_tart_bootstrap {
+    int control;
+    int custody;
+    struct ap_allocation allocation;
+    struct ap_tart_lifecycle lifecycle;
+};
+
+int ap_bind_approved_tart(struct ap_tart_bootstrap *boot);
 
 #endif

@@ -7,6 +7,13 @@
 int main(int argc, char **argv)
 {
     struct ap_clock sample;
+#ifdef AP_LINK_APPROVED_TART
+    if (argc == 1) {
+        struct ap_tart_bootstrap boot = { .control = -1, .custody = -1 };
+        if (ap_bind_approved_tart(&boot) == 0)
+            return ap_guard_tart(boot.control, boot.custody, &boot.allocation, &boot.lifecycle);
+    }
+#endif
     if (argc != 2 || strcmp(argv[1], "--check-clock") != 0) {
         fputs("REFUSED: no qualified Tart lifecycle linked\n", stderr);
         return AP_GUARD_REFUSED;

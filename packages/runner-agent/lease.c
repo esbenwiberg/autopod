@@ -47,25 +47,26 @@ static int valid_id(const char *id)
 static int local_channel(int fd)
 {
     struct stat input;
-    int flags = fcntl(fd, F_GETFL);
-    if (flags < 0 || fstat(fd, &input) != 0)
-        return 0;
-    if (S_ISFIFO(input.st_mode))
-        return (flags & O_ACCMODE) == O_RDONLY;
     struct sockaddr_un local = {0};
     struct sockaddr_un peer = {0};
     socklen_t local_size = sizeof(local);
     socklen_t peer_size = sizeof(peer);
     int type;
     socklen_t type_size = sizeof(type);
-    return S_ISSOCK(input.st_mode) &&
-           getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) == 0 && type == SOCK_STREAM &&
-           getsockname(fd, (struct sockaddr *)&local, &local_size) == 0 &&
-           getpeername(fd, (struct sockaddr *)&peer, &peer_size) == 0 &&
-           local.sun_family == AF_UNIX && peer.sun_family == AF_UNIX &&
-           local.sun_path[0] == '\0' && peer.sun_path[0] == '\0' &&
-           local_size <= offsetof(struct sockaddr_un, sun_path) &&
+    if (fstat(fd, &input) != 0 || !S_ISSOCK(input.st_mode) ||
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) != 0 || type != SOCK_STREAM ||
+        getsockname(fd, (struct sockaddr *)&local, &local_size) != 0 ||
+        getpeername(fd, (struct sockaddr *)&peer, &peer_size) != 0 ||
+        local.sun_family != AF_UNIX || peer.sun_family != AF_UNIX ||
+        local.sun_path[0] || peer.sun_path[0])
+        return 0;
+#ifdef __linux__
+    /* Reject Linux abstract namespace sockets, which also start with NUL. */
+    return local_size <= offsetof(struct sockaddr_un, sun_path) &&
            peer_size <= offsetof(struct sockaddr_un, sun_path);
+#else
+    return 1;
+#endif
 }
 
 /* Read at most one frame per iteration so traffic cannot starve expiry.
