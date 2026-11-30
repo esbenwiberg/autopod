@@ -161,6 +161,8 @@ export function createFixAdmission(
         ...providerBindingForFixPod(recycleCandidate),
         containerId: null,
         worktreePath: null,
+        // Provisioning records the starting commit of the next repair checkout.
+        startCommitSha: null,
         validationAttempts: 0,
         lastValidationResult: null,
         lastCorrectionMessage: null,

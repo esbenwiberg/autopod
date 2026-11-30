@@ -233,6 +233,35 @@ describe('buildPrFixTask — PI + PII sanitization of reviewer-controlled conten
 });
 
 describe('buildPrFixTask — Original task resolution', () => {
+  it.each([true, false])('scopes repair checkout source authority (pin present: %s)', (hasPin) => {
+    const mainSha = '723577efd69475749e7b1c7b2e8812b334961ced';
+    const repairSha = '06ec97480543be77bfecf63c42cffaed744459e1';
+    const originalTask = `Require initial main HEAD to be exactly ${mainSha}. Stop and report if it differs. Limit edits to auth and leave publication to the daemon.`;
+    const parent = makePod({ task: originalTask, startCommitSha: mainSha });
+    const fix = makePod({
+      id: 'fix-1',
+      linkedPodId: parent.id,
+      startCommitSha: hasPin ? repairSha : null,
+    });
+
+    const task = buildPrFixTask(fix, makeStatus(), makePodRepo([parent]), makeProfile());
+    const [repairSource, originalContext] = task.split('## Original task context');
+
+    expect(repairSource).toContain('## Repair checkout source');
+    expect(repairSource).not.toContain(mainSha);
+    if (hasPin) {
+      expect(repairSource).toContain(`verify that \`git rev-parse HEAD\` matches \`${repairSha}\``);
+      expect(repairSource).toContain('stop and call `report_blocker`');
+    } else {
+      expect(repairSource).toContain('No starting commit is recorded for this fix pod');
+    }
+    expect(originalContext).toContain('applicable scope and permission limits');
+    expect(originalContext).toContain(
+      'Historical checkout and starting-HEAD instructions applied to the original launch only',
+    );
+    expect(originalContext).toContain(`Original task: ${originalTask}`);
+  });
+
   it('uses seriesDescription for a single-PR series pod (not the per-brief task)', () => {
     const task = buildPrFixTask(
       makePod({

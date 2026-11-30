@@ -142,6 +142,7 @@ describe('canonical fix admission and recycling', () => {
     f.insertFix('merge_pending');
     f.podRepo.update('fix-child', {
       fixIteration: 2,
+      startCommitSha: 'a'.repeat(40),
       validationAttempts: 2,
       claudeSessionId: 'old-session',
       taskSummary: { actualSummary: 'Old iteration', deviations: [] },
@@ -168,6 +169,7 @@ describe('canonical fix admission and recycling', () => {
       fixIteration: 3,
       containerId: null,
       worktreePath: null,
+      startCommitSha: null,
       validationAttempts: 0,
       lastValidationResult: null,
       claudeSessionId: null,
