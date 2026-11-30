@@ -34,8 +34,9 @@ export async function spawnStaging(role, root) {
   return {
     ...ready,
     async call(message) {
+      requireThat(child.connected, 'staging process disconnected');
       const response = receive();
-      child.send(message);
+      child.send(message, (error) => { if (error) child.kill(); });
       const reply = await response;
       if (reply.error) throw new Error(reply.error);
       return reply.ok;
@@ -63,6 +64,7 @@ async function controllerProcess(root) {
   return {
     ready: { path: ipc.path },
     handle(message) {
+      if (message.test === 'seed-desktop-device') return controller.seedDesktopDevice();
       if (message.test === 'expire') {
         offset += 60_001;
         return {};

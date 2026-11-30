@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { bodyLimit, privateRoot } from './store.mjs';
 
 // One bounded newline-delimited JSON frame per request or response.
-function frames(socket, receive) {
+export function frames(socket, receive) {
   let pending = Buffer.alloc(0);
   socket.on('data', (chunk) => {
     while (chunk.length && !socket.destroyed) {

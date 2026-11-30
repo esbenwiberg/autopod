@@ -72,6 +72,17 @@ export function stagingController(root, { now = Date.now } = {}) {
 
   return {
     close: store.close,
+    // Fixture bootstrap via the inherited harness channel. No pairing exchange.
+    seedDesktopDevice() {
+      return store.update((state) => {
+        requireThat((!state.device || state.device.revoked) && !state.offer,
+          'fixture requires an empty device slot');
+        const credential = opaque();
+        const deviceId = randomUUID();
+        state.device = { id: deviceId, generation: randomUUID(), hash: digest(credential) };
+        return { deviceId, credential };
+      });
+    },
     admin(request, online) {
       return store.update((state) => {
         switch (request.op) {
@@ -158,6 +169,8 @@ export function stagingController(root, { now = Date.now } = {}) {
               releaseAuthorized: Boolean(job.released),
             };
           }
+          case 'attempts':
+            return state.jobs.map(({ key, attempt, target }) => ({ key, attempt, target }));
           case 'receipt': {
             const job = state.jobs.find(({ attempt }) => attempt === request.attempt);
             requireThat(job?.receipt, 'receipt unavailable');
