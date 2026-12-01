@@ -463,9 +463,15 @@ struct OverviewTab: View {
                 GridRow {
                     Text("Deviations").foregroundStyle(.secondary)
                     if let count = pod.taskSummary?.deviationCount, count > 0 {
-                        Button("View \(count)", action: onOpenDeviations)
-                            .buttonStyle(.bordered).controlSize(.small)
-                            .accessibilityLabel("View \(count) deviations")
+                        Button(action: onOpenDeviations) {
+                            Text(count.formatted())
+                                .font(.system(size: 12, weight: .semibold)).monospacedDigit()
+                                .frame(minWidth: 22)
+                                .padding(.horizontal, 4).padding(.vertical, 2)
+                        }
+                        .buttonStyle(.bordered).buttonBorderShape(.capsule)
+                        .controlSize(.small).tint(DesktopTheme.accent)
+                        .help("View deviations").accessibilityLabel("View \(count) deviations")
                     } else { Text(pod.taskSummary == nil ? "Not reported" : "0") }
                 }
             }.font(.system(size: 13))
