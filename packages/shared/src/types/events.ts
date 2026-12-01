@@ -12,6 +12,7 @@ import type { AgentEvent } from './runtime.js';
 import type {
   AdvisoryBrowserQaResult,
   BuildResult,
+  DependencyAuditResult,
   FactValidationResult,
   HealthResult,
   LintResult,
@@ -30,6 +31,7 @@ export type ValidationPhase =
   | 'test'
   | 'lint'
   | 'sast'
+  | 'dependency-audit'
   | 'health'
   | 'pages'
   | 'facts'
@@ -230,6 +232,7 @@ export interface ValidationPhaseCompletedEvent {
   };
   lintResult?: LintResult;
   sastResult?: SastResult;
+  dependencyAuditResult?: DependencyAuditResult;
   healthResult?: HealthResult;
   pageResults?: PageResult[];
   factResult?: FactValidationResult | null;

@@ -28,7 +28,11 @@ import {
 } from '@autopod/shared';
 import { generateValidationScript, parsePageResults } from '@autopod/validator';
 import type { Logger } from 'pino';
-import { ExecInterruptedError, ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
+import {
+  ExecInterruptedError,
+  ExecNotDispatchedError,
+  isObservedExitCode,
+} from '../containers/exec-exit-evidence.js';
 import type { ContainerManager } from '../interfaces/container-manager.js';
 import { REVIEW_RETRY_BLOCKED } from '../interfaces/reviewer-executor.js';
 import type {
@@ -50,6 +54,11 @@ import {
 } from './container-reviewer-runner.js';
 import { normalizeContractPath } from './contract-path.js';
 import type { HostBrowserRunner } from './host-browser-runner.js';
+import {
+  incompleteDependencyAudit,
+  npmAuditOutputLimit,
+  parseNpmDependencyAudit,
+} from './npm-dependency-audit.js';
 import { getPreSubmitCacheDecision, hashDiff } from './pre-submit-review.js';
 import { runAgenticReview } from './review-agentic-runner.js';
 import { createFrozenReviewPacket, REVIEW_AXES, runReviewBatch } from './review-batch-runner.js';
@@ -628,6 +637,24 @@ export function createLocalValidationEngine(
         infrastructureFailure ??= sastResult.infrastructureFailure;
         callbacks?.onPhaseCompleted?.('sast', sastResult.status, sastResult);
 
+        checkAbort();
+        if (config.dependencyAudit && !config.reviewOnly) {
+          callbacks?.onPhaseStarted?.('dependency-audit');
+          const failOn = config.dependencyAudit.failOn ?? 'never';
+          if (!infrastructureFailure) onProgress?.('Running dependency audit…');
+          const audit = infrastructureFailure
+            ? { result: incompleteDependencyAudit(failOn) }
+            : await runDependencyAudit(containerManager, config, failOn);
+          completed.dependencyAudit = audit.result;
+          infrastructureFailure ??= audit.infrastructureFailure;
+          checkAbort();
+          callbacks?.onPhaseCompleted?.(
+            'dependency-audit',
+            audit.result.thresholdFailed || audit.infrastructureFailure ? 'fail' : 'pass',
+            audit.result,
+          );
+        }
+
         // ── Phase 3: Build ─────────────────────────────────────────────
         checkAbort();
         let buildResult: Awaited<ReturnType<typeof runBuild>>;
@@ -790,6 +817,7 @@ export function createLocalValidationEngine(
           (!infrastructureFailure &&
             lintResult.status !== 'fail' &&
             sastResult.status !== 'fail' &&
+            !completed.dependencyAudit?.thresholdFailed &&
             buildResult.status === 'pass' &&
             testResult.status !== 'fail' &&
             healthResult.status !== 'fail' &&
@@ -1410,6 +1438,7 @@ export function createLocalValidationEngine(
           test: storedTestResult,
           lint: storedLintResult,
           sast: storedSastResult,
+          ...(completed.dependencyAudit && { dependencyAudit: completed.dependencyAudit }),
           factValidation,
           taskReview,
           ...(reviewTokenUsage && { reviewTokenUsage }),
@@ -1542,6 +1571,10 @@ function makeSetupFailedResult(
     test: { status: 'skip', duration: 0 },
     lint: { status: 'skip', output: '', duration: 0 },
     sast: { status: 'skip', output: '', duration: 0 },
+    ...(config.dependencyAudit &&
+      !config.reviewOnly && {
+        dependencyAudit: incompleteDependencyAudit(config.dependencyAudit.failOn),
+      }),
     factValidation: { status: 'skip', results: [] },
     taskReview: null,
     reviewSkipReason: infrastructureFailure
@@ -3123,6 +3156,59 @@ async function runLint(
   }
 
   return { status, output: boundOutput(combined), duration };
+}
+
+// ── Dependency audit phase ──────────────────────────────────────────────────
+
+async function runDependencyAudit(
+  containerManager: ContainerManager,
+  config: ValidationEngineConfig,
+  failOn: NonNullable<ValidationResult['dependencyAudit']>['failOn'],
+): Promise<{
+  result: NonNullable<ValidationResult['dependencyAudit']>;
+  infrastructureFailure?: ValidationInfrastructureFailure;
+}> {
+  const incomplete = incompleteDependencyAudit(failOn);
+  try {
+    const execution = await containerManager.execInContainer(
+      config.containerId,
+      wrapValidationExecCommand(
+        'npm audit --json --audit-level=low',
+        config.extraExecEnv,
+        config.nonSecretExecEnv,
+      ),
+      {
+        cwd: config.buildWorkDir ? `/workspace/${config.buildWorkDir}` : '/workspace',
+        timeout: 30_000,
+        maxOutputBytes: npmAuditOutputLimit,
+        requireObservedExit: true,
+        ...(config.executionTarget === 'local' ? { superviseDockerTest: true } : {}),
+        ...(config.extraExecEnv ? { env: config.extraExecEnv } : {}),
+      },
+    );
+    if (!isObservedExitCode(execution.exitCode)) throw new ExecInterruptedError();
+    return { result: parseNpmDependencyAudit(execution, failOn) };
+  } catch (error) {
+    if (
+      error instanceof ExecInterruptedError &&
+      error.execution?.cause === 'timeout' &&
+      error.execution.cleanup === 'confirmed' &&
+      isObservedExitCode(error.execution.observedExitCode)
+    )
+      return { result: incomplete };
+
+    const failure = classifyBufferedExecutionFailure('dependency-audit', error, config);
+    return {
+      result: incomplete,
+      infrastructureFailure: {
+        phase: 'dependency-audit',
+        code: 'EXEC_EXIT_UNVERIFIED',
+        retryable: false,
+        ...failure,
+        message: 'npm audit could not establish a verified execution outcome.',
+      },
+    };
+  }
 }
 
 // ── SAST phase ──────────────────────────────────────────────────────────────

@@ -55,6 +55,7 @@ struct DesktopValidationPhaseCard: View {
   let isSelected: Bool
   let subLabel: String?
   let timing: ValidationPhaseTiming?
+  var warning = false
   let action: () -> Void
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -63,6 +64,7 @@ struct DesktopValidationPhaseCard: View {
     case .setup: "shippingbox"
     case .lint: "text.badge.checkmark"
     case .sast: "shield.lefthalf.filled"
+    case .dependencyAudit: "shippingbox.circle"
     case .build: "hammer"
     case .test: "testtube.2"
     case .health: "heart.text.square"
@@ -73,7 +75,8 @@ struct DesktopValidationPhaseCard: View {
     }
   }
   private var status: String {
-    switch state.status {
+    if phase == .dependencyAudit, let subLabel { return subLabel }
+    return switch state.status {
     case .notStarted: "Not started"
     case .running: "Running"
     case .passed: "Passed"
@@ -94,6 +97,7 @@ struct DesktopValidationPhaseCard: View {
 
   private func card(clock: ValidationPhaseClock?) -> some View {
     let label = subLabel ?? clock?.label ?? status
+    let color = warning ? Color.orange : state.status.color
     return Button(action: action) {
       VStack(alignment: .leading, spacing: 10) {
         HStack {
@@ -103,11 +107,13 @@ struct DesktopValidationPhaseCard: View {
           if state.status == .running && !reduceMotion {
             ProgressView().controlSize(.mini)
           } else {
-            Image(systemName: state.status.icon).font(.caption2).foregroundStyle(state.status.color)
+            Image(systemName: warning ? "exclamationmark.circle.fill" : state.status.icon)
+              .font(.caption2).foregroundStyle(color)
           }
         }
         Text(phase.displayName).font(.callout.weight(.semibold))
-        Text(label).font(.caption2).monospacedDigit().foregroundStyle(state.status.color)
+          .lineLimit(phase == .dependencyAudit ? 1 : nil).minimumScaleFactor(0.75)
+        Text(label).font(.caption2).monospacedDigit().foregroundStyle(color)
           .lineLimit(1)
       }
       .padding(12).frame(width: 108, height: 94, alignment: .topLeading)

@@ -296,6 +296,7 @@ export function createPodManager(deps: PodManagerDependencies): PodManager {
   });
 
   const { readinessService, refreshReadiness } = createReadinessRefresh(deps, {
+    readLaunch: deps.launchConfiguration?.read,
     podRepo,
     validationRepo,
     scanRepo,

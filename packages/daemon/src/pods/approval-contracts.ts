@@ -69,6 +69,7 @@ export interface ApprovalConstructionLiveDependencies {
 }
 
 export interface ReadinessRefreshCaptured {
+  readLaunch?: (podId: string) => import('@autopod/shared').EffectiveLaunchConfig | null;
   podRepo: PodRepository;
   validationRepo: ValidationRepository | undefined;
   scanRepo: ScanRepository | undefined;

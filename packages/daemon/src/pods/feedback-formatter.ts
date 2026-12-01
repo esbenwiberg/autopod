@@ -130,6 +130,18 @@ function formatValidationFailure(input: ValidationFeedback): string {
     lines.push('');
   }
 
+  if (result.dependencyAudit?.thresholdFailed) {
+    const audit = result.dependencyAudit;
+    lines.push('### Dependency Audit Failed');
+    lines.push(
+      `Configured threshold is ${audit.failOn}. Highest severity is ${audit.highestSeverity}.`,
+    );
+    for (const item of audit.findings) {
+      lines.push(`- ${item.package} (${item.severity}, fix: ${item.fix})`);
+    }
+    lines.push('');
+  }
+
   // Page-level failures
   const failedPages = result.smoke.pages.filter((p) => p.status === 'fail');
   if (failedPages.length > 0) {

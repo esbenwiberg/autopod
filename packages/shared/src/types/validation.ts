@@ -76,6 +76,7 @@ export interface ValidationResult {
   };
   lint?: LintResult;
   sast?: SastResult;
+  dependencyAudit?: DependencyAuditResult;
   factValidation?: FactValidationResult | null;
   taskReview: TaskReviewResult | null;
   /** Metered reviewer usage when a paid call ran but did not produce a parseable verdict. */
@@ -133,6 +134,24 @@ export interface LintResult {
   status: 'pass' | 'fail' | 'skip';
   output: string;
   duration: number;
+}
+
+export type DependencyAuditSeverity = 'info' | 'low' | 'moderate' | 'high' | 'critical';
+
+export interface DependencyAuditFinding {
+  package: string;
+  severity: DependencyAuditSeverity;
+  advisories: string[];
+  fix: 'available' | 'none_reported' | 'unknown';
+}
+
+export interface DependencyAuditResult {
+  status: 'clean' | 'findings' | 'incomplete';
+  failOn: 'never' | Exclude<DependencyAuditSeverity, 'info'>;
+  thresholdFailed: boolean;
+  highestSeverity?: DependencyAuditSeverity;
+  totalFindings: number;
+  findings: DependencyAuditFinding[];
 }
 
 export interface SastResult {

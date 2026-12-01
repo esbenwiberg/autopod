@@ -103,6 +103,7 @@ public enum PodMapper {
     }
     let phases: [(String, String?)] = [
       ("Setup", v.setup?.status), ("Lint", v.lint?.status), ("SAST", v.sast?.status),
+      ("Dependency Audit", v.dependencyAudit?.thresholdFailed == true ? "fail" : nil),
       ("Build", v.smoke.build.status), ("Test", v.test?.status),
       ("Health", v.smoke.health.status),
       ("Pages", v.smoke.pages.contains { $0.status == "fail" } ? "fail" : nil),
@@ -393,6 +394,7 @@ public enum PodMapper {
         tests: mapTriState(v.test?.status),
         lint: mapTriState(v.lint?.status),
         sast: mapTriState(v.sast?.status),
+        dependencyAudit: v.dependencyAudit,
         review: mapTriState(v.taskReview?.status),
         setupOutput: setupOutput,
         buildOutput: buildOutput,

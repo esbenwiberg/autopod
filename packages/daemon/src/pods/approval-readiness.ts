@@ -11,6 +11,7 @@ export function createReadinessRefresh(
   const { podRepo, validationRepo, scanRepo, escalationRepo, qualityScoreRepo, logger } = captured;
 
   const readinessService = createReadinessService({
+    readLaunch: captured.readLaunch,
     podRepo,
     validationRepo,
     scanRepo,

@@ -222,6 +222,7 @@ export class ManagedValidationRunner {
       result?: unknown,
     ) => {
       assertCurrent();
+      if (phase === 'dependency-audit') throw new Error('managed-dependency-audit-unsupported');
       if (phase === 'review' || phase === 'advisory') return;
       const duration =
         result &&

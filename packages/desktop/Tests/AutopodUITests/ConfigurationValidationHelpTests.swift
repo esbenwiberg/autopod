@@ -1,10 +1,32 @@
 import AppKit
 import AutopodClient
+import Foundation
 import SwiftUI
 import Testing
 @testable import AutopodUI
 
 @Suite(.serialized) @MainActor struct ConfigurationValidationHelpTests {
+  @Test func npmAuditEditorRoundTripsOptInPolicies() throws {
+    let original: [String: ConfigurationJSON] = ["sastCommand": .string("gitleaks detect")]
+    var fields = original
+    #expect(RepositoryDependencyAudit.tool(in: fields) == .off)
+    #expect(fields == original)
+
+    RepositoryDependencyAudit.setTool(.npm, in: &fields)
+    #expect(fields["dependencyAudit"] == .object(["tool": .string("npm")]))
+    #expect(RepositoryDependencyAudit.threshold(in: fields) == .never)
+    for threshold in RepositoryDependencyAudit.Threshold.allCases {
+      RepositoryDependencyAudit.setThreshold(threshold, in: &fields)
+      let payload = try JSONEncoder().encode(fields)
+      let reopened = try JSONDecoder().decode([String: ConfigurationJSON].self, from: payload)
+      #expect(RepositoryDependencyAudit.tool(in: reopened) == .npm)
+      #expect(RepositoryDependencyAudit.threshold(in: reopened) == threshold)
+      #expect(reopened["sastCommand"] == original["sastCommand"])
+    }
+    RepositoryDependencyAudit.setTool(.off, in: &fields)
+    #expect(fields == original)
+  }
+
   @Test func allPhasesHaveAccurateOwnersAndHelp() {
     #expect(ConfigurationValidationPhase.allCases.map(\.rawValue) == ["setup", "lint", "sast", "build", "test", "health", "pages", "facts", "review", "advisory"])
     let topics = ConfigurationHelpTopic.all.filter { $0.id.hasPrefix("workflow.validation") }
