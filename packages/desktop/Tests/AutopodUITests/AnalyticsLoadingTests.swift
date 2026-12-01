@@ -5,6 +5,13 @@ import Testing
 @testable import AutopodUI
 
 @Suite(.serialized) struct AnalyticsLoadingTests {
+    @Test func processHealthCardWithOlderDaemonShowsScoreRowsAndUnknownEligibility() throws {
+        let payload = Data(#"{"summary":{"algorithmVersion":3,"totalPodsScored":6,"unavailableRows":242,"legacyRowsExcluded":0,"avgScore":88,"redCount":0,"yellowCount":0,"greenCount":6,"deltaVsPrior":{"value":0,"direction":"flat"}},"sparkline":[],"distribution":[],"reasons":{"lowReadEditRatio":0,"editsWithoutPriorRead":0,"userInterrupts":0,"validationFailed":0,"prFixAttempts":0,"editChurn":0,"tells":0},"scores":[]}"#.utf8)
+        let response = try JSONDecoder().decode(QualityAnalyticsResponse.self, from: payload)
+        #expect(response.processHealthCardValue == "6 scored rows")
+        #expect(response.processHealthCardSubline == "Eligible pod count unavailable")
+    }
+
     @MainActor @Test(arguments: [false, true], [CGFloat(320), CGFloat(560)])
     func analyticsCardKeepsItsSizeWhileLoading(redesign: Bool, width: CGFloat) {
         func size(loading: Bool, populated: Bool) -> CGSize {

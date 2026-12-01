@@ -1,6 +1,25 @@
 import type { CostEvidence, PodQualityScore } from './pod.js';
 
+export interface ProcessHealthCoverageCounts {
+  eligible: number;
+  scored: number;
+  legacy: number;
+  unrecorded: number;
+  unavailable: number;
+  unavailableReasons: Array<{ reason: string; count: number }>;
+  /** Pod-level presence of a blocking request in the retained escalation ledger. */
+  blockingInterruptions: { known: number; affected: number };
+}
+
+export interface ProcessHealthCoverage extends ProcessHealthCoverageCounts {
+  from: string;
+  through: string;
+  byRuntime: Array<ProcessHealthCoverageCounts & { runtime: string }>;
+}
+
 export interface QualityAnalyticsResponse {
+  /** Retained complete/killed non-workspace pods, by pod completion time. */
+  coverage?: ProcessHealthCoverage;
   /** High-level totals over the trailing window. */
   summary: {
     /** Active process-health algorithm; analytics never mix versions. */

@@ -3,12 +3,63 @@ import Foundation
 // MARK: - Top-level response
 
 public struct QualityAnalyticsResponse: Decodable, Equatable, Sendable {
+    public let coverage: ProcessHealthCoverage?
     public let summary: QualityAnalyticsSummary
     public let sparkline: [QualitySparklinePoint]
     /// Always 10 entries: "0-9", "10-19", ..., "90-100".
     public let distribution: [QualityDistributionBucket]
     public let reasons: QualityReasons
     public let scores: [PodQualityScore]
+}
+
+public struct ProcessHealthCoverage: Decodable, Equatable, Sendable {
+    public let from: String
+    public let through: String
+    public let counts: ProcessHealthCoverageCounts
+    public let byRuntime: [Runtime]
+
+    private enum CodingKeys: String, CodingKey { case from, through, byRuntime }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        from = try container.decode(String.self, forKey: .from)
+        through = try container.decode(String.self, forKey: .through)
+        byRuntime = try container.decode([Runtime].self, forKey: .byRuntime)
+        counts = try ProcessHealthCoverageCounts(from: decoder)
+    }
+
+    public struct Runtime: Decodable, Equatable, Sendable {
+        public let runtime: String
+        public let counts: ProcessHealthCoverageCounts
+
+        private enum CodingKeys: String, CodingKey { case runtime }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            runtime = try container.decode(String.self, forKey: .runtime)
+            counts = try ProcessHealthCoverageCounts(from: decoder)
+        }
+    }
+}
+
+public struct ProcessHealthCoverageCounts: Decodable, Equatable, Sendable {
+    public let eligible: Int
+    public let scored: Int
+    public let legacy: Int
+    public let unrecorded: Int
+    public let unavailable: Int
+    public let unavailableReasons: [UnavailableReason]
+    public let blockingInterruptions: BlockingInterruptions
+
+    public struct UnavailableReason: Decodable, Equatable, Sendable {
+        public let reason: String
+        public let count: Int
+    }
+
+    public struct BlockingInterruptions: Decodable, Equatable, Sendable {
+        public let known: Int
+        public let affected: Int
+    }
 }
 
 // MARK: - Summary

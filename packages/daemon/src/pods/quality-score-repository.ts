@@ -1,10 +1,14 @@
 import type {
   PodQualityScore,
+  ProcessHealthCoverage,
+  ProcessHealthCoverageCounts,
   QualityAnalyticsResponse,
   QualityTrend,
   RuntimeType,
 } from '@autopod/shared';
 import type Database from 'better-sqlite3';
+import { isBlockingEscalation } from './escalation-coordinator.js';
+import { createEscalationRepository } from './escalation-repository.js';
 
 export interface QualityScoreFilters {
   runtime?: RuntimeType;
@@ -151,6 +155,106 @@ function rowToTrend(row: Record<string, unknown>): QualityTrend {
     runtime: row.runtime as string,
     model: (row.model as string | null) ?? null,
   };
+}
+
+function getCoverage(db: Database.Database, days: number, nowMs: number): ProcessHealthCoverage {
+  const from = new Date(nowMs - days * 86_400_000).toISOString();
+  const through = new Date(nowMs).toISOString();
+  // Match the recorder's terminal states. Failed and rejected can resume and
+  // have no terminal score contract. Interactive workspaces have no agent.
+  const rows = db
+    .prepare(
+      `WITH score_rows AS (
+         SELECT pod_id, runtime, algorithm_version, inspection_availability,
+                inspection_unavailable_reason, score_v3, final_status, completed_at
+         FROM pod_quality_scores
+         UNION ALL
+         SELECT r.pod_id,
+                json_extract(m.evidence, '$.qualityScore.runtime'),
+                json_extract(m.evidence, '$.qualityScore.algorithm_version'),
+                json_extract(m.evidence, '$.qualityScore.inspection_availability'),
+                json_extract(m.evidence, '$.qualityScore.inspection_unavailable_reason'),
+                json_extract(m.evidence, '$.qualityScore.score_v3'),
+                json_extract(m.evidence, '$.qualityScore.final_status'),
+                json_extract(m.evidence, '$.qualityScore.completed_at')
+         FROM retained_cleanup_history_metrics m
+         JOIN retained_cleanup_requests r ON r.id = m.request_id
+         JOIN retained_cleanup_completions c ON c.request_id = r.id
+         WHERE json_type(m.evidence, '$.qualityScore') = 'object'
+           AND NOT EXISTS (SELECT 1 FROM pods WHERE id = r.pod_id)
+       )
+       SELECT p.id, COALESCE((
+                SELECT a.runtime FROM retained_provider_attempts a
+                WHERE a.pod_id = p.id ORDER BY a.ordinal DESC LIMIT 1
+              ), q.runtime, p.runtime) AS runtime,
+              CASE
+                WHEN q.pod_id IS NULL THEN 'unrecorded'
+                WHEN q.algorithm_version <> @version THEN 'legacy'
+                WHEN q.inspection_availability = 'available' AND q.score_v3 IS NOT NULL
+                  THEN 'scored'
+                ELSE 'unavailable'
+              END AS kind,
+              q.inspection_unavailable_reason AS reason
+       FROM retained_pods p
+       LEFT JOIN score_rows q ON q.pod_id = p.id AND q.final_status = p.status
+         AND julianday(q.completed_at) BETWEEN julianday(@from) AND julianday(@through)
+       WHERE p.output_mode <> 'workspace' AND p.status IN ('complete', 'killed')
+         AND julianday(p.completed_at) BETWEEN julianday(@from) AND julianday(@through)
+       ORDER BY runtime`,
+    )
+    .all({ from, through, version: QUALITY_SCORE_ALGORITHM_VERSION }) as Array<{
+    id: string;
+    runtime: string;
+    kind: 'unrecorded' | 'legacy' | 'scored' | 'unavailable';
+    reason: string | null;
+  }>;
+  const newCounts = (): ProcessHealthCoverageCounts => ({
+    eligible: 0,
+    scored: 0,
+    legacy: 0,
+    unrecorded: 0,
+    unavailable: 0,
+    unavailableReasons: [],
+    blockingInterruptions: { known: 0, affected: 0 },
+  });
+  const totals = newCounts();
+  const byRuntime = new Map<string, ProcessHealthCoverage['byRuntime'][number]>();
+  const escalations = createEscalationRepository(db);
+  for (const row of rows) {
+    let runtime = byRuntime.get(row.runtime);
+    if (!runtime) {
+      runtime = { runtime: row.runtime, ...newCounts() };
+      byRuntime.set(row.runtime, runtime);
+    }
+    let complete = true;
+    const affected = escalations
+      .listBySession(row.id, true, () => {
+        complete = false;
+      })
+      .some((entry) => {
+        if (
+          entry.type === 'report_blocker' &&
+          (!entry.payload || typeof entry.payload !== 'object')
+        ) {
+          complete = false;
+          return false;
+        }
+        return isBlockingEscalation(entry);
+      });
+    for (const counts of [totals, runtime]) {
+      counts.eligible += 1;
+      counts[row.kind] += 1;
+      if (row.kind === 'unavailable') {
+        const reason = row.reason ?? 'unknown';
+        const entry = counts.unavailableReasons.find((item) => item.reason === reason);
+        if (entry) entry.count += 1;
+        else counts.unavailableReasons.push({ reason, count: 1 });
+      }
+      if (affected || complete) counts.blockingInterruptions.known += 1;
+      if (affected) counts.blockingInterruptions.affected += 1;
+    }
+  }
+  return { from, through, ...totals, byRuntime: [...byRuntime.values()] };
 }
 
 export function createQualityScoreRepository(db: Database.Database): QualityScoreRepository {
@@ -482,6 +586,7 @@ export function createQualityScoreRepository(db: Database.Database): QualityScor
       const distribution = BUCKETS.map((bucket, i) => ({ bucket, count: distCounts[i] ?? 0 }));
 
       return {
+        coverage: getCoverage(db, days, nowMs),
         summary: {
           algorithmVersion: QUALITY_SCORE_ALGORITHM_VERSION,
           totalPodsScored: total,
