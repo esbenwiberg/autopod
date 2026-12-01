@@ -1,9 +1,11 @@
-import { AutopodError } from '@autopod/shared';
+import { AuthError, AutopodError } from '@autopod/shared';
 import type { FastifyInstance } from 'fastify';
 import Fastify from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ScheduledJobManager } from '../../scheduled-jobs/scheduled-job-manager.js';
+import { createTestDb, insertTestProfile } from '../../test-utils/mock-helpers.js';
 import { errorHandler } from '../error-handler.js';
+import { authPlugin } from '../plugins/auth.js';
 import { scheduledJobRoutes } from './scheduled-jobs.js';
 
 const mockJob = {
@@ -44,6 +46,131 @@ const mockSession = {
   branch: 'autopod/sess-xyz',
   scheduledJobId: 'job-123',
 };
+
+describe('GET /scheduled-jobs/analytics', () => {
+  it('separates current health, retained admissions, reports and recorded follow-through', async () => {
+    const db = createTestDb();
+    const app = Fastify();
+    const manager = createMockScheduledJobManager();
+    authPlugin(app, {
+      async validateToken(token) {
+        if (token !== 'operator') throw new AuthError('Invalid token');
+        return { oid: 'operator', roles: [] };
+      },
+    });
+    app.setErrorHandler(errorHandler);
+    scheduledJobRoutes(app, manager, db);
+    const url = '/scheduled-jobs/analytics?days=7';
+    const headers = { authorization: 'Bearer operator' };
+    const date = (daysAgo: number) => new Date(Date.now() - daysAgo * 86_400_000).toISOString();
+    try {
+      insertTestProfile(db);
+      const job = db.prepare(`
+        INSERT INTO scheduled_jobs
+          (id, name, profile_name, task, cron_expression, next_run_at, enabled, catchup_pending)
+        VALUES (?, ?, 'test-profile', 'private prompt', '0 9 * * *', ?, ?, ?)
+      `);
+      job.run('due', 'Due', date(2), 1, 0);
+      job.run('pending', 'Pending', date(2), 1, 1);
+      job.run('disabled', 'Disabled', date(2), 0, 0);
+      job.run('future', 'Future', date(-2), 1, 0);
+      const pod = db.prepare(`
+        INSERT INTO pods (id, profile_name, task, status, model, runtime, branch, user_id,
+          scheduled_job_id, created_at)
+        VALUES (?, 'test-profile', 'private pod task', ?, 'opus', 'claude', 'branch',
+          'private user', ?, ?)
+      `);
+      pod.run('linked', 'complete', 'due', date(2));
+      pod.run('failed', 'failed', 'pending', date(2));
+      pod.run('repair', 'queued', 'due', date(1));
+      pod.run('old', 'complete', 'due', date(8));
+      pod.run('unrelated', 'complete', null, date(1));
+      db.prepare(`
+        INSERT INTO task_history_pods SELECT * FROM pods WHERE id = 'failed'
+      `).run();
+      db.prepare("INSERT INTO task_history_deletions VALUES ('failed', ?)").run(date(1));
+      db.prepare("DELETE FROM pods WHERE id = 'failed'").run();
+      db.prepare(`
+        INSERT INTO pod_launch_snapshots (pod_id, digest, payload, request_digest, created_at)
+        VALUES ('linked', 'digest', ?, 'request', ?)
+      `).run(
+        JSON.stringify({
+          origin: { kind: 'schedule', jobId: 'due', runKey: 'same-occurrence' },
+          task: 'private launch payload',
+        }),
+        date(2),
+      );
+      const report = db.prepare(`
+        INSERT INTO scheduled_scan_reports
+          (id, job_id, run_key, status, policy, collection, judgment, created_at)
+        VALUES (?, 'due', ?, ?, '{}', '{"findings":["private findings"]}', '{}', ?)
+      `);
+      report.run('linked-report', 'same-occurrence', 'complete', date(2));
+      report.run('report-only', 'another-occurrence', 'incomplete', date(1));
+      report.run('old-report', 'old-occurrence', 'complete', date(8));
+      const decision = db.prepare(`
+        INSERT INTO scheduled_scan_triage
+          (id, request_key, report_id, finding_ids, action, actor, reason, created_at)
+        VALUES (?, ?, 'old-report', '["private finding ID"]', ?, '{}', 'private reason', ?)
+      `);
+      decision.run('selection', 'select', 'select_repair', date(1));
+      decision.run('resolution', 'resolve', 'resolve', date(1));
+      decision.run('old-decision', 'old', 'defer', date(8));
+      db.prepare(`
+        INSERT INTO scheduled_scan_repairs (selection_id, pod_id, created_at)
+        VALUES ('selection', 'repair', ?)
+      `).run(date(1));
+
+      expect((await app.inject({ url })).statusCode).toBe(401);
+      expect((await app.inject({ url, headers: { authorization: 'Bearer pod' } })).statusCode).toBe(
+        401,
+      );
+      for (const days of ['0', '91', '7.5', 'none']) {
+        expect(
+          (await app.inject({ url: `/scheduled-jobs/analytics?days=${days}`, headers })).statusCode,
+        ).toBe(400);
+      }
+      const result = await app.inject({ url, headers });
+      expect(result.statusCode).toBe(200);
+      expect(result.json()).toEqual({
+        days: 7,
+        historyComplete: false,
+        snapshot: { asOf: expect.any(String), enabled: 3, overdue: 1, catchupPending: 1 },
+        recent: {
+          since: expect.any(String),
+          through: expect.any(String),
+          podRuns: [
+            { status: 'complete', count: 1 },
+            { status: 'failed', count: 1 },
+          ],
+          scanReports: [
+            { status: 'complete', count: 1 },
+            { status: 'incomplete', count: 1 },
+          ],
+          linkedReports: 1,
+          reviewDecisions: [
+            { status: 'resolve', count: 1 },
+            { status: 'select_repair', count: 1 },
+          ],
+          repairDispatches: [{ status: 'queued', count: 1 }],
+        },
+      });
+      const shortWindow = (
+        await app.inject({ url: '/scheduled-jobs/analytics?days=1', headers })
+      ).json();
+      expect(shortWindow.recent.podRuns).toEqual([]);
+      expect(shortWindow.recent.linkedReports).toBe(0);
+      expect(shortWindow.snapshot).toMatchObject({ enabled: 3, overdue: 1, catchupPending: 1 });
+      expect(manager.get).not.toHaveBeenCalled();
+      expect(manager.trigger).not.toHaveBeenCalled();
+      expect(manager.tick).not.toHaveBeenCalled();
+      expect(manager.runCatchup).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+      db.close();
+    }
+  });
+});
 
 function createMockScheduledJobManager(
   overrides: Partial<ScheduledJobManager> = {},

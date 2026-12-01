@@ -335,7 +335,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   // Scheduled jobs routes
   if (deps.scanOperatorService) scanReportRoutes(app, deps.scanOperatorService);
   if (deps.scheduledJobManager) {
-    scheduledJobRoutes(app, deps.scheduledJobManager);
+    scheduledJobRoutes(app, deps.scheduledJobManager, deps.db);
   }
 
   // Memory store routes
