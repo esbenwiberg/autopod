@@ -14,6 +14,7 @@ export interface CorrectionContext {
     | 'setup'
     | 'lint'
     | 'sast'
+    | 'dependency-audit'
     | 'build'
     | 'tests'
     | 'health'
@@ -142,6 +143,7 @@ export function determineFailedStep(result: ValidationResult): CorrectionContext
   if (result.setup?.status === 'fail') return 'setup';
   if (result.lint?.status === 'fail') return 'lint';
   if (result.sast?.status === 'fail') return 'sast';
+  if (result.dependencyAudit?.thresholdFailed) return 'dependency-audit';
   if (result.smoke.build.status === 'fail') return 'build';
   if (result.test?.status === 'fail') return 'tests';
   if (result.smoke.health.status === 'fail') return 'health';

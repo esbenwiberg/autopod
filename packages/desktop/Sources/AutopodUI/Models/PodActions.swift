@@ -34,6 +34,8 @@ public enum PendingPodControl: Sendable, Equatable {
 /// Views call these; the app layer provides real implementations.
 /// All closures default to no-ops so previews work without wiring.
 public struct PodActions: Sendable {
+  public var frozenDependencyAuditConnectionID: UUID? = nil
+  public var loadFrozenDependencyAuditEnabled: @MainActor @Sendable (String) async throws -> Bool? = { _ in nil }
   public var loadFindingsContent: @MainActor @Sendable (String, ResearchFindingsResponse, String) async throws -> SessionFileContent = { _, _, _ in
     throw DaemonError.badRequest("Findings report connection unavailable")
   }

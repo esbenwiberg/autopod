@@ -20,13 +20,20 @@ import Testing
     })
     let host = LaunchComposerHost(OverviewTab(pod: pod, events: [], actions: actions), width: 420)
     defer { host.close() }
-    try await host.wait { host.has("monitor-review-question") }
-    #expect(host.containsText("Recent activity") && host.containsText("Details"))
+    try await host.wait { host.has("overview-actions") }
+    #expect(host.containsText("Run summary · 1 of 3"))
     #expect(!host.containsText("Open Readiness") && !host.containsText("Delete…"))
+    try host.press("overview-actions")
+    try await host.wait {
+      guard let content = host.window.attachedSheet?.contentView else { return false }
+      return !host.matches("monitor-review-question", in: content).isEmpty
+    }
+    let actionsSheet = try #require(host.window.attachedSheet)
+    let actionsContent = try #require(actionsSheet.contentView)
     for cancel in [true, false] {
-      try host.press("monitor-review-question")
-      try await host.wait { host.window.attachedSheet != nil }
-      let sheet = try #require(host.window.attachedSheet?.contentView)
+      try host.press("monitor-review-question", in: actionsContent)
+      try await host.wait { actionsSheet.attachedSheet != nil }
+      let sheet = try #require(actionsSheet.attachedSheet?.contentView)
       func button(_ label: String) -> NSObject? {
         hubNodes(sheet).first { hubValue($0, "accessibilityLabel") as? String == label && $0.responds(to: NSSelectorFromString("accessibilityPerformPress")) }
       }
@@ -36,7 +43,7 @@ import Testing
       try await host.wait { button("Send reply").map { hubValue($0, "accessibilityEnabled") as? Bool == true } == true }
       #expect(submissions.isEmpty)
       _ = hubValue(try #require(button(cancel ? "Cancel" : "Send reply")), "accessibilityPerformPress")
-      if cancel { try await host.wait { host.window.attachedSheet == nil }; #expect(submissions.isEmpty) }
+      if cancel { try await host.wait { actionsSheet.attachedSheet == nil }; #expect(submissions.isEmpty) }
     }
     #expect(submissions == [option])
   }

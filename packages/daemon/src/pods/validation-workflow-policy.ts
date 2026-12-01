@@ -18,6 +18,9 @@ export function summarizeValidationPhases(result: ValidationResult): string {
   const setupDisplay = infrastructurePhase === 'setup' ? 'infrastructure_error' : setupStatus;
   const lintDisplay = infrastructurePhase === 'lint' ? 'infrastructure_error' : lintStatus;
   const sastDisplay = infrastructurePhase === 'sast' ? 'infrastructure_error' : sastStatus;
+  const auditDisplay = result.dependencyAudit
+    ? `dependency audit: ${infrastructurePhase === 'dependency-audit' ? 'infrastructure_error' : result.dependencyAudit.thresholdFailed ? 'fail' : result.dependencyAudit.status}, `
+    : '';
   const buildDisplay = infrastructurePhase === 'build' ? 'infrastructure_error' : buildStatus;
   const testStatus =
     infrastructurePhase === 'test' ? 'infrastructure_error' : (result.test?.status ?? 'skip');
@@ -35,7 +38,7 @@ export function summarizeValidationPhases(result: ValidationResult): string {
       : (result.factValidation?.status ?? 'skip');
   const reviewStatus = result.taskReview?.status ?? 'skip';
   return (
-    `setup: ${setupDisplay}, lint: ${lintDisplay}, sast: ${sastDisplay}, build: ${buildDisplay}, ` +
+    `setup: ${setupDisplay}, lint: ${lintDisplay}, sast: ${sastDisplay}, ${auditDisplay}build: ${buildDisplay}, ` +
     `tests: ${testStatus}, health: ${healthStatus}, pages: ${pagesStatus}, ` +
     `facts: ${factsStatus}, review: ${reviewStatus}`
   );
@@ -47,6 +50,7 @@ export function failedValidationPhases(result: ValidationResult | null): string[
   if (result.setup?.status === 'fail') failed.push('setup');
   if (result.lint?.status === 'fail') failed.push('lint');
   if (result.sast?.status === 'fail') failed.push('sast');
+  if (result.dependencyAudit?.thresholdFailed) failed.push('dependency-audit');
   if (result.smoke.build.status === 'fail') failed.push('build');
   if (result.test?.status === 'fail') failed.push('tests');
   if (result.smoke.health.status === 'fail') failed.push('health');

@@ -76,6 +76,13 @@ export const repositorySetupSchema = z
     validationSetupCommand: command.default(null),
     lintCommand: command.default(null),
     sastCommand: command.default(null),
+    dependencyAudit: z
+      .object({
+        tool: z.literal('npm'),
+        failOn: z.enum(['never', 'critical', 'high', 'moderate', 'low']).optional(),
+      })
+      .strict()
+      .optional(),
     prepareCommand: command.default(null),
     healthPath: z.string().startsWith('/').nullable().default('/'),
     healthTimeout: timeout.default(120),

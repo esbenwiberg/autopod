@@ -649,12 +649,12 @@ public struct MainView: View {
         }
     }
 
-    public var body: some View {
+    private var workspaceNavigation: some View {
         let repositoryIndex = repositoryCache.snapshot(pods: pods, profiles: profileDetails)
         let fleet = DesktopFleetPresentation(pods: pods, index: repositoryIndex,
             selection: sidebarSelection, browseScope: browseScope, query: searchText,
             sortOrder: sortOrder, selectedPodID: selectedSessionId, repositoryID: repositoryID)
-        Group {
+        return Group {
             if redesign && ([.profilesWorkspace, .settingsWorkspace, .history, .analytics, .memory, .managedPods].contains(sidebarSelection) || (sidebarSelection == .scheduledJobs && scheduledWorkspaceActions != nil)) {
                 NavigationSplitView {
                     workspaceSidebar
@@ -696,17 +696,26 @@ public struct MainView: View {
         }
         .environment(\.desktopRepositories, repositoryIndex.byPodID)
         .environment(\.desktopRepositoryFilter, { repositoryID = $0 })
-        .environment(\.desktopOpenProfile, !redesign || configurationActions == nil ? nil : { identity in
-            requestWorkspace {
-                configurationReset = UUID(); configurationKind = .profile
-                configurationToOpen = identity; sidebarSelection = .profilesWorkspace
-            }
-        })
+        .environment(\.desktopOpenProfile, openWorkspaceProfile)
         .environment(\.desktopPodSelection, selectFleetPod)
         .environment(\.desktopReviewFindings, { id in
             selectFleetPod(id)
             detailNavigation.request(.overview)
         })
+    }
+
+    private var openWorkspaceProfile: ((String) -> Void)? {
+        guard redesign, configurationActions != nil else { return nil }
+        return { identity in
+            requestWorkspace {
+                configurationReset = UUID(); configurationKind = .profile
+                configurationToOpen = identity; sidebarSelection = .profilesWorkspace
+            }
+        }
+    }
+
+    private var observedWorkspace: some View {
+        workspaceNavigation
         .onChange(of: sidebarSelection) { _, selection in
             if redesign, case .series(let id) = selection {
                 selectedDesktopSeriesID = id
@@ -735,6 +744,10 @@ public struct MainView: View {
             configurationToOpen = nil; scanWorkspaceJob = nil
             pendingWorkspaceAction = nil; showWorkspaceDiscard = false; configurationReset = UUID()
         }
+    }
+
+    private var workspaceWithSheets: some View {
+        observedWorkspace
         .sheet(isPresented: $showCreateSheet) {
             if let configurationActions {
                 ComposableCreatePodSheet(isPresented: $showCreateSheet, actions: configurationActions, onCreated: { openFleetPod($0) })
@@ -805,6 +818,10 @@ public struct MainView: View {
                 onPodCreated: { openFleetPod($0) }
             )
         }
+    }
+
+    public var body: some View {
+        workspaceWithSheets
         .onChange(of: selectedSessionId) { _, newId in
             onSelectSession?(newId)
         }

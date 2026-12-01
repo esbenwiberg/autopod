@@ -8,6 +8,7 @@ import type {
 } from '@autopod/shared';
 import { describe, expect, it, vi } from 'vitest';
 import type { StoredScan } from '../security/scan-repository.js';
+import { assertApprovalAllowed } from './approval-policy.js';
 import type { EscalationRepository } from './escalation-repository.js';
 import type { EventRepository } from './event-repository.js';
 import type { PodRepository } from './pod-repository.js';
@@ -184,6 +185,85 @@ function review(overrides: Partial<ReadinessInputs> = {}): ReadinessReview {
     ...overrides,
   });
 }
+
+describe('dependency-audit-acceptance', () => {
+  it.each([
+    ['info', 'ready', 'info'],
+    ['low', 'ready', 'info'],
+    ['moderate', 'ready', 'info'],
+    ['high', 'needs_review', 'warning'],
+    ['critical', 'needs_review', 'warning'],
+  ] as const)('uses %s severity in Security and approval readiness', (severity, status, level) => {
+    const result = review({
+      latestValidation: validation({
+        dependencyAudit: {
+          status: 'findings',
+          failOn: 'never',
+          thresholdFailed: false,
+          highestSeverity: severity,
+          totalFindings: 1,
+          findings: [{ package: 'fixture', severity, advisories: [], fix: 'none_reported' }],
+        },
+      }),
+    });
+    expect(result.status).toBe(status);
+    expect(result.findings).toContainEqual(
+      expect.objectContaining({ area: 'security', id: 'dependency-audit', severity: level }),
+    );
+    expect(() => assertApprovalAllowed('pod-1', result)).not.toThrow();
+    if (status === 'ready') {
+      expect(() => assertApprovalAllowed('pod-1', result, { automation: true })).not.toThrow();
+    } else {
+      expect(() => assertApprovalAllowed('pod-1', result, { automation: true })).toThrow();
+    }
+  });
+
+  it('keeps incompleteness and absence on a configured path reviewable', () => {
+    const incomplete = validation({
+      dependencyAudit: {
+        status: 'incomplete',
+        failOn: 'high',
+        thresholdFailed: false,
+        totalFindings: 0,
+        findings: [],
+      },
+    });
+    for (const latestValidation of [incomplete, validation()]) {
+      const result = review({ latestValidation, dependencyAuditConfigured: true });
+      expect(result.status).toBe('needs_review');
+      expect(result.findings).toContainEqual(
+        expect.objectContaining({ area: 'security', title: 'Dependency audit incomplete' }),
+      );
+    }
+  });
+
+  it.each([
+    'clean',
+    'findings',
+    'incomplete',
+  ] as const)('preserves an existing push block alongside %s audit evidence', (status) => {
+    const result = review({
+      latestSecurityScan: scan({ decision: 'block' }),
+      latestValidation: validation({
+        dependencyAudit: {
+          status,
+          failOn: 'never',
+          thresholdFailed: false,
+          totalFindings: status === 'findings' ? 1 : 0,
+          ...(status === 'findings' && { highestSeverity: 'moderate' as const }),
+          findings: [],
+        },
+      }),
+    });
+    expect(result.status).toBe('risky');
+    expect(result.areas).toContainEqual(
+      expect.objectContaining({ area: 'security', status: 'risky' }),
+    );
+    expect(result.findings.map((item) => item.id)).toEqual(
+      expect.arrayContaining(['security-block', 'dependency-audit']),
+    );
+  });
+});
 
 describe('deriveReadinessReview', () => {
   it('distinguishes Azure infrastructure unavailability from unknown validation', () => {

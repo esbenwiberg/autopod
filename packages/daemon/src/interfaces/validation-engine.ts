@@ -104,6 +104,7 @@ export interface ValidationEngineConfig {
   lintTimeout?: number;
   /** Optional SAST command (e.g. 'semgrep --config=p/security-audit .'). Phase is skipped when absent. */
   sastCommand?: string | null;
+  dependencyAudit?: import('@autopod/shared').RepositorySetup['dependencyAudit'];
   /** SAST phase timeout in ms. Default 300_000 (5 min). */
   sastTimeout?: number;
   contract?: SpecContract;

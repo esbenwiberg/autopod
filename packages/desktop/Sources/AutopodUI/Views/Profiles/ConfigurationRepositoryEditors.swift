@@ -17,6 +17,40 @@ enum RepositorySetupSection: String, CaseIterable, Identifiable {
   var id: String { rawValue }
 }
 
+enum RepositoryDependencyAudit {
+  enum Tool: String, CaseIterable {
+    case off = "Off"
+    case npm
+  }
+
+  enum Threshold: String, CaseIterable {
+    case never, critical, high, moderate, low
+  }
+
+  static func tool(in fields: [String: ConfigurationJSON]) -> Tool {
+    fields["dependencyAudit"]?["tool"]?.string == "npm" ? .npm : .off
+  }
+
+  static func threshold(in fields: [String: ConfigurationJSON]) -> Threshold {
+    let value = fields["dependencyAudit"]?["failOn"]?.string
+    return value.flatMap(Threshold.init(rawValue:)) ?? .never
+  }
+
+  static func setTool(_ selection: Tool, in fields: inout [String: ConfigurationJSON]) {
+    if selection == .off {
+      fields.removeValue(forKey: "dependencyAudit")
+    } else if tool(in: fields) != .npm {
+      fields["dependencyAudit"] = .object(["tool": .string("npm")])
+    }
+  }
+
+  static func setThreshold(_ threshold: Threshold, in fields: inout [String: ConfigurationJSON]) {
+    guard var audit = fields["dependencyAudit"]?.object, tool(in: fields) == .npm else { return }
+    audit["failOn"] = .string(threshold.rawValue)
+    fields["dependencyAudit"] = .object(audit)
+  }
+}
+
 struct RepositorySetupEditor: View {
   @Binding var fields: [String: ConfigurationJSON]
   @State private var section: RepositorySetupSection
@@ -57,7 +91,7 @@ struct RepositorySetupEditor: View {
         case .deployment: RepositoryDeploymentEditor(fields: deployment)
         case .advanced:
           Text("Additional saved fields are retained. Complete JSON edits the entire repository payload.").font(.caption).foregroundStyle(.secondary)
-          ConfigurationFieldsEditor(fields: $fields, excluded: ["id", "name", "defaultBranch", "buildWorkDir", "validationSetupCommand", "prepareCommand", "buildCommand", "testCommand", "lintCommand", "sastCommand", "startCommand", "healthPath", "healthTimeout", "hasWebUi", "buildTimeout", "testTimeout", "lintTimeout", "sastTimeout", "smokePages", "buildEnv", "integrations"])
+          ConfigurationFieldsEditor(fields: $fields, excluded: ["id", "name", "defaultBranch", "buildWorkDir", "validationSetupCommand", "prepareCommand", "buildCommand", "testCommand", "lintCommand", "sastCommand", "dependencyAudit", "startCommand", "healthPath", "healthTimeout", "hasWebUi", "buildTimeout", "testTimeout", "lintTimeout", "sastTimeout", "smokePages", "buildEnv", "integrations"])
         }
       }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -78,6 +112,26 @@ struct RepositorySetupEditor: View {
   }
   private var validation: some View {
     VStack(alignment: .leading, spacing: 12) {
+      ConfigurationSection(title: "Dependency Audit", subtitle: "Check npm dependencies in the working directory after setup.") {
+        Picker("Dependency audit tool", selection: Binding(
+          get: { RepositoryDependencyAudit.tool(in: fields) },
+          set: { RepositoryDependencyAudit.setTool($0, in: &fields) }
+        )) {
+          ForEach(RepositoryDependencyAudit.Tool.allCases, id: \.self) { tool in
+            Text(tool.rawValue).tag(tool)
+          }
+        }.accessibilityIdentifier("setup-dependency-audit-tool")
+        if RepositoryDependencyAudit.tool(in: fields) == .npm {
+          Picker("Fail validation at", selection: Binding(
+            get: { RepositoryDependencyAudit.threshold(in: fields) },
+            set: { RepositoryDependencyAudit.setThreshold($0, in: &fields) }
+          )) {
+            ForEach(RepositoryDependencyAudit.Threshold.allCases, id: \.self) { threshold in
+              Text(threshold.rawValue.capitalized).tag(threshold)
+            }
+          }.accessibilityIdentifier("setup-dependency-audit-threshold")
+        }
+      }
       ConfigurationSection(title: "Health & browser checks", subtitle: "Workflow presets choose which validation phases run. This setup supplies their commands and web targets.") {
         Toggle("Project has a web UI", isOn: Binding(get: { fields["hasWebUi"]?.bool ?? true }, set: { fields["hasWebUi"] = .bool($0) }))
           .accessibilityIdentifier("setup-web-ui")

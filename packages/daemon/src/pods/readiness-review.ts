@@ -72,6 +72,7 @@ type FindingInput = Omit<ReadinessFinding, 'sourceRefs'> & {
 export interface ReadinessInputs {
   pod: Pod;
   latestValidation: ValidationResult | null;
+  dependencyAuditConfigured?: boolean;
   latestSecurityScan?: StoredScan | null;
   actionAudit?: {
     valid: boolean;
@@ -116,6 +117,7 @@ export interface ReadinessService {
 
 export interface ReadinessServiceDeps {
   podRepo: PodRepository;
+  readLaunch?: (podId: string) => import('@autopod/shared').EffectiveLaunchConfig | null;
   validationRepo?: ValidationRepository;
   scanRepo?: ScanRepository;
   actionAuditRepo?: ActionAuditRepository;
@@ -170,6 +172,11 @@ export function createReadinessService(deps: ReadinessServiceDeps): ReadinessSer
         deriveReadinessReview({
           pod,
           latestValidation,
+          dependencyAuditConfigured:
+            !latestValidation?.dependencyAudit &&
+            Boolean(
+              pod.launchConfigDigest && deps.readLaunch?.(podId)?.repository?.setup.dependencyAudit,
+            ),
           latestSecurityScan: deps.scanRepo?.getLatestForPod(podId, 'push') ?? null,
           actionAudit: audit
             ? {
@@ -403,6 +410,52 @@ function securityArea(inputs: ReadinessInputs): {
   area: ReadinessAreaReview;
   findings: ReadinessFinding[];
 } {
+  const push = pushSecurityArea(inputs);
+  const audit = inputs.latestValidation?.dependencyAudit;
+  if (!audit && !inputs.dependencyAuditConfigured) return push;
+  const incomplete = !audit || audit.status === 'incomplete';
+  const failed = audit?.thresholdFailed === true;
+  const severity = failed
+    ? 'error'
+    : incomplete || audit?.highestSeverity === 'high' || audit?.highestSeverity === 'critical'
+      ? 'warning'
+      : 'info';
+  const title = failed
+    ? 'Dependency audit threshold reached'
+    : incomplete
+      ? 'Dependency audit incomplete'
+      : audit.status === 'clean'
+        ? 'Dependency audit clean'
+        : 'Dependency audit findings';
+  const detail = incomplete
+    ? 'This validation attempt has no complete npm audit report.'
+    : audit.status === 'clean'
+      ? 'npm audit reported no vulnerable packages.'
+      : [
+          `${audit.totalFindings} vulnerable package(s). Highest severity: ${audit.highestSeverity}.`,
+          ...audit.findings.slice(0, 5).map((item) => `${item.package} (${item.severity})`),
+        ].join(' ');
+  const status =
+    push.area.status === 'risky' || failed
+      ? 'risky'
+      : push.area.status === 'needs_review' || severity === 'warning'
+        ? 'needs_review'
+        : push.area.status;
+  const summary = push.findings.length || status === 'not_available' ? push.area.summary : title;
+  return area('security', status, summary, [
+    ...push.findings,
+    finding({
+      id: 'dependency-audit',
+      area: 'security',
+      severity,
+      title,
+      detail,
+      sourceRefs: [{ kind: 'evidence', label: 'Dependency Audit' }],
+    }),
+  ]);
+}
+
+function pushSecurityArea(inputs: ReadinessInputs): ReturnType<typeof securityArea> {
   const scan = inputs.latestSecurityScan;
   if (!scan) return area('security', 'not_available', 'No push security scan is available.', []);
   if (scan.decision === 'block') {

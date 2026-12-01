@@ -43,14 +43,38 @@ import Testing
     #expect(host.matches("validation-phase-setup").count == 1)
     let setup = try frame(host, "validation-phase-setup")
     let lint = try frame(host, "validation-phase-lint")
+    let sast = try frame(host, "validation-phase-sast")
+    let audit = try frame(host, "validation-phase-dependency-audit")
+    let build = try frame(host, "validation-phase-build")
     #expect(abs(setup.minY - lint.minY) < 1)
     #expect(lint.minX > setup.maxX)
+    #expect(audit.minX > sast.maxX)
+    #expect(build.minX > audit.maxX)
     #expect(setup.height > 60)
+    try host.press("validation-phase-dependency-audit")
+    try await host.wait { host.containsText("No dependency audit was recorded for this attempt.") }
     try host.press("validation-phase-build")
     try await host.wait { host.containsText("Build succeeded") }
     try host.press("validation-phase-review")
     try await host.wait { host.containsText("Review fixture result") }
     try host.capture("detail-validation-cards-\(Int(width))-\(light ? "light" : "dark")")
+  }
+
+  @Test(arguments: [false, true])
+  func dependencyAuditShowsFrozenSettingBeforeValidation(enabled: Bool) async throws {
+    var actions = PodActions.preview
+    actions.loadFrozenDependencyAuditEnabled = { _ in enabled }
+    let pod = Pod(id: "audit-pending", status: .running, branch: "feat/test", profileName: "backend",
+      task: "Audit fixture", model: "Codex", startedAt: Date())
+    let host = LaunchComposerHost(ValidationTab(pod: pod, actions: actions), width: 900, light: false)
+    defer { host.close() }
+    try await host.wait { host.has("validation-phase-dependency-audit") }
+    try host.press("validation-phase-dependency-audit")
+    try await host.wait {
+      host.containsText(enabled ? "Dependency audit is enabled but hasn’t started."
+                                : "Dependency audit is off for this launch.")
+    }
+    try host.capture(enabled ? "dependency-audit-not-started" : "dependency-audit-off")
   }
 
   private var fixturePod: Pod {

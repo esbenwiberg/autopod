@@ -231,7 +231,8 @@ public struct DiffTab: View {
   public let diffResponse: DiffApiResponse?
   public var onRefresh: (() -> Void)?
 
-  public init(pod: Pod, diffResponse: DiffApiResponse? = nil, onRefresh: (() -> Void)? = nil) {
+  public init(pod: Pod, diffResponse: DiffApiResponse? = nil, onRefresh: (() -> Void)? = nil, initialFilePath: String? = nil) {
+    _selectedFile = State(initialValue: initialFilePath.map { "canonical:\($0)" })
     self.pod = pod
     self.diffResponse = diffResponse
     self.onRefresh = onRefresh

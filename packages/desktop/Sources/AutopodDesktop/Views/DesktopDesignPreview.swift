@@ -8,6 +8,7 @@ public struct DesktopDesignPreview: View {
   @State private var scheduleFixtures = DesktopScheduleFixtures()
   @State private var usePerformanceFleet = false
   @State private var performanceSelectedID: String? = "perf-0000"
+  @State private var denseTimeline = ProcessInfo.processInfo.arguments.contains("--dense-timeline")
   @State private var simulateAnalyticsFailure = false
   @State private var scanFixtures = DesktopScanFixtures()
   @State private var fixtureReplyText = ""
@@ -36,8 +37,8 @@ public struct DesktopDesignPreview: View {
       actions: previewActions,
       profileNames: MockProfiles.all.map(\.name), profileDetails: MockProfiles.all,
       configurationActions: configurationActions,
-      selectedSessionEvents: Self.monitorEvents(selectedID),
-      eventsForPod: { Self.monitorEvents($0) },
+      selectedSessionEvents: previewEvents(selectedID),
+      eventsForPod: { previewEvents($0) },
       sessionDiffs: ["retry-demo": Self.fixtureDiff],
       onShowSettings: { showSettings = true },
       settingsWorkspace: { route in
@@ -114,6 +115,7 @@ public struct DesktopDesignPreview: View {
               }
             }
             Divider()
+            Toggle("Busy activity timeline (retry demo)", isOn: $denseTimeline)
             Toggle("Use 1,000 pod performance fixture", isOn: $usePerformanceFleet)
               .onChange(of: usePerformanceFleet) { _, _ in performanceSelectedID = "perf-0000" }
             Toggle("Simulate configuration save conflict", isOn: $simulateConfigurationConflict)
@@ -274,6 +276,22 @@ public struct DesktopDesignPreview: View {
     return actions
   }
 
+  private func previewEvents(_ id: String?) -> [AgentEvent] {
+    guard denseTimeline, id == "retry-demo" else { return Self.monitorEvents(id) }
+    return Self.busyEvents + Self.events
+  }
+
+  private static let busyEvents: [AgentEvent] = {
+    let end = events.map(\.timestamp).min() ?? Date()
+    let types: [AgentEventType] = [.toolUse, .toolResult, .fileChange, .status, .progress, .error]
+    return (0..<240).map { i in
+      let cluster = i / 40
+      let second = cluster * 120 + (i % 40) * (1 + cluster % 3)
+      let type = types[(i % 19 == 0) ? 5 : i % 5]
+      return AgentEvent(id: 1000 + i, timestamp: end.addingTimeInterval(Double(second - 720)), type: type, summary: "Sample \(type.label) event")
+    }
+  }()
+
   private static func monitorEvents(_ id: String?) -> [AgentEvent] {
     switch id {
     case "retry-demo": events
@@ -344,7 +362,7 @@ public struct DesktopDesignPreview: View {
   private static var runbookFiles: [SessionFileEntry] {
     decodeFixture([SessionFileEntry].self, "[{\"path\":\"RECOVERY.md\",\"size\":\(runbookSource.utf8.count),\"modified\":\(runbookEnd.timeIntervalSince1970 * 1000)}]")
   }
-  private static var fixtureFiles: [SessionFileEntry] { decodeFixture([SessionFileEntry].self, #"[{"path":"RECOVERY.md","size":130,"modified":1792274400000},{"path":"validation-report.txt","size":120,"modified":1792274400000}]"#) }
+  private static var fixtureFiles: [SessionFileEntry] { decodeFixture([SessionFileEntry].self, #"[{"path":"RECOVERY.md","size":130,"modified":\#(Date().timeIntervalSince1970 * 1000)},{"path":"validation-report.txt","size":120,"modified":\#(Date().timeIntervalSince1970 * 1000 - 1000)}]"#) }
   private static var fixtureDiff: DiffApiResponse { decodeFixture(DiffApiResponse.self, #"{"files":[{"path":"src/pods/reconnect.ts","status":"modified","diff":"diff --git a/src/pods/reconnect.ts b/src/pods/reconnect.ts\n--- a/src/pods/reconnect.ts\n+++ b/src/pods/reconnect.ts\n@@ -1,2 +1,3 @@\n function reconnect() {\n+  restoreCheckpoint();\n }"}],"stats":{"added":1,"removed":0,"changed":1},"commits":[]}"#) }
   private static var validationHistory: [StoredValidationResponse] { decodeFixture([StoredValidationResponse].self, #"[{"id":"fixture-run-1","podId":"retry-demo","attempt":1,"sequence":1,"cycle":0,"createdAt":"2026-10-17T10:00:00Z","result":{"podId":"retry-demo","attempt":1,"timestamp":"2026-10-17T10:00:00Z","smoke":{"status":"fail","build":{"status":"fail","output":"Missing checkpoint version","duration":1200},"health":{"status":"skip","url":"http://localhost/health","responseCode":null,"duration":0,"responseBody":null},"pages":[]},"overall":"fail","duration":1200}}]"#) }
   private static func fixtureQuality(_ id: String) -> PodQualitySignals { decodeFixture(PodQualitySignals.self, """

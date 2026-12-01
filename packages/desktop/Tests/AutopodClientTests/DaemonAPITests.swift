@@ -1,6 +1,17 @@
 import Foundation
 import Testing
 @testable import AutopodClient
+
+@Test func frozenDependencyAuditDistinguishesExplicitOffFromMissingHistory() throws {
+  let decoder = JSONDecoder()
+  func enabled(_ json: String) throws -> Bool? {
+    try decoder.decode(FrozenDependencyAuditConfiguration.self, from: Data(json.utf8)).enabled
+  }
+  #expect(try enabled(#"{"repository":{"setup":{}}}"#) == nil)
+  #expect(try enabled(#"{"repository":null}"#) == nil)
+  #expect(try enabled(#"{"repository":{"setup":{}},"provenance":{"repository.setup.dependencyAudit":{"source":"default"}}}"#) == false)
+  #expect(try enabled(#"{"repository":{"setup":{"dependencyAudit":{"tool":"npm"}}}}"#) == true)
+}
 import AutopodDesktop
 import AutopodUI
 

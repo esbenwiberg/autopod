@@ -21,11 +21,11 @@ import AutopodDesktop
 func inlineControlJoinsDuplicate(action: ConfirmedAction, outcome: String) async throws {
   try await withConfirmedActionFixture { f in
     let first = InlineCallerState(), second = InlineCallerState()
-    let one = f.start { await action.call(f.handler.actions, id: f.id); first.completed = true }
+    let one = f.start { await action.call(f.legacyControls, id: f.id); first.completed = true }
     let post = try await f.next("POST", action: action)
     let two = f.start {
       second.started = true
-      await action.call(f.handler.actions, id: f.id)
+      await action.call(f.legacyControls, id: f.id)
       second.completed = true
     }
     try await inlineWait { second.started }
@@ -57,10 +57,10 @@ func inlineControlJoinsDuplicate(action: ConfirmedAction, outcome: String) async
   try await withConfirmedActionFixture { f in
     let first = f.start(.pause)
     let pause = try await f.next("POST", action: .pause)
-    await f.handler.actions.kill(f.id)
-    await f.handler.actions.killAndDelete(f.id)
+    await f.legacyControls.kill(f.id)
+    await f.legacyControls.killAndDelete(f.id)
     #expect(f.peer.requests.count == 1)
-    let other = f.start { await f.handler.actions.kill("other-pod") }
+    let other = f.start { await f.legacyControls.kill("other-pod") }
     let kill = try await f.peer.next()
     #expect(kill.request.url?.path == "/pods/other-pod/kill")
     #expect(f.handler.actions.pendingControl(f.id) == .pause)
@@ -79,7 +79,7 @@ func inlineControlJoinsDuplicate(action: ConfirmedAction, outcome: String) async
 
 @MainActor @Test func inlineCombinedRejectsFailedKillWithoutDelete() async throws {
   try await withConfirmedActionFixture { f in
-    let one = f.start { await f.handler.actions.killAndDelete(f.id) }
+    let one = f.start { await f.legacyControls.killAndDelete(f.id) }
     let post = try await f.next("POST", action: .kill)
     #expect(f.handler.actions.pendingControl(f.id) == .killAndDelete)
     post.fail(URLError(.networkConnectionLost))
@@ -97,9 +97,9 @@ func inlineCombinedJoinsExistingKillAndEntireDelete(refreshFails: Bool) async th
     let kill = f.start(.kill)
     let post = try await f.next("POST", action: .kill)
     let first = InlineCallerState(), second = InlineCallerState(), plain = InlineCallerState(), laterKill = InlineCallerState()
-    let one = f.start { first.started = true; await f.handler.actions.killAndDelete(f.id); first.completed = true }
+    let one = f.start { first.started = true; await f.legacyControls.killAndDelete(f.id); first.completed = true }
     try await inlineWait { first.started }
-    let two = f.start { second.started = true; await f.handler.actions.killAndDelete(f.id); second.completed = true }
+    let two = f.start { second.started = true; await f.legacyControls.killAndDelete(f.id); second.completed = true }
     try await inlineWait { second.started }
     #expect(f.peer.requests.count == 1)
     #expect(f.handler.actions.pendingControl(f.id) == .killAndDelete)
@@ -112,11 +112,11 @@ func inlineCombinedJoinsExistingKillAndEntireDelete(refreshFails: Bool) async th
     await kill.value
     #expect(f.handler.actions.pendingControl(f.id) == .killAndDelete)
     f.expectState(refreshFails ? .running : .killed)
-    let three = f.start { plain.started = true; await f.handler.actions.delete(f.id); plain.completed = true }
+    let three = f.start { plain.started = true; await f.legacyControls.delete(f.id); plain.completed = true }
     try await inlineWait { plain.started }
-    let four = f.start { laterKill.started = true; await f.handler.actions.kill(f.id); laterKill.completed = true }
+    let four = f.start { laterKill.started = true; await f.legacyControls.kill(f.id); laterKill.completed = true }
     try await inlineWait { laterKill.started }
-    await f.handler.actions.pause(f.id)
+    await f.legacyControls.pause(f.id)
     #expect(!first.completed && !second.completed && !plain.completed && !laterKill.completed)
     #expect(f.peer.requests.count == 3)
     deletion.respond(body: #"{"ok":true}"#)
@@ -130,7 +130,7 @@ func inlineCombinedJoinsExistingKillAndEntireDelete(refreshFails: Bool) async th
 
 @MainActor @Test func inlineCombinedKeepsDeletionFailure() async throws {
   try await withConfirmedActionFixture { f in
-    let task = f.start { await f.handler.actions.killAndDelete(f.id) }
+    let task = f.start { await f.legacyControls.killAndDelete(f.id) }
     try await f.next("POST", action: .kill).respond(body: #"{"ok":true}"#)
     try await f.next("GET").respond(body: f.snapshot(status: .killed))
     try await f.next("DELETE").respond(status: 409, body: #"{"error":"owned resource remains"}"#)
@@ -145,9 +145,9 @@ func inlineCombinedJoinsExistingKillAndEntireDelete(refreshFails: Bool) async th
 func inlineControlCallerCancellationDoesNotCancelSharedRequest(action: ConfirmedAction, stage: String) async throws {
   try await withConfirmedActionFixture { f in
     let first = InlineCallerState(), second = InlineCallerState()
-    let one = f.start { await action.call(f.handler.actions, id: f.id); first.completed = true }
+    let one = f.start { await action.call(f.legacyControls, id: f.id); first.completed = true }
     let post = try await f.next("POST", action: action)
-    let two = f.start { second.started = true; await action.call(f.handler.actions, id: f.id); second.completed = true }
+    let two = f.start { second.started = true; await action.call(f.legacyControls, id: f.id); second.completed = true }
     try await inlineWait { second.started }
     if stage.hasSuffix("post") { (stage.hasPrefix("initiator") ? one : two).cancel() }
     #expect(!first.completed && !second.completed)
@@ -168,11 +168,11 @@ func inlineControlCallerCancellationDoesNotCancelSharedRequest(action: Confirmed
 func inlineCombinedCallerCancellationKeepsHeldDelete(cancelInitiator: Bool) async throws {
   try await withConfirmedActionFixture { f in
     let first = InlineCallerState(), second = InlineCallerState()
-    let one = f.start { await f.handler.actions.killAndDelete(f.id); first.completed = true }
+    let one = f.start { await f.legacyControls.killAndDelete(f.id); first.completed = true }
     try await f.next("POST", action: .kill).respond(body: #"{"ok":true}"#)
     try await f.next("GET").respond(body: f.snapshot(status: .killed))
     let deletion = try await f.next("DELETE")
-    let two = f.start { second.started = true; await f.handler.actions.killAndDelete(f.id); second.completed = true }
+    let two = f.start { second.started = true; await f.legacyControls.killAndDelete(f.id); second.completed = true }
     try await inlineWait { second.started }
     (cancelInitiator ? one : two).cancel()
     #expect(!first.completed && !second.completed)
@@ -209,9 +209,9 @@ func inlineCombinedCallerCancellationKeepsHeldDelete(cancelInitiator: Bool) asyn
     let first = f.start(.kill)
     let post = try await f.next("POST", action: .kill)
     let joining = InlineCallerState()
-    let second = f.start { joining.started = true; await f.handler.actions.kill(f.id) }
+    let second = f.start { joining.started = true; await f.legacyControls.kill(f.id) }
     try await inlineWait { joining.started }
-    await f.handler.actions.pause(f.id)
+    await f.legacyControls.pause(f.id)
     #expect(f.peer.requests.count == 1)
     post.respond(status: 409, body: #"{"error":"one shared error"}"#)
     await first.value; await second.value

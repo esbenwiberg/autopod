@@ -62,9 +62,20 @@ import Testing
         inputs.pod.researchFindings = try JSONDecoder().decode(ResearchFindingsResponse.self, from: Data(json.utf8))
         let host = LaunchComposerHost(DetailNavigationFixtureView(inputs: inputs), width: 800, redesign: redesign)
         defer { host.close() }
-        try await host.wait { host.has("view-research-result") }
-        #expect(!host.containsText("Preview"))
-        try host.press("view-research-result")
+        #expect(!host.containsText("Start preview") && !host.containsText("Open preview"))
+        if redesign {
+            try await host.wait { host.has("overview-actions") }
+            try host.press("overview-actions")
+            try await host.wait {
+                guard let content = host.window.attachedSheet?.contentView else { return false }
+                return !host.matches("view-research-result", in: content).isEmpty
+            }
+            let content = try #require(host.window.attachedSheet?.contentView)
+            try host.press("view-research-result", in: content)
+        } else {
+            try await host.wait { host.has("view-research-result") }
+            try host.press("view-research-result")
+        }
         try await host.wait { host.containsText("Show all files") }
     }
 

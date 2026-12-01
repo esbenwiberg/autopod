@@ -283,6 +283,12 @@ async function resolve(
   if (repository && setup) {
     origin('repository', repository, 'repository');
     setup = repositorySetupSchema.parse({ ...setup, ...overrides?.repositorySetup });
+    // Record a known default without synthesizing settings on older frozen launches.
+    provenance['repository.setup.dependencyAudit'] = overrides?.repositorySetup?.dependencyAudit
+      ? { source: 'override' }
+      : setup.dependencyAudit
+        ? { source: 'repository', entityId: repository.id, revision: repository.revision }
+        : { source: 'default' };
     const feeds = (setup.integrations.packageFeedIds ?? []).map((id) => {
       const feed = read('packageFeed', id);
       origin(`packageFeeds.${id}`, feed, 'preset');

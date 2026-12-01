@@ -432,6 +432,7 @@ export function createValidationRevalidationWorkflow(
         lintCommand: profile.lintCommand ?? undefined,
         lintTimeout: (profile.lintTimeout ?? 120) * 1_000,
         sastCommand: profile.sastCommand ?? undefined,
+        ...(profile.dependencyAudit && { dependencyAudit: profile.dependencyAudit }),
         sastTimeout: (profile.sastTimeout ?? 300) * 1_000,
         reviewerModel: resolveReviewerModel(reviewerProfile, logger),
         reviewerProvider: resolveReviewerProvider(reviewerProfile),

@@ -335,6 +335,7 @@ public final class EventStream {
         tests: PodMapper.mapTriState(result.test?.status),
         lint: PodMapper.mapTriState(result.lint?.status),
         sast: PodMapper.mapTriState(result.sast?.status),
+        dependencyAudit: result.dependencyAudit,
         review: PodMapper.mapTriState(result.taskReview?.status),
         reviewSkipReason: result.reviewSkipReason,
         reviewSkipKind: result.reviewSkipKind,

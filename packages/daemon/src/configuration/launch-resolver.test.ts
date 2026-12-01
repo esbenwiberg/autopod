@@ -9,6 +9,7 @@ import { createTestDb } from '../test-utils/mock-helpers.js';
 import { resolveLaunchAgentRoute } from './agent-route-resolution.js';
 import { createConfigurationStore } from './configuration-store.js';
 import { deriveLaunch } from './derive-launch.js';
+import { resolveLaunchExecutionSettings } from './launch-execution-settings.js';
 import { configurationDigest, resolveLaunch } from './launch-resolver.js';
 import { createLaunchSnapshotRepository } from './launch-snapshot.js';
 import { proposeLaunchProfile, saveLaunchProfile } from './save-launch-profile.js';
@@ -20,6 +21,86 @@ describe('launch resolution and snapshots', () => {
   });
   afterEach(() => {
     db.close();
+  });
+  it('dependency-audit-acceptance freezes opt-in policies without defaulting old snapshots', async () => {
+    const { services, store } = createTestConfiguration(db);
+    const request = { repositoryId: 'repo-a', task: 'Check dependencies' };
+    const snapshots = createLaunchSnapshotRepository(db, store);
+    const settings = (launch: Awaited<ReturnType<typeof resolveLaunch>>) =>
+      resolveLaunchExecutionSettings(launch, { image: 'fixture' });
+    const old = await resolveLaunch(request, services);
+    snapshots.admit({
+      config: old,
+      requestDigest: 'audit-off',
+      createPod: () => insertConfigurationTestPod(db, 'audit-off'),
+    });
+    expect(old.repository?.setup).not.toHaveProperty('dependencyAudit');
+    expect(settings(old)).not.toHaveProperty('dependencyAudit');
+    expect(old.provenance['repository.setup.dependencyAudit']).toEqual({ source: 'default' });
+    const { digest: _, ...oldBody } = old;
+    const beforeAuditProvenance = {
+      ...oldBody,
+      provenance: { ...oldBody.provenance },
+    };
+    delete beforeAuditProvenance.provenance['repository.setup.dependencyAudit'];
+    const legacy = { ...beforeAuditProvenance, digest: configurationDigest(beforeAuditProvenance) };
+    snapshots.admit({
+      config: legacy,
+      requestDigest: 'audit-unrecorded',
+      createPod: () => insertConfigurationTestPod(db, 'audit-unrecorded'),
+    });
+    expect(snapshots.get('audit-unrecorded')).toEqual(legacy);
+
+    const launches = [];
+    for (const failOn of [undefined, 'never', 'critical', 'high', 'moderate', 'low'] as const) {
+      const audit = { tool: 'npm' as const, ...(failOn && { failOn }) };
+      const launch = await resolveLaunch(
+        { ...request, overrides: { repositorySetup: { dependencyAudit: audit } } },
+        services,
+      );
+      launches.push(launch.digest);
+      expect(launch.repository?.setup.dependencyAudit).toEqual(audit);
+      expect(settings(launch).dependencyAudit).toEqual({ tool: 'npm', failOn: failOn ?? 'never' });
+    }
+    expect(new Set([old.digest, ...launches]).size).toBe(7);
+    await expect(
+      resolveLaunch(
+        // @ts-expect-error simulate a client sending an unsupported policy
+        {
+          ...request,
+          overrides: { repositorySetup: { dependencyAudit: { tool: 'npm', failOn: 'info' } } },
+        },
+        services,
+      ),
+    ).rejects.toThrow();
+
+    const save = (failOn: 'high' | 'low') => {
+      const repository = store.get('repository', 'repo-a');
+      store.write({
+        ...repository,
+        expectedRevision: repository.revision,
+        payload: {
+          ...repository.payload,
+          setups: repository.payload.setups.map((setup) => ({
+            ...setup,
+            dependencyAudit: { tool: 'npm', failOn },
+          })),
+        },
+      });
+    };
+    save('high');
+    const frozen = await resolveLaunch(request, services);
+    snapshots.admit({
+      config: frozen,
+      requestDigest: 'audit-high',
+      createPod: () => insertConfigurationTestPod(db, 'audit-high'),
+    });
+    save('low');
+    expect(settings(await resolveLaunch(request, services)).dependencyAudit?.failOn).toBe('low');
+    const stored = snapshots.get('audit-high');
+    if (!stored) throw new Error('Expected frozen audit snapshot');
+    expect(settings(stored).dependencyAudit?.failOn).toBe('high');
+    expect(snapshots.get('audit-off')).toEqual(old);
   });
   it('freezes Advisor-only fallback accounts and preserves old snapshot absence', async () => {
     const { services, store } = createTestConfiguration(db);

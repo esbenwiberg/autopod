@@ -35,7 +35,7 @@ export function createArtifactExecutionBoundary(
     } catch (error) {
       if (
         error instanceof ExecInterruptedError &&
-        error.execution?.cleanup === 'verified' &&
+        error.execution?.cleanup === 'confirmed' &&
         isObservedExitCode(error.execution.observedExitCode)
       )
         throw error;
