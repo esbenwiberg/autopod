@@ -1,3 +1,4 @@
+import { isValidationSuite, skippedPhasesForValidationSuite } from '@autopod/shared';
 import type Database from 'better-sqlite3';
 
 export interface QualityImpact {
@@ -9,6 +10,7 @@ export interface QualityImpact {
   firstPassTasks: number;
   stillBlocked: number;
   unknown: number;
+  /** Null when retained evidence cannot establish first failures from provider CI or PR review. */
   postPrFirstFailures: number | null;
 }
 
@@ -26,6 +28,8 @@ type Validation = {
   createdAt: string;
   result: string;
   profile: string | null;
+  phases: string | null;
+  contract: string | null;
   waived: number;
 };
 type Delivery = {
@@ -60,7 +64,20 @@ function blockingChecks(result: Record<string, unknown>, row: Validation) {
   const facts = record(result.factValidation);
   const review = record(result.taskReview);
   const profile = row.profile ? readResult(row.profile) : {};
+  const workflowPhases: unknown = row.phases ? JSON.parse(row.phases) : null;
+  const suite = result.validationSuite;
+  const suiteSkips =
+    typeof suite === 'string' && isValidationSuite(suite)
+      ? skippedPhasesForValidationSuite(suite)
+      : [];
+  const enabled = (phase: (typeof suiteSkips)[number]) =>
+    !suiteSkips.includes(phase) &&
+    (Array.isArray(workflowPhases)
+      ? workflowPhases.includes(phase)
+      : !Array.isArray(profile.skipValidationPhases) ||
+        !profile.skipValidationPhases.includes(phase));
   const checks = new Map<string, 'pass' | 'fail'>();
+  const required = new Set<string>();
   const add = (key: string, value: unknown) => {
     const check = record(value);
     if (!check.reusedEvidence && (check.status === 'pass' || check.status === 'fail')) {
@@ -68,26 +85,43 @@ function blockingChecks(result: Record<string, unknown>, row: Validation) {
       if (checks.get(key) !== 'fail') checks.set(key, check.status);
     }
   };
-  const command = (stage: string, value: unknown, command: unknown) =>
-    add(
-      JSON.stringify([
-        stage,
-        typeof command === 'string' ? [command, profile.buildWorkDir] : [row.podId],
-      ]),
-      value,
-    );
+  const command = (
+    stage: 'setup' | 'lint' | 'sast' | 'build' | 'test',
+    value: unknown,
+    command: unknown,
+  ) => {
+    if (!enabled(stage)) return;
+    const configured = typeof command === 'string' && command.length > 0;
+    const key = JSON.stringify([stage, configured ? [command, profile.buildWorkDir] : [row.podId]]);
+    const check = record(value);
+    if (configured || check.reusedEvidence || (!row.profile && check.status === 'skip'))
+      required.add(key);
+    // The engine also uses a synthetic pass for a build it never started.
+    if (stage === 'build' && check.duration === 0 && check.status === 'pass') return;
+    add(key, value);
+  };
   command('setup', result.setup, profile.validationSetupCommand);
   command('lint', result.lint, profile.lintCommand);
   command('sast', result.sast, profile.sastCommand);
   command('build', smoke.build, profile.buildCommand);
   command('test', result.test, profile.testCommand);
   const health = record(smoke.health);
-  if (typeof health.url === 'string') {
+  const healthExecuted =
+    (typeof health.duration === 'number' && health.duration > 0) ||
+    typeof health.responseCode === 'number';
+  if (
+    enabled('health') &&
+    profile.hasWebUi !== false &&
+    healthExecuted &&
+    typeof health.url === 'string' &&
+    health.url
+  ) {
     // Preview origins can rotate between checks of the same endpoint.
     const path = health.url.replace(/^https?:\/\/[^/]+/i, '');
-    add(JSON.stringify(['health', path, profile.startCommand ?? row.podId]), health);
+    const key = JSON.stringify(['health', path, profile.startCommand ?? row.podId]);
+    add(key, health);
   }
-  if (Array.isArray(smoke.pages)) {
+  if (enabled('pages') && profile.hasWebUi !== false && Array.isArray(smoke.pages)) {
     for (const value of smoke.pages) {
       const page = record(value);
       if (typeof page.path === 'string') {
@@ -95,7 +129,7 @@ function blockingChecks(result: Record<string, unknown>, row: Validation) {
       }
     }
   }
-  if (Array.isArray(facts.results)) {
+  if (enabled('facts') && Array.isArray(facts.results)) {
     for (const value of facts.results) {
       const fact = record(value);
       if (typeof fact.factId !== 'string' || typeof fact.command !== 'string') continue;
@@ -112,6 +146,7 @@ function blockingChecks(result: Record<string, unknown>, row: Validation) {
   }
   const batch = record(review.reviewBatch);
   if (
+    enabled('review') &&
     typeof review.reasoning === 'string' &&
     !review.reasoning.startsWith('[OVERRIDES APPLIED]') &&
     !batch.infrastructureUnavailable &&
@@ -121,7 +156,46 @@ function blockingChecks(result: Record<string, unknown>, row: Validation) {
   ) {
     add('taskReview', review);
   }
-  return checks;
+  const contract = row.contract ? readResult(row.contract) : {};
+  const requiredFacts = contract.requiredFacts;
+  const requiredPages = profile.smokePages;
+  const missingHealth =
+    enabled('health') &&
+    profile.hasWebUi !== false &&
+    Boolean(profile.startCommand) &&
+    (!healthExecuted || health.status !== 'pass');
+  const missingPages =
+    enabled('pages') &&
+    profile.hasWebUi !== false &&
+    Array.isArray(requiredPages) &&
+    requiredPages.some(
+      (value) => checks.get(JSON.stringify(['page', record(value).path, requiredPages])) !== 'pass',
+    );
+  const missingFacts =
+    enabled('facts') &&
+    Array.isArray(requiredFacts) &&
+    requiredFacts.some((value) => {
+      const fact = record(value);
+      return (
+        checks.get(
+          `fact:${JSON.stringify([fact.id, fact.command, record(fact.artifact).path])}`,
+        ) !== 'pass'
+      );
+    });
+  const missingReview =
+    enabled('review') &&
+    row.profile != null &&
+    result.reviewSkipKind !== 'no-changes' &&
+    checks.get('taskReview') !== 'pass';
+  return {
+    checks,
+    missing:
+      [...required].some((key) => checks.get(key) !== 'pass') ||
+      missingHealth ||
+      missingPages ||
+      missingFacts ||
+      missingReview,
+  };
 }
 
 function hasIndeterminateChecks(result: Record<string, unknown>, freshReviewPassed: boolean) {
@@ -172,7 +246,11 @@ export function computeQualityImpact(
     LEFT JOIN delivery_receipts r ON r.intent_id = i.id
     WHERE i.branch NOT LIKE 'autopod/saved-work/%'
   ), members AS (
-    SELECT e.task_id, p.id, p.status, p.rework_count, p.profile_snapshot,
+    SELECT e.task_id, p.id, p.status, p.rework_count, p.contract,
+           CASE WHEN l.pod_id IS NULL THEN p.profile_snapshot
+                ELSE coalesce(json_extract(l.payload, '$.repository.setup'), '{}')
+           END AS profile,
+           json_extract(l.payload, '$.workflow.validationPhases') AS phases,
            p.validation_waiver IS NOT NULL AS waived,
            (p.pr_url IS NOT NULL AND NOT EXISTS (
               SELECT 1 FROM ordinary_deliveries d WHERE d.task_id = e.task_id AND d.pr_url = p.pr_url
@@ -189,6 +267,7 @@ export function computeQualityImpact(
            ) AS unverified_pr
     FROM cohort c JOIN retained_task_executions e ON e.task_id = c.id
     JOIN retained_pods p ON p.id = e.pod_id
+    LEFT JOIN retained_pod_launch_snapshots l ON l.pod_id = p.id
     WHERE julianday(e.created_at) <= julianday(@through)
   )`;
   const params = { from, through };
@@ -204,7 +283,7 @@ export function computeQualityImpact(
     .all(params) as Delivery[];
   const validations = db
     .prepare(`${cohort}
-    SELECT m.task_id AS taskId, m.id AS podId, m.waived, m.profile_snapshot AS profile,
+    SELECT m.task_id AS taskId, m.id AS podId, m.waived, m.profile, m.phases, m.contract,
            v.created_at AS createdAt, v.result
     FROM members m JOIN retained_validations v ON v.pod_id = m.id
     WHERE julianday(v.created_at) < julianday(@through) OR julianday(v.created_at) IS NULL
@@ -248,7 +327,7 @@ export function computeQualityImpact(
       const settled = instant(row.createdAt) + (row.createdAt.includes('.') ? 0 : 999);
       if (!(settled < boundary && settled <= now)) break;
       const result = readResult(row.result);
-      const checks = blockingChecks(result, row);
+      const { checks, missing } = blockingChecks(result, row);
       latestFailurePod = undefined;
       if (result.infrastructureFailure) continue;
       if (result.overall === 'fail') {
@@ -262,6 +341,7 @@ export function computeQualityImpact(
       } else if (
         result.overall === 'pass' &&
         !row.waived &&
+        !missing &&
         checks.size > 0 &&
         ![...checks.values()].includes('fail') &&
         !hasIndeterminateChecks(result, checks.get('taskReview') === 'pass')

@@ -125,7 +125,7 @@ function qualityPod(
     created,
   );
   db.prepare('UPDATE pods SET profile_snapshot = ? WHERE id = ?').run(
-    JSON.stringify({ testCommand: 'npm test' }),
+    JSON.stringify({ testCommand: 'npm test', skipValidationPhases: ['review'] }),
     pod,
   );
   return pod;
@@ -240,7 +240,7 @@ describe('computeReliabilityAnalytics', () => {
     })();
 
     const first = qualityPod(db);
-    qualityValidation(db, first, 80, {});
+    qualityValidation(db, first, 80, { test: { status: 'pass' } });
     qualityDelivery(db, first);
     const blocked = qualityPod(db, { status: 'review_required' });
     qualityValidation(db, blocked, 80, failedTest);
@@ -277,6 +277,57 @@ describe('computeReliabilityAnalytics', () => {
       30 * 86_400_000,
     );
     expect(result.firstPassRate).toBeGreaterThan(0);
+  });
+
+  it('requires an applicable test to pass even when the build passed', () => {
+    const task = qualityPod(db);
+    qualityValidation(db, task, 80, { test: { status: 'skip' } });
+    qualityDelivery(db, task);
+    const result = computeReliabilityAnalytics(db, 30);
+    expect(result.qualityImpact).toMatchObject({ firstPassTasks: 0, unknown: 1 });
+    expect(result.firstPassRate).toBe(1); // Preserve the established pod-level metric.
+  });
+
+  it('allows a first pass when a skipped command is disabled by the retained workflow', () => {
+    const task = qualityPod(db);
+    db.prepare('INSERT INTO pod_launch_snapshots VALUES (?, ?, ?, ?, ?, ?)').run(
+      task,
+      'digest',
+      JSON.stringify({
+        repository: { setup: { buildCommand: 'npm run build', testCommand: 'npm test' } },
+        workflow: { validationPhases: ['build'] },
+      }),
+      'request',
+      'request-digest',
+      minutesAgo(120),
+    );
+    qualityValidation(db, task, 80, { test: { status: 'skip' } });
+    qualityDelivery(db, task);
+    expect(computeReliabilityAnalytics(db, 30).qualityImpact).toMatchObject({
+      firstPassTasks: 1,
+      unknown: 0,
+    });
+  });
+
+  it('does not count a synthetic health failure caused by an unexecuted upstream check', () => {
+    const task = qualityPod(db);
+    qualityValidation(db, task, 80, {
+      overall: 'fail',
+      smoke: {
+        build: { status: 'skip' },
+        health: {
+          status: 'fail',
+          url: 'http://localhost/',
+          duration: 0,
+          responseCode: null,
+        },
+      },
+    });
+    qualityDelivery(db, task);
+    expect(computeReliabilityAnalytics(db, 30).qualityImpact).toMatchObject({
+      caughtBeforePr: 0,
+      unknown: 1,
+    });
   });
 
   it.each([
