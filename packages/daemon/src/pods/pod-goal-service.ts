@@ -12,7 +12,7 @@ import type Database from 'better-sqlite3';
 import { configurationError } from '../configuration/configuration-store.js';
 import type { ContainerManager } from '../interfaces/container-manager.js';
 import { inspectNativeGoal } from '../runtimes/inspect-native-goal.js';
-import { nativeGoalCapability } from '../runtimes/native-goal-capability.js';
+import { nativeGoalCapability, nativeGoalImageDigest } from '../runtimes/native-goal-capability.js';
 import { GoalController } from './goal-controller.js';
 import { createGoalProcessRepository, type GoalProcessOwner } from './goal-process-repository.js';
 import { createGoalRepository } from './goal-repository.js';
@@ -246,6 +246,15 @@ export function createPodGoalService(options: PodGoalServiceOptions) {
       onState?(goal: PodGoal): void;
     }): Promise<PodGoal> {
       const { pod, config, provenance, fence, session } = input;
+      if (config.nativeGoalImage) {
+        const expected = nativeGoalImageDigest(config.nativeGoalImage, pod.executionTarget);
+        if (!expected || expected !== provenance.imageDigest)
+          configurationError(
+            'Native Goal running image does not match the admitted image',
+            'GOAL_IMAGE_MISMATCH',
+            409,
+          );
+      }
       const capability = nativeGoalCapability(
         {
           runtime: pod.runtime,

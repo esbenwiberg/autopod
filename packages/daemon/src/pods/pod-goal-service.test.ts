@@ -366,6 +366,33 @@ describe('native Goal pod lifecycle binding', () => {
       f.db.close();
     }
   });
+  it('refuses image drift even if the observed runtime image has its own acceptance record', async () => {
+    const f = await fixture(true, 'sandbox');
+    try {
+      const qualified = f.input.provenance.imageDigest;
+      await expect(
+        f.service.run({
+          ...f.input,
+          config: {
+            ...f.input.config,
+            nativeGoalImage: `registry.example/autopod/environment@sha256:${'b'.repeat(64)}`,
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'GOAL_IMAGE_MISMATCH' });
+      expect(f.input.session.open).not.toHaveBeenCalled();
+      await expect(
+        f.service.run({
+          ...f.input,
+          config: {
+            ...f.input.config,
+            nativeGoalImage: `registry.example/autopod/environment@${qualified}`,
+          },
+        }),
+      ).resolves.toMatchObject({ state: 'achieved' });
+    } finally {
+      f.db.close();
+    }
+  });
   it('subtracts prior main and review usage and leaves achieved work for daemon validation', async () => {
     const f = await fixture();
     try {

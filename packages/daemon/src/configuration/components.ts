@@ -99,7 +99,11 @@ export interface ConfigurationComponentsOptions {
   referenceRenderer?: ReferenceRenderer;
   ports: Pick<
     LaunchResolutionServices,
-    'referenceRevision' | 'skillContent' | 'executionCapabilities' | 'assertCapabilities'
+    | 'referenceRevision'
+    | 'skillContent'
+    | 'executionCapabilities'
+    | 'assertCapabilities'
+    | 'resolveNativeGoalImage'
   >;
   /** Closed until the explicit migration/caller cutover is complete. */
   admissionReady(): { ready: boolean; reason?: string };
@@ -588,6 +592,7 @@ export function createConfigurationComponents(options: ConfigurationComponentsOp
     },
     async prepareEnvironment(config) {
       await assertCurrent(config);
+      if (config.intent === 'goal' && config.nativeGoalImage) return config.nativeGoalImage;
       const built = await options.images.buildEnvironmentImage(
         { environment: config.environment, ...config.resolvedEnvironment },
         { publish: config.execution.target === 'sandbox' },

@@ -85,6 +85,12 @@ describe('configuration host composition', () => {
           },
         ],
       });
+      const accepted = `example.azurecr.io/autopod/environment@sha256:${'a'.repeat(64)}`;
+      const unaccepted = `example.azurecr.io/autopod/environment@sha256:${'b'.repeat(64)}`;
+      const lookup = vi
+        .fn<(key: string, target: string, digest?: string) => Promise<string | null>>()
+        .mockResolvedValue(unaccepted);
+      const build = vi.fn();
       const components = createHostConfigurationComponents({
         db: ctx.db,
         logger: ctx.deps.logger,
@@ -96,7 +102,8 @@ describe('configuration host composition', () => {
         azureDevOpsAuth: { getToken: vi.fn() },
         images: {
           resolveEnvironment: fixture.services.resolveEnvironment,
-          buildEnvironmentImage: vi.fn(),
+          buildEnvironmentImage: build,
+          findEnvironmentImage: lookup,
         },
         reviewerManager: () => ctx.containerManager,
         sandboxEnabled: true,
@@ -122,9 +129,57 @@ describe('configuration host composition', () => {
           },
         ],
       });
-      await expect(resolveLaunch(request, components.resolution)).resolves.toMatchObject({
-        intent: 'goal',
+      await expect(resolveLaunch(request, components.resolution)).rejects.toMatchObject({
+        code: 'GOAL_UNAVAILABLE',
+        message: expect.stringContaining('not qualified'),
       });
+      lookup.mockResolvedValue(null);
+      await expect(resolveLaunch(request, components.resolution)).rejects.toMatchObject({
+        code: 'GOAL_UNAVAILABLE',
+        message: expect.stringContaining('No prepared image'),
+      });
+      lookup.mockResolvedValue(accepted);
+      const frozen = await resolveLaunch(request, components.resolution);
+      expect(frozen).toMatchObject({ intent: 'goal', nativeGoalImage: accepted });
+      expect(lookup).toHaveBeenLastCalledWith(
+        frozen.resolvedEnvironment.imageKey,
+        'sandbox',
+        undefined,
+      );
+      await expect(
+        resolveLaunch(
+          {
+            ...request,
+            overrides: {
+              ...request.overrides,
+              ai: {
+                main: { providerAccountId: 'account', runtime: 'codex', model: 'gpt-6.2-sol' },
+              },
+            },
+          },
+          components.resolution,
+        ),
+      ).rejects.toMatchObject({ code: 'GOAL_UNAVAILABLE' });
+      lookup.mockResolvedValue(unaccepted);
+      await expect(components.launchConfiguration.prepareEnvironment(frozen)).resolves.toBe(
+        accepted,
+      );
+      expect(build).not.toHaveBeenCalled();
+      const record = settings.nativeGoalEvidence[0];
+      if (!record) throw new Error('Missing fixture receipt');
+      record.environmentImageKey = frozen.resolvedEnvironment.imageKey;
+      lookup.mockImplementation(async (_key, _target, digest) => (digest ? accepted : unaccepted));
+      await expect(resolveLaunch(request, components.resolution)).resolves.toMatchObject({
+        nativeGoalImage: accepted,
+      });
+      expect(lookup).toHaveBeenLastCalledWith(
+        frozen.resolvedEnvironment.imageKey,
+        'sandbox',
+        record.imageDigest,
+      );
+      await expect(
+        resolveLaunch({ ...request, intent: 'task' }, components.resolution),
+      ).resolves.not.toHaveProperty('nativeGoalImage');
       // Advisor requires the isolated image even without automated review phases.
       await expect(
         resolveLaunch(

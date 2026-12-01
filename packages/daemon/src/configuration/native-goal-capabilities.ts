@@ -41,6 +41,7 @@ export function nativeGoalCapabilities(
         available: true,
         imageDigest: record.imageDigest,
         runtimeVersion: record.runtimeVersion,
+        ...(record.environmentImageKey && { environmentImageKey: record.environmentImageKey }),
         evidenceId: record.evidenceId,
       }));
     }),

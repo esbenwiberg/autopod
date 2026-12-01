@@ -18,9 +18,11 @@ import { createPimEligibilityService } from '../pim/eligibility-service.js';
 import { createPimPolicyReader } from '../pim/policy-reader.js';
 import type { AzureDevOpsAuth } from '../providers/azure-devops-auth.js';
 import { getAzureToken } from '../providers/azure-token.js';
+import { supportsCodexModelVersion } from '../runtimes/agent-cli-preflight.js';
 import {
   nativeGoalCapability,
   nativeGoalEvidenceSchema,
+  nativeGoalImageDigest,
 } from '../runtimes/native-goal-capability.js';
 import {
   createDockerHostCapacityProbe,
@@ -152,7 +154,8 @@ export function createHostConfigurationComponents(
     cipher: CredentialsCipher;
     githubAuth: DaemonGitHubAuth;
     azureDevOpsAuth: AzureDevOpsAuth;
-    images?: ConfigurationComponentsOptions['images'];
+    images?: ConfigurationComponentsOptions['images'] &
+      Partial<Pick<import('../images/image-builder.js').ImageBuilder, 'findEnvironmentImage'>>;
     reviewerManager: ConfigurationComponentsOptions['reviewer']['manager'];
     network?: ConfigurationComponentsOptions['reviewer']['network'];
     docker?: Dockerode;
@@ -211,6 +214,34 @@ export function createHostConfigurationComponents(
       );
     return options.images;
   };
+  const goalRoutes = (config: EffectiveLaunchConfig) => [
+    config.ai.main,
+    ...config.ai.main.failover,
+  ];
+  const goalRouteAccepted = (
+    config: EffectiveLaunchConfig,
+    route: ReturnType<typeof goalRoutes>[number],
+    digest?: string,
+  ) =>
+    settings.nativeGoalEvidence.some(
+      (record) =>
+        (digest === undefined ||
+          (record.imageDigest === digest &&
+            (!record.environmentImageKey ||
+              record.environmentImageKey === config.resolvedEnvironment.imageKey) &&
+            supportsCodexModelVersion(record.runtimeVersion, route.model))) &&
+        nativeGoalCapability(
+          {
+            runtime: route.runtime,
+            runtimeVersion: record.runtimeVersion,
+            imageDigest: record.imageDigest,
+            backend: config.execution.target,
+            providerId: config.agentAccounts[route.providerAccountId]?.providerId ?? '',
+            accountId: route.providerAccountId,
+          },
+          [record],
+        ).available,
+    );
   return createConfigurationComponents({
     ...options,
     nativeGoalEvidence: settings.nativeGoalEvidence,
@@ -263,6 +294,46 @@ export function createHostConfigurationComponents(
                 defaultTier: options.sandboxDefaultTier,
               }),
             ),
+      async resolveNativeGoalImage(config) {
+        const imageKey = config.resolvedEnvironment.imageKey;
+        const target = config.execution.target;
+        // A promoted artifact survives a rebuild/move of the cache tag for the same inputs.
+        const promoted = settings.nativeGoalEvidence
+          .filter((record) => record.environmentImageKey === imageKey && record.backend === target)
+          .sort(
+            (a, b) =>
+              Date.parse(b.observedAt) - Date.parse(a.observedAt) ||
+              a.imageDigest.localeCompare(b.imageDigest),
+          )
+          .find((record) =>
+            goalRoutes(config).every((route) =>
+              goalRouteAccepted(config, route, record.imageDigest),
+            ),
+          );
+        let reference: string | null | undefined;
+        try {
+          reference = await options.images?.findEnvironmentImage?.(
+            imageKey,
+            target,
+            promoted?.imageDigest,
+          );
+        } catch (error) {
+          options.logger.warn({ err: error, imageKey, target }, 'Native Goal image lookup failed');
+          configurationError(
+            'Could not inspect the prepared Native Goal image',
+            'GOAL_UNAVAILABLE',
+            503,
+          );
+        }
+        const digest = reference && nativeGoalImageDigest(reference, target);
+        if (!reference || !digest || (promoted && digest !== promoted.imageDigest))
+          configurationError(
+            'No prepared image for this Native Goal environment. Build and qualify the exact environment image before launching a Goal.',
+            'GOAL_UNAVAILABLE',
+            409,
+          );
+        return reference;
+      },
       async assertCapabilities(config: EffectiveLaunchConfig) {
         if (config.intent === 'goal') {
           if (!options.reviewerManager(config.execution.target).supportsExecRecovery)
@@ -271,26 +342,16 @@ export function createHostConfigurationComponents(
               'GOAL_UNAVAILABLE',
               409,
             );
-          for (const route of [config.ai.main, ...config.ai.main.failover]) {
-            const providerId = config.agentAccounts[route.providerAccountId]?.providerId;
-            if (
-              !settings.nativeGoalEvidence.some(
-                (record) =>
-                  nativeGoalCapability(
-                    {
-                      runtime: route.runtime,
-                      runtimeVersion: record.runtimeVersion,
-                      imageDigest: record.imageDigest,
-                      backend: config.execution.target,
-                      providerId: providerId ?? '',
-                      accountId: route.providerAccountId,
-                    },
-                    [record],
-                  ).available,
-              )
-            )
+          // Older snapshots lacked an admission pin. Their observed image/version is
+          // still checked by the runtime; never rebind those snapshots at resume.
+          const reference = config.nativeGoalImage;
+          const digest = reference && nativeGoalImageDigest(reference, config.execution.target);
+          for (const route of goalRoutes(config)) {
+            if ((reference && !digest) || !goalRouteAccepted(config, route, digest || undefined))
               configurationError(
-                'Native Goal lifecycle and usage have not been verified for the selected provider and backend',
+                reference
+                  ? `Native Goal is not qualified for the selected provider account and model on image ${digest ?? '(invalid digest)'}`
+                  : 'Native Goal lifecycle and usage have not been verified for the selected provider and backend',
                 'GOAL_UNAVAILABLE',
                 409,
               );

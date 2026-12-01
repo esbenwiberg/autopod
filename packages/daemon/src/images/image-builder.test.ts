@@ -95,6 +95,8 @@ function createMockDeps() {
       async (tag: string) => `ewiacr.azurecr.io/${tag.replace(/:latest$/, '@sha256:base-digest')}`,
     ),
     exists: vi.fn().mockResolvedValue(true),
+    pinnedReference: vi.fn(),
+    resolveDigest: vi.fn(),
     resolveTag: vi.fn((tag: string) => `ewiacr.azurecr.io/${tag}`),
   } as unknown as AcrClient;
 
@@ -108,6 +110,27 @@ function createMockDeps() {
 }
 
 describe('ImageBuilder', () => {
+  it('finds an exact promoted sandbox digest without consulting the build tag or pushing', async () => {
+    const { mockDocker, mockAcr, mockProfileStore } = createMockDeps();
+    const builder = new ImageBuilder({
+      docker: mockDocker,
+      acr: mockAcr,
+      profileStore: mockProfileStore,
+    });
+    const key = 'a'.repeat(64);
+    const digest = `sha256:${'b'.repeat(64)}`;
+    const pin = `ewiacr.azurecr.io/autopod/environment@${digest}`;
+    vi.mocked(mockAcr.resolveDigest).mockResolvedValue(digest);
+    await expect(builder.findEnvironmentImage(key, 'sandbox', digest)).resolves.toBe(pin);
+    expect(mockAcr.resolveDigest).toHaveBeenCalledWith(pin);
+    expect(mockAcr.pinnedReference).not.toHaveBeenCalled();
+    expect(mockAcr.push).not.toHaveBeenCalled();
+    expect(mockDocker.buildImage).not.toHaveBeenCalled();
+    vi.mocked(mockAcr.resolveDigest).mockRejectedValue({ statusCode: 404 });
+    await expect(builder.findEnvironmentImage(key, 'sandbox', digest)).resolves.toBeNull();
+    expect(mockAcr.pinnedReference).not.toHaveBeenCalled();
+  });
+
   it.each([
     'local',
     'sandbox',

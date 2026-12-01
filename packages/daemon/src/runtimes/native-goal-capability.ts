@@ -7,6 +7,11 @@ export const nativeGoalEvidenceSchema = z
     runtime: z.enum(['codex', 'claude']),
     runtimeVersion: z.string().min(1),
     imageDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    /** Promotes this exact artifact for the environment's frozen build inputs. */
+    environmentImageKey: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
     backend: z.enum(['local', 'sandbox']),
     providerId: z.string().min(1),
     accountId: z.string().min(1),
@@ -27,6 +32,12 @@ export const nativeGoalEvidenceSchema = z
   })
   .strict();
 export type NativeGoalEvidence = z.infer<typeof nativeGoalEvidenceSchema>;
+
+export function nativeGoalImageDigest(reference: string, backend: 'local' | 'sandbox') {
+  const pattern =
+    backend === 'local' ? /^(sha256:[a-f0-9]{64})$/ : /^[^@\s]+@(sha256:[a-f0-9]{64})$/;
+  return pattern.exec(reference)?.[1];
+}
 export interface NativeGoalCapabilityIdentity {
   runtime: RuntimeType;
   runtimeVersion: string;

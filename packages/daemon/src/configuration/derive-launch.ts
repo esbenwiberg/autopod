@@ -82,12 +82,13 @@ export function deriveLaunch(
       ...input.work,
     },
   });
-  const { digest: _, ...body } = structuredClone(base);
+  const { digest: _, nativeGoalImage, ...body } = structuredClone(base);
   const derived = {
     ...body,
     task: request.task,
     work: request.work ?? {},
     intent,
+    ...(intent === 'goal' && nativeGoalImage ? { nativeGoalImage } : {}),
     ...(input.source.kind === 'manual-fix'
       ? {
           worker: null,
