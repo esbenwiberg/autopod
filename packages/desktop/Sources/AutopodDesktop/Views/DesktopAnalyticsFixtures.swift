@@ -29,7 +29,7 @@ static func makeFullFixtureJSON() -> String {
         "from": "2026-04-01T00:00:00.000Z",
         "through": "2026-05-01T00:00:00.000Z",
         "totalTasks": 85,
-        "caughtBeforePr": 12,
+        "caughtBeforePr": 15,
         "recoveredBeforePr": 10,
         "firstPassTasks": 62,
         "stillBlocked": 3,

@@ -266,7 +266,7 @@ describe('computeReliabilityAnalytics', () => {
     const result = computeReliabilityAnalytics(db, 30);
     expect(result.qualityImpact).toMatchObject({
       totalTasks: 4,
-      caughtBeforePr: 1,
+      caughtBeforePr: 2,
       recoveredBeforePr: 1,
       firstPassTasks: 1,
       stillBlocked: 1,
@@ -286,6 +286,39 @@ describe('computeReliabilityAnalytics', () => {
     const result = computeReliabilityAnalytics(db, 30);
     expect(result.qualityImpact).toMatchObject({ firstPassTasks: 0, unknown: 1 });
     expect(result.firstPassRate).toBe(1); // Preserve the established pod-level metric.
+  });
+
+  it('does not recover using a fresh test alongside reused applicable health evidence', () => {
+    const task = qualityPod(db);
+    db.prepare('UPDATE pods SET profile_snapshot = ? WHERE id = ?').run(
+      JSON.stringify({
+        testCommand: 'npm test',
+        startCommand: 'npm start',
+        skipValidationPhases: ['review'],
+      }),
+      task,
+    );
+    qualityValidation(db, task, 80, { overall: 'fail', test: { status: 'fail' } });
+    const smoke = makeValidationResult().smoke as Record<string, unknown>;
+    qualityValidation(
+      db,
+      task,
+      60,
+      {
+        test: { status: 'pass' },
+        smoke: {
+          ...smoke,
+          health: { status: 'pass', url: 'http://localhost/', duration: 50, reusedEvidence: {} },
+        },
+      },
+      1,
+    );
+    qualityDelivery(db, task);
+    expect(computeReliabilityAnalytics(db, 30).qualityImpact).toMatchObject({
+      caughtBeforePr: 1,
+      recoveredBeforePr: 0,
+      unknown: 1,
+    });
   });
 
   it('allows a first pass when a skipped command is disabled by the retained workflow', () => {

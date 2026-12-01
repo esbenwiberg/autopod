@@ -115,6 +115,8 @@ private struct QualityImpactSectionView: View {
                     metric("First-pass tasks delivered to PR", impact.firstPassTasks.formatted())
                     metric("Still blocked before ordinary PR", impact.stillBlocked.formatted())
                     metric("Unknown timing or outcome", impact.unknown.formatted())
+                    Text("The catch count includes tasks still blocked before publication.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Divider()
                 metric("First failures after PR", impact.postPrFirstFailuresLabel)

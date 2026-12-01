@@ -109,17 +109,12 @@ function blockingChecks(result: Record<string, unknown>, row: Validation) {
   const healthExecuted =
     (typeof health.duration === 'number' && health.duration > 0) ||
     typeof health.responseCode === 'number';
-  if (
-    enabled('health') &&
-    profile.hasWebUi !== false &&
-    healthExecuted &&
-    typeof health.url === 'string' &&
-    health.url
-  ) {
+  if (enabled('health') && profile.hasWebUi !== false) {
     // Preview origins can rotate between checks of the same endpoint.
-    const path = health.url.replace(/^https?:\/\/[^/]+/i, '');
+    const path = typeof health.url === 'string' ? health.url.replace(/^https?:\/\/[^/]+/i, '') : '';
     const key = JSON.stringify(['health', path, profile.startCommand ?? row.podId]);
-    add(key, health);
+    if (profile.startCommand || health.reusedEvidence) required.add(key);
+    if (healthExecuted && health.url) add(key, health);
   }
   if (enabled('pages') && profile.hasWebUi !== false && Array.isArray(smoke.pages)) {
     for (const value of smoke.pages) {
@@ -159,11 +154,6 @@ function blockingChecks(result: Record<string, unknown>, row: Validation) {
   const contract = row.contract ? readResult(row.contract) : {};
   const requiredFacts = contract.requiredFacts;
   const requiredPages = profile.smokePages;
-  const missingHealth =
-    enabled('health') &&
-    profile.hasWebUi !== false &&
-    Boolean(profile.startCommand) &&
-    (!healthExecuted || health.status !== 'pass');
   const missingPages =
     enabled('pages') &&
     profile.hasWebUi !== false &&
@@ -191,7 +181,6 @@ function blockingChecks(result: Record<string, unknown>, row: Validation) {
     checks,
     missing:
       [...required].some((key) => checks.get(key) !== 'pass') ||
-      missingHealth ||
       missingPages ||
       missingFacts ||
       missingReview,
@@ -370,11 +359,7 @@ export function computeQualityImpact(
         }
       }
     }
-    if (caught) impact.caughtBeforePr++;
-    if (recovered) impact.recoveredBeforePr++;
-    if (firstPass && !caught) impact.firstPassTasks++;
-    else if (recovered) continue;
-    else if (
+    const stillBlocked =
       boundary === Number.POSITIVE_INFINITY &&
       executions.some(
         (member) => member.podId === latestFailurePod && member.status === 'review_required',
@@ -382,9 +367,11 @@ export function computeQualityImpact(
       executions.every(
         (member) =>
           !member.waived && ['review_required', 'failed', 'killed'].includes(member.status),
-      )
-    )
-      impact.stillBlocked++;
+      );
+    if (caught || stillBlocked) impact.caughtBeforePr++;
+    if (recovered) impact.recoveredBeforePr++;
+    else if (firstPass && !caught) impact.firstPassTasks++;
+    else if (stillBlocked) impact.stillBlocked++;
     else impact.unknown++;
   }
   return impact;
