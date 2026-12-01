@@ -547,8 +547,9 @@ public struct ValidationTab: View {
   }
 
   private var displayedDependencyAudit: DependencyAuditResponse? {
-    if selectedHistory == nil, pod.status == .validating { return progress?.dependencyAuditResult }
-    return displayedChecks?.dependencyAudit ?? progress?.dependencyAuditResult
+    if let selectedHistory { return selectedHistory.result.dependencyAudit }
+    if pod.status == .validating { return progress?.dependencyAuditResult }
+    return checks?.dependencyAudit ?? progress?.dependencyAuditResult
   }
 
   private var dependencyAuditPresentation: DependencyAuditPresentation? {
@@ -562,8 +563,13 @@ public struct ValidationTab: View {
   }
 
   private var dependencyAuditExecutionFailure: ValidationInfrastructureFailureResponse? {
-    if selectedHistory == nil, pod.status == .validating { return nil }
-    guard let failure = displayedChecks?.infrastructureFailure,
+    let evidence: ValidationInfrastructureFailureResponse?
+    if let selectedHistory {
+      evidence = selectedHistory.result.infrastructureFailure
+    } else {
+      evidence = pod.status == .validating ? nil : checks?.infrastructureFailure
+    }
+    guard let failure = evidence,
           failure.phase == ValidationPhase.dependencyAudit.rawValue else { return nil }
     return failure
   }
