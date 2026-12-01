@@ -9,6 +9,7 @@ import { createTestContext } from '../test-utils/mock-helpers.js';
 import type { EventBus } from './event-bus.js';
 import type { PodRepository } from './pod-repository.js';
 import { reconcileSandboxSessions } from './reconciler.js';
+import { sandboxStartupRetryInput } from './sandbox-startup-admission.js';
 
 const logger = pino({ level: 'silent' });
 
@@ -68,6 +69,41 @@ function buildDeps(
     suspendSandbox,
     enqueueSession,
   };
+}
+
+function realProvisioning(overrides: Parameters<PodRepository['update']>[1] = {}) {
+  const ctx = createTestContext();
+  const deps = { ...buildDeps('unknown'), podRepo: ctx.podRepo, logger };
+  const { podRepo } = ctx;
+  const podId = 'pod-1';
+  podRepo.insert({
+    id: podId,
+    profileName: 'test-profile',
+    task: 'Provision a sandbox',
+    status: 'provisioning',
+    model: 'model',
+    runtime: 'copilot',
+    executionTarget: 'sandbox',
+    branch: 'fixture',
+    userId: 'operator',
+    maxValidationAttempts: 3,
+    skipValidation: false,
+    outputMode: 'pr',
+  });
+  podRepo.update(podId, overrides);
+  const pod = () => podRepo.getOrThrow(podId);
+  const ledger = podRepo.sandboxStartupRetries;
+  if (!ledger) throw new Error('Missing durable startup ledger');
+  const admit = () => {
+    const { identity, bindingHash } = sandboxStartupRetryInput(pod());
+    return ledger.admit(podId, pod().lifecycleGeneration, identity, bindingHash, []);
+  };
+  const authorize = (key = 'inspect-non-dispatch') =>
+    ledger.authorize(podId, key, 'Reconciled the startup admission before retrying', {
+      type: 'human',
+      userId: 'operator',
+    });
+  return { ctx, deps, pod, ledger, admit, authorize };
 }
 
 describe('reconcileSandboxSessions', () => {
@@ -167,83 +203,136 @@ describe('reconcileSandboxSessions', () => {
     expect(deps.pod.pendingEscalation?.id).toBe('selection');
     expect(deps.enqueueSession).not.toHaveBeenCalled();
   });
-  it('re-queues interrupted provisioning once with its surviving worktree', async () => {
-    const worktreePath = await mkdtemp(path.join(tmpdir(), 'autopod-reconcile-'));
-    const deps = buildDeps('unknown', {
-      status: 'provisioning',
-      containerId: null,
-      worktreePath,
-      recoveryWorktreePath: null,
-      recoveryCount: 0,
-    });
-
+  it.each([
+    false,
+    true,
+  ])('re-queues only an admitted non-dispatch with worktree=%s', async (withWorktree) => {
+    const worktreePath = withWorktree
+      ? await mkdtemp(path.join(tmpdir(), 'autopod-reconcile-'))
+      : null;
+    const f = realProvisioning({ worktreePath, skipAgent: true });
     try {
-      await reconcileSandboxSessions({ ...deps, logger });
-      await reconcileSandboxSessions({ ...deps, logger });
-
-      expect(deps.updates).toContainEqual(
-        expect.objectContaining({
-          status: 'queued',
-          containerId: null,
-          worktreePath,
-          recoveryWorktreePath: worktreePath,
-          recoveryCount: 1,
-          lastRecoveryTrigger: 'restart',
-        }),
-      );
-      expect(deps.enqueueSession).toHaveBeenCalledTimes(1);
-      expect(deps.enqueueSession).toHaveBeenCalledWith('pod-1');
-      expect(deps.sandboxContainerManager.getStatus).not.toHaveBeenCalled();
+      f.admit();
+      f.ledger.recoverInterrupted();
+      f.authorize();
+      const startup = f.ledger.state('pod-1');
+      await reconcileSandboxSessions(f.deps);
+      await reconcileSandboxSessions(f.deps);
+      expect(f.pod()).toMatchObject({
+        status: 'queued',
+        containerId: null,
+        worktreePath,
+        recoveryWorktreePath: worktreePath,
+        recoveryCount: 1,
+        lastRecoveryTrigger: 'restart',
+        skipAgent: true,
+      });
+      expect(f.ledger.state('pod-1')).toEqual(startup);
+      expect(f.deps.enqueueSession).toHaveBeenCalledExactlyOnceWith('pod-1');
+      expect(f.deps.sandboxContainerManager.getStatus).not.toHaveBeenCalled();
     } finally {
+      f.ctx.db.close();
+      if (worktreePath) await rm(worktreePath, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    false,
+    true,
+  ])('holds a non-dispatch when admission is refused (restart closed=%s)', async (closed) => {
+    const f = realProvisioning();
+    try {
+      f.admit();
+      if (closed) f.ledger.recoverInterrupted();
+      const startup = f.ledger.state('pod-1');
+      await reconcileSandboxSessions(f.deps);
+      expect(f.pod()).toMatchObject({
+        status: 'failed',
+        failureReason: expect.stringContaining(
+          'startup was not dispatched, but the retry ledger blocks',
+        ),
+      });
+      expect(f.ledger.state('pod-1')).toEqual(startup);
+      expect(f.deps.enqueueSession).not.toHaveBeenCalled();
+    } finally {
+      f.ctx.db.close();
+    }
+  });
+
+  it('holds a legacy provisioning row with neither ID nor admission', async () => {
+    const f = realProvisioning();
+    try {
+      await reconcileSandboxSessions(f.deps);
+      expect(f.pod()).toMatchObject({
+        status: 'failed',
+        containerId: null,
+        failureReason: expect.stringContaining('allocation is unverified'),
+      });
+      expect(f.deps.enqueueSession).not.toHaveBeenCalled();
+    } finally {
+      f.ctx.db.close();
+    }
+  });
+
+  it('does not use a newer unstarted admission to dismiss an earlier unresolved start', async () => {
+    const f = realProvisioning();
+    try {
+      f.ledger.start(f.admit().id);
+      f.ledger.recoverInterrupted();
+      f.authorize('first');
+      f.admit();
+      f.ledger.recoverInterrupted();
+      f.authorize('second');
+      await reconcileSandboxSessions(f.deps);
+      expect(f.pod().failureReason).toContain('allocation is unverified');
+      expect(f.deps.enqueueSession).not.toHaveBeenCalled();
+    } finally {
+      f.ctx.db.close();
+    }
+  });
+
+  it('discards stale recovery before requeue without parking its replacement', async () => {
+    const worktreePath = await mkdtemp(path.join(tmpdir(), 'autopod-reconcile-'));
+    const f = realProvisioning({ worktreePath });
+    try {
+      f.admit();
+      f.ledger.recoverInterrupted();
+      f.authorize();
+      const preview = f.ledger.preview.bind(f.ledger);
+      vi.spyOn(f.ledger, 'preview').mockImplementationOnce((...args) => {
+        const result = preview(...args);
+        f.ctx.podRepo.incrementLifecycleGeneration('pod-1');
+        f.ctx.podRepo.update('pod-1', { containerId: 'replacement' });
+        return result;
+      });
+      await reconcileSandboxSessions(f.deps);
+      expect(f.pod()).toMatchObject({
+        status: 'provisioning',
+        containerId: 'replacement',
+        failureReason: null,
+      });
+      expect(f.deps.enqueueSession).not.toHaveBeenCalled();
+    } finally {
+      f.ctx.db.close();
       await rm(worktreePath, { recursive: true, force: true });
     }
   });
 
-  it('safely restarts provisioning when the daemon crashed before recording a worktree', async () => {
-    const deps = buildDeps('unknown', {
-      status: 'provisioning',
-      containerId: null,
-      worktreePath: null,
-      recoveryWorktreePath: null,
-      recoveryCount: 1,
-      skipAgent: true,
-    });
-
-    await reconcileSandboxSessions({ ...deps, logger });
-
-    expect(deps.updates).toContainEqual(
-      expect.objectContaining({
-        status: 'queued',
-        containerId: null,
-        worktreePath: null,
-        recoveryWorktreePath: null,
-        recoveryCount: 2,
-        lastRecoveryTrigger: 'restart',
-      }),
-    );
-    expect(deps.pod.skipAgent).toBe(true);
-    expect(deps.enqueueSession).toHaveBeenCalledOnce();
-    expect(deps.sandboxContainerManager.getStatus).not.toHaveBeenCalled();
-  });
-
-  it('fails interrupted provisioning after the bounded restart-recovery cap', async () => {
-    const deps = buildDeps('unknown', {
-      status: 'provisioning',
-      containerId: null,
-      worktreePath: null,
-      recoveryWorktreePath: null,
-      recoveryCount: 3,
-    });
-
-    await reconcileSandboxSessions({ ...deps, logger });
-
-    expect(deps.updates).toContainEqual(
-      expect.objectContaining({
+  it('fails a replayable non-dispatch after the bounded restart-recovery cap', async () => {
+    const f = realProvisioning({ recoveryCount: 3 });
+    try {
+      f.admit();
+      f.ledger.recoverInterrupted();
+      f.authorize();
+      await reconcileSandboxSessions(f.deps);
+      expect(f.pod()).toMatchObject({
         status: 'failed',
         failureReason: expect.stringContaining('recovery limit'),
-      }),
-    );
-    expect(deps.enqueueSession).not.toHaveBeenCalled();
+      });
+      expect(f.deps.enqueueSession).not.toHaveBeenCalled();
+    } finally {
+      f.ctx.db.close();
+    }
   });
 
   it('quiesces, preserves, and suspends a still-running sandbox before parking it', async () => {

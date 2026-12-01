@@ -15,6 +15,9 @@ import {
 } from './fleet-retention-policy.js';
 import type { PodRepository } from './pod-repository.js';
 import { retainUnresolvedReconciliation } from './reconciliation-ownership.js';
+import { sandboxStartupRetryInput } from './sandbox-startup-admission.js';
+import { TaskRetryBlockedError } from './task-retry-ledger.js';
+import { ValidationSupersededError } from './validation-ownership.js';
 import { captureValidationMutationGuard } from './validation-recovery-policy.js';
 
 export interface ReconcilerDependencies {
@@ -71,6 +74,10 @@ export async function reconcileSandboxSessions(deps: ReconcilerDependencies): Pr
     try {
       await reconcileSession(pod, deps);
     } catch (err) {
+      if (err instanceof ValidationSupersededError) {
+        logger.info({ podId: pod.id }, 'Superseded sandbox restart recovery discarded');
+        continue;
+      }
       if (
         err instanceof FleetRetentionFence ||
         retainFleetDisposition(podRepo, podRepo.getOrThrow(pod.id))
@@ -117,7 +124,7 @@ async function reconcileSession(pod: Pod, deps: ReconcilerDependencies): Promise
     return;
   }
   if (pod.status === 'provisioning') {
-    await recoverInterruptedProvisioning(pod, deps);
+    await recoverInterruptedProvisioning(pod, deps, assertCurrent);
     return;
   }
   if (!pod.containerId) return;
@@ -179,30 +186,53 @@ async function reconcileSession(pod: Pod, deps: ReconcilerDependencies): Promise
 async function recoverInterruptedProvisioning(
   pod: Pod,
   deps: ReconcilerDependencies,
+  assertCurrent: () => void,
 ): Promise<void> {
   const { podRepo, eventBus, enqueueSession, logger } = deps;
+  const hold = (reason: string) => {
+    assertCurrent();
+    const message = `Sandbox provisioning held after daemon restart: ${reason} No automatic retry or sandbox reuse was attempted. Inspect ap retry-state ${pod.id} --stage sandbox_startup --json and reconcile any original sandbox before trying again.`;
+    if (pod.lastRecoveryTrigger === 'restart' && pod.failureReason === message) return;
+    parkSession(pod, 'failed', message, podRepo, eventBus);
+    logger.warn({ podId: pod.id, containerId: pod.containerId }, message);
+  };
+  if (pod.containerId) {
+    hold(`recorded sandbox ${pod.containerId} has no verified provisioning completion.`);
+    return;
+  }
+  const ledger = podRepo.sandboxStartupRetries;
+  const evidence = ledger?.inspectCurrentAttempt(pod.id, pod.lifecycleGeneration);
+  const attempt = evidence?.current;
+  // The startup claim precedes PIM and ordinary provisioning. A started or
+  // missing claim cannot rule out create: spawn only returns after upload.
+  if (!ledger || !attempt || attempt.startedAt || evidence?.otherUnresolvedStart) {
+    hold('allocation is unverified; a missing sandbox ID does not prove create was not sent.');
+    return;
+  }
+  const { identity, bindingHash } = sandboxStartupRetryInput(pod);
+  const canRetry = () => {
+    try {
+      // A settled unstarted admission proves no dispatch for that attempt, not
+      // permission to consume a new one. Inspect without allocating or using a grant.
+      ledger.preview(pod.id, pod.lifecycleGeneration, identity, bindingHash, [], true);
+      return true;
+    } catch (err) {
+      if (!(err instanceof TaskRetryBlockedError)) throw err;
+      hold(
+        `startup was not dispatched, but the retry ledger blocks a new admission. ${err.message}.`,
+      );
+      return false;
+    }
+  };
+  if (!canRetry()) return;
   const nextRecoveryCount = (pod.recoveryCount ?? 0) + 1;
   if (nextRecoveryCount > MAX_RESTART_RECOVERIES) {
-    const reason = `Sandbox provisioning exceeded the restart recovery limit of ${MAX_RESTART_RECOVERIES}; operator intervention is required.`;
-    podRepo.update(pod.id, {
-      status: 'failed',
-      containerId: null,
-      completedAt: new Date().toISOString(),
-      failureReason: reason,
-      lastCorrectionMessage: reason,
-    });
-    emitStatusChanged(pod.id, pod.status, 'failed', eventBus);
-    logger.warn(
-      { podId: pod.id, recoveryCount: pod.recoveryCount },
-      'Interrupted sandbox provisioning exceeded restart recovery limit',
-    );
+    hold(`restart recovery limit of ${MAX_RESTART_RECOVERIES} reached.`);
     return;
   }
 
-  // `processPod()` does not transition provisioning -> running until setup is
-  // complete and just before the agent starts. A pod interrupted here therefore
-  // has no agent-authored changes to replay. Preserve a recorded host worktree
-  // when it still exists; otherwise restart setup from the pod's original ref.
+  // The same exact admission must still be known not to have dispatched.
+  // Preserve a recorded host worktree when it still exists.
   let survivingWorktreePath: string | null = null;
   if (pod.worktreePath) {
     try {
@@ -216,13 +246,16 @@ async function recoverInterruptedProvisioning(
     }
   }
 
-  assertFleetRecoveryAllowed(podRepo, pod.id);
+  assertCurrent();
+  const latest = ledger.inspectCurrentAttempt(pod.id, pod.lifecycleGeneration);
+  if (latest.current?.id !== attempt.id || latest.current.startedAt || latest.otherUnresolvedStart)
+    throw new ValidationSupersededError();
+  if (!canRetry()) return;
   const reason = survivingWorktreePath
     ? 'Sandbox provisioning was interrupted by a daemon restart; resuming setup with the surviving worktree.'
     : 'Sandbox provisioning was interrupted by a daemon restart before a recoverable worktree was recorded; restarting setup from the original ref.';
   podRepo.update(pod.id, {
     status: 'queued',
-    containerId: null,
     worktreePath: survivingWorktreePath,
     recoveryWorktreePath: survivingWorktreePath,
     recoveryCount: nextRecoveryCount,
@@ -263,8 +296,19 @@ function parkSession(
   eventBus: EventBus,
 ): void {
   const previousStatus = pod.status;
+  const provisioningHold = status === 'failed' && previousStatus === 'provisioning';
+  // Do not make an incomplete setup eligible for failed-pod validation/Resume
+  // when it has a resource pointer. Keep a pending decision out of running-
+  // sandbox recovery too. Neither disposition occupies a processPod slot.
+  const keepProvisioning =
+    provisioningHold && Boolean(pod.containerId || pod.worktreePath || pod.pendingEscalation);
+  const newStatus = keepProvisioning
+    ? previousStatus
+    : pod.pendingEscalation
+      ? 'awaiting_input'
+      : status;
   podRepo.update(pod.id, {
-    status: pod.pendingEscalation ? 'awaiting_input' : status,
+    status: newStatus,
     pauseReason:
       status === 'paused'
         ? pod.status === 'paused'
@@ -274,20 +318,20 @@ function parkSession(
             : 'manual'
         : null,
     lastCorrectionMessage: reason,
-    ...(status === 'paused' ? { lastRecoveryTrigger: 'restart' as const } : {}),
-    ...(status === 'failed' && !pod.pendingEscalation
-      ? { completedAt: new Date().toISOString() }
-      : {}),
+    ...(status === 'paused' || provisioningHold ? { lastRecoveryTrigger: 'restart' as const } : {}),
+    ...(provisioningHold ? { failureReason: reason } : {}),
+    ...(newStatus === 'failed' ? { completedAt: new Date().toISOString() } : {}),
   });
 
   const timestamp = new Date().toISOString();
-  eventBus.emit({
-    type: 'pod.status_changed',
-    timestamp,
-    podId: pod.id,
-    previousStatus,
-    newStatus: pod.pendingEscalation ? 'awaiting_input' : status,
-  });
+  if (!keepProvisioning)
+    eventBus.emit({
+      type: 'pod.status_changed',
+      timestamp,
+      podId: pod.id,
+      previousStatus,
+      newStatus,
+    });
   eventBus.emit({
     type: 'pod.agent_activity',
     timestamp,
