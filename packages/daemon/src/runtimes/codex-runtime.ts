@@ -726,13 +726,14 @@ export class CodexRuntime implements Runtime {
       }
 
       if (interrupted && !this.intentionalTerminations.has(handle) && !outputState.sawComplete) {
-        const settled = await this.settleInterruptedInvocation(podId, handle);
-        if (!settled) {
+        const settlement = await this.settleInterruptedInvocation(podId, handle);
+        if (settlement !== 'verified') {
+          // Expose the bounded outcome, not the backend exception or command output.
+          const detail = settlement === 'timed-out' ? 'timed out' : 'failed';
           yield {
             type: 'error',
             timestamp: new Date().toISOString(),
-            message:
-              'Codex turn was interrupted, but the previous invocation could not be terminated safely',
+            message: `Codex turn was interrupted, but the previous invocation could not be terminated safely. Termination verification ${detail}.`,
             fatal: true,
             executionTermination: 'unverified',
           };
@@ -788,14 +789,14 @@ export class CodexRuntime implements Runtime {
   private async settleInterruptedInvocation(
     podId: string,
     handle: StreamingExecResult,
-  ): Promise<boolean> {
+  ): Promise<'verified' | 'rejected' | 'timed-out'> {
     try {
       const exitResult = await awaitExitCodeBounded(handle.exitCode, {
         runtimeName: 'codex-runtime',
         podId,
         logger: this.logger,
       });
-      if (!exitResult.timedOut) return true;
+      if (!exitResult.timedOut) return 'verified';
     } catch {
       this.logger.warn(
         { podId },
@@ -804,7 +805,7 @@ export class CodexRuntime implements Runtime {
     }
 
     const killResult = await settlePromiseWithin(handle.kill(), stalledExecKillTimeoutMs());
-    if (killResult.status === 'fulfilled') return true;
+    if (killResult.status === 'fulfilled') return 'verified';
 
     this.logger.warn(
       {
@@ -815,7 +816,7 @@ export class CodexRuntime implements Runtime {
       },
       'Failed to terminate interrupted Codex invocation before automatic recovery',
     );
-    return false;
+    return killResult.status;
   }
 
   private async *recoverInterruptedTurn(

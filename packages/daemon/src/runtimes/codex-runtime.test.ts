@@ -2754,16 +2754,18 @@ describe('CodexRuntime', () => {
       );
     });
     it.each([
-      true,
-      false,
-    ])('requires verified kill before recovering an unobserved exit (verified=%s)', async (verified) => {
+      ['verified', null],
+      ['rejected', 'Termination verification failed'],
+      ['timed-out', 'Termination verification timed out'],
+    ] as const)('handles %s termination verification after an interrupted turn', async (outcome, diagnostic) => {
       const first = createMockHandle();
       first.exitCode = Promise.reject(
         new AutopodError('Unobserved exit', 'EXEC_EXIT_UNVERIFIED', 409),
       );
       void first.exitCode.catch(() => {});
       vi.mocked(first.kill).mockImplementation(async () => {
-        if (!verified) throw new Error('termination unverified');
+        if (outcome === 'rejected') throw new Error('private backend termination detail');
+        if (outcome === 'timed-out') await new Promise<void>(() => {});
       });
       (first.stdout as PassThrough).end(
         `${JSON.stringify({ id: 'abort', msg: { type: 'turn_aborted', reason: 'interrupted', turn_id: 't1' } })}\n`,
@@ -2777,31 +2779,37 @@ describe('CodexRuntime', () => {
       vi.mocked(cm.execStreaming).mockResolvedValueOnce(first).mockResolvedValueOnce(second);
       const repo = createMockPodRepo('session-123');
       const events: AgentEvent[] = [];
-      for await (const event of new CodexRuntime(logger, cm, repo).resume(
-        'pod',
-        'Continue',
-        'container-123',
-      ))
-        events.push(event);
+      const timeoutKey = 'AUTOPOD_CODEX_STALLED_EXEC_KILL_TIMEOUT_MS';
+      const previousTimeout = process.env[timeoutKey];
+      process.env[timeoutKey] = '5';
+      try {
+        for await (const event of new CodexRuntime(logger, cm, repo).resume(
+          'pod',
+          'Continue',
+          'container-123',
+        ))
+          events.push(event);
+      } finally {
+        restoreEnv(timeoutKey, previousTimeout);
+      }
       expect(first.kill).toHaveBeenCalledTimes(1);
-      expect(cm.execStreaming).toHaveBeenCalledTimes(verified ? 2 : 1);
-      if (verified)
+      expect(cm.execStreaming).toHaveBeenCalledTimes(diagnostic === null ? 2 : 1);
+      if (diagnostic === null)
         expect(events).toEqual(
           expect.arrayContaining([
             expect.objectContaining({ type: 'complete', result: 'Recovered' }),
           ]),
         );
       else {
-        expect(events).toEqual(
-          expect.arrayContaining([
-            expect.objectContaining({
-              type: 'error',
-              fatal: true,
-              message: expect.stringContaining('could not be terminated safely'),
-              executionTermination: 'unverified',
-            }),
-          ]),
-        );
+        expect(events).toEqual([
+          expect.objectContaining({
+            type: 'error',
+            fatal: true,
+            message: expect.stringContaining(`could not be terminated safely. ${diagnostic}`),
+            executionTermination: 'unverified',
+          }),
+        ]);
+        expect(JSON.stringify(events)).not.toContain('private backend termination detail');
         expect(repo.codexInterruptionRetries?.admit).not.toHaveBeenCalled();
       }
     });
