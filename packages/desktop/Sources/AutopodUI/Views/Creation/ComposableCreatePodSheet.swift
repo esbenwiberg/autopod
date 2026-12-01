@@ -73,7 +73,7 @@ public struct ComposableCreatePodSheet: View {
   private var backend: ConfigurationJSON? { actions.capabilities["execution"]?.array?.first { $0["target"]?.string == executionTarget } }
   private var nativeGoalAvailable: Bool {
     let main = LaunchComposerContext(request: request, actions: actions).details(.ai)["main"]
-    return actions.capabilities["nativeGoals"]?.array?.contains { $0["available"]?.bool == true && $0["runtime"]?.string == main?["runtime"]?.string && $0["accountId"]?.string == main?["providerAccountId"]?.string && $0["backend"]?.string == executionTarget } ?? false
+    return actions.capabilities["nativeGoals"]?.array?.contains { $0["available"]?.bool == true && $0["runtime"]?.string == main?["runtime"]?.string && $0["accountId"]?.string == main?["providerAccountId"]?.string && $0["backend"]?.string == executionTarget && ($0["scope"]?.string != "run-only" || $0["model"]?.string == main?["model"]?.string) } ?? false
   }
   private var delegationKey: String? {
     guard actions.capabilities["savedDelegation"]?["available"]?.bool == true,
@@ -474,6 +474,10 @@ public struct ComposableCreatePodSheet: View {
         if let placementError { Text(placementError).font(.caption).foregroundStyle(.orange) }
         if let preview {
           Text("\(preview.mainModel) · \(preview.executionTarget) · \(preview.memoryGb.map { ExecutionMemoryLabel.text(memoryGb: $0, backend: ExecutionMemoryLabel.backend(actions.capabilities, target: preview.executionTarget)) } ?? "default GB") · \(preview.intent.capitalized)")
+          if preview.nativeGoalRunOnly {
+            Text("Single-agent Native Goal. No delegation or resume.")
+              .font(.caption).foregroundStyle(.secondary)
+          }
           if enrolled { enrollmentSummary }
           if let delegated = preview.delegation { delegationReview(delegated) }
           DisclosureGroup("Resolved settings and value sources") { ScrollView { Text(ConfigurationJSON.object(preview.fields).formatted()).font(.system(.caption, design: .monospaced)).textSelection(.enabled) }.frame(maxHeight: 170) }

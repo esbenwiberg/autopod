@@ -50,6 +50,7 @@ export default defineConfig({
     'src/db/recover-merge-cli.ts',
     'src/db/recover-merged-fix-cli.ts',
     'src/db/reconcile-native-checkpoint-cli.ts',
+    'src/runtimes/native-goal-qualification-cli.ts',
     'src/configuration/conversion-cli.ts',
     'src/configuration/cutover-cli.ts',
     // Executable entry declarations can erase private implementation imports.

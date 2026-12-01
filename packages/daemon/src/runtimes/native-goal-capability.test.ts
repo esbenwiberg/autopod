@@ -37,6 +37,46 @@ describe('native Goal capability evidence', () => {
       evidenceId: 'fixture-record',
     });
   });
+  it('admits a run-only receipt solely for the exact model and environment when requested', () => {
+    const imageKey = 'b'.repeat(64);
+    const binding = {
+      ...identity,
+      backend: 'sandbox' as const,
+      model: 'gpt-6.2-sol',
+      environmentImageKey: imageKey,
+    };
+    const {
+      resume: _resume,
+      daemonRecovery: _daemonRecovery,
+      usageIncludingEvaluator: _evaluator,
+      ...uninterrupted
+    } = evidence.checks;
+    const checks = { ...uninterrupted, rootThreadUsage: true, delegationDisabled: true };
+    const receipt = { ...evidence, ...binding, scope: 'run-only', checks };
+    expect(nativeGoalCapability(binding, [receipt])).toMatchObject({ available: false });
+    expect(nativeGoalCapability(binding, [receipt], false, 'run-only')).toMatchObject({
+      available: true,
+    });
+    expect(
+      nativeGoalCapability({ ...binding, model: 'other' }, [receipt], false, 'run-only'),
+    ).toMatchObject({ available: false });
+    expect(
+      nativeGoalCapability(
+        { ...binding, environmentImageKey: 'c'.repeat(64) },
+        [receipt],
+        false,
+        'run-only',
+      ),
+    ).toMatchObject({ available: false });
+    expect(
+      nativeGoalCapability(
+        binding,
+        [{ ...receipt, checks: { ...checks, delegationDisabled: false } }],
+        false,
+        'run-only',
+      ),
+    ).toMatchObject({ available: false });
+  });
   it('requires all provider checks for the exact image/runtime/backend/provider', () => {
     expect(nativeGoalCapability(identity, [])).toMatchObject({ available: false });
     expect(nativeGoalCapability(identity, [evidence])).toEqual({

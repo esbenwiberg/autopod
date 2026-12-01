@@ -144,6 +144,12 @@ export function createContinuationControls(deps: ContinuationLiveDependencies, c
         'GOAL_RESUME_UNAVAILABLE',
         409,
       );
+    if (config.nativeGoalRunOnly)
+      throw new AutopodError(
+        'This Native Goal was qualified for a single run only and cannot resume. Retain the source or start a new task.',
+        'GOAL_RESUME_UNAVAILABLE',
+        409,
+      );
     await deps.launchConfiguration?.assertCurrentCapabilities(config);
     atomicPodChange(podRepo, () => {
       const current = podRepo.getOrThrow(podId);

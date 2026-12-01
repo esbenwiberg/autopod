@@ -237,6 +237,43 @@ export class ImageBuilder {
     return { tag: publishedTag, digest, size, buildDuration };
   }
 
+  /** Find the existing artifact for this exact build key; never build, push or pull it. */
+  async findEnvironmentImage(
+    key: string,
+    target: 'local' | 'sandbox',
+    acceptedDigest?: string,
+  ): Promise<string | null> {
+    const tag = `autopod/environment:${key}`;
+    try {
+      if (target === 'sandbox') {
+        if (!this.acr) return null;
+        if (acceptedDigest) {
+          const pin = this.acr.resolveTag(`autopod/environment@${acceptedDigest}`);
+          const observed = await boundedDockerCall(this.acr.resolveDigest(pin), {
+            label: 'goal-environment-registry-inspect',
+            timeoutMs: 15_000,
+          });
+          return observed === acceptedDigest ? pin : null;
+        }
+        return await boundedDockerCall(this.acr.pinnedReference(tag), {
+          label: 'goal-environment-registry-inspect',
+          timeoutMs: 15_000,
+        });
+      }
+      const info = await boundedDockerCall(this.docker.getImage(acceptedDigest ?? tag).inspect(), {
+        label: 'goal-environment-local-inspect',
+        timeoutMs: 5_000,
+      });
+      return info.Config?.Labels?.['com.autopod.environment-key'] === key &&
+        (!acceptedDigest || acceptedDigest === info.Id)
+        ? info.Id
+        : null;
+    } catch (error) {
+      if ((error as { statusCode?: number }).statusCode === 404) return null;
+      throw error;
+    }
+  }
+
   /** Build reusable software without reading or updating any repository/profile. */
   async buildEnvironmentImage(
     inputs: EnvironmentBuildInputs,

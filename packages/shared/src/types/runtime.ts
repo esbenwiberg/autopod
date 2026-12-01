@@ -27,7 +27,11 @@ export interface ProviderFailureClassification {
 export interface Runtime {
   type: RuntimeType;
   /** Creates a lazy native adapter. Execution starts only after the daemon admits a Goal attempt. */
-  nativeGoalSession?(config: SpawnConfig, hooks?: NativeGoalProcessHooks): NativeGoalSession;
+  nativeGoalSession?(
+    config: SpawnConfig,
+    hooks?: NativeGoalProcessHooks,
+    options?: { singleAgent?: boolean },
+  ): NativeGoalSession;
   spawn(config: SpawnConfig): AsyncIterable<RuntimeEvent>;
   resume(
     podId: string,

@@ -36,6 +36,7 @@ import type { PimActivationProvider } from '../pim/activation-service.js';
 import { createPimActivationService } from '../pim/activation-service.js';
 import type { PimEligibilityService } from '../pim/eligibility-service.js';
 import { createPimPodLifecycle } from '../pim/pod-lifecycle.js';
+import { recoverInterruptedNativeGoals } from '../pods/native-goal-startup-recovery.js';
 import { createPodGoalService } from '../pods/pod-goal-service.js';
 import type { PodManager, PodManagerDependencies } from '../pods/pod-manager.js';
 import type { PodRepository } from '../pods/pod-repository.js';
@@ -99,7 +100,11 @@ export interface ConfigurationComponentsOptions {
   referenceRenderer?: ReferenceRenderer;
   ports: Pick<
     LaunchResolutionServices,
-    'referenceRevision' | 'skillContent' | 'executionCapabilities' | 'assertCapabilities'
+    | 'referenceRevision'
+    | 'skillContent'
+    | 'executionCapabilities'
+    | 'assertCapabilities'
+    | 'resolveNativeGoalImage'
   >;
   /** Closed until the explicit migration/caller cutover is complete. */
   admissionReady(): { ready: boolean; reason?: string };
@@ -588,6 +593,7 @@ export function createConfigurationComponents(options: ConfigurationComponentsOp
     },
     async prepareEnvironment(config) {
       await assertCurrent(config);
+      if (config.intent === 'goal' && config.nativeGoalImage) return config.nativeGoalImage;
       const built = await options.images.buildEnvironmentImage(
         { environment: config.environment, ...config.resolvedEnvironment },
         { publish: config.execution.target === 'sandbox' },
@@ -922,21 +928,7 @@ export function createConfigurationComponents(options: ConfigurationComponentsOp
       await deployments?.recover();
       pimRepository.recoverInterrupted();
       await reviewer.recover();
-      const interruptedGoals = db
-        .prepare(`SELECT g.pod_id FROM pod_goals g WHERE g.execution_stopped=0 OR EXISTS(
-          SELECT 1 FROM task_agent_runs r WHERE r.id=g.attempt_id AND r.pod_id=g.pod_id
-          AND r.generation=g.generation AND r.ended_at IS NULL)`)
-        .all() as { pod_id: string }[];
-      for (const { pod_id: podId } of interruptedGoals) {
-        try {
-          await goals.recover(podId);
-        } catch {
-          options.logger.warn(
-            { podId },
-            'Native Goal recovery remains unconfirmed; continuation is blocked',
-          );
-        }
-      }
+      await recoverInterruptedNativeGoals(db, goals.recover, options.logger);
     },
   };
 }

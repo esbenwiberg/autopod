@@ -51,6 +51,10 @@ jobs:
       - name: Exercise real systemd inspection bindings on disposable runner
         run: sudo /usr/bin/python3 -I scripts/test-inspection-env.py --systemd
 
+      - name: Check native Goal protocol for the pinned worker CLIs (no inference)
+        timeout-minutes: 2
+        run: bash scripts/check-native-goal-protocol.sh
+
       - name: PR test gate
         run: pnpm test:pr
 

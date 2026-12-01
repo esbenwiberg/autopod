@@ -24,12 +24,16 @@ export function createPublishPlan({
   registry,
   revision,
   templates = 'all',
+  candidateOnly = false,
   repoRoot = DEFAULT_REPO_ROOT,
 }) {
   const registryInfo = parseRegistry(registry);
   const available = discoverBaseTemplates(repoRoot);
   const selected = selectTemplates(available, templates);
   validateTag(revision, 'revision');
+  if (candidateOnly && revision.toLowerCase() === 'latest') {
+    throw new Error('A candidate revision cannot be latest');
+  }
 
   return selected.map((template) => {
     const repository = `autopod-${template}`;
@@ -43,7 +47,7 @@ export function createPublishPlan({
       platform: 'linux/amd64',
       revision,
       revisionRef: `${registryInfo.loginServer}/${revisionTag}`,
-      latestRef: `${registryInfo.loginServer}/${latestTag}`,
+      ...(candidateOnly ? {} : { latestRef: `${registryInfo.loginServer}/${latestTag}` }),
       buildArgs: [
         'acr',
         'build',
@@ -55,15 +59,14 @@ export function createPublishPlan({
         'linux/amd64',
         '--image',
         revisionTag,
-        '--image',
-        latestTag,
+        ...(candidateOnly ? [] : ['--image', latestTag]),
         '--no-logs',
         '--no-wait',
         '--output',
         'json',
         '.',
       ],
-      verifyTags: [revisionTag, latestTag],
+      verifyTags: candidateOnly ? [revisionTag] : [revisionTag, latestTag],
       registry: registryInfo,
     };
   });
@@ -132,7 +135,7 @@ export async function executePublishPlan(
       }
 
       const [digest] = digests;
-      process.stdout.write(`published ${entry.latestRef}@${digest}\n`);
+      process.stdout.write(`published ${entry.latestRef ?? entry.revisionRef}@${digest}\n`);
       results.push({ template: entry.template, digest, platform: entry.platform });
     }
     return results;
@@ -174,7 +177,7 @@ export function formatPublishPlan(plan) {
             `--name ${shellQuote(tag)} --query digest --output tsv`,
         )
         .join('\n');
-      return `# ${entry.template} -> ${entry.latestRef}\n${build}\n${verify}`;
+      return `# ${entry.template} -> ${entry.latestRef ?? entry.revisionRef}\n${build}\n${verify}`;
     })
     .join('\n\n');
 }
@@ -187,6 +190,7 @@ function parseArgs(argv) {
     else if (arg === '--revision') options.revision = requireValue(argv, ++index, arg);
     else if (arg === '--template') options.templates.push(requireValue(argv, ++index, arg));
     else if (arg === '--all') options.all = true;
+    else if (arg === '--candidate-only') options.candidateOnly = true;
     else if (arg === '--dry-run') options.dryRun = true;
     else if (arg === '--help' || arg === '-h') options.help = true;
     else throw new Error(`Unknown argument: ${arg}`);
@@ -334,6 +338,7 @@ Options:
   --revision   Immutable image tag (default: current Git commit)
   --all        Publish every templates/base/Dockerfile.* image
   --template   Publish one template; may be repeated
+  --candidate-only  Publish the revision tag without updating latest
   --dry-run    Print the complete build and verification plan without mutations
 `;
 }
@@ -361,7 +366,12 @@ async function main() {
       encoding: 'utf8',
     }).trim();
   const templates = options.all ? 'all' : options.templates;
-  const plan = createPublishPlan({ registry, revision, templates });
+  const plan = createPublishPlan({
+    registry,
+    revision,
+    templates,
+    candidateOnly: options.candidateOnly,
+  });
   const result = await executePublishPlan(plan, { dryRun: options.dryRun });
   if (options.dryRun) process.stdout.write(`${result}\n`);
 }

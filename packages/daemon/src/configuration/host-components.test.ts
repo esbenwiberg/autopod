@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type Dockerode from 'dockerode';
 import { describe, expect, it, vi } from 'vitest';
 import { createActionAuditRepository } from '../actions/audit-repository.js';
@@ -8,10 +11,65 @@ import {
   createHostConfigurationComponents,
   createReviewerImageSelector,
   hostConfigurationSettingsSchema,
+  loadHostConfigurationSettings,
 } from './host-components.js';
 import { resolveLaunch } from './launch-resolver.js';
 
 describe('configuration host composition', () => {
+  it('loads single-agent acceptance without modifying the legacy host file', () => {
+    const root = mkdtempSync(join(tmpdir(), 'autopod-host-settings-'));
+    try {
+      const host = join(root, 'configuration-host.json');
+      const original = '{"skillRoots":[],"nativeGoalEvidence":[]}';
+      writeFileSync(host, original);
+      expect(loadHostConfigurationSettings(host).nativeGoalEvidence).toEqual([]);
+      const sidecar = `${host}.native-goal-run-only.json`;
+      const checks = {
+        start: true,
+        continuation: true,
+        terminalEvidence: true,
+        cancellation: true,
+        confirmedTermination: true,
+      };
+      const identity = {
+        runtime: 'codex',
+        runtimeVersion: '0.171.0',
+        imageDigest: `sha256:${'a'.repeat(64)}`,
+        backend: 'sandbox',
+        providerId: 'openai',
+        accountId: 'fixture',
+        observedAt: '2026-12-01T22:28:25.553Z',
+        evidenceId: 'test',
+      };
+      const receipt = {
+        ...identity,
+        scope: 'run-only',
+        environmentImageKey: 'b'.repeat(64),
+        model: 'gpt-6.2-sol',
+        checks: { ...checks, delegationDisabled: true, rootThreadUsage: true },
+      };
+      writeFileSync(sidecar, JSON.stringify([receipt]));
+      expect(loadHostConfigurationSettings(host).nativeGoalEvidence).toEqual([receipt]);
+      expect(readFileSync(host, 'utf8')).toBe(original);
+      writeFileSync(
+        sidecar,
+        JSON.stringify([
+          {
+            ...identity,
+            checks: {
+              ...checks,
+              usageIncludingEvaluator: true,
+              resume: true,
+              daemonRecovery: true,
+            },
+          },
+        ]),
+      );
+      expect(() => loadHostConfigurationSettings(host)).toThrow('sidecar accepts only');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   it('keeps HTML rendering opt-in, content-pinned and within existing operator resource ceilings', () => {
     const image = `sha256:${'a'.repeat(64)}`;
     expect(hostConfigurationSettingsSchema.parse({}).referenceRendererImage).toBeUndefined();
@@ -85,6 +143,12 @@ describe('configuration host composition', () => {
           },
         ],
       });
+      const accepted = `example.azurecr.io/autopod/environment@sha256:${'a'.repeat(64)}`;
+      const unaccepted = `example.azurecr.io/autopod/environment@sha256:${'b'.repeat(64)}`;
+      const lookup = vi
+        .fn<(key: string, target: string, digest?: string) => Promise<string | null>>()
+        .mockResolvedValue(unaccepted);
+      const build = vi.fn();
       const components = createHostConfigurationComponents({
         db: ctx.db,
         logger: ctx.deps.logger,
@@ -96,7 +160,8 @@ describe('configuration host composition', () => {
         azureDevOpsAuth: { getToken: vi.fn() },
         images: {
           resolveEnvironment: fixture.services.resolveEnvironment,
-          buildEnvironmentImage: vi.fn(),
+          buildEnvironmentImage: build,
+          findEnvironmentImage: lookup,
         },
         reviewerManager: () => ctx.containerManager,
         sandboxEnabled: true,
@@ -122,9 +187,57 @@ describe('configuration host composition', () => {
           },
         ],
       });
-      await expect(resolveLaunch(request, components.resolution)).resolves.toMatchObject({
-        intent: 'goal',
+      await expect(resolveLaunch(request, components.resolution)).rejects.toMatchObject({
+        code: 'GOAL_UNAVAILABLE',
+        message: expect.stringContaining('not qualified'),
       });
+      lookup.mockResolvedValue(null);
+      await expect(resolveLaunch(request, components.resolution)).rejects.toMatchObject({
+        code: 'GOAL_UNAVAILABLE',
+        message: expect.stringContaining('No prepared image'),
+      });
+      lookup.mockResolvedValue(accepted);
+      const frozen = await resolveLaunch(request, components.resolution);
+      expect(frozen).toMatchObject({ intent: 'goal', nativeGoalImage: accepted });
+      expect(lookup).toHaveBeenLastCalledWith(
+        frozen.resolvedEnvironment.imageKey,
+        'sandbox',
+        undefined,
+      );
+      await expect(
+        resolveLaunch(
+          {
+            ...request,
+            overrides: {
+              ...request.overrides,
+              ai: {
+                main: { providerAccountId: 'account', runtime: 'codex', model: 'gpt-6.2-sol' },
+              },
+            },
+          },
+          components.resolution,
+        ),
+      ).rejects.toMatchObject({ code: 'GOAL_UNAVAILABLE' });
+      lookup.mockResolvedValue(unaccepted);
+      await expect(components.launchConfiguration.prepareEnvironment(frozen)).resolves.toBe(
+        accepted,
+      );
+      expect(build).not.toHaveBeenCalled();
+      const record = settings.nativeGoalEvidence[0];
+      if (!record) throw new Error('Missing fixture receipt');
+      record.environmentImageKey = frozen.resolvedEnvironment.imageKey;
+      lookup.mockImplementation(async (_key, _target, digest) => (digest ? accepted : unaccepted));
+      await expect(resolveLaunch(request, components.resolution)).resolves.toMatchObject({
+        nativeGoalImage: accepted,
+      });
+      expect(lookup).toHaveBeenLastCalledWith(
+        frozen.resolvedEnvironment.imageKey,
+        'sandbox',
+        record.imageDigest,
+      );
+      await expect(
+        resolveLaunch({ ...request, intent: 'task' }, components.resolution),
+      ).resolves.not.toHaveProperty('nativeGoalImage');
       // Advisor requires the isolated image even without automated review phases.
       await expect(
         resolveLaunch(
@@ -158,6 +271,48 @@ describe('configuration host composition', () => {
           components.resolution,
         ),
       ).rejects.toMatchObject({ code: 'REVIEWER_IMAGE_UNAVAILABLE' });
+      const {
+        resume: _resume,
+        daemonRecovery: _daemonRecovery,
+        usageIncludingEvaluator: _evaluator,
+        ...limited
+      } = record.checks as typeof record.checks & {
+        resume?: true;
+        daemonRecovery?: true;
+        usageIncludingEvaluator?: true;
+      };
+      settings.nativeGoalEvidence.splice(0, 1, {
+        ...record,
+        backend: 'sandbox',
+        runtime: 'codex',
+        scope: 'run-only',
+        model: 'gpt-6.1-sol',
+        environmentImageKey: frozen.resolvedEnvironment.imageKey,
+        checks: { ...limited, rootThreadUsage: true, delegationDisabled: true },
+      });
+      expect(await components.routes.capabilities()).toMatchObject({
+        nativeGoals: [{ scope: 'run-only', model: 'gpt-6.1-sol' }],
+      });
+      await expect(resolveLaunch(request, components.resolution)).resolves.toMatchObject({
+        nativeGoalImage: accepted,
+        nativeGoalRunOnly: true,
+      });
+      await expect(components.launchConfiguration.prepareEnvironment(frozen)).rejects.toMatchObject(
+        { code: 'GOAL_UNAVAILABLE' },
+      );
+      const limitedRecord = settings.nativeGoalEvidence[0];
+      if (!limitedRecord) throw new Error('Missing fixture run-only evidence');
+      settings.nativeGoalEvidence.splice(0, 1, record, {
+        ...limitedRecord,
+        imageDigest: `sha256:${'b'.repeat(64)}`,
+        observedAt: '2026-10-20T00:00:00Z',
+      });
+      lookup.mockImplementation(async (_key, _target, digest) =>
+        digest === record.imageDigest ? accepted : unaccepted,
+      );
+      const preferred = await resolveLaunch(request, components.resolution);
+      expect(preferred.nativeGoalImage).toBe(accepted);
+      expect(preferred.nativeGoalRunOnly).toBeUndefined();
       recovery = false;
       expect(await components.routes.capabilities()).toMatchObject({ nativeGoals: [] });
       await expect(resolveLaunch(request, components.resolution)).rejects.toMatchObject({

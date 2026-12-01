@@ -598,6 +598,17 @@ describe('continuation controls', () => {
     expect(f.captured.enqueueSession).not.toHaveBeenCalled();
     expect(g.repo.get('control')?.controlIntent).toBeNull();
   });
+  it('refuses resume for a frozen run-only Goal without changing its revision or queue', async () => {
+    const f = fixture();
+    const g = await f.goal();
+    g.config.nativeGoalRunOnly = true;
+    await expect(f.c.resumeNativeGoal('control', g.goal.revision)).rejects.toMatchObject({
+      code: 'GOAL_RESUME_UNAVAILABLE',
+      message: expect.stringContaining('single run only'),
+    });
+    expect(f.captured.enqueueSession).not.toHaveBeenCalled();
+    expect(g.repo.get('control')?.controlIntent).toBeNull();
+  });
   it('persists revision-bound native Goal resume and queues after commit through private SQLite reopen', async () => {
     const f = fixture(true);
     const g = await f.goal();

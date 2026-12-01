@@ -11,7 +11,7 @@ import {
   terminateCodexAppServer,
 } from './codex-app-server-client.js';
 import { CodexAppServerGoalSession } from './codex-app-server-goal-session.js';
-import { codexGoalRolloutPath } from './codex-goal-usage.js';
+import { inspectCodexGoalThreadUsage } from './codex-goal-thread-usage.js';
 
 /** No account environment, agent shim, workspace config, thread load, or continuation RPC. */
 export async function inspectNativeGoal(input: {
@@ -56,7 +56,9 @@ export async function inspectNativeGoal(input: {
     session = new CodexAppServerGoalSession(
       new CodexAppServerClient(handle),
       { model: 'unused', cwd: '/', developerInstructions: '' },
-      (path) => input.manager.readFile(input.containerId, codexGoalRolloutPath(path)),
+      undefined,
+      undefined,
+      (id) => inspectCodexGoalThreadUsage(input.manager, input.containerId, id),
     );
     await session.openInspection(input.sessionId);
     const saved = await session.get();

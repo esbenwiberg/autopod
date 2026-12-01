@@ -12,7 +12,7 @@ import type Database from 'better-sqlite3';
 import { configurationError } from '../configuration/configuration-store.js';
 import type { ContainerManager } from '../interfaces/container-manager.js';
 import { inspectNativeGoal } from '../runtimes/inspect-native-goal.js';
-import { nativeGoalCapability } from '../runtimes/native-goal-capability.js';
+import { nativeGoalCapability, nativeGoalImageDigest } from '../runtimes/native-goal-capability.js';
 import { GoalController } from './goal-controller.js';
 import { createGoalProcessRepository, type GoalProcessOwner } from './goal-process-repository.js';
 import { createGoalRepository } from './goal-repository.js';
@@ -246,6 +246,15 @@ export function createPodGoalService(options: PodGoalServiceOptions) {
       onState?(goal: PodGoal): void;
     }): Promise<PodGoal> {
       const { pod, config, provenance, fence, session } = input;
+      if (config.nativeGoalImage) {
+        const expected = nativeGoalImageDigest(config.nativeGoalImage, pod.executionTarget);
+        if (!expected || expected !== provenance.imageDigest)
+          configurationError(
+            'Native Goal running image does not match the admitted image',
+            'GOAL_IMAGE_MISMATCH',
+            409,
+          );
+      }
       const capability = nativeGoalCapability(
         {
           runtime: pod.runtime,
@@ -254,8 +263,12 @@ export function createPodGoalService(options: PodGoalServiceOptions) {
           backend: pod.executionTarget,
           providerId: pod.providerIdSnapshot ?? '',
           accountId: pod.providerAccountIdSnapshot ?? '',
+          model: pod.model,
+          environmentImageKey: config.resolvedEnvironment?.imageKey,
         },
         options.evidence,
+        false,
+        config.nativeGoalRunOnly && config.nativeGoalImage ? 'run-only' : 'recoverable',
       );
       if (
         !capability.available ||
@@ -295,6 +308,12 @@ export function createPodGoalService(options: PodGoalServiceOptions) {
       if (recovering.has(pod.id))
         configurationError('Native Goal recovery is active', 'GOAL_ALREADY_RUNNING', 409);
       const goal = repository.get(pod.id);
+      if (config.nativeGoalRunOnly && goal?.fence)
+        configurationError(
+          'A run-only Native Goal cannot start a second attempt',
+          'GOAL_RESUME_UNAVAILABLE',
+          409,
+        );
       if (!goal || goal.objective !== config.task)
         configurationError(
           'Native Goal does not match the frozen launch',
