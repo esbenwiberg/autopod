@@ -124,6 +124,8 @@ export interface ExecOptions {
   /** Persist a backend identity before start. Unsupported adapters must refuse this option. */
   onProcessCreated?: (identity: NativeGoalProcessIdentity) => void;
   onProcessStarted?: (identity: NativeGoalProcessIdentity) => void;
+  /** Ordinary Sandbox Codex: verify the bound owner before and after independent child-exit proof. */
+  assertObservedProcessOwner?: (identity: NativeGoalProcessIdentity) => void;
 }
 
 export interface StreamingExecResult {

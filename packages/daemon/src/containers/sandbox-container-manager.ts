@@ -873,7 +873,10 @@ for root in sys.argv[1:]:
   ): Promise<StreamingExecResult> {
     if (this.managedDatabase)
       assertFinalizationResourceAvailable(this.managedDatabase, containerId);
-    if (options?.onProcessCreated && !this.supportsExecRecovery)
+    if (
+      (options?.onProcessCreated || options?.assertObservedProcessOwner) &&
+      !this.supportsExecRecovery
+    )
       throw new Error('Recoverable native Goal processes are unavailable on this backend');
     const sandboxOptions = toSandboxExecOptions(options);
 
@@ -1338,6 +1341,9 @@ function toSandboxExecOptions(options?: ExecOptions): SandboxExecOptions | undef
     stdin: options.stdin,
     onProcessCreated: options.onProcessCreated,
     onProcessStarted: options.onProcessStarted,
+    ...(options.assertObservedProcessOwner && {
+      assertObservedProcessOwner: options.assertObservedProcessOwner,
+    }),
   };
 }
 

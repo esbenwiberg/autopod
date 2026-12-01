@@ -63,6 +63,7 @@ export interface SandboxExecOptions {
   maxOutputBytes?: number;
   onProcessCreated?: (identity: NativeGoalProcessIdentity) => void;
   onProcessStarted?: (identity: NativeGoalProcessIdentity) => void;
+  assertObservedProcessOwner?: (identity: NativeGoalProcessIdentity) => void;
   cwd?: string;
   timeoutMs?: number;
   /** Run the command as this user inside the sandbox (e.g. 'root'). */
