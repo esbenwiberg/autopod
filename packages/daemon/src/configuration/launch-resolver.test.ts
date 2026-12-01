@@ -36,6 +36,20 @@ describe('launch resolution and snapshots', () => {
     });
     expect(old.repository?.setup).not.toHaveProperty('dependencyAudit');
     expect(settings(old)).not.toHaveProperty('dependencyAudit');
+    expect(old.provenance['repository.setup.dependencyAudit']).toEqual({ source: 'default' });
+    const { digest: _, ...oldBody } = old;
+    const beforeAuditProvenance = {
+      ...oldBody,
+      provenance: { ...oldBody.provenance },
+    };
+    delete beforeAuditProvenance.provenance['repository.setup.dependencyAudit'];
+    const legacy = { ...beforeAuditProvenance, digest: configurationDigest(beforeAuditProvenance) };
+    snapshots.admit({
+      config: legacy,
+      requestDigest: 'audit-unrecorded',
+      createPod: () => insertConfigurationTestPod(db, 'audit-unrecorded'),
+    });
+    expect(snapshots.get('audit-unrecorded')).toEqual(legacy);
 
     const launches = [];
     for (const failOn of [undefined, 'never', 'critical', 'high', 'moderate', 'low'] as const) {
