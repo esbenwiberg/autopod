@@ -312,6 +312,17 @@ public struct SessionCardFinal: View {
                 let host = FleetExecutionHost(target: pod.executionTarget, daemon: daemonURL)
                 Button { selectPod?(pod.id) } label: { Image(systemName: host.symbol).foregroundStyle(.secondary) }
                     .buttonStyle(.plain).accessibilityLabel("Open pod · \(host.rawValue)").help(host.rawValue)
+                if let url = pod.prUrl {
+                    Link(destination: url) {
+                        Label("Open pull request #\(url.lastPathComponent)", systemImage: "arrow.up.right.square")
+                            .labelStyle(.iconOnly)
+                            .foregroundStyle(DesktopTheme.accent)
+                            .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(DesktopCardLinkStyle())
+                    .help("Open pull request #\(url.lastPathComponent)")
+                    .accessibilityIdentifier("fleet-pr-link-\(pod.id)")
+                }
                 (detailMenu ?? DetailPanelView(pod: pod, events: [], actions: actions, onSelectPod: selectPod))
                     .actionsOnly(extra: AnyView(fleetSupplementalActions))
                     .popover(isPresented: $showQueuePopover) { FixQueuePopover(messages: pod.recentQueueMessages) }

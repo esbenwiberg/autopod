@@ -187,6 +187,42 @@ private func cardPod(status: PodStatus = .mergePending) -> Pod {
     #expect(filters.isEmpty)
 }
 
+@MainActor @Test(arguments: [PodStatus.mergePending, .complete])
+func fleetCardOpensPullRequestWithoutSelectingPod(status: PodStatus) async throws {
+    let pod = cardPod(status: status)
+    let density: CardDensity = status == .mergePending ? .compact : .detailed
+    let url = try #require(pod.prUrl)
+    var opened = [URL]()
+    var selected: String?
+    let host = LaunchComposerHost(SessionCardFinal(pod: pod, density: density)
+        .environment(\.openURL, OpenURLAction { opened.append($0); return .handled })
+        .environment(\.desktopPodSelection, { selected = $0 }), width: 250)
+    defer { host.close() }
+    let id = "fleet-pr-link-\(pod.id)"
+    try await host.wait { host.has(id) }
+    let node = try #require(host.matches(id).first)
+    let frame = try #require(node.value(forKey: "accessibilityFrame") as? NSValue).rectValue
+    let point = host.window.convertPoint(fromScreen: NSPoint(x: frame.midX, y: frame.midY))
+    for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        let event = try #require(NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: host.window.windowNumber,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        host.window.sendEvent(event)
+    }
+    try await host.wait { !opened.isEmpty }
+    #expect(opened == [url])
+    #expect(selected == nil)
+}
+
+@MainActor @Test func fleetCardOmitsPullRequestLinkWhenNoURLIsReported() async throws {
+    var pod = cardPod()
+    pod.prUrl = nil
+    let host = LaunchComposerHost(SessionCardFinal(pod: pod), width: 250)
+    defer { host.close() }
+    try await host.wait { host.has("fleet-actions-\(pod.id)") }
+    #expect(!host.has("fleet-pr-link-\(pod.id)"))
+}
+
 @MainActor @Test(arguments: [true, false]) func cardWithoutProgressOmitsMilestoneChrome(hasNote: Bool) async throws {
     var pod = cardPod(status: .killed)
     pod.latestActivity = hasNote ? "Stopped during setup" : nil
