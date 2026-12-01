@@ -574,9 +574,20 @@ describe('isolated reviewer execution', () => {
     expect(f.execute.retryBlocker?.()).toMatch(/requires reconciliation/);
     const [run] = f.runs.list('pod');
     if (!run) throw new Error('missing run');
-    await f.service.reconcile('pod', run.id, 'operator', 'Timed out at provider');
+    await expect(
+      f.service.reconcile('pod', run.id, 'operator', 'Provider usage unavailable'),
+    ).resolves.toMatchObject({
+      state: 'uncertain',
+      cleanup: 'clean',
+      usageBasis: 'unknown-accepted',
+      inputTokens: null,
+      outputTokens: null,
+    });
     expect(f.execute.retryBlocker?.()).toBeNull();
-    await f.execute({ prompt: 'Retry review', timeout: 5000 });
+    expect(f.manager.spawn).toHaveBeenCalledOnce();
+    expect(f.manager.execStreaming).toHaveBeenCalledOnce();
+    expect(f.manager.kill).toHaveBeenCalledExactlyOnceWith('review-container');
+    await f.execute({ prompt: 'Explicit next review', timeout: 5000 });
     expect(f.manager.spawn).toHaveBeenCalledTimes(2);
   });
 

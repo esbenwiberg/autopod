@@ -25,6 +25,20 @@ reviewers until its owning reconciliation control records measured usage or an e
 operator acceptance of unknown spend. Never substitute zero tokens for unavailable usage,
 remove the reviewer cap, or treat reconciliation as acceptance of the application.
 
+Use `ap reviewer-runs POD` to see the action for each blocked reviewer. Wait if
+it is still active or its cleanup is in progress. For a terminal run with
+unconfirmed cleanup, reconciliation first attempts cleanup of that reviewer
+resource. For an uncertain run, use its exact run ID and give both token counts
+if independently known; supplying only a reason explicitly accepts unknown
+usage. Reconciliation never starts or replays inference. If its response is
+lost, inspect the run again rather than repeating the write.
+
+For saved-source checks-only recovery, `ap retained-continuation POD --json`
+is a separate read-only eligibility inspection. A reconciled reviewer record
+is neither a review verdict nor source proof and does not admit fresh checks.
+If the required selection evidence is absent, keep the source and original
+resource held; do not substitute Resume, Rework, or approval.
+
 The existing error codes and 409 status remain unchanged. A task accounting
 refusal does not instruct the operator to reconcile a previous reviewer. Reviewer
 reconciliation only applies to an actual reviewer record, and never proves an
