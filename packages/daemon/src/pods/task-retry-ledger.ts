@@ -33,6 +33,11 @@ export class TaskRetryBlockedError extends AutopodError {
 }
 export interface TaskRetryLedger {
   state(podId: string): TaskRetryState;
+  /** Inspect only; later admissions cannot erase earlier unresolved starts for this task/stage. */
+  inspectCurrentAttempt(
+    podId: string,
+    generation: number,
+  ): { current: TaskRetryAttempt | null; otherUnresolvedStart: boolean };
   admit(
     podId: string,
     generation: number,
@@ -419,6 +424,25 @@ export function createTaskRetryLedger(
   };
   return {
     state,
+    inspectCurrentAttempt(podId, generation) {
+      const member = membership(podId);
+      if (member.generation !== generation) return { current: null, otherUnresolvedStart: false };
+      const row = latest(member.taskId);
+      const current =
+        row?.pod_id === podId &&
+        row.execution_id === member.executionId &&
+        row.generation === generation
+          ? attempt(row)
+          : null;
+      const otherUnresolvedStart = Boolean(
+        db
+          .prepare(`SELECT 1 FROM task_retry_attempts WHERE task_id = ? AND stage = ?
+            AND id IS NOT ? AND started_at IS NOT NULL AND (ended_at IS NULL OR outcome = 'unknown')
+            LIMIT 1`)
+          .get(member.taskId, stage, current?.id ?? null),
+      );
+      return { current, otherUnresolvedStart };
+    },
     preview(podId, generation, identity, bindingHash, backoffs, readOnly = false) {
       const result = evaluate(
         podId,

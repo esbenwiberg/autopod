@@ -1,9 +1,16 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { SandboxApiClient } from '../containers/sandbox-api-client.js';
+import { SandboxContainerManager } from '../containers/sandbox-container-manager.js';
 import { createProvisioningFixture } from '../test-utils/provisioning-helpers.js';
+import { reconcileSandboxSessions } from './reconciler.js';
+import { SandboxOrphanReaper } from './sandbox-orphan-reaper.js';
+import { SandboxTerminalReaper } from './sandbox-terminal-reaper.js';
 
 const fixtures: ReturnType<typeof createProvisioningFixture>[] = [];
-function fixture() {
-  const f = createProvisioningFixture();
+function fixture(disk = false) {
+  const f = createProvisioningFixture(disk);
   fixtures.push(f);
   return f;
 }
@@ -12,7 +19,189 @@ afterEach(() => {
   for (const f of fixtures.splice(0).reverse()) f.close();
 });
 
+function sandboxFixture() {
+  const f = fixture(true);
+  f.profiles.update('test-profile', { executionTarget: 'sandbox' });
+  f.profiles.setWarmImage(
+    'test-profile',
+    'example.azurecr.io/autopod/test:warm',
+    new Date().toISOString(),
+  );
+  f.podRepo.update('prepare', { executionTarget: 'sandbox' });
+  const worktreePath = join(f.directory, 'workspace');
+  mkdirSync(worktreePath);
+  writeFileSync(join(worktreePath, 'readme.txt'), 'offline test source');
+  vi.mocked(f.worktreeManager.create).mockResolvedValueOnce({
+    worktreePath,
+    bareRepoPath: join(f.directory, 'bare.git'),
+    startCommitSha: 'a'.repeat(40),
+  });
+  const client = {
+    createSandbox: vi.fn<SandboxApiClient['createSandbox']>().mockResolvedValue('exact-sandbox'),
+    writeFile: vi.fn<SandboxApiClient['writeFile']>().mockResolvedValue(undefined),
+    exec: vi.fn<SandboxApiClient['exec']>().mockResolvedValue({
+      stdout: '',
+      stderr: '',
+      exitCode: 0,
+    }),
+    getStatus: vi.fn<SandboxApiClient['getStatus']>().mockResolvedValue('unknown'),
+    destroy: vi.fn<SandboxApiClient['destroy']>().mockResolvedValue(undefined),
+    listSandboxes: vi.fn().mockResolvedValue([
+      {
+        id: 'exact-sandbox',
+        createdAt: '2020-01-01T00:00:00Z',
+        labels: { podId: 'prepare', managedBy: 'autopod' },
+      },
+    ]),
+  };
+  const manager = new SandboxContainerManager(client as unknown as SandboxApiClient, f.deps.logger);
+  vi.mocked(f.cm.spawn).mockImplementation((config) => manager.spawn(config));
+  return { f, client, manager, worktreePath };
+}
+
 describe('provisioning container', () => {
+  it.each([
+    { boundary: 'create reply', priorWorktree: false, priorContainer: false },
+    { boundary: 'upload', priorWorktree: false, priorContainer: false },
+    { boundary: 'upload', priorWorktree: true, priorContainer: false },
+    { boundary: 'upload', priorWorktree: true, priorContainer: true },
+  ] as const)('holds startup at $boundary (prior worktree=$priorWorktree, prior pointer=$priorContainer)', async ({
+    boundary,
+    priorWorktree,
+    priorContainer,
+  }) => {
+    const { f, client, manager, worktreePath } = sandboxFixture();
+    const recordedWorktree = priorWorktree ? worktreePath : null;
+    const recordedContainer = priorContainer ? 'exact-sandbox' : null;
+    const entered = Promise.withResolvers<void>();
+    const createReply = Promise.withResolvers<string>();
+    const upload = Promise.withResolvers<void>();
+    if (boundary === 'upload') {
+      client.writeFile.mockImplementationOnce(() => {
+        entered.resolve();
+        return upload.promise;
+      });
+    } else {
+      client.createSandbox.mockImplementationOnce(() => {
+        entered.resolve();
+        return createReply.promise;
+      });
+    }
+    // Leave the old daemon at an unresolved I/O operation while reopening its DB.
+    const pending = f.manager().processPod('prepare');
+    await Promise.race([pending, entered.promise]);
+    // Some legacy/explicit recovery paths can arrive at provisioning with
+    // an existing pointer; it is not proof the interrupted setup finished.
+    if (recordedWorktree || recordedContainer)
+      f.podRepo.update('prepare', {
+        worktreePath: recordedWorktree,
+        containerId: recordedContainer,
+      });
+    const { pods } = f.reopen();
+    const ledger = pods.sandboxStartupRetries;
+    if (!ledger) throw new Error('Missing durable startup ledger');
+    expect(ledger.recoverInterrupted()).toBe(1);
+    const startup = ledger.state('prepare');
+    expect(startup).toMatchObject({
+      executedCount: 1,
+      latest: { outcome: 'unknown', measuredDurationMs: null },
+    });
+    const queuedRuns: Promise<void>[] = [];
+    const reopenedManager = f.manager();
+    const enqueueSession = vi.fn((id: string) => {
+      queuedRuns.push(Promise.resolve().then(() => reopenedManager.processPod(id)));
+    });
+    const preserveWorkspace = vi.fn();
+    const quiesceSandboxAgent = vi.fn();
+    const suspendSandbox = vi.fn();
+    const deps = {
+      podRepo: pods,
+      eventBus: f.deps.eventBus,
+      sandboxContainerManager: manager,
+      preserveWorkspace,
+      quiesceSandboxAgent,
+      suspendSandbox,
+      enqueueSession,
+      logger: f.deps.logger,
+    };
+    const orphanReaper = new SandboxOrphanReaper(deps);
+    await orphanReaper.runSweep();
+    await reconcileSandboxSessions(deps);
+    await Promise.all(queuedRuns);
+    const held = pods.getOrThrow('prepare');
+    await reconcileSandboxSessions(deps);
+    await orphanReaper.runSweep();
+    await new SandboxTerminalReaper(deps).runSweep();
+    expect(pods.getOrThrow('prepare')).toEqual(held);
+    expect(held).toMatchObject({
+      status: priorWorktree || priorContainer ? 'provisioning' : 'failed',
+      // A separate receipt is required for a newly allocated ID that has
+      // not yet become a usable pod pointer.
+      containerId: recordedContainer,
+      worktreePath: recordedWorktree,
+      failureReason: expect.stringContaining(
+        priorContainer ? 'recorded sandbox exact-sandbox' : 'allocation is unverified',
+      ),
+      lastRecoveryTrigger: 'restart',
+    });
+    expect(ledger.state('prepare')).toEqual(startup);
+    await expect(reopenedManager.resumePod('prepare')).rejects.toMatchObject({
+      code:
+        priorWorktree || priorContainer ? 'INVALID_STATE' : 'TASK_RETRY_RECONCILIATION_REQUIRED',
+    });
+    await expect(reopenedManager.revalidateSession('prepare', { force: true })).rejects.toThrow(
+      priorWorktree || priorContainer ? 'status provisioning' : 'no worktree',
+    );
+    expect(enqueueSession).not.toHaveBeenCalled();
+    expect(f.worktreeManager.create).toHaveBeenCalledTimes(1);
+    expect(client.createSandbox).toHaveBeenCalledTimes(1);
+    expect(client.destroy).not.toHaveBeenCalled();
+    expect(client.getStatus).not.toHaveBeenCalled();
+    expect(preserveWorkspace).not.toHaveBeenCalled();
+    expect(quiesceSandboxAgent).not.toHaveBeenCalled();
+    expect(suspendSandbox).not.toHaveBeenCalled();
+    expect(f.ctx.runtime.spawn).not.toHaveBeenCalled();
+    expect(f.ctx.runtime.resume).not.toHaveBeenCalled();
+  });
+  it('leaves the usable pointer unset when upload and cleanup both fail', async () => {
+    const { f, client, manager } = sandboxFixture();
+    client.writeFile.mockRejectedValueOnce(new Error('Synthetic upload failure'));
+    client.destroy.mockRejectedValueOnce(new Error('Synthetic cleanup failure'));
+    await f.manager().processPod('prepare');
+    expect(f.pod()).toMatchObject({
+      status: 'failed',
+      containerId: null,
+      worktreePath: null,
+      failureReason: expect.stringContaining('Synthetic upload failure'),
+    });
+    expect(client.destroy).toHaveBeenCalledExactlyOnceWith('exact-sandbox');
+    await new SandboxOrphanReaper({
+      podRepo: f.podRepo,
+      sandboxContainerManager: manager,
+      logger: f.deps.logger,
+    }).runSweep();
+    expect(client.destroy).toHaveBeenCalledTimes(1);
+    expect(client.createSandbox).toHaveBeenCalledTimes(1);
+    expect(f.ctx.runtime.spawn).not.toHaveBeenCalled();
+  });
+  it('does not publish a usable ID before ordinary workspace setup completes', async () => {
+    const { f, client } = sandboxFixture();
+    const claims: Array<string | null> = [];
+    client.writeFile.mockImplementation(async () => {
+      claims.push(f.pod().containerId);
+    });
+    const result = await f.container();
+    expect(result.kind).toBe('ready');
+    if (result.kind !== 'ready') throw new Error('Expected successful provisioning');
+    expect(result.containerId).toBe('exact-sandbox');
+    expect(claims.length).toBeGreaterThan(0);
+    expect(new Set(claims)).toEqual(new Set([null]));
+    expect(f.pod()).toMatchObject({ status: 'provisioning', containerId: null });
+    await f.population();
+    expect(f.pod()).toMatchObject({ status: 'running', containerId: 'exact-sandbox' });
+    expect(client.createSandbox).toHaveBeenCalledTimes(1);
+    expect(client.destroy).not.toHaveBeenCalled();
+  });
   it('uses one retained provider namespace for the container and bridge, not task identity', async () => {
     const f = fixture();
     const repo = f.podRepo.retainedCheckpoints;

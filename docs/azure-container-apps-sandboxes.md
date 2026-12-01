@@ -594,6 +594,22 @@ a waiver. These are post-merge operator actions, in order:
 > `start.command` is `execve`d literally, so `execStream()` now stages an executable wrapper
 > script instead of sending a shell string (see "Exec Streaming Transport" above).
 
+## Interrupted startup
+
+A daemon restart during provisioning does not prove that Azure never allocated a sandbox.
+Ordinary provisioning publishes the usable container pointer only after workspace setup;
+a crash during create or upload can leave it blank. A pod with unverified provisioning is
+held without a replacement sandbox or worker dispatch. Read the recovery note and inspect
+`ap retry-state <id> --stage sandbox_startup --json` before taking action. Any recorded sandbox
+or worktree pointer is evidence to retain, not a fully provisioned resource to resume. A pod
+with such a pointer stays in `provisioning` with a hold reason rather than becoming eligible
+for failed-pod checks or Resume. A pod without those pointers is marked failed. A known
+unstarted admission can only be requeued if the existing retry ledger permits it.
+
+This does not reconstruct a missing sandbox ID. A matching `podId` label tells the orphan
+reaper to retain possible evidence; it does not prove exact allocation ownership or authorize
+reuse or deletion.
+
 ## Cleanup and Reaping
 
 Three layers, because a leaked sandbox bills cold storage indefinitely — unlike a stopped
@@ -604,8 +620,8 @@ Docker container, which is free:
    `executionTarget: 'sandbox'`, clears `container_id` on the pod row. This is the normal path.
 2. **`SandboxTerminalReaper`** (`pods/sandbox-terminal-reaper.ts`, every
    `SANDBOX_TERMINAL_REAPER_INTERVAL_MS`, default 5 min). Backstop for an inline kill that
-   failed or timed out. Walks *from the DB*: terminal pods (`complete`/`killed`/`failed`) that
-   still hold a `container_id`. Preserves the workspace before deleting a `failed` pod's sandbox.
+   failed or timed out. Walks *from the DB*: `complete` or `killed` pods that still hold a
+   `container_id`. Failed pods are not automatic terminal deletion candidates.
 3. **`SandboxOrphanReaper`** (`pods/sandbox-orphan-reaper.ts`, every
    `SANDBOX_ORPHAN_REAPER_INTERVAL_MS`, default 30 min). Walks *from the platform listing*
    (`GET {group}/sandboxes`), which is the only view of objects the DB has forgotten. Deletes
@@ -624,6 +640,8 @@ Docker container, which is free:
      a missing, unparseable, or future `createdAt` is logged at `warn` and **retained** — failing
      closed leaks money, failing open deletes a sandbox out from under a provisioning pod.
 
+   The sweep also retains sandboxes labelled for provisioning pods, including while startup
+   reconciliation is pending, and for failed pods while the record remains available.
    The sweep reads the platform listing **before** the DB claim set, so a `container_id` written
    between the two reads makes the sandbox look claimed rather than orphaned. Deletes are capped
    per sweep (20) and each delete races a 15 s deadline; anything not deleted is retried next sweep.

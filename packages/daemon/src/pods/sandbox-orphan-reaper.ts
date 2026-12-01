@@ -195,9 +195,12 @@ export class SandboxOrphanReaper {
       if (err instanceof PodNotFoundError) return false;
       throw err;
     }
+    // Startup reconciliation may not yet have established its hold. A
+    // provisioning row can still have a create or upload in flight.
     return Boolean(
       recoveryOwner.status === 'failed' ||
         recoveryOwner.status === 'review_required' ||
+        (recoveryOwner.executionTarget === 'sandbox' && recoveryOwner.status === 'provisioning') ||
         this.deps.podRepo.taskExecutions?.hasActiveRun(recoveryOwner.id),
     );
   }
