@@ -105,7 +105,10 @@ import Testing
             let lastChip = try frame("pod9abc1")
             let overflow = try frame("+ 15 more")
             #expect(lastChip.minY >= overflow.maxY)
-            #expect(overflow.minY > 0)
+            // Accessibility frames use screen coordinates. A window taller than
+            // the runner display can have a negative bottom edge.
+            let hostBounds = window.convertToScreen(host.convert(host.bounds, to: nil))
+            #expect(overflow.minY > hostBounds.minY)
             try capture("expanded")
         }
     }
