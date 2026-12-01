@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from 'node:fs';
 import { type EffectiveLaunchConfig, referenceRendererImageSchema } from '@autopod/shared';
 import type Dockerode from 'dockerode';
 import type { Logger } from 'pino';
@@ -95,6 +96,22 @@ export const hostConfigurationSettingsSchema = z
         'Reference rendering requires a one-CPU/1-GiB allowance within the existing Docker operator ceiling',
     },
   );
+
+/** Keep new receipt types out of the legacy strict host file so rollback remains bootable. */
+export function loadHostConfigurationSettings(hostPath: string) {
+  const settings = hostConfigurationSettingsSchema.parse(
+    existsSync(hostPath) ? JSON.parse(readFileSync(hostPath, 'utf8')) : {},
+  );
+  const runOnlyPath = `${hostPath}.native-goal-run-only.json`;
+  if (!existsSync(runOnlyPath)) return settings;
+  const receipts = z
+    .array(nativeGoalEvidenceSchema)
+    .max(64)
+    .parse(JSON.parse(readFileSync(runOnlyPath, 'utf8')));
+  if (receipts.some((receipt) => !('scope' in receipt) || receipt.scope !== 'run-only'))
+    throw new Error('Native Goal sidecar accepts only single-agent run-only receipts');
+  return { ...settings, nativeGoalEvidence: [...settings.nativeGoalEvidence, ...receipts] };
+}
 
 type ReviewerTarget = 'local' | 'sandbox';
 

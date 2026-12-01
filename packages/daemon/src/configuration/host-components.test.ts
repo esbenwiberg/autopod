@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type Dockerode from 'dockerode';
 import { describe, expect, it, vi } from 'vitest';
 import { createActionAuditRepository } from '../actions/audit-repository.js';
@@ -8,10 +11,65 @@ import {
   createHostConfigurationComponents,
   createReviewerImageSelector,
   hostConfigurationSettingsSchema,
+  loadHostConfigurationSettings,
 } from './host-components.js';
 import { resolveLaunch } from './launch-resolver.js';
 
 describe('configuration host composition', () => {
+  it('loads single-agent acceptance without modifying the legacy host file', () => {
+    const root = mkdtempSync(join(tmpdir(), 'autopod-host-settings-'));
+    try {
+      const host = join(root, 'configuration-host.json');
+      const original = '{"skillRoots":[],"nativeGoalEvidence":[]}';
+      writeFileSync(host, original);
+      expect(loadHostConfigurationSettings(host).nativeGoalEvidence).toEqual([]);
+      const sidecar = `${host}.native-goal-run-only.json`;
+      const checks = {
+        start: true,
+        continuation: true,
+        terminalEvidence: true,
+        cancellation: true,
+        confirmedTermination: true,
+      };
+      const identity = {
+        runtime: 'codex',
+        runtimeVersion: '0.171.0',
+        imageDigest: `sha256:${'a'.repeat(64)}`,
+        backend: 'sandbox',
+        providerId: 'openai',
+        accountId: 'fixture',
+        observedAt: '2026-12-01T22:28:25.553Z',
+        evidenceId: 'test',
+      };
+      const receipt = {
+        ...identity,
+        scope: 'run-only',
+        environmentImageKey: 'b'.repeat(64),
+        model: 'gpt-6.2-sol',
+        checks: { ...checks, delegationDisabled: true, rootThreadUsage: true },
+      };
+      writeFileSync(sidecar, JSON.stringify([receipt]));
+      expect(loadHostConfigurationSettings(host).nativeGoalEvidence).toEqual([receipt]);
+      expect(readFileSync(host, 'utf8')).toBe(original);
+      writeFileSync(
+        sidecar,
+        JSON.stringify([
+          {
+            ...identity,
+            checks: {
+              ...checks,
+              usageIncludingEvaluator: true,
+              resume: true,
+              daemonRecovery: true,
+            },
+          },
+        ]),
+      );
+      expect(() => loadHostConfigurationSettings(host)).toThrow('sidecar accepts only');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   it('keeps HTML rendering opt-in, content-pinned and within existing operator resource ceilings', () => {
     const image = `sha256:${'a'.repeat(64)}`;
     expect(hostConfigurationSettingsSchema.parse({}).referenceRendererImage).toBeUndefined();
