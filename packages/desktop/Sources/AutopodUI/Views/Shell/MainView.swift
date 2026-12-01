@@ -1582,15 +1582,32 @@ public struct MainView: View {
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), spacing: 14)], spacing: 14) {
                     ForEach(group) { pod in
-                        SessionCardFinal(pod: pod, actions: wiredActions, density: cardDensity,
-                            isSelected: selectedSessionId == pod.id,
-                            onSpawnFollowUp: { spawnFollowUpInitiator = $0 },
-                            onLaunchSeriesFromPod: { seriesFromPod = $0 }, qualityScore: qualityScores[pod.id])
-                            .onTapGesture { selectFleetPod(pod.id) }
+                        milestoneCard(for: pod)
                     }
                 }
             }
         }
+    }
+
+    private func milestoneCard(for pod: Pod) -> some View {
+        let openTab = Binding<DetailTab?>(get: { nil }, set: { tab in
+            guard let tab else { return }
+            selectFleetPod(pod.id)
+            detailNavigation.request(tab)
+        })
+        let menu = DetailPanelView(pod: pod, events: eventsForPod?(pod.id) ?? [], actions: wiredActions,
+            seriesPods: pod.seriesId.map { sid in pods.filter { $0.seriesId == sid } } ?? [],
+            onSelectPod: selectFleetPod, eventsForPod: eventsForPod, loadEventsForPod: loadEventsForPod,
+            relatedEventLoadStateForPod: relatedEventLoadStateForPod, loadFiles: loadFiles,
+            loadArtifacts: loadArtifacts, loadContent: loadContent, onLaunchSeriesFromPod: { seriesFromPod = $0 },
+            selectedTab: openTab, requestedTab: Binding(get: { nil }, set: { tab in
+                if let tab { detailNavigation.request(tab) }
+            }), configurationActions: configurationActions)
+        var card = SessionCardFinal(pod: pod, actions: wiredActions, density: cardDensity,
+            isSelected: selectedSessionId == pod.id, onSpawnFollowUp: { spawnFollowUpInitiator = $0 },
+            onLaunchSeriesFromPod: { seriesFromPod = $0 }, qualityScore: qualityScores[pod.id])
+        card.detailMenu = menu
+        return card
     }
 
     private func legacyCardGrid(fleet: DesktopFleetPresentation) -> some View {

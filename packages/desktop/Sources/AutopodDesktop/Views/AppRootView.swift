@@ -333,6 +333,8 @@ public struct AppRootView: View {
     )
     .environment(\.daemonAuthToken, connectionManager.activeToken ?? "")
     .environment(\.daemonBaseURL, connectionManager.api?.baseURL)
+    .environment(\.fleetActionDetailIDs, podStore.hydratedPodIds)
+    .environment(\.loadFleetActionDetail, { id in await podStore.hydrateSessionIfNeeded(id) })
     .modifier(SelectedPodHistoryLoader(selectedPodID: podStore.selectedSessionId,
       api: connectionManager.api, podStore: podStore, eventStream: eventStream))
     .alert("Error", isPresented: $showError) {

@@ -57,6 +57,17 @@ public struct DetailPanelView: View {
         return { id, path in try await actions.loadFindingsContent(id, findings, path) }
     }
 
+    // The fleet mounts only the action presenter, never the detail tabs or terminal.
+    @Environment(\.fleetActionDetailIDs) private var hydratedIDs
+    @Environment(\.loadFleetActionDetail) private var loadFleetActionDetail
+    @State private var hoveringActions = false
+    private var presentsOnlyActions = false
+    private var needsActionDetails: Bool { presentsOnlyActions && hydratedIDs?.contains(pod.id) == false }
+    func actionsOnly() -> Self {
+        var presenter = self
+        presenter.presentsOnlyActions = true
+        return presenter
+    }
     public var actions: PodActions
     /// All pods in the currently-selected pod's series, for the Series tab.
     /// Empty when the pod is standalone.
@@ -346,14 +357,20 @@ public struct DetailPanelView: View {
     }
 
     public var body: some View {
-        if let staging = configurationActions?.namedRunnerStaging,
+        if presentsOnlyActions {
+            if configurationActions?.namedRunnerStaging?.attempts.contains(where: { $0.id == pod.id }) == true || configurationActions?.namedRunnerFixtures?.attempts.contains(where: { $0.id == pod.id }) == true {
+                Menu("Pod actions", systemImage: "ellipsis") { Button("Open runner details") { onSelectPod?(pod.id) } }.labelStyle(.iconOnly)
+            } else {
+                presentingActions(actionMenu)
+            }
+        } else if let staging = configurationActions?.namedRunnerStaging,
            let submission = staging.attempts.first(where: { $0.id == pod.id }) {
             NamedRunnerStagingDetail(staging: staging, submission: submission, onClose: onClose)
         } else if let fixtures = configurationActions?.namedRunnerFixtures,
            let attempt = fixtures.attempts.first(where: { $0.id == pod.id }) {
             NamedRunnerAttemptDetail(fixtures: fixtures, attempt: attempt, onClose: onClose)
         } else {
-            ordinaryDetail
+            presentingActions(ordinaryDetail)
         }
     }
 
@@ -475,6 +492,10 @@ public struct DetailPanelView: View {
         .onChange(of: requestedTab) { _, tab in
             consumeRequestedTab(tab)
         }
+    }
+
+    private func presentingActions<Content: View>(_ content: Content) -> some View {
+        content
         .confirmationDialog("Delete pod \(pod.id)?", isPresented: $showDeleteConfirmation) {
             Button("Delete", role: .destructive) {
                 Task { await actions.delete(pod.id) }
@@ -482,7 +503,7 @@ public struct DetailPanelView: View {
             .disabled(pendingControl != nil)
             .accessibilityIdentifier("pod-control-delete-confirm-\(pod.id)")
         } message: {
-            Text("This will permanently remove the pod record.")
+            Text("Request stop and permanent discard of this pod’s unpublished files and resources. History remains; cleanup may still be pending.")
         }
         .sheet(isPresented: $showSavedWorkDraft) {
             SavedWorkDraftView(podId: pod.id, actions: actions.savedWorkDraft)
@@ -575,6 +596,24 @@ public struct DetailPanelView: View {
         if redesign { redesignedHeader } else { legacyDetailHeader }
     }
 
+    private var actionMenu: some View {
+        Menu {
+            if needsActionDetails {
+                Button("Load pod actions…") { Task { await loadFleetActionDetail?(pod.id) } }
+                Button("Open pod details") { onSelectPod?(pod.id) }
+            } else { headerActions }
+        } label: { Image(systemName: "ellipsis").frame(width: 24, height: 22) }
+            .onHover { hoveringActions = $0 }
+            .task(id: hoveringActions && needsActionDetails) {
+                guard hoveringActions && needsActionDetails else { return }
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                await loadFleetActionDetail?(pod.id)
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .help("Pod actions").accessibilityLabel("Pod actions")
+            .accessibilityIdentifier(presentsOnlyActions ? "fleet-actions-\(pod.id)" : "detail-pod-actions")
+    }
+
     private var redesignedHeader: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
@@ -584,10 +623,7 @@ public struct DetailPanelView: View {
                 Button { copyPodName() } label: {
                     Text(pod.id).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
                 }.buttonStyle(.plain).help(didCopyName ? "Copied" : "Copy pod ID")
-                Menu { headerActions } label: { Image(systemName: "ellipsis").frame(width: 24, height: 22) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    .help("Pod actions").accessibilityLabel("Pod actions")
-                    .accessibilityIdentifier("detail-pod-actions")
+                actionMenu
                 closeButton
             }
             Text(pod.desktopTitle).font(.system(size: 25, weight: .semibold)).tracking(-0.5)
