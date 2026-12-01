@@ -35,8 +35,8 @@ public struct DesktopDesignPreview: View {
       actions: previewActions,
       profileNames: MockProfiles.all.map(\.name), profileDetails: MockProfiles.all,
       configurationActions: configurationActions,
-      selectedSessionEvents: selectedID == "retry-demo" ? Self.events : [],
-      eventsForPod: { $0 == "retry-demo" ? Self.events : [] },
+      selectedSessionEvents: Self.monitorEvents(selectedID),
+      eventsForPod: { Self.monitorEvents($0) },
       sessionDiffs: ["retry-demo": Self.fixtureDiff],
       onShowSettings: { showSettings = true },
       settingsWorkspace: { route in
@@ -234,6 +234,20 @@ public struct DesktopDesignPreview: View {
     return actions
   }
 
+  private static func monitorEvents(_ id: String?) -> [AgentEvent] {
+    switch id {
+    case "retry-demo": events
+    case "input-demo": questionEvents
+    default: []
+    }
+  }
+
+  private static let questionEvents = [
+    AgentEvent(id: 1, timestamp: Date().addingTimeInterval(-440), type: .plan, summary: "Planned the integration workspace recovery."),
+    AgentEvent(id: 2, timestamp: Date().addingTimeInterval(-180), type: .progress, summary: "Compared the saved snapshot with a fresh database."),
+    AgentEvent(id: 3, timestamp: Date().addingTimeInterval(-60), type: .escalation, summary: "Asked which database fixture to use.")
+  ]
+
   private static let events: [AgentEvent] = [
     AgentEvent(id: 1, timestamp: Date().addingTimeInterval(-120), type: .status, summary: "Checkpoint restored after reconnect."),
     AgentEvent(id: 2, timestamp: Date().addingTimeInterval(-100), type: .toolUse, summary: "Read reconnect implementation", detail: "src/pods/reconnect.ts", toolName: "read"),
@@ -280,7 +294,7 @@ public struct DesktopDesignPreview: View {
         escalationOptions: [
           "Restore the last known-good database snapshot so the integration tests can exercise existing migrations and account relationships without writing to the original workspace.",
           "Create a new database with the smallest reproducible dataset. Keep the saved snapshot for comparison, and record which relationships the smaller fixture does not cover."
-        ], phase: PhaseProgress(current: 2, total: 3, description: "Choose the database fixture"), costUsd: 0.92,
+        ], hasWebUi: true, phase: PhaseProgress(current: 2, total: 3, description: "Choose the database fixture"), costUsd: 0.92,
         profileSnapshot: MockProfiles.backend, briefTitle: "Recover the integration test workspace"),
     Pod(id: "launch-demo", status: .running, branch: "feat/launch-summary", profileName: "my-app", task: "Make repository, model, workflow, and validation choices clear before launch.", model: "Codex", startedAt: Date().addingTimeInterval(-540),
         phase: PhaseProgress(current: 3, total: 4, description: "Build the confirmation view"), costUsd: 0.73,

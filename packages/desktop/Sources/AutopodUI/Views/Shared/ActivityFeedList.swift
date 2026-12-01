@@ -43,7 +43,32 @@ public struct ActivityFeedList: View {
                 }
             }
 
-            if visibleEvents.isEmpty {
+            if newestFirst {
+                if visibleEvents.isEmpty {
+                    Text("No activity yet").font(.body).foregroundStyle(.secondary)
+                } else {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(visibleEvents) { event in
+                            DesktopTheme.line.frame(height: 1)
+                            Button {
+                                expandedEventId = expandedEventId == event.id ? nil : event.id
+                            } label: {
+                                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                                    Text(event.timeString).font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle(.secondary).fixedSize()
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        Text(event.summary).font(.system(size: 14))
+                                            .lineLimit(expandedEventId == event.id ? nil : 3)
+                                        if expandedEventId == event.id, let detail = event.detail {
+                                            Text(detail).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                                        }
+                                    }.frame(maxWidth: .infinity, alignment: .leading)
+                                }.padding(.vertical, 10).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }
+            } else if visibleEvents.isEmpty {
                 Text("No activity yet")
                     .font(.caption)
                     .foregroundStyle(.tertiary)

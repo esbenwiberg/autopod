@@ -3,6 +3,7 @@ import SwiftUI
 
 /// One entry replaces subsystem banners. Availability is discovery, not permission.
 struct RecoveryHubCard: View {
+  let requestedRecovery: UUID?
   let pod: Pod
   let actions: PodActions
   var onOpenValidation: () -> Void = {}
@@ -11,9 +12,10 @@ struct RecoveryHubCard: View {
   @Environment(\.desktopRedesign) private var redesign
   @State private var destinationRoute: RecoveryRoute?
 
-  init(pod: Pod, actions: PodActions, onOpenValidation: @escaping () -> Void = {},
+  init(pod: Pod, actions: PodActions, requestedRecovery: UUID? = nil, onOpenValidation: @escaping () -> Void = {},
        onOpenEvidence: (() -> Void)? = nil, model: RecoveryHubModel? = nil) {
     self.pod = pod; self.actions = actions; self.onOpenValidation = onOpenValidation; self.onOpenEvidence = onOpenEvidence
+    self.requestedRecovery = requestedRecovery
     _model = State(initialValue: model ?? RecoveryHubModel(podId: pod.id, actions: actions))
   }
 
@@ -24,12 +26,13 @@ struct RecoveryHubCard: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       if redesign {
-        HStack {
-          Spacer()
-          Button(model.pendingRoute != nil ? "View earlier recovery decision…" : (needsAttention ? "Review recovery…" : "Recovery options…")) {
-            destinationRoute = .overview
-          }.accessibilityIdentifier("recovery-hub-open")
-        }.controlSize(.small).padding(.horizontal, 16)
+        Button { destinationRoute = .overview } label: {
+          Image(systemName: "lifepreserver")
+            .foregroundStyle(needsAttention ? DesktopTheme.accent : DesktopTheme.choice.adaptive(\.secondary))
+        }.buttonStyle(.borderless)
+          .accessibilityLabel(model.pendingRoute != nil ? "View earlier recovery decision" : "Recovery options")
+          .help(model.pendingRoute != nil ? "View earlier recovery decision" : "Recovery options")
+          .accessibilityIdentifier("recovery-hub-open")
       } else if needsAttention {
         HStack(alignment: .center, spacing: 12) {
           RecoveryIcon(symbol: "lifepreserver")
@@ -51,7 +54,7 @@ struct RecoveryHubCard: View {
             .controlSize(.small).accessibilityIdentifier("recovery-hub-open")
         }.padding(.horizontal, 16).padding(.vertical, 6)
       }
-      if pod.usesRetainedDockerControls || pod.usesValidationHeldDockerControls {
+      if !redesign && (pod.usesRetainedDockerControls || pod.usesValidationHeldDockerControls) {
         HStack {
           if pod.status != .killed {
             Button("Stop and retain…") { destinationRoute = .finalization }
@@ -67,6 +70,7 @@ struct RecoveryHubCard: View {
       model.invalidateObservation()
       if pod.status != .running || pod.needsExecutionInspection || model.fork.needsObservation { await model.refresh(pod: pod, actions: actions) }
     }
+    .onChange(of: requestedRecovery) { _, _ in destinationRoute = .overview }
     .sheet(item: $destinationRoute, onDismiss: { Task { await model.refresh(pod: pod, actions: actions) } }) { route in
       RecoveryHubSheet(pod: pod, actions: actions, model: model, onOpenValidation: onOpenValidation,
         onOpenEvidence: onOpenEvidence, initialRoute: route)

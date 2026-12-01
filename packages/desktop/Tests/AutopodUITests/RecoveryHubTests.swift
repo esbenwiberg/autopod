@@ -21,6 +21,8 @@ import Testing
     let host = LaunchComposerHost(OverviewTab(pod: pod, events: [], actions: actions), width: 420)
     defer { host.close() }
     try await host.wait { host.has("monitor-review-question") }
+    #expect(host.containsText("Recent activity") && host.containsText("Run snapshot"))
+    #expect(!host.containsText("Open Readiness") && !host.containsText("Delete…"))
     for cancel in [true, false] {
       try host.press("monitor-review-question")
       try await host.wait { host.window.attachedSheet != nil }

@@ -20,11 +20,15 @@ struct OverviewTab: View {
     /// Optional closure for fetching preview server status. When nil, the
     /// Preview card is static (shows last cached status or nil). Polled every 5 s.
     var loadPreviewStatus: ((String) async throws -> PreviewStatus)? = nil
+    var onReviewRecovery: (() -> Void)?
     var onOpenLogs: () -> Void = {}
     var onOpenDeviations: () -> Void = {}
     var onOpenReadiness: () -> Void = {}
     var onOpenResearchReports: (() -> Void)? = nil
 
+    @State private var paneWidth: CGFloat = 0
+    @State private var showRunDetails = false
+    @Environment(\.colorScheme) private var monitorScheme
     @State private var showingReason = false
     @State private var reviewingQuestion = false
     @State private var selectedOption: String?
@@ -90,28 +94,16 @@ struct OverviewTab: View {
                         }
                     }
                 }
-                if redesign { monitorStatus } else { overviewStatusStrip }
-                if redesign {
-                    if pod.worktreeCompromised { WorktreeCompromisedBanner() }
-                    if pod.status == .awaitingInput && !pod.isFixDeliveryFailure { monitorDecision }
-                    if let phase = pod.phase { monitorMilestone(phase) }
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .top, spacing: 20) {
-                            monitorActivity.frame(minWidth: 350)
-                            monitorSnapshot.frame(width: 245)
-                        }
-                        VStack(alignment: .leading, spacing: 16) { monitorActivity; monitorSnapshot }
-                    }
-                } else { OperatorDisposalControls(pod: pod, actions: actions) }
+                if redesign { monitorCanvas } else { overviewStatusStrip; OperatorDisposalControls(pod: pod, actions: actions) }
 
                 if [.failed, .reviewRequired, .killed].contains(pod.status) {
                     if !redesign { OverviewFailureReason(detail: pod.currentFailureDetail) }
-                    if pod.status == .failed {
+                    if !redesign && pod.status == .failed {
                         FailureCloseoutControl(pod: pod, close: actions.closeFailure).id(pod.id)
                     }
                 }
 
-                readinessCompactCard
+                if !redesign { readinessCompactCard }
 
                 if let family = parentFamilyModel.family(for: parentFamilyScope) {
                     ParentFamilyCard(
@@ -150,23 +142,29 @@ struct OverviewTab: View {
 
                 if !redesign { overviewSnapshotGrid }
 
-                if redesign {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), alignment: .top)], alignment: .leading, spacing: 16) {
-                        resourceCards
-                    }
-                } else { resourceCards }
-
-                if let checks = pod.validationChecks {
-                    validationSummary(checks)
+                if !redesign {
+                    resourceCards
+                    if let checks = pod.validationChecks { validationSummary(checks) }
+                    if pod.linkedSessionId != nil { chainSection }
+                    activityFeed
                 }
-
-                if pod.linkedSessionId != nil {
-                    chainSection
-                }
-
-                if redesign { OperatorDisposalControls(pod: pod, actions: actions) } else { activityFeed }
             }
-            .padding(redesign ? 24 : 20)
+            .padding(redesign ? 0 : 20)
+        }
+        .background(redesign ? DesktopTheme.surface : Color.clear)
+        .sheet(isPresented: $showRunDetails) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack { Text("Run details").font(.title2.bold()); Spacer(); Button("Done") { showRunDetails = false } }
+                    readinessCompactCard
+                    resourceCards
+                    if let checks = pod.validationChecks { validationSummary(checks) }
+                    if pod.linkedSessionId != nil { chainSection }
+                    if pod.status == .failed { FailureCloseoutControl(pod: pod, close: actions.closeFailure).id(pod.id) }
+                    OperatorDisposalControls(pod: pod, actions: actions)
+                }.padding(24)
+            }.frame(minWidth: 380, idealWidth: 540, minHeight: 300, idealHeight: 460)
+                .presentationBackground(DesktopTheme.surface).tint(DesktopTheme.accent)
         }
         .sheet(isPresented: $showingReason) {
             VStack(alignment: .trailing) {
@@ -174,7 +172,7 @@ struct OverviewTab: View {
                 Button("Done") { showingReason = false }.keyboardShortcut(.cancelAction)
             }.padding().frame(idealWidth: 520, idealHeight: 300)
         }
-        .onChange(of: pod.id) { _, _ in showingReason = false }
+        .onChange(of: pod.id) { _, _ in showingReason = false; showRunDetails = false }
         .sheet(isPresented: $reviewingQuestion) { monitorReplySheet }
         .onChange(of: replyContext) { _, _ in reviewingQuestion = false; selectedOption = nil; customReply = false }
         .sheet(item: $parentReviewSheet) { target in
@@ -349,35 +347,81 @@ struct OverviewTab: View {
         }
     }
 
-    private var monitorStatus: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Label(pod.status.label.capitalized, systemImage: overviewStatusIcon)
-                    .font(.headline).foregroundStyle(DesktopTheme.statusColor(pod.status))
-                Spacer()
-                if let time = events.last?.timestamp {
-                    HStack(spacing: 4) { Text("Last event"); Text(time, style: .time) }
-                        .font(.caption).foregroundStyle(.secondary)
+    private var monitorCanvas: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Text(pod.status.label.prefix(1).uppercased() + pod.status.label.dropFirst())
+                        .font(.system(size: 14, weight: .semibold))
+                        .padding(.horizontal, 9).padding(.vertical, 4)
+                        .foregroundStyle(monitorScheme == .dark ? Color.black.opacity(0.82) : Color.white)
+                        .background(DesktopTheme.statusColor(pod.status), in: RoundedRectangle(cornerRadius: 5))
+                    Text(statusHeadline).font(.system(size: 18, weight: .semibold))
                 }
-            }
-            if pod.needsExecutionInspection || pod.worktreeCompromised || pod.isFixDeliveryFailure {
-                Text(overviewStatusSubtitle).font(.callout)
-            }
-            if [.failed, .killed, .reviewRequired].contains(pod.status) {
-                if let reason = pod.currentFailureDetail?.reason ?? pod.errorSummary {
-                    Text(verbatim: reason).lineLimit(2).font(.callout)
+                if pod.needsExecutionInspection || pod.worktreeCompromised || pod.isFixDeliveryFailure {
+                    Text(overviewStatusSubtitle).font(.body)
                 }
-                Button("View recorded reason…") { showingReason = true }.buttonStyle(.link)
-            } else if pod.phase == nil, let latest = pod.latestActivity {
-                Text(latest).lineLimit(2).font(.callout)
+                if pod.worktreeCompromised { WorktreeCompromisedBanner() }
+                if pod.status == .awaitingInput && !pod.isFixDeliveryFailure && pod.escalationType != "action_approval" {
+                    Text(pod.escalationQuestion ?? "Agent needs input").font(.system(size: 15))
+                        .lineLimit(3)
+                }
+                if [.failed, .killed, .reviewRequired].contains(pod.status) {
+                    if let reason = pod.currentFailureDetail?.reason ?? pod.errorSummary {
+                        Text(verbatim: reason).lineLimit(3)
+                    }
+                    HStack {
+                        if let onReviewRecovery { Button("Review recovery…", action: onReviewRecovery) }
+                        Button("Recorded reason…") { showingReason = true }
+                    }.buttonStyle(.link)
+                }
+                if let phase = pod.phase { monitorMilestone(phase) }
+                if pod.status == .awaitingInput && !pod.isFixDeliveryFailure { monitorDecision }
+                else if let last = events.last?.timestamp {
+                    HStack(spacing: 4) { Text("Last event"); Text(last, style: .relative); Text("ago") }
+                        .font(.system(size: 13)).foregroundStyle(.secondary)
+                }
+                if pod.status == .validated || pod.status == .reviewRequired {
+                    Button(action: onOpenReadiness) {
+                        Label(readinessCardLine, systemImage: "checkmark.shield")
+                    }.buttonStyle(.link).font(.system(size: 13))
+                }
+            }.padding(.horizontal, 26).padding(.vertical, 20)
+            DesktopTheme.line.frame(height: 1)
+            if paneWidth > 680 {
+                HStack(alignment: .top, spacing: 0) {
+                    monitorActivity.padding(.horizontal, 26).padding(.vertical, 20)
+                    monitorSnapshot.frame(width: paneWidth * 0.39)
+                }
+            } else {
+                monitorActivity.padding(.horizontal, 22).padding(.vertical, 18)
+                DesktopTheme.line.frame(height: 1)
+                monitorSnapshot
             }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { paneWidth = $0 }
+            .tint(DesktopTheme.accent)
+    }
+
+    private var statusHeadline: String {
+        if let title = pod.failureWarningTitle { return title }
+        if pod.needsExecutionInspection { return "Execution needs inspection" }
+        switch pod.status {
+        case .awaitingInput: return pod.escalationType == "action_approval" ? "Approval requested" : "Decision needed"
+        case .validated: return "Checks complete"
+        case .running: return pod.isWorkspace ? "Workspace active" : "Work in progress"
+        case .validating: return "Running checks"
+        case .failed, .reviewRequired: return "Run needs attention"
+        case .queued: return "Waiting to start"
+        case .complete, .killed: return "Run ended"
+        default: return ""
         }
     }
 
     private var monitorActivity: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Text("Recent activity").font(.headline)
+                Text("Recent activity").font(.system(size: 17, weight: .semibold))
                 Button(action: onOpenLogs) { Image(systemName: "list.bullet.rectangle") }
                     .buttonStyle(.borderless).help("View full logs").accessibilityLabel("View full logs")
             }
@@ -388,7 +432,7 @@ struct OverviewTab: View {
     private func monitorMilestone(_ phase: PhaseProgress) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             if let token = pod.desktopMilestoneToken {
-                Text("Milestone · \(token)").font(.caption.weight(.medium))
+                Text("Milestone   \(phase.current) / \(phase.total)").font(.system(size: 12, weight: .semibold, design: .monospaced)).accessibilityLabel("Milestone \(token)")
                 if phase.total <= 12 {
                     HStack(spacing: 4) {
                         ForEach(0..<phase.total, id: \.self) { i in
@@ -398,14 +442,18 @@ struct OverviewTab: View {
                     }.accessibilityHidden(true)
                 } else { ProgressView(value: Double(phase.current), total: Double(phase.total)) }
             }
-            Text(phase.description).font(.callout)
-        }
+            Text(phase.description).font(.system(size: 14)).foregroundStyle(.secondary)
+        }.frame(maxWidth: 608, alignment: .leading).padding(.vertical, 6)
     }
 
     private var monitorSnapshot: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text("Run snapshot").font(.headline)
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 5) {
+            HStack {
+                Text("Run snapshot").font(.system(size: 15, weight: .semibold)); Spacer()
+                Button { showRunDetails = true } label: { Image(systemName: "ellipsis.circle") }
+                    .buttonStyle(.borderless).help("More run details and actions").accessibilityLabel("More run details and actions")
+            }.padding(.bottom, 5)
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 9) {
                 GridRow {
                     Text("Profile").foregroundStyle(.secondary)
                     if let profile = pod.profileDisplay, profile.canOpen, let id = profile.id, let openProfile {
@@ -413,7 +461,11 @@ struct OverviewTab: View {
                             .accessibilityIdentifier("pod-open-profile")
                     } else { Text(pod.profileLabel) }
                 }
-                snapshotRow("Branch", pod.branch)
+                GridRow {
+                    Text("Branch").foregroundStyle(.secondary)
+                    Text(pod.branch).font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(DesktopTheme.accent).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
                 snapshotRow("Duration", pod.duration)
                 snapshotRow("Cost", String(format: "$%.3f", pod.costUsd))
                 snapshotRow("Process grade", quality.map { $0.score.map { "\($0)/100" } ?? $0.grade.capitalized } ?? "Not reported")
@@ -424,10 +476,23 @@ struct OverviewTab: View {
                         Button("\(count) · View", action: onOpenDeviations).buttonStyle(.link)
                     } else { Text(pod.taskSummary == nil ? "Not reported" : "0") }
                 }
-            }.font(.caption)
-            if pod.hasWebUi { compactPreviewCard }
-        }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
-            .background(DesktopTheme.canvas, in: RoundedRectangle(cornerRadius: 8))
+            }.font(.system(size: 13))
+            if pod.hasWebUi {
+                DesktopTheme.line.frame(height: 1).padding(.vertical, 6)
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Preview").font(.system(size: 13, weight: .semibold))
+                        Text(compactPreviewSubtitle(running: poller.status?.running ?? false, reachable: poller.status?.reachable ?? false, urlString: poller.status?.previewUrl))
+                            .font(.system(size: 12)).foregroundStyle(.secondary).textSelection(.enabled)
+                        if let restarts = poller.status?.restartCount, restarts > 0 { Text("\(restarts) restarts").font(.caption) }
+                    }
+                    Spacer(minLength: 0)
+                    Button("Open ↗") { Task { await actions.openLiveApp(pod.id) } }
+                        .buttonStyle(.bordered).controlSize(.small)
+                }
+            }
+        }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
+            .background(DesktopTheme.line.opacity(0.26)).overlay(alignment: .leading) { if paneWidth > 680 { DesktopTheme.line.frame(width: 1) } }
     }
 
     private func snapshotRow(_ label: String, _ value: String) -> some View {
@@ -438,13 +503,17 @@ struct OverviewTab: View {
         let question = pod.escalationQuestion ?? "Agent needs input"
         if pod.escalationType == "action_approval" { actionApprovalCard(question) }
         else {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(question).font(.callout).lineLimit(3)
-                Button("Review question & reply…") {
+            HStack(spacing: 12) {
+                Button {
                     selectedOption = nil
                     customReply = !replySnapshot.text.isEmpty || (pod.escalationOptions ?? []).isEmpty
                     reviewingQuestion = true
-                }.buttonStyle(.borderedProminent).tint(.orange).accessibilityIdentifier("monitor-review-question")
+                } label: { Text("Review question & reply  →") }
+                    .buttonStyle(MonitorActionStyle()).accessibilityIdentifier("monitor-review-question")
+                if let time = events.last?.timestamp {
+                    HStack(spacing: 4) { Text("Last event"); Text(time, style: .time) }
+                        .font(.system(size: 13)).foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -453,9 +522,12 @@ struct OverviewTab: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("Awaiting input · \(pod.id)").font(.caption).foregroundStyle(.secondary)
+                    Text("AWAITING INPUT   /   \(pod.id)").font(.system(size: 12, weight: .semibold, design: .monospaced)).foregroundStyle(DesktopTheme.statusColor(.awaitingInput))
                     Markdown(pod.escalationQuestion ?? "Agent needs input").markdownTheme(.autopod)
+                        .markdownTextStyle { FontSize(22); FontWeight(.semibold) }
+                        .textSelection(.enabled)
                     let options = pod.escalationOptions ?? []
+                    Text(options.isEmpty ? "Your reply" : "Choose a reply").font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary).padding(.top, 4)
                     ForEach(Array(options.enumerated()), id: \.offset) { _, option in
                         replyChoice(option, selected: !customReply && selectedOption == option) {
                             selectedOption = option; customReply = false
@@ -469,12 +541,12 @@ struct OverviewTab: View {
                             .textFieldStyle(.roundedBorder).disabled(!replySnapshot.canEdit)
                     }
                     replyNotice
-                }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
+                }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
             }
-            Divider()
+            DesktopTheme.line.frame(height: 1)
             HStack {
                 Spacer()
-                Button("Cancel") { reviewingQuestion = false }.keyboardShortcut(.cancelAction)
+                Button("Cancel") { reviewingQuestion = false }.buttonStyle(.plain).keyboardShortcut(.cancelAction)
                 Button("Send reply") {
                     guard replySurface.context == replyContext, replyContext.awaitingInput else { return }
                     if !customReply { guard let selectedOption, (pod.escalationOptions ?? []).contains(selectedOption) else { return } }
@@ -489,19 +561,24 @@ struct OverviewTab: View {
                             reviewingQuestion = false
                         }
                     }
-                }.buttonStyle(.borderedProminent)
+                }.buttonStyle(MonitorActionStyle())
                     .disabled(!replySnapshot.canSubmit || (customReply ? replySnapshot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : selectedOption == nil))
-            }.padding()
-        }.frame(minWidth: 340, idealWidth: 530, maxWidth: 620, minHeight: 280, idealHeight: 440, maxHeight: 620)
+            }.padding(.horizontal, 24).padding(.vertical, 14).background(DesktopTheme.line.opacity(0.18))
+        }.frame(minWidth: 450, idealWidth: 580, maxWidth: 600, minHeight: 300, idealHeight: 455, maxHeight: 600)
+            .frame(width: 580)
+            .foregroundStyle(DesktopTheme.choice.adaptive(\.text)).tint(DesktopTheme.accent)
+            .background(DesktopTheme.surface).presentationBackground(DesktopTheme.surface)
     }
 
     private func replyChoice(_ text: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: selected ? "largecircle.fill.circle" : "circle")
-                Text(verbatim: text).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: text).font(.system(size: 14)).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-            }.padding(10).background(selected ? Color.orange.opacity(0.15) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+            }.padding(12).background(selected ? DesktopTheme.statusColor(.awaitingInput).opacity(0.12) : DesktopTheme.surface, in: RoundedRectangle(cornerRadius: 7))
+                .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(selected ? DesktopTheme.statusColor(.awaitingInput) : DesktopTheme.line) }
+                .contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(!replySnapshot.canEdit)
             .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -1551,6 +1628,18 @@ struct OverviewTab: View {
         guard let decision = pod.escalationId, replySnapshot.canSubmit else { return }
         if let selectedAnswer { actions.decisionReply.edit(pod.id, decision, selectedAnswer) }
         _ = actions.decisionReply.submit(pod.id, decision)
+    }
+}
+
+private struct MonitorActionStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.colorScheme) private var scheme
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.font(.system(size: 14, weight: .semibold))
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .foregroundStyle(enabled ? (scheme == .dark ? Color.black.opacity(0.84) : Color.white) : DesktopTheme.choice.adaptive(\.secondary))
+            .background(enabled ? DesktopTheme.statusColor(.awaitingInput) : DesktopTheme.line, in: RoundedRectangle(cornerRadius: 7))
+            .opacity(configuration.isPressed ? 0.8 : 1)
     }
 }
 

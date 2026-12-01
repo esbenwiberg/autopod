@@ -191,6 +191,7 @@ public struct DetailPanelView: View {
 
     @State private var requestedEvidenceSection: EvidenceSection?
     @State private var deviationsPodID: String?
+    @State private var requestedRecovery: UUID?
     @State private var showSavedWorkDraft = false
     @State private var isInfrastructureResumePending = false
     @State private var didCopyName: Bool = false
@@ -382,13 +383,7 @@ public struct DetailPanelView: View {
             // Pod header
             detailHeader
 
-            if RecoveryHubModel.available(actions, workspace: pod.isWorkspace) &&
-                (pod.usesDedicatedDockerControls || [.running, .failed, .reviewRequired, .validated, .complete, .killed].contains(pod.status)) {
-                RecoveryHubCard(pod: pod, actions: actions,
-                    onOpenValidation: { selectedTab = .validation },
-                    onOpenEvidence: isEvidenceAvailable ? { selectedTab = .evidence } : nil)
-                    .id(RecoveryHubModel.scope(actions) + ":" + pod.id)
-            }
+            if !redesign { recoveryEntry }
 
             // Tab bar
             tabBar
@@ -406,6 +401,7 @@ public struct DetailPanelView: View {
                     seriesReadiness: seriesReadiness,
                     loadQuality: loadQuality,
                     loadPreviewStatus: loadPreviewStatus,
+                    onReviewRecovery: RecoveryHubModel.available(actions, workspace: pod.isWorkspace) ? { requestedRecovery = UUID() } : nil,
                     onOpenLogs: { selectedTab = .logs },
                     onOpenDeviations: { deviationsPodID = pod.id; selectedTab = .work },
                     onOpenReadiness: { selectedTab = .readiness },
@@ -624,35 +620,42 @@ public struct DetailPanelView: View {
             .accessibilityIdentifier(presentsOnlyActions ? "fleet-actions-\(pod.id)" : "detail-pod-actions")
     }
 
+    @ViewBuilder private var recoveryEntry: some View {
+        if RecoveryHubModel.available(actions, workspace: pod.isWorkspace) &&
+            (pod.usesDedicatedDockerControls || [.running, .failed, .reviewRequired, .validated, .complete, .killed].contains(pod.status)) {
+            RecoveryHubCard(pod: pod, actions: actions, requestedRecovery: requestedRecovery,
+                onOpenValidation: { selectedTab = .validation },
+                onOpenEvidence: isEvidenceAvailable ? { selectedTab = .evidence } : nil)
+                .id(RecoveryHubModel.scope(actions) + ":" + pod.id)
+        }
+    }
+
     private var redesignedHeader: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Circle().fill(pod.status.color).frame(width: 5, height: 5)
-                Text(pod.status.label.capitalized).font(.system(size: 10, weight: .semibold)).foregroundStyle(pod.status.color)
-                creationTimestamp
-                Spacer()
-                Button { copyPodName() } label: {
-                    Text(pod.id).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
-                }.buttonStyle(.plain).help(didCopyName ? "Copied" : "Copy pod ID")
+                if let repository = repositories[pod.id] {
+                    Button(repository.label) { filterRepository?(repository.id) }.buttonStyle(.plain)
+                        .help(repository.isSnapshot ? "Filter by captured repository" : "Filter by current repository")
+                } else { Text(pod.desktopRepositoryPlaceholder) }
+                Text("/")
+                Button(pod.id) { copyPodName() }.buttonStyle(.plain).help("Copy pod ID")
+                Spacer(minLength: 4)
+                recoveryEntry
                 actionMenu
                 closeButton
-            }
-            Text(pod.desktopTitle).font(.system(size: 25, weight: .semibold)).tracking(-0.5)
+            }.font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
+            Text(pod.desktopTitle).font(.system(size: 23, weight: .semibold)).tracking(-0.45)
                 .lineLimit(3).textSelection(.enabled)
-            if let repository = repositories[pod.id] {
-                Button { filterRepository?(repository.id) } label: {
-                    Label(repository.label, systemImage: "folder").font(.callout.weight(.medium))
-                        .foregroundStyle(DesktopTheme.accent).lineLimit(1).truncationMode(.middle)
-                }.buttonStyle(.plain).help(repository.isSnapshot ? "Filter by captured repository" : "Current profile repository; original snapshot unavailable")
-            } else { Text(pod.desktopRepositoryPlaceholder).font(.caption).foregroundStyle(.secondary) }
-            // Branch is shown in the Overview snapshot.
-            // Full task and launch details live in Work.
+            if activeTab != .overview {
+                Text(pod.status.label.capitalized).font(.caption.weight(.medium)).foregroundStyle(DesktopTheme.statusColor(pod.status))
+            }
+            creationTimestamp
+            if pod.worktreeCompromised && offersSavedWorkDraft { savedWorkDraftAction }
             if let fixLifecycle = pod.prFixLifecycleLabel {
                 Text(fixLifecycle).font(.caption2).foregroundStyle(.secondary)
             }
-            if offersSavedWorkDraft { savedWorkDraftAction }
             if let pendingControl { PendingControlNotice(kind: pendingControl, podId: pod.id) }
-        }.padding(24).frame(maxWidth: .infinity, alignment: .leading).background(DesktopTheme.surface)
+        }.padding(.horizontal, 24).padding(.vertical, 16).frame(maxWidth: .infinity, alignment: .leading).background(DesktopTheme.surface)
     }
 
     @ViewBuilder
@@ -914,8 +917,7 @@ public struct DetailPanelView: View {
                 .tint(.orange)
                 .help("Repopulate the host worktree from the live container or, if the container is gone, restore deleted files from the agent's last commit on the bare repo. Clears the compromised flag on success.")
             }
-            // The redesigned header surfaces this directly, not in its closed overflow menu.
-            if !redesign && offersSavedWorkDraft { savedWorkDraftAction }
+            if offersSavedWorkDraft { savedWorkDraftAction }
             switch pod.status {
             case .queued:
                 // Kick — re-enqueues a stuck queued pod (e.g. orphaned by a missing
