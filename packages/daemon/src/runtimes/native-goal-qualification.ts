@@ -20,7 +20,7 @@ const WORKSPACE = '/tmp/autopod-goal-qualification-workspace';
 const beforeFile = `${WORKSPACE}/goal-proof-before`;
 const releaseFile = `${WORKSPACE}/goal-proof-release`;
 const afterFile = `${WORKSPACE}/goal-proof-after`;
-const objective = `Before writing the READY marker, spawn one non-forked child agent to answer 2 + 2, wait for its result, and verify it answered 4. Do this only once, not again after resume. Create goal-proof-before containing READY. The operator will create goal-proof-release externally. Never create or change goal-proof-release. If it is absent, end the turn normally, keeping the native Goal active (do not mark it complete). After it appears, create goal-proof-after containing DONE and mark the native Goal complete. Use no other files or network.`;
+export const qualificationObjective = `Before writing the READY marker, spawn one non-forked child agent to answer 2 + 2, wait for its result, and verify it answered 4. Do this only once, not again after resume. Create goal-proof-before containing READY. The operator will create goal-proof-release externally. Never create or change goal-proof-release. If it is absent, end the turn normally, keeping the native Goal active (do not mark it complete). After it appears, create goal-proof-after containing DONE and mark the native Goal complete. Use no other files or network.`;
 const cancelObjective =
   'Keep the goal active until the operator cancels it. Do not invoke tools or mark the Goal complete.';
 
@@ -28,6 +28,16 @@ const cancelObjective =
 export async function qualifyNativeGoal(input: {
   manager: ContainerManager;
   freshManager(): ContainerManager;
+  restart?:
+    | {
+        checkpoint(observation: NativeGoalObservation, identity: NativeGoalProcessIdentity): never;
+      }
+    | {
+        recover(): Promise<{ sessionId: string; observedTokens: number }>;
+        observe(observation: NativeGoalObservation): void;
+        attachProcess(identity: NativeGoalProcessIdentity): void;
+        settle(final: NativeGoalObservation): number;
+      };
   containerId: string;
   image: string;
   runtimeVersion: string;
@@ -51,29 +61,34 @@ export async function qualifyNativeGoal(input: {
   });
   if (cliVersion !== input.runtimeVersion) throw new Error('QUALIFICATION_VERSION_MISMATCH');
   input.recordProgress('image-and-cli-verified');
-  const workspace = await manager.execInContainer(
-    containerId,
-    ['mkdir', '-m', '0700', '--', WORKSPACE],
-    { cwd: '/tmp', timeout: 5000 },
-  );
-  if (workspace.exitCode !== 0) throw new Error('QUALIFICATION_WORKSPACE_UNAVAILABLE');
-  // Images can ship a seeded home. Move it out of the way, without following a
-  // symlink, only inside this newly allocated sandbox. Recovery uses this canonical path.
-  const home = await manager.execInContainer(
-    containerId,
-    [
-      'sh',
-      '-ec',
-      'test ! -e "$1.before-qualification" && test ! -L "$1.before-qualification"; if test -e "$1" || test -L "$1"; then mv -T -- "$1" "$1.before-qualification"; fi; mkdir -m 0700 -- "$1"',
-      'qualification-home',
-      HOME,
-    ],
-    { cwd: '/tmp', timeout: 5000 },
-  );
-  if (home.exitCode !== 0) throw new Error('QUALIFICATION_HOME_UNAVAILABLE');
-  input.recordProgress('fresh-qualification-workspace-and-home');
+  if (!input.restart || 'checkpoint' in input.restart) {
+    const workspace = await manager.execInContainer(
+      containerId,
+      ['mkdir', '-m', '0700', '--', WORKSPACE],
+      { cwd: '/tmp', timeout: 5000 },
+    );
+    if (workspace.exitCode !== 0) throw new Error('QUALIFICATION_WORKSPACE_UNAVAILABLE');
+    // Images can ship a seeded home. Move it out of the way, without following a
+    // symlink, only inside this newly allocated sandbox. Recovery uses this canonical path.
+    const home = await manager.execInContainer(
+      containerId,
+      [
+        'sh',
+        '-ec',
+        'test ! -e "$1.before-qualification" && test ! -L "$1.before-qualification"; if test -e "$1" || test -L "$1"; then mv -T -- "$1" "$1.before-qualification"; fi; mkdir -m 0700 -- "$1"',
+        'qualification-home',
+        HOME,
+      ],
+      { cwd: '/tmp', timeout: 5000 },
+    );
+    if (home.exitCode !== 0) throw new Error('QUALIFICATION_HOME_UNAVAILABLE');
+    input.recordProgress('fresh-qualification-workspace-and-home');
+  }
   let owner: NativeGoalProcessIdentity | undefined;
-  const open = async (afterTurnStarts?: (event: unknown) => Promise<void>) => {
+  const open = async (
+    afterTurnStarts?: (event: unknown) => Promise<void>,
+    attachProcess?: (identity: NativeGoalProcessIdentity) => void,
+  ) => {
     guard();
     owner = undefined;
     const process = await manager.execStreaming(
@@ -98,6 +113,7 @@ export async function qualifyNativeGoal(input: {
           guard();
           input.recordProcess(identity);
           owner = identity;
+          attachProcess?.(identity);
         },
       },
     );
@@ -183,51 +199,66 @@ export async function qualifyNativeGoal(input: {
     return evidence.exitCode === 0;
   };
   try {
-    const first = await open();
-    const threadId = await first.session.open(null);
-    input.recordProgress('signed-in-to-ephemeral-app-server');
-    if ((await first.session.start(objective, 24_000)).state !== 'active')
-      throw new Error('QUALIFICATION_START_NOT_ACTIVE');
-    const before = await observeUntil(
-      first.session,
-      async (value) =>
-        value.state === 'active' &&
-        value.cumulativeTokens > 0 &&
-        (await marker(beforeFile, 'READY')),
-    );
-    input.recordProgress('active-goal-created-first-marker');
-    const fresh = input.freshManager();
-    // Recover a still-active Goal using a fresh transport and the production no-auth inspector.
-    await terminate(fresh);
-    let paused: NativeGoalObservation | undefined;
-    await inspectNativeGoal({
-      manager: fresh,
-      containerId,
-      sessionId: threadId,
-      hooks: {
-        processCreated(identity) {
-          input.recordProcess(identity);
-          owner = identity;
+    const restarting = input.restart && 'recover' in input.restart ? input.restart : undefined;
+    let threadId: string;
+    if (restarting) {
+      const recovered = await restarting.recover();
+      threadId = recovered.sessionId;
+      input.recordProgress('new-process-recovered-saved-goal', {
+        observedTokens: recovered.observedTokens,
+      });
+    } else {
+      const first = await open();
+      threadId = await first.session.open(null);
+      input.recordProgress('signed-in-to-ephemeral-app-server');
+      if ((await first.session.start(qualificationObjective, 24_000)).state !== 'active')
+        throw new Error('QUALIFICATION_START_NOT_ACTIVE');
+      const before = await observeUntil(
+        first.session,
+        async (value) =>
+          value.state === 'active' &&
+          value.cumulativeTokens > 0 &&
+          (await marker(beforeFile, 'READY')),
+      );
+      input.recordProgress('active-goal-created-first-marker');
+      if (input.restart && 'checkpoint' in input.restart) {
+        if (!owner) throw new Error('QUALIFICATION_PROCESS_OWNERSHIP_MISSING');
+        input.restart.checkpoint(before, owner);
+      }
+      const fresh = input.freshManager();
+      // Recover a still-active Goal using a fresh transport and the production no-auth inspector.
+      await terminate(fresh);
+      let paused: NativeGoalObservation | undefined;
+      await inspectNativeGoal({
+        manager: fresh,
+        containerId,
+        sessionId: threadId,
+        hooks: {
+          processCreated(identity) {
+            input.recordProcess(identity);
+            owner = identity;
+          },
+          processStarted() {},
         },
-        processStarted() {},
-      },
-      observe(value) {
-        paused = value;
-      },
-    });
-    owner = undefined; // The production inspector confirmed process exit before returning.
-    if (paused?.state !== 'paused' || paused.cumulativeTokens < before.cumulativeTokens)
-      throw new Error('QUALIFICATION_RECOVERY_NOT_RECONCILED');
-    guard();
-    input.recordProgress('fresh-transport-recovered-paused-goal', {
-      observedTokens: paused.cumulativeTokens,
-    });
+        observe(value) {
+          paused = value;
+        },
+      });
+      owner = undefined; // The production inspector confirmed process exit before returning.
+      if (paused?.state !== 'paused' || paused.cumulativeTokens < before.cumulativeTokens)
+        throw new Error('QUALIFICATION_RECOVERY_NOT_RECONCILED');
+      guard();
+      input.recordProgress('fresh-transport-recovered-paused-goal', {
+        observedTokens: paused.cumulativeTokens,
+      });
+    }
     // Release on the second distinct native turn, not on the next usage notification.
     // A cached input charge can cross the stop before that notification yields.
     const turns = new Set<string>();
     const resumed = await open(async (event) => {
       const params = event as { threadId?: unknown; turn?: { id?: unknown } } | undefined;
-      if (params?.threadId !== threadId || typeof params.turn?.id !== 'string')
+      if (params?.threadId !== threadId) return; // Child turn events do not prove root continuation.
+      if (typeof params.turn?.id !== 'string')
         throw new Error('QUALIFICATION_TURN_IDENTITY_MISMATCH');
       if (turns.has(params.turn.id)) return;
       turns.add(params.turn.id);
@@ -236,13 +267,16 @@ export async function qualifyNativeGoal(input: {
         await manager.writeFile(containerId, releaseFile, 'operator-release', { mode: 0o400 });
         input.recordProgress('automatic-continuation-observed', { turns: turns.size });
       }
-    });
+    }, restarting?.attachProcess);
     if (
       (await resumed.session.open(threadId)) !== threadId ||
       (await resumed.session.resume(12_000)).state !== 'active'
     )
       throw new Error('QUALIFICATION_RESUME_FAILED');
-    const complete = await observeUntil(resumed.session, (value) => value.state === 'achieved');
+    const complete = await observeUntil(resumed.session, (value) => {
+      restarting?.observe(value);
+      return value.state === 'achieved';
+    });
     if (turns.size < 2 || !(await marker(afterFile, 'DONE')))
       throw new Error('QUALIFICATION_TERMINAL_OUTPUT_MISSING');
     const raw = await resumed.client.request('thread/goal/get', { threadId });
@@ -263,6 +297,9 @@ export async function qualifyNativeGoal(input: {
       tree.rootTokens + tree.childTokens !== final.cumulativeTokens
     )
       throw new Error('QUALIFICATION_CHILD_USAGE_NOT_PROVEN');
+    const ledgerTokens = restarting?.settle(final);
+    if (restarting && ledgerTokens !== tree.rootTokens + tree.childTokens)
+      throw new Error('QUALIFICATION_LEDGER_USAGE_MISMATCH');
     input.recordProgress('terminal-marker-and-full-thread-usage-verified');
     const cancel = await open();
     await cancel.session.open(null);
@@ -282,6 +319,7 @@ export async function qualifyNativeGoal(input: {
       rootTokens: tree.rootTokens,
       childTokens: tree.childTokens,
       childThreads: tree.childThreads,
+      ...(ledgerTokens === undefined ? {} : { ledgerTokens }),
       checks: {
         start: true,
         continuation: true,
