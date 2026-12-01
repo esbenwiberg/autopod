@@ -332,13 +332,13 @@ public struct SessionCardFinal: View {
                 Text("Closed as failed").font(.caption2).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("MILESTONE").tracking(0.7)
-                    Spacer()
-                    Text(pod.desktopMilestoneToken.map { String($0.dropFirst()) } ?? "Not reported").monospacedDigit()
-                }.font(.caption2).foregroundStyle(.secondary)
-                if let phase = pod.phase, pod.desktopMilestoneToken != nil {
+            if let phase = pod.phase, pod.desktopMilestoneToken != nil {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("MILESTONE").tracking(0.7)
+                        Spacer()
+                        Text("\(phase.current)/\(phase.total)").monospacedDigit()
+                    }.font(.caption2).foregroundStyle(.secondary)
                     if phase.total <= 12 {
                         HStack(spacing: 4) {
                             ForEach(0..<phase.total, id: \.self) { i in
@@ -346,11 +346,11 @@ public struct SessionCardFinal: View {
                             }
                         }.accessibilityHidden(true)
                     } else { ProgressView(value: Double(phase.current), total: Double(phase.total)) }
+                    milestoneNote
                 }
-                if let note = pod.desktopMilestoneNote {
-                    Text(note).font(.caption).lineLimit(2).help(note)
-                }
-            }.padding(9).background(DesktopTheme.canvas, in: RoundedRectangle(cornerRadius: 7))
+            } else {
+                milestoneNote
+            }
             HStack(spacing: 4) {
                 Button {
                     copyPasteboard.clearContents()
@@ -380,6 +380,13 @@ public struct SessionCardFinal: View {
         .padding(16).frame(minHeight: density == .compact ? 152 : 184, alignment: .top)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("fleet-card-\(pod.id)")
+    }
+
+    @ViewBuilder private var milestoneNote: some View {
+        if let note = pod.desktopMilestoneNote {
+            Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(2).help(note)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 
     private var compactContent: some View {
