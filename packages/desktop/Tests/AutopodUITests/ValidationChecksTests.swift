@@ -1,6 +1,37 @@
 import AutopodClient
+import Foundation
 import Testing
 @testable import AutopodUI
+
+@Test func dependencyAuditLabelsAndGateStatus() throws {
+  for (status, blocked, label, warning) in [
+    ("clean", false, "Clean", false),
+    ("findings", false, "Findings", true),
+    ("incomplete", false, "Incomplete", true),
+    ("findings", true, "Threshold reached", false),
+  ] {
+    let data = Data("""
+      {"status":"\(status)","failOn":"high","thresholdFailed":\(blocked),
+       "totalFindings":1,"findings":[{"package":"@example/lib","severity":"high",
+       "advisories":["npm:123"],"fix":"none_reported"}]}
+      """.utf8)
+    let audit = try JSONDecoder().decode(DependencyAuditResponse.self, from: data)
+    let presentation = DependencyAuditPresentation(result: audit)
+    #expect(presentation.label == label)
+    #expect(presentation.warning == warning)
+    #expect(presentation.status == (blocked ? .failed : .passed))
+    #expect(ValidationChecks(smoke: true, dependencyAudit: audit).allPassed == !blocked)
+    #expect(ValidationChecks(smoke: true, sast: false, dependencyAudit: audit).allPassed == false)
+    #expect(audit.findings.first?.package == "@example/lib")
+    #expect(audit.findings.first?.severity == "high")
+    #expect(DependencyAuditPresentation.fixLabel(audit.findings[0].fix) == "No fix reported")
+    let unverified = DependencyAuditPresentation(result: audit, executionFailed: true)
+    #expect(unverified.status == .failed)
+    #expect(!unverified.warning)
+  }
+  #expect(DependencyAuditPresentation.fixLabel("available") == "Fix available")
+  #expect(DependencyAuditPresentation.fixLabel("unknown") == "Fix status unknown")
+}
 
 @Test func reviewInfrastructureFailuresFailValidationChecks() {
   let failed = ValidationChecks(

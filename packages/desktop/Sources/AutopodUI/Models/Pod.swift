@@ -245,6 +245,7 @@ public struct ValidationChecks: Sendable {
     public let tests: Bool?
     public let lint: Bool?
     public let sast: Bool?
+    public let dependencyAudit: DependencyAuditResponse?
     public let review: Bool?
     public let setupOutput: String?
     public let buildOutput: String?
@@ -276,7 +277,8 @@ public struct ValidationChecks: Sendable {
     public let correctionMessage: String?
     public init(
         smoke: Bool, reusedEvidence: [String: ReusedValidationEvidenceResponse] = [:], setup: Bool? = nil, build: Bool? = nil,
-        tests: Bool? = nil, lint: Bool? = nil, sast: Bool? = nil, review: Bool? = nil,
+        tests: Bool? = nil, lint: Bool? = nil, sast: Bool? = nil,
+        dependencyAudit: DependencyAuditResponse? = nil, review: Bool? = nil,
         setupOutput: String? = nil, buildOutput: String? = nil, testOutput: String? = nil,
         lintOutput: String? = nil, sastOutput: String? = nil,
         reviewIssues: [String]? = nil, reviewFindings: [ValidationFindingResponse]? = nil, reviewCouncil: ReviewCouncil? = nil,
@@ -299,6 +301,7 @@ public struct ValidationChecks: Sendable {
         self.reusedEvidence = reusedEvidence
         self.setup = setup; self.smoke = smoke; self.build = build
         self.tests = tests; self.lint = lint; self.sast = sast
+        self.dependencyAudit = dependencyAudit
         self.review = review ?? Self.failedReviewInfrastructureState(reviewSkipKind)
         self.setupOutput = setupOutput
         self.buildOutput = buildOutput; self.testOutput = testOutput
@@ -327,12 +330,13 @@ public struct ValidationChecks: Sendable {
         }
     }
 
-    public var validationPhaseCount: Int { 9 }
+    public var validationPhaseCount: Int { dependencyAudit == nil ? 9 : 10 }
 
     public var allPassed: Bool {
         infrastructureFailure == nil
         && (setup ?? true) && smoke && (build ?? true) && (tests ?? true)
         && (lint ?? true) && (sast ?? true) && (review ?? true) && (factValidation ?? true)
+        && dependencyAudit?.thresholdFailed != true
     }
 }
 
@@ -537,6 +541,7 @@ public struct ValidationProgress: Sendable {
     public var test: ValidationPhaseState
     public var lint: ValidationPhaseState
     public var sast: ValidationPhaseState
+    public var dependencyAudit = ValidationPhaseState.notStarted
     public var health: ValidationPhaseState
     public var pages: ValidationPhaseState
     public var facts: ValidationPhaseState
@@ -550,6 +555,7 @@ public struct ValidationProgress: Sendable {
     public var testOutput: String?           // combined stdout/stderr
     public var lintOutput: String?           // lint stdout/stderr
     public var sastOutput: String?           // SAST stdout/stderr
+    public var dependencyAuditResult: DependencyAuditResponse?
     public var healthDetail: HealthCheckDetail?
     public var pageDetails: [PageDetail]?
     public var factChecks: [FactCheckDetail]?
@@ -584,6 +590,7 @@ public struct ValidationProgress: Sendable {
         case .test:    return test
         case .lint:    return lint
         case .sast:    return sast
+        case .dependencyAudit: return dependencyAudit
         case .health:  return health
         case .pages:   return pages
         case .facts:   return facts
@@ -598,6 +605,7 @@ public struct ValidationProgress: Sendable {
         || test.status == .running
         || lint.status == .running
         || sast.status == .running
+        || dependencyAudit.status == .running
         || health.status == .running
         || pages.status == .running
         || facts.status == .running
@@ -637,6 +645,7 @@ public struct ValidationProgress: Sendable {
         case .test:    test    = s
         case .lint:    lint    = s
         case .sast:    sast    = s
+        case .dependencyAudit: dependencyAudit = s
         case .health:  health  = s
         case .pages:   pages   = s
         case .facts:   facts   = s
@@ -678,6 +687,9 @@ public struct ValidationProgress: Sendable {
         case .sast:
             sast = ValidationPhaseState(status: ps, duration: result.sastResult?.duration)
             sastOutput = result.sastResult.flatMap { $0.output.isEmpty ? nil : $0.output }
+        case .dependencyAudit:
+            dependencyAudit = ValidationPhaseState(status: ps)
+            dependencyAuditResult = result.dependencyAuditResult
         case .health:
             health = ValidationPhaseState(status: ps, duration: result.healthResult?.duration)
             if let h = result.healthResult {

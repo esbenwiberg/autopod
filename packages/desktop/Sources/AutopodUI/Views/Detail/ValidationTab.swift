@@ -488,6 +488,7 @@ public struct ValidationTab: View {
       tests: mapTriState(response.test?.status),
       lint: mapTriState(response.lint?.status),
       sast: mapTriState(response.sast?.status),
+      dependencyAudit: response.dependencyAudit,
       review: mapTriState(response.taskReview?.status),
       setupOutput: setupOutput,
       buildOutput: buildOutput,
@@ -536,10 +537,35 @@ public struct ValidationTab: View {
 
   private var displayedPhases: [ValidationPhase] {
     var phases: [ValidationPhase] = [.setup, .lint, .sast, .build, .test, .health, .pages, .facts, .review]
+    if displayedDependencyAudit != nil || progress?.dependencyAudit.status == .running {
+      phases.insert(.dependencyAudit, at: 3)
+    }
     if pod.pod.advisoryBrowserQaEnabled == true || displayedAdvisoryQa != nil {
       phases.append(.advisory)
     }
     return phases
+  }
+
+  private var displayedDependencyAudit: DependencyAuditResponse? {
+    if selectedHistory == nil, pod.status == .validating { return progress?.dependencyAuditResult }
+    return displayedChecks?.dependencyAudit ?? progress?.dependencyAuditResult
+  }
+
+  private var dependencyAuditPresentation: DependencyAuditPresentation? {
+    displayedDependencyAudit.map {
+      DependencyAuditPresentation(
+        result: $0,
+        executionFailed: dependencyAuditExecutionFailure != nil
+          || (progress?.dependencyAudit.status == .failed && !$0.thresholdFailed)
+      )
+    }
+  }
+
+  private var dependencyAuditExecutionFailure: ValidationInfrastructureFailureResponse? {
+    if selectedHistory == nil, pod.status == .validating { return nil }
+    guard let failure = displayedChecks?.infrastructureFailure,
+          failure.phase == ValidationPhase.dependencyAudit.rawValue else { return nil }
+    return failure
   }
 
   /// The phase to show in the detail panel — user pick, then auto-running, else nil.
@@ -592,6 +618,9 @@ public struct ValidationTab: View {
 
   /// Per-phase status, derived from either live progress or the final checks result.
   private func phaseStatus(_ phase: ValidationPhase) -> PhaseStatus {
+    if phase == .dependencyAudit {
+      return dependencyAuditPresentation?.status ?? progress?.dependencyAudit.status ?? .notStarted
+    }
     if displayedChecks?.infrastructureFailure?.phase == phase.rawValue { return .failed }
     if let p = progress { return p.state(for: phase).status }
     guard let c = displayedChecks else { return .notStarted }
@@ -606,6 +635,8 @@ public struct ValidationTab: View {
       return switch c.lint { case true: .passed; case false: .failed; default: .skipped }
     case .sast:
       return switch c.sast { case true: .passed; case false: .failed; default: .skipped }
+    case .dependencyAudit:
+      return .notStarted
     case .health:
       if let h = c.healthCheck {
         switch h.status {
@@ -644,6 +675,7 @@ public struct ValidationTab: View {
   }
 
   private func phaseState(_ phase: ValidationPhase) -> ValidationPhaseState {
+    if phase == .dependencyAudit { return ValidationPhaseState(status: phaseStatus(phase)) }
     if phase == .review {
       let presentation = reviewPhasePresentation(
         progress: progress,
@@ -656,6 +688,7 @@ public struct ValidationTab: View {
   }
 
   private func chipSubLabel(_ phase: ValidationPhase) -> String? {
+    if phase == .dependencyAudit { return dependencyAuditPresentation?.label }
     if let p = progress {
       switch phase {
       case .pages:
@@ -1108,7 +1141,8 @@ public struct ValidationTab: View {
             phase: phase,
             state: hasAnyData ? phaseState(phase) : ValidationPhaseState(status: .notStarted),
             isSelected: displayPhase == phase,
-            subLabel: chipSubLabel(phase)
+            subLabel: chipSubLabel(phase),
+            warning: phase == .dependencyAudit && dependencyAuditPresentation?.warning == true
           ) {
             selectedPhase = selectedPhase == phase ? nil : phase
           }
@@ -1126,7 +1160,8 @@ public struct ValidationTab: View {
               phase: phase, state: phaseState(phase), isSelected: displayPhase == phase,
               subLabel: phaseState(phase).status != .running || phase == .review && progress?.reviewProgress != nil
                 ? chipSubLabel(phase) : nil,
-              timing: phaseTiming(phase)
+              timing: phaseTiming(phase),
+              warning: phase == .dependencyAudit && dependencyAuditPresentation?.warning == true
             ) { selectedPhase = phase }
             .id(phase)
           }.padding(.vertical, 2)
@@ -1314,6 +1349,7 @@ public struct ValidationTab: View {
       case .test:    testDetail
       case .lint:    lintDetail
       case .sast:    sastDetail
+      case .dependencyAudit: dependencyAuditDetail
       case .health:  healthDetail
       case .pages:   pagesDetail
       case .facts:   factsDetail
@@ -1463,6 +1499,42 @@ public struct ValidationTab: View {
       if let output, !output.isEmpty {
         outputBlock(title: "Security Scan Output", text: output, expanded: $expandedSastOutput, color: status.color)
       }
+    }
+  }
+
+  @ViewBuilder
+  private var dependencyAuditDetail: some View {
+    if let result = displayedDependencyAudit, let presentation = dependencyAuditPresentation {
+      VStack(alignment: .leading, spacing: 10) {
+        Label(presentation.label, systemImage: presentation.warning ? "exclamationmark.circle.fill" : presentation.status.icon)
+          .foregroundStyle(presentation.warning ? Color.orange : presentation.status.color)
+        if let failure = dependencyAuditExecutionFailure {
+          Text(failure.executionSummary).font(.caption)
+        } else if result.status == "incomplete" {
+          Text("npm audit did not return a complete report.").font(.caption).foregroundStyle(.secondary)
+        }
+        if result.totalFindings > 0 {
+          Text("\(result.totalFindings) vulnerable packages · Fail validation at \(result.failOn.capitalized)")
+            .font(.caption).foregroundStyle(.secondary)
+          ForEach(Array(result.findings.enumerated()), id: \.offset) { _, finding in
+            VStack(alignment: .leading, spacing: 4) {
+              Text(finding.package).font(.callout.weight(.medium))
+              Text("\(finding.severity.capitalized) · \(DependencyAuditPresentation.fixLabel(finding.fix))")
+                .font(.caption).foregroundStyle(.secondary)
+              if !finding.advisories.isEmpty {
+                Text(finding.advisories.joined(separator: ", "))
+                  .font(.caption.monospaced()).foregroundStyle(.secondary)
+              }
+            }
+          }
+          if result.totalFindings > result.findings.count {
+            Text("Showing \(result.findings.count) of \(result.totalFindings) packages.")
+              .font(.caption).foregroundStyle(.secondary)
+          }
+        }
+      }
+    } else {
+      ProgressView("Running npm audit…").controlSize(.small)
     }
   }
 
@@ -2975,6 +3047,36 @@ private struct ReviewFindingItem: Identifiable {
   let location: String?
 }
 
+struct DependencyAuditPresentation {
+  let result: DependencyAuditResponse
+  var executionFailed = false
+
+  var status: PhaseStatus {
+    if executionFailed || result.thresholdFailed { return .failed }
+    return .passed
+  }
+
+  var warning: Bool { status == .passed && result.status != "clean" }
+
+  var label: String {
+    if executionFailed { return "Execution failed" }
+    if result.thresholdFailed { return "Threshold reached" }
+    switch result.status {
+    case "clean": return "Clean"
+    case "findings": return "Findings"
+    default: return "Incomplete"
+    }
+  }
+
+  static func fixLabel(_ fix: String) -> String {
+    switch fix {
+    case "available": return "Fix available"
+    case "none_reported": return "No fix reported"
+    default: return "Fix status unknown"
+    }
+  }
+}
+
 // MARK: - PhaseChip
 
 private struct PhaseChip: View {
@@ -2983,6 +3085,7 @@ private struct PhaseChip: View {
   let state: ValidationPhaseState
   let isSelected: Bool
   let subLabel: String?
+  var warning = false
   let action: () -> Void
 
   var body: some View {
@@ -2994,9 +3097,9 @@ private struct PhaseChip: View {
               .controlSize(.small)
               .frame(width: 20, height: 20)
           } else {
-            Image(systemName: state.status.icon)
+            Image(systemName: warning ? "exclamationmark.circle.fill" : state.status.icon)
               .font(.system(size: 15, weight: .medium))
-              .foregroundStyle(state.status.color)
+              .foregroundStyle(warning ? Color.orange : state.status.color)
           }
         }
         .frame(width: 20, height: 20)
@@ -3008,7 +3111,7 @@ private struct PhaseChip: View {
         if let sub = subLabel {
           Text(sub)
             .font(.system(size: 9))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(warning ? Color.orange : Color.secondary)
         } else {
           Text(" ")
             .font(.system(size: 9))

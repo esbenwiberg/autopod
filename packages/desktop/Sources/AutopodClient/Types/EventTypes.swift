@@ -35,6 +35,7 @@ public struct RawSystemEvent: Codable, Sendable {
   public let testResult: TestResultResponse?
   public let lintResult: LintResultResponse?
   public let sastResult: SastResultResponse?
+  public let dependencyAuditResult: DependencyAuditResponse?
   public let healthResult: HealthResultResponse?
   public let pageResults: [PageResultResponse]?
   public let factResult: FactValidationResponse?
@@ -79,6 +80,7 @@ public enum ValidationPhase: String, Sendable, CaseIterable {
   case setup
   case lint
   case sast
+  case dependencyAudit = "dependency-audit"
   case build
   case test
   case health
@@ -94,6 +96,7 @@ public enum ValidationPhase: String, Sendable, CaseIterable {
     case .test: return "Tests"
     case .lint: return "Lint"
     case .sast: return "SAST"
+    case .dependencyAudit: return "Dependency Audit"
     case .health: return "Health"
     case .pages: return "Pages"
     case .facts: return "Facts"
@@ -114,6 +117,7 @@ public struct ValidationPhaseResult: Sendable {
   public let testResult: TestResultResponse?
   public let lintResult: LintResultResponse?
   public let sastResult: SastResultResponse?
+  public let dependencyAuditResult: DependencyAuditResponse?
   public let healthResult: HealthResultResponse?
   public let pageResults: [PageResultResponse]?
   public let factResult: FactValidationResponse?
@@ -127,6 +131,7 @@ public struct ValidationPhaseResult: Sendable {
     testResult = raw.testResult
     lintResult = raw.lintResult
     sastResult = raw.sastResult
+    dependencyAuditResult = raw.dependencyAuditResult
     healthResult = raw.healthResult
     pageResults = raw.pageResults
     factResult = raw.factResult

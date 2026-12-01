@@ -6,6 +6,14 @@ A repository owns source identity and project setups. An environment owns softwa
 
 Images are identified by software configuration. Changing repository, AI account or container size does not create a different software identity. Repository preparation and caches remain scoped to the enrolled repository and selected setup.
 
+## Enable npm dependency auditing
+
+In the desktop repository editor, open **Project setups**, select the setup, and open **Validation**. Set **Dependency audit tool** to **npm**. In the setup JSON, the equivalent is `"dependencyAudit": { "tool": "npm" }`. Omit the field for **Off**. **Fail validation at** defaults to **Never** and can be set to **Critical**, **High**, **Moderate**, or **Low**. A launch freezes the selected policy for normal validation and revalidation.
+
+The check runs `npm audit --json --audit-level=low` after setup in the configured working directory, using the pod's network and registry settings. Use npm 7 or newer and prepare the npm lockfile in that directory. If your SAST command combines npm audit with checks such as Gitleaks, remove the npm audit invocation and keep the other checks in the SAST command.
+
+Findings and incomplete reports appear under **Dependency Audit** in Validation and under **Security** in Readiness. High and critical findings and incomplete reports require human review. Low and moderate findings are informational unless they meet your configured failure threshold. A confirmed finding that meets the threshold fails validation even when npm reports no fix. Autopod records fix availability for review.
+
 ## Author reusable presets
 
 Reuse before creating: use `ap preset list --kind environment --json` (or `workflow`

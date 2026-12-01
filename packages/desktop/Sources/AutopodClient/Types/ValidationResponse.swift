@@ -123,6 +123,7 @@ public struct ValidationResponse: Codable, Sendable {
   public let test: TestResultResponse?
   public let lint: LintResultResponse?
   public let sast: SastResultResponse?
+  public let dependencyAudit: DependencyAuditResponse?
   public let factValidation: FactValidationResponse?
   public let taskReview: TaskReviewResponse?
   public let advisoryBrowserQa: AdvisoryBrowserQaResponse?
@@ -134,6 +135,22 @@ public struct ValidationResponse: Codable, Sendable {
   public let infrastructureFailure: ValidationInfrastructureFailureResponse?
   public let overall: String  // "pass" | "fail"
   public let duration: Int
+}
+
+public struct DependencyAuditResponse: Codable, Sendable {
+  public let status: String
+  public let failOn: String
+  public let thresholdFailed: Bool
+  public let highestSeverity: String?
+  public let totalFindings: Int
+  public let findings: [DependencyAuditFindingResponse]
+}
+
+public struct DependencyAuditFindingResponse: Codable, Sendable {
+  public let package: String
+  public let severity: String
+  public let advisories: [String]
+  public let fix: String
 }
 
 public struct StoredValidationResponse: Codable, Sendable, Identifiable {
