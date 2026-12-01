@@ -27,7 +27,9 @@ const settingsSchema = z
     receiptPath: absolutePath,
     migrationsPath: absolutePath.optional(),
     restartProof: z.boolean().default(false),
-    uninterruptedProof: z.enum(['continuation', 'child', 'cancellation']).optional(),
+    uninterruptedProof: z
+      .enum(['continuation', 'child', 'cancellation', 'single-agent'])
+      .optional(),
     providerAccountId: z.string().regex(/^[a-z0-9._-]{1,80}$/),
     image: z.string().regex(/^[a-z0-9-]+\.azurecr\.io\/autopod\/environment@sha256:[a-f0-9]{64}$/),
     runtimeVersion: z.string().regex(/^\d+\.\d+\.\d+$/),

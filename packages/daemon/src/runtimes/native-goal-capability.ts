@@ -23,13 +23,13 @@ const uninterruptedChecks = z.strictObject({
   continuation: z.literal(true),
   terminalEvidence: z.literal(true),
   cancellation: z.literal(true),
-  usageIncludingEvaluator: z.literal(true),
   confirmedTermination: z.literal(true),
 });
 /** Operator-supplied acceptance only. A limited receipt claims neither resume nor daemon recovery. */
 export const nativeGoalEvidenceSchema = z.union([
   goalEvidenceIdentity.extend({
     checks: uninterruptedChecks.extend({
+      usageIncludingEvaluator: z.literal(true),
       resume: z.literal(true),
       daemonRecovery: z.literal(true),
     }),
@@ -40,7 +40,10 @@ export const nativeGoalEvidenceSchema = z.union([
     runtime: z.literal('codex'),
     environmentImageKey: z.string().regex(/^[a-f0-9]{64}$/),
     model: z.string().min(1),
-    checks: uninterruptedChecks,
+    checks: uninterruptedChecks.extend({
+      rootThreadUsage: z.literal(true),
+      delegationDisabled: z.literal(true),
+    }),
   }),
 ]);
 export type NativeGoalEvidence = z.infer<typeof nativeGoalEvidenceSchema>;

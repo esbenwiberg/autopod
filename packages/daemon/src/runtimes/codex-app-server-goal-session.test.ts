@@ -248,6 +248,35 @@ describe('native Codex Goal session', () => {
     await expect(session.reconcileUsage()).rejects.toThrow('USAGE_THREAD_TREE_INCOMPLETE');
   });
 
+  it('checks single-agent feature state before inference and fails closed on child usage', async () => {
+    const { client } = fixture();
+    const original = client.request.getMockImplementation();
+    client.request.mockImplementation(async (method, params) =>
+      method === 'experimentalFeature/list'
+        ? {
+            data: [
+              { name: 'multi_agent', enabled: false },
+              { name: 'multi_agent_v2', enabled: false },
+            ],
+            nextCursor: null,
+          }
+        : original?.(method, params),
+    );
+    const session = new CodexAppServerGoalSession(
+      client,
+      { model: 'model', cwd: '/', developerInstructions: '', singleAgent: true },
+      undefined,
+      undefined,
+      async () => ({ rootTokens: 100, childTokens: 10, childThreads: 1 }),
+    );
+    await session.open(null);
+    expect(client.request).toHaveBeenLastCalledWith('experimentalFeature/list', {
+      threadId: 'native',
+      limit: 512,
+    });
+    await expect(session.get()).rejects.toThrow('SINGLE_AGENT_DESCENDANT_USAGE');
+  });
+
   it('does not acknowledge native completion when the root turn boundary is lost', async () => {
     const { client } = fixture();
     client.events = async function* () {

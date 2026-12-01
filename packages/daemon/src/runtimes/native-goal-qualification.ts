@@ -8,6 +8,7 @@ import { verifyAgentCli } from './agent-cli-preflight.js';
 import { CodexAppServerClient } from './codex-app-server-client.js';
 import { CodexAppServerGoalSession } from './codex-app-server-goal-session.js';
 import { inspectCodexGoalThreadUsage } from './codex-goal-thread-usage.js';
+import { singleAgentGoalCliArgs } from './codex-single-agent-goal.js';
 import { inspectNativeGoal } from './inspect-native-goal.js';
 import { nativeGoalImageDigest } from './native-goal-capability.js';
 import {
@@ -25,7 +26,7 @@ const continuationObjective =
   'On the first turn, write READY to goal-proof-before. End that turn normally, leaving this Goal active. As soon as an automatic turn starts and READY exists, write DONE to goal-proof-after and mark the Goal complete. Do not use any child agent or network.';
 const childObjective =
   'Use exactly one non-forked child agent, with low reasoning, to answer 2 + 2 without tools. Wait for its answer just once. If it says 4, finish. Do not start a second child or use network.';
-export type UninterruptedGoalProof = 'continuation' | 'child' | 'cancellation';
+export type UninterruptedGoalProof = 'continuation' | 'child' | 'cancellation' | 'single-agent';
 const cancelObjective =
   'Keep the goal active until the operator cancels it. Do not invoke tools or mark the Goal complete.';
 
@@ -57,6 +58,7 @@ export async function qualifyNativeGoal(input: {
   ): void;
 }) {
   const { manager, containerId, deadline } = input;
+  const singleAgent = input.uninterrupted === 'single-agent';
   const guard = () => {
     if (Date.now() >= deadline) throw new Error('QUALIFICATION_DEADLINE');
   };
@@ -113,6 +115,7 @@ export async function qualifyNativeGoal(input: {
         '-c',
         'cli_auth_credentials_store="ephemeral"',
         ...(lowEffort ? ['-c', 'model_reasoning_effort="low"'] : []),
+        ...(singleAgent ? singleAgentGoalCliArgs : []),
         '-c',
         `sqlite_home="${HOME}/sessions/.autopod-goal-state"`,
         'app-server',
@@ -146,6 +149,7 @@ export async function qualifyNativeGoal(input: {
         model: input.model,
         cwd: WORKSPACE,
         externalSandbox: true,
+        singleAgent,
         developerInstructions:
           'This is a fixed runtime check in a disposable, empty workspace. Follow only the qualification objective.',
       },
@@ -217,13 +221,18 @@ export async function qualifyNativeGoal(input: {
   };
   const cancel = async () => {
     const next = await open();
-    await next.session.open(null);
+    const cancellationThread = await next.session.open(null);
     if ((await next.session.start(cancelObjective, 3000)).state !== 'active')
       throw new Error('QUALIFICATION_CANCEL_START_NOT_ACTIVE');
     await next.session.clear();
     if (await next.session.get()) throw new Error('QUALIFICATION_CLEAR_UNCONFIRMED');
     await terminate(manager);
     guard();
+    if (!singleAgent) return 0;
+    const usage = await inspectCodexGoalThreadUsage(manager, containerId, cancellationThread);
+    if (usage?.childThreads || usage?.childTokens)
+      throw new Error('QUALIFICATION_SINGLE_AGENT_CHILD_USAGE');
+    return usage?.rootTokens ?? 0;
   };
   try {
     if (input.uninterrupted === 'cancellation') {
@@ -238,6 +247,7 @@ export async function qualifyNativeGoal(input: {
     }
     if (input.uninterrupted) {
       const scenario = input.uninterrupted;
+      const continuation = scenario !== 'child';
       let rootId: string | undefined;
       const turns = new Set<string>();
       const running = await open(
@@ -256,12 +266,12 @@ export async function qualifyNativeGoal(input: {
         true,
       );
       rootId = await running.session.open(null);
-      const objective = scenario === 'continuation' ? continuationObjective : childObjective;
+      const objective = continuation ? continuationObjective : childObjective;
       if ((await running.session.start(objective, 50_000)).state !== 'active')
         throw new Error('QUALIFICATION_START_NOT_ACTIVE');
       const threadId = rootId;
       await observeUntil(running.session, async (value) => {
-        if (scenario === 'continuation') return value.state === 'achieved';
+        if (continuation) return value.state === 'achieved';
         // Stop as soon as there is actual child usage. The child test does not
         // need the root to finish the objective or consume another model turn.
         if (!value.cumulativeTokens) return false;
@@ -269,7 +279,7 @@ export async function qualifyNativeGoal(input: {
         return !!live?.childThreads && live.childTokens > 0;
       });
       if (
-        scenario === 'continuation' &&
+        continuation &&
         (!(await marker(afterFile, 'DONE')) ||
           turns.size < 2 ||
           !(await marker(beforeFile, 'READY')))
@@ -280,7 +290,7 @@ export async function qualifyNativeGoal(input: {
       const tree = await inspectCodexGoalThreadUsage(manager, containerId, rootId);
       if (
         !final ||
-        (scenario === 'continuation' && final.state !== 'achieved') ||
+        (continuation && final.state !== 'achieved') ||
         !tree ||
         !tree.rootTokens ||
         tree.rootTokens + tree.childTokens !== final.cumulativeTokens
@@ -296,20 +306,29 @@ export async function qualifyNativeGoal(input: {
           observedTokens: final.cumulativeTokens,
         },
       );
+      let cancellationTokens: number | undefined;
+      if (singleAgent) {
+        if (final.cumulativeTokens >= 110_000)
+          throw new Error('QUALIFICATION_NO_CANCELLATION_ALLOWANCE');
+        cancellationTokens = await cancel();
+        if (final.cumulativeTokens + cancellationTokens >= 120_000)
+          throw new Error('QUALIFICATION_BUDGET_STOP');
+      }
       return {
         imageDigest: expected,
         runtimeVersion: cliVersion,
         model: input.model,
         scenario,
         uninterruptedTurns: turns.size,
+        ...(cancellationTokens === undefined ? {} : { cancellationTokens }),
         fullThreadTokens: final.cumulativeTokens,
         ...tree,
         checks: {
           start: true,
-          ...(scenario === 'continuation'
-            ? { continuation: true, terminalEvidence: true }
-            : { childUsage: true }),
-          fullThreadUsage: true,
+          ...(continuation ? { continuation: true, terminalEvidence: true } : { childUsage: true }),
+          ...(singleAgent
+            ? { cancellation: true, delegationDisabled: true, rootThreadUsage: true }
+            : { fullThreadUsage: true }),
           confirmedTermination: true,
         },
       };

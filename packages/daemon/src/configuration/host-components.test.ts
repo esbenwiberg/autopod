@@ -216,8 +216,13 @@ describe('configuration host composition', () => {
       const {
         resume: _resume,
         daemonRecovery: _daemonRecovery,
+        usageIncludingEvaluator: _evaluator,
         ...limited
-      } = record.checks as typeof record.checks & { resume?: true; daemonRecovery?: true };
+      } = record.checks as typeof record.checks & {
+        resume?: true;
+        daemonRecovery?: true;
+        usageIncludingEvaluator?: true;
+      };
       settings.nativeGoalEvidence.splice(0, 1, {
         ...record,
         backend: 'sandbox',
@@ -225,7 +230,7 @@ describe('configuration host composition', () => {
         scope: 'run-only',
         model: 'gpt-6.1-sol',
         environmentImageKey: frozen.resolvedEnvironment.imageKey,
-        checks: limited,
+        checks: { ...limited, rootThreadUsage: true, delegationDisabled: true },
       });
       expect(await components.routes.capabilities()).toMatchObject({
         nativeGoals: [{ scope: 'run-only', model: 'gpt-6.1-sol' }],

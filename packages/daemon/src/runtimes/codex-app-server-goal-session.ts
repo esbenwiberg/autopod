@@ -9,6 +9,7 @@ import {
   codexGoalObservation,
   codexNativeGoalSchema,
 } from './codex-native-goal.js';
+import { assertSingleAgentGoalFeatures } from './codex-single-agent-goal.js';
 
 const responseSchema = z.object({ goal: codexNativeGoalSchema.nullable() });
 export interface CodexGoalThreadConfig {
@@ -17,6 +18,7 @@ export interface CodexGoalThreadConfig {
   developerInstructions: string;
   /** Hosted sandbox already enforces the pod boundary, matching ordinary Codex tasks. */
   externalSandbox?: boolean;
+  singleAgent?: boolean;
 }
 
 /** Native APIs only. Version/backend capability proof is required before constructing for a pod. */
@@ -59,6 +61,8 @@ export class CodexAppServerGoalSession implements NativeGoalSession {
     });
     await this.client.notify('initialized');
     await this.authenticate?.();
+    if (sessionId && this.config.singleAgent)
+      throw new CodexRpcError('SINGLE_AGENT_RESUME_DISABLED');
     if (sessionId) {
       // Native resume restores active Goals and may start an idle turn immediately.
       // Read and pause the unloaded persisted Goal before loading the thread. These
@@ -89,6 +93,7 @@ export class CodexAppServerGoalSession implements NativeGoalSession {
     if (sessionId && response.thread.id !== sessionId) throw new CodexRpcError('SESSION_MISMATCH');
     this.threadId = response.thread.id;
     this.rolloutPath = response.thread.path ?? this.rolloutPath;
+    if (this.config.singleAgent) await assertSingleAgentGoalFeatures(this.client, this.threadId);
     return this.threadId;
   }
   async get(): Promise<NativeGoalObservation | null> {
@@ -160,6 +165,8 @@ export class CodexAppServerGoalSession implements NativeGoalSession {
         if (usage.threadId === this.id()) {
           // Resume can replay earlier root notifications; the cumulative maximum advances.
           this.threadTokens = Math.max(this.threadTokens, usage.tokenUsage.total.totalTokens);
+        } else if (this.config.singleAgent) {
+          throw new CodexRpcError('SINGLE_AGENT_DESCENDANT_USAGE');
         } else if (!this.readThreadTree) {
           throw new CodexRpcError('SESSION_MISMATCH');
         }
@@ -265,6 +272,8 @@ export class CodexAppServerGoalSession implements NativeGoalSession {
       const usage = await this.readThreadTree(this.id());
       // A new zero-use thread may not have flushed its metadata yet.
       if (!usage && (!final || !(nativeTokens || this.threadTokens || this.childTokens))) return;
+      if (this.config.singleAgent && (usage?.childThreads || usage?.childTokens))
+        throw new CodexRpcError('SINGLE_AGENT_DESCENDANT_USAGE');
       if (
         !usage ||
         usage.childThreads < this.childThreads ||

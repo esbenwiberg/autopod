@@ -45,7 +45,13 @@ describe('native Goal capability evidence', () => {
       model: 'gpt-6.2-sol',
       environmentImageKey: imageKey,
     };
-    const { resume: _resume, daemonRecovery: _daemonRecovery, ...checks } = evidence.checks;
+    const {
+      resume: _resume,
+      daemonRecovery: _daemonRecovery,
+      usageIncludingEvaluator: _evaluator,
+      ...uninterrupted
+    } = evidence.checks;
+    const checks = { ...uninterrupted, rootThreadUsage: true, delegationDisabled: true };
     const receipt = { ...evidence, ...binding, scope: 'run-only', checks };
     expect(nativeGoalCapability(binding, [receipt])).toMatchObject({ available: false });
     expect(nativeGoalCapability(binding, [receipt], false, 'run-only')).toMatchObject({
@@ -65,7 +71,7 @@ describe('native Goal capability evidence', () => {
     expect(
       nativeGoalCapability(
         binding,
-        [{ ...receipt, checks: { ...checks, usageIncludingEvaluator: false } }],
+        [{ ...receipt, checks: { ...checks, delegationDisabled: false } }],
         false,
         'run-only',
       ),

@@ -358,6 +358,12 @@ export function createHostConfigurationComponents(
             );
           // Older snapshots lacked an admission pin. Their observed image/version is
           // still checked by the runtime; never rebind those snapshots at resume.
+          if (config.nativeGoalRunOnly && (config.worker || config.ai.main.failover.length))
+            configurationError(
+              'Single-agent Native Goals do not support worker delegation or provider failover',
+              'GOAL_UNAVAILABLE',
+              409,
+            );
           const reference = config.nativeGoalImage;
           const digest = reference && nativeGoalImageDigest(reference, config.execution.target);
           for (const route of goalRoutes(config)) {

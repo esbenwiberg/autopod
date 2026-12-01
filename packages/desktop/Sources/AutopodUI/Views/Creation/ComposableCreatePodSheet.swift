@@ -475,7 +475,7 @@ public struct ComposableCreatePodSheet: View {
         if let preview {
           Text("\(preview.mainModel) · \(preview.executionTarget) · \(preview.memoryGb.map { ExecutionMemoryLabel.text(memoryGb: $0, backend: ExecutionMemoryLabel.backend(actions.capabilities, target: preview.executionTarget)) } ?? "default GB") · \(preview.intent.capitalized)")
           if preview.nativeGoalRunOnly {
-            Text("Single-run Native Goal. It can’t resume if paused or interrupted.")
+            Text("Single-agent Native Goal. No delegation or resume.")
               .font(.caption).foregroundStyle(.secondary)
           }
           if enrolled { enrollmentSummary }
