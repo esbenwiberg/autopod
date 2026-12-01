@@ -24,6 +24,14 @@ import {
   type RetainedPrevalidationSource,
   retainedPrevalidationSource,
 } from './retained-prevalidation-source.js';
+import type { SavedCheckpointCapture } from './saved-checkpoint-capture.js';
+import {
+  createSavedHostChecksEvidence,
+  SAVED_HOST_CHECKS_HOLD,
+  SAVED_HOST_CHECKS_MODE,
+  type SavedHostOutcome,
+  type SavedHostPrepared,
+} from './saved-host-checks-evidence.js';
 import { assertStalledRecoveryResourceAvailable } from './stalled-worker-recovery-repository.js';
 
 export type { CheckpointRecoveryRequest } from '@autopod/shared';
@@ -99,8 +107,15 @@ export interface CheckpointRecoveryBinding {
   head: string;
   repository: string;
   cycle: number;
-  resultHash: string;
+  /** Null only for saved-host checks: no preexisting validation result exists. */
+  resultHash: string | null;
   configurationHash: string;
+  /** Stored with a permanent old-reader block, never an ordinary checked event. */
+  savedHostChecks?: {
+    mode: typeof SAVED_HOST_CHECKS_MODE;
+    capture: SavedCheckpointCapture;
+    selection: string;
+  };
   /** Frozen rewrite ownership, not permission to use ordinary continuation. */
   approvalRewrite?: {
     id: string;
@@ -138,6 +153,7 @@ export function isOrdinaryRetainedContinuation(record: CheckpointRecoveryRecord)
   return (
     Boolean(record.binding.continuation) &&
     !record.binding.continuation?.infrastructure &&
+    !record.binding.savedHostChecks &&
     !record.binding.approvalRewrite &&
     !record.originalEvidence.prevalidationSource
   );
@@ -184,6 +200,7 @@ export interface CheckpointRecoveryRecord {
     prevalidationSource?: RetainedPrevalidationSource;
   };
   createdAt: string;
+  savedHost?: { prepared: SavedHostPrepared | null; outcome: SavedHostOutcome | null };
   prepared: PreparedCheckpoint | null;
   selected: {
     head: string;
@@ -347,6 +364,7 @@ export function checkpointDetachedWakeup(
 }
 
 export function createRetainedCheckpointRepository(db: Database.Database) {
+  const savedHost = createSavedHostChecksEvidence(db);
   /** Diagnostic projection only: neither settlement nor selection/admission evidence.
    * Bound fields inside SQLite before crossing into JS; never load whole payloads.
    * Keep this independent of originalEvidence and its immutable hash meaning.
@@ -501,10 +519,30 @@ export function createRetainedCheckpointRepository(db: Database.Database) {
     const reconciled: CheckpointOutcomeReceipt | null = outcome
       ? JSON.parse(outcome.evidence)
       : null;
+    const binding = JSON.parse(raw.binding) as CheckpointRecoveryBinding;
+    const blocked = event<CheckpointRecoveryRecord['blocked']>('blocked');
+    if (
+      'savedHostChecks' in binding &&
+      (binding.savedHostChecks?.mode !== SAVED_HOST_CHECKS_MODE ||
+        binding.resultHash !== null ||
+        binding.continuation?.reviewPolicy !== 'independent-v1' ||
+        blocked?.code !== SAVED_HOST_CHECKS_HOLD ||
+        events.some((row) => row.kind === 'checked') ||
+        reconciled)
+    )
+      checkpointError('Unknown or invalid saved-host checks ownership', SAVED_HOST_CHECKS_HOLD);
     return {
       ...raw,
       actor: JSON.parse(raw.actor),
-      binding: JSON.parse(raw.binding),
+      binding,
+      ...(binding.savedHostChecks
+        ? {
+            savedHost: {
+              prepared: savedHost.readEvent<SavedHostPrepared>(id, 'prepared'),
+              outcome: savedHost.readEvent<SavedHostOutcome>(id, 'outcome'),
+            },
+          }
+        : {}),
       originalEvidence: JSON.parse(raw.originalEvidence),
       prepared: event('prepared'),
       selected: (() => {
@@ -516,7 +554,7 @@ export function createRetainedCheckpointRepository(db: Database.Database) {
       activated: event('activated'),
       checking: event('checking'),
       checked: event<CheckpointRecoveryRecord['checked']>('checked') ?? reconciled?.checked ?? null,
-      blocked: event('blocked'),
+      blocked,
       reconciled,
       ...(JSON.parse(raw.binding).continuation?.infrastructure
         ? {
@@ -717,11 +755,11 @@ export function createRetainedCheckpointRepository(db: Database.Database) {
       if (
         scope(db).getStore() !== row.id ||
         row.podId !== podId ||
-        record.blocked ||
+        (record.blocked && (!record.savedHost || record.savedHost.outcome)) ||
         (record.activated &&
           (!pod ||
             pod.generation !== record.activated.generation ||
-            pod.worktreePath !== record.prepared?.worktree ||
+            pod.worktreePath !== (record.savedHost?.prepared ?? record.prepared)?.worktree ||
             pod.containerId === record.containerId))
       )
         checkpointError(
@@ -851,11 +889,11 @@ export function createRetainedCheckpointRepository(db: Database.Database) {
         scope(db).getStore() !== record.id ||
         !record.checking ||
         record.checked ||
-        record.blocked ||
+        (record.blocked && (!record.savedHost || record.savedHost.outcome)) ||
         record.generation + 1 !== pod.lifecycleGeneration ||
         record.activated?.generation !== pod.lifecycleGeneration ||
         record.checking.generation !== pod.lifecycleGeneration ||
-        record.prepared?.worktree !== pod.worktreePath ||
+        (record.savedHost?.prepared ?? record.prepared)?.worktree !== pod.worktreePath ||
         pod.status !== 'validating' ||
         !pod.containerId ||
         pod.containerId === record.containerId
@@ -930,6 +968,158 @@ export function createRetainedCheckpointRepository(db: Database.Database) {
       );
     },
     assertAvailable,
+    savedHost,
+    claimSavedHost(input: {
+      id: string;
+      pod: Pod;
+      actor: Extract<OperatorActor, { type: 'human' }>;
+      requestHash: string;
+      reason: string;
+      binding: CheckpointRecoveryBinding;
+      assertCurrent(): void;
+    }) {
+      return db
+        .transaction(() => {
+          const { id, pod, actor, requestHash, reason, binding } = input;
+          if (get(id))
+            checkpointError(
+              'Saved-host checks request already exists',
+              'CHECKPOINT_RECOVERY_CONFLICT',
+            );
+          input.assertCurrent();
+          assertAvailableForClaim(pod.id);
+          const source = binding.savedHostChecks?.capture;
+          if (
+            !source ||
+            binding.savedHostChecks?.mode !== SAVED_HOST_CHECKS_MODE ||
+            !pod.containerId ||
+            !pod.worktreePath ||
+            pod.userId !== actor.userId
+          )
+            checkpointError('Invalid source claim');
+          savedHost.assertOriginal(pod, source);
+          savedHost.assertRefusal(source);
+          db.prepare(
+            'INSERT INTO retained_checkpoint_recoveries VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+          ).run(
+            id,
+            pod.id,
+            source.taskId,
+            source.generation,
+            source.allocationId,
+            JSON.stringify(['saved-host-checks-v1', source.resourceScope, source.allocationId]),
+            pod.worktreePath,
+            requestHash,
+            JSON.stringify(actor),
+            reason,
+            JSON.stringify(binding),
+            JSON.stringify({ result: null, preSubmitReview: pod.preSubmitReview }),
+            new Date().toISOString(),
+          );
+          // Preceding binaries recognize this existing permanent block. No newer
+          // projection can turn it into conventional checked/releasable work.
+          db.prepare(
+            'INSERT INTO retained_checkpoint_recovery_events(recovery_id,kind,evidence,created_at) VALUES(?,?,?,?)',
+          ).run(
+            id,
+            'blocked',
+            JSON.stringify({ code: SAVED_HOST_CHECKS_HOLD }),
+            new Date().toISOString(),
+          );
+        })
+        .immediate();
+    },
+    advanceSavedHost(id: string, generation: number, kind: 'activated' | 'checking') {
+      const record = get(id);
+      if (
+        !record?.savedHost?.prepared ||
+        scope(db).getStore() !== id ||
+        !db.inTransaction ||
+        record.savedHost.outcome ||
+        generation !== record.generation + 1 ||
+        (kind === 'activated' ? record.activated : !record.activated || record.checking)
+      )
+        checkpointError('Saved-host checks ownership or phase changed', SAVED_HOST_CHECKS_HOLD);
+      db.prepare(
+        'INSERT INTO retained_checkpoint_recovery_events(recovery_id,kind,evidence,created_at) VALUES(?,?,?,?)',
+      ).run(id, kind, JSON.stringify({ generation }), new Date().toISOString());
+    },
+    savedHostCandidateCustody(id: string, resourceScope: () => string | undefined) {
+      const current = (containerId: string | null) => {
+        const record = get(id);
+        const source = record?.binding.savedHostChecks?.capture;
+        if (
+          !record?.savedHost?.prepared ||
+          !source ||
+          !record.checking ||
+          record.savedHost.outcome ||
+          !record.activated ||
+          scope(db).getStore() !== id ||
+          resourceScope() !== source.resourceScope ||
+          !db
+            .prepare(`SELECT 1 FROM pods WHERE id=? AND status='provisioning'
+              AND lifecycle_generation=? AND execution_target='sandbox' AND container_id IS ?
+              AND worktree_path=? AND launch_config_digest=?`)
+            .get(
+              record.podId,
+              record.activated.generation,
+              containerId,
+              record.savedHost.prepared.worktree,
+              source.launchDigest,
+            )
+        )
+          checkpointError('Saved-host candidate custody changed', 'SAVED_HOST_CANDIDATE_STALE');
+        assertAvailable(record.podId);
+        return record;
+      };
+      const record = current(null);
+      return {
+        requestHash: record.requestHash,
+        assertCurrent: () => {
+          current(null);
+        },
+        acceptCreated: db.transaction((containerId: string) => {
+          const recovering = current(null);
+          if (
+            !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(containerId) ||
+            db
+              .prepare(`SELECT 1 FROM pods WHERE lower(container_id)=lower(?)
+                UNION ALL SELECT 1 FROM retained_checkpoint_recoveries WHERE lower(container_id)=lower(?) LIMIT 1`)
+              .get(containerId, containerId)
+          )
+            checkpointError(
+              'Create did not return a distinct unowned Sandbox',
+              SAVED_HOST_CHECKS_HOLD,
+            );
+          assertCheckpointResourceNotRetained(db, containerId);
+          const bound = db
+            .prepare(
+              `UPDATE pods SET container_id=?, updated_at=? WHERE id=? AND container_id IS NULL`,
+            )
+            .run(containerId, new Date().toISOString(), recovering.podId);
+          if (bound.changes !== 1)
+            checkpointError('Could not retain saved-host candidate', SAVED_HOST_CHECKS_HOLD);
+        }).immediate,
+        assertCandidate: (containerId: string) => {
+          current(containerId);
+        },
+      };
+    },
+    appendSavedHost(
+      id: string,
+      event: 'prepared' | 'outcome',
+      evidence: SavedHostPrepared | SavedHostOutcome,
+    ) {
+      const record = get(id);
+      if (
+        !record?.savedHost ||
+        record.savedHost.outcome ||
+        scope(db).getStore() !== id ||
+        !db.inTransaction
+      )
+        checkpointError('Saved-host checks ownership changed', SAVED_HOST_CHECKS_HOLD);
+      savedHost.appendEvent(id, event, evidence);
+    },
     list(podId: string) {
       return (
         db

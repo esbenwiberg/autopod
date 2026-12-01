@@ -459,6 +459,7 @@ export function createLocalValidationEngine(
         checkAbort();
         try {
           if (config.artifactSource) await config.artifactSource.verify();
+          else if (config.verifyFreshSavedSource) await config.verifyFreshSavedSource();
           else if (!config.reviewOnly) await resetWorktreeToHead(containerManager, config, log);
         } catch (err) {
           const resetInfrastructureFailure = classifyValidationInfrastructureFailure(
@@ -953,7 +954,11 @@ export function createLocalValidationEngine(
                 ...reviewRun,
                 skipReason: `${reviewRun.skipReason} — ${REVIEW_RETRY_BLOCKED}: ${retryBlocker}. Reconcile with \`ap reviewer-runs ${config.podId}\`.`,
               };
-          } else if (!useCanonicalCouncil && isReviewInfrastructureFailure(reviewRun)) {
+          } else if (
+            !config.verifyFreshSavedSource &&
+            !useCanonicalCouncil &&
+            isReviewInfrastructureFailure(reviewRun)
+          ) {
             log?.warn(
               {
                 podId: config.podId,

@@ -7,7 +7,10 @@ import {
 } from '@autopod/shared';
 import { DefaultAzureCredential } from '@azure/identity';
 import type { Logger } from 'pino';
-import type { ContainerStartOptions } from '../interfaces/container-manager.js';
+import type {
+  ContainerStartOptions,
+  RetainedSandboxCreate,
+} from '../interfaces/container-manager.js';
 import {
   ExecNotDispatchedError,
   isObservedExitCode,
@@ -340,14 +343,31 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     return requiredId(disk, 'disk image');
   }
 
+  async createRetainedSandbox(
+    options: CreateSandboxOptions,
+    custody: RetainedSandboxCreate,
+  ): Promise<string> {
+    custody.assertCurrent();
+    const label = managedDigestLabel(`sha256:${custody.requestHash}`);
+    return this.createSandboxWithCustody(options, custody, label);
+  }
+
   async createSandbox(options: CreateSandboxOptions): Promise<string> {
+    return this.createSandboxWithCustody(options);
+  }
+
+  private async createSandboxWithCustody(
+    options: CreateSandboxOptions,
+    custody?: RetainedSandboxCreate,
+    label?: string,
+  ): Promise<string> {
     if (options.managedSpecDigest) managedDigestLabel(options.managedSpecDigest);
     await this.ensureSandboxGroup();
     const diskImage = this.config.readyDiskImageId
       ? await this.requireReadyDiskImage(options.image, this.config.readyDiskImageId)
       : await this.ensureDiskImage(options.image);
     const diskImageId = requiredId(diskImage, 'disk image');
-    const sandbox = await this.createSandboxFromDiskImage(diskImageId, options);
+    const sandbox = await this.createSandboxFromDiskImage(diskImageId, options, custody, label);
     return requiredId(sandbox, 'sandbox');
   }
 
@@ -582,6 +602,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
           json: body,
           timeoutMs: bounded ? undefined : options?.timeoutMs,
           singleAttempt: bounded || options?.singleAttempt,
+          rejectRedirect: options?.rejectRedirect,
           ...(bounded
             ? {
                 signal: AbortSignal.timeout(boundedTimeout),
@@ -1378,6 +1399,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       okStatuses: [200, 201, 204],
       timeoutMs: options?.timeoutMs,
       singleAttempt: options?.singleAttempt,
+      rejectRedirect: options?.rejectRedirect,
       beforeSend: options?.beforeSend,
     });
   }
@@ -1998,6 +2020,8 @@ export class AzureSandboxApiClient implements SandboxApiClient {
   private async createSandboxFromDiskImage(
     diskImageId: string,
     options: CreateSandboxOptions,
+    custody?: RetainedSandboxCreate,
+    label?: string,
   ): Promise<SandboxResponse> {
     this.logger.info({ diskImageId, tier: options.tier }, 'Creating Azure sandbox from disk image');
     const initial = await this.requestData<SandboxResponse>(
@@ -2016,20 +2040,47 @@ export class AzureSandboxApiClient implements SandboxApiClient {
             purpose: 'autopod-sandbox',
             managedBy: 'autopod',
             podId: options.podId,
+            ...(label ? { savedHostRequest: label } : {}),
             ...(options.managedSpecDigest
               ? { executionSpecDigest: managedDigestLabel(options.managedSpecDigest) }
               : {}),
           },
         },
         singleAttempt:
-          Boolean(options.managedSpecDigest) || this.config.readyDiskImageId !== undefined,
+          Boolean(custody || options.managedSpecDigest) ||
+          this.config.readyDiskImageId !== undefined,
+        ...(custody ? { beforeSend: custody.assertCurrent, rejectRedirect: true } : {}),
         timeoutMs: CREATE_REQUEST_TIMEOUT_MS,
       },
     );
     const id = requiredId(initial, 'sandbox');
+    // Bind before the first provider poll. The binder rejects aliases to the
+    // original/another owner, so those IDs do not receive even a status read.
+    custody?.acceptCreated(id);
+    const assertCandidate = custody ? () => custody.assertCandidate(id) : undefined;
     this.logger.info({ sandboxId: id, diskImageId }, 'Azure sandbox create accepted');
     return this.pollState(
-      () => this.getSandbox(id),
+      async () => {
+        if (!custody) return this.getSandbox(id);
+        const sandbox = await this.getSandbox(id, {
+          beforeSend: assertCandidate,
+          beforeObserve: assertCandidate,
+          rejectRedirect: true,
+        });
+        const labels = sandbox.labels ?? sandbox.properties?.labels;
+        if (
+          sandbox.id !== id ||
+          labels?.savedHostRequest !== label ||
+          labels?.podId !== options.podId ||
+          labels?.managedBy !== 'autopod'
+        )
+          throw new AutopodError(
+            'Sandbox create identity could not be verified',
+            'SAVED_HOST_CANDIDATE_UNVERIFIED',
+            409,
+          );
+        return sandbox;
+      },
       (sandbox) => sandbox.state === 'Running',
       `sandbox ${id}`,
       (sandbox) => sandbox.state === 'Failed' || sandbox.state === 'Deleting',
@@ -2208,7 +2259,9 @@ export class AzureSandboxApiClient implements SandboxApiClient {
           method,
           headers,
           body: options.json !== undefined ? JSON.stringify(options.json) : options.body,
-          ...(options.boundedJsonBytes !== undefined ? { redirect: 'error' as const } : {}),
+          ...(options.boundedJsonBytes !== undefined || options.rejectRedirect
+            ? { redirect: 'error' as const }
+            : {}),
           signal:
             options.signal && controller
               ? AbortSignal.any([options.signal, controller.signal])
@@ -2228,6 +2281,17 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       }
 
       options.onResponse?.(response);
+      if (
+        options.rejectRedirect &&
+        (response.redirected || (response.status >= 300 && response.status < 400))
+      ) {
+        void response.body?.cancel().catch(() => {});
+        throw new AutopodError(
+          'Sandbox transport redirect refused',
+          'AZURE_SANDBOX_REDIRECT_REFUSED',
+          409,
+        );
+      }
 
       // Do not read or log an error body, inspect clones, follow redirects, or
       // back off/retry a bounded collection. Its caller owns reconciliation.
@@ -2433,6 +2497,7 @@ interface RequestOptions {
   timeoutMs?: number;
   raw?: boolean;
   rawUrl?: boolean;
+  rejectRedirect?: boolean;
   boundedJsonBytes?: number;
 }
 

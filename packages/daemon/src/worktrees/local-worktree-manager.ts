@@ -1268,10 +1268,15 @@ export class LocalWorktreeManager implements WorktreeManager {
     }
   }
 
-  async getChangedPathsAgainstBase(worktreePath: string, baseBranch: string): Promise<string[]> {
-    // Prefer origin/<base> so a long-lived pod does not claim newly-integrated base commits
-    // as its own work merely because the local base ref is stale.
-    const base = await this.resolveMergeBase(worktreePath, baseBranch, true);
+  async getChangedPathsAgainstBase(
+    worktreePath: string,
+    baseBranch: string,
+    exactBase?: string,
+  ): Promise<string[]> {
+    // The isolated saved-host checkout has no remote or base refs.
+    if (exactBase && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(exactBase))
+      throw new Error('Exact base commit required');
+    const base = exactBase ?? (await this.resolveMergeBase(worktreePath, baseBranch, true));
     if (!base) {
       throw new Error(`Could not resolve merge-base for '${baseBranch}'`);
     }

@@ -1,5 +1,5 @@
 import { AutopodError } from '@autopod/shared';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { PodManager } from '../../pods/pod-manager.js';
 import { observeCheckpointSelection } from '../../pods/retained-checkpoint-recovery.js';
@@ -23,10 +23,63 @@ export function checkpointRecoveryRoutes(
     | 'getApprovalSourceRewrite'
   > &
     Partial<
-      Pick<PodManager, 'inspectRetainedContinuation' | 'previewRetainedChecks' | 'getSession'>
+      Pick<
+        PodManager,
+        | 'inspectRetainedContinuation'
+        | 'previewRetainedChecks'
+        | 'getSession'
+        | 'inspectSavedHostChecks'
+        | 'selectSavedHostChecks'
+        | 'observeSavedHostChecks'
+      >
     >,
 ) {
   const params = z.object({ podId: z.string().min(1).max(128) });
+  if (
+    manager.inspectSavedHostChecks &&
+    manager.selectSavedHostChecks &&
+    manager.observeSavedHostChecks
+  ) {
+    const actor = (request: FastifyRequest) => {
+      const user = request.user;
+      if (!user?.oid || !['delegated-user', 'local-dev'].includes(user.operatorPrincipal ?? ''))
+        throw new AutopodError('Authenticated delegated human required', 'FORBIDDEN', 403);
+      return { type: 'human' as const, userId: user.oid };
+    };
+    const exactId = z.string().regex(/^[a-zA-Z0-9-]{1,64}$/);
+    const sequence = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+    app.get('/pods/:podId/saved-host-checks', async (request, reply) => {
+      const { podId } = params.parse(request.params);
+      const human = actor(request);
+      const query = z
+        .object({ sequence: z.coerce.number().pipe(sequence) })
+        .strict()
+        .parse(request.query);
+      reply.header('Cache-Control', 'no-store');
+      return manager.inspectSavedHostChecks?.(podId, query.sequence, human);
+    });
+    app.get('/pods/:podId/saved-host-checks/:requestId', async (request, reply) => {
+      const { podId, requestId } = params.extend({ requestId: exactId }).parse(request.params);
+      reply.header('Cache-Control', 'no-store');
+      return manager.observeSavedHostChecks?.(podId, requestId, actor(request));
+    });
+    app.post('/pods/:podId/saved-host-checks', async (request, reply) => {
+      const { podId } = params.parse(request.params);
+      const human = actor(request);
+      const input = z
+        .object({
+          id: exactId,
+          sequence,
+          expectedBinding: z.string().regex(/^[a-f0-9]{64}$/),
+          acceptUnknownSandboxChanges: z.literal(true),
+          reason: z.string().trim().min(10).max(4000),
+        })
+        .strict()
+        .parse(request.body);
+      const output = await manager.selectSavedHostChecks?.(podId, input, human);
+      return reply.header('Cache-Control', 'no-store').code(202).send(output);
+    });
+  }
   const buildOnlyKeys = z
     .array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/))
     .min(1)

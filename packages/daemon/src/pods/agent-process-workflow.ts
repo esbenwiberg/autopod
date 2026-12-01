@@ -787,6 +787,8 @@ export function createAgentProcessWorkflow(
         await releaseZeroWorkFailure(podId, lifecycleGeneration, containerId);
       }
     } catch (err) {
+      // Exact saved-host ownership, not ordinary provisioning retry or recovery.
+      if (podRepo.retainedCheckpoints?.latest(podId)?.savedHost) throw err;
       if (err instanceof RetainedCheckpointReportsError) throw err;
       if (err instanceof AgentContinuationSupersededError) return;
       if (!ownsLifecycle(podId, lifecycleGeneration, null)) {

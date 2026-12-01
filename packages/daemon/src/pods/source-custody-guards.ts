@@ -50,6 +50,17 @@ export function assertPublicationMutationAllowed(db: Database.Database, podId: s
     );
 }
 export function assertSourceResourceReleasable(db: Database.Database, containerId: string): void {
+  if (
+    db
+      .prepare(`SELECT 1 FROM retained_checkpoint_recoveries r LEFT JOIN pods p ON p.id=r.pod_id
+    WHERE json_type(r.binding,'$.savedHostChecks') IS NOT NULL
+      AND (lower(r.container_id)=lower(?) OR lower(p.container_id)=lower(?)) LIMIT 1`)
+      .get(containerId, containerId)
+  )
+    sourceAdoptionError(
+      'Saved-host source and candidate remain in custody.',
+      'SAVED_HOST_CHECKS_ONLY',
+    );
   createApprovalSourceRewriteRepository(db).assertReleasable(containerId);
   for (const row of db.prepare('SELECT id FROM pods WHERE container_id=?').all(containerId) as {
     id: string;
@@ -183,6 +194,11 @@ function assertSourceDeliveryEligibility(
   if (currentGeneration !== undefined && readCodexFinalProofHold(db, podId, currentGeneration))
     codexFinalProofHeld();
   const recovery = createRetainedCheckpointRepository(db).latest(podId);
+  if (recovery?.savedHost)
+    sourceAdoptionError(
+      'Saved-host checks never authorize approval or delivery.',
+      'SAVED_HOST_CHECKS_ONLY',
+    );
   if (recovery?.binding.continuation) {
     const current = db
       .prepare(

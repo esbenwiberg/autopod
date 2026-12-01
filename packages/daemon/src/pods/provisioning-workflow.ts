@@ -185,6 +185,24 @@ export function createProvisioningWorkflow(deps: ProvisioningLiveDependencies, c
     const containerResult = await container.prepareContainer(workspaceResult);
     if (containerResult.kind === 'halted') return containerResult;
     const populationResult = await population.populateWorkspace(containerResult);
+    if (podRepo.retainedCheckpoints?.latest(input.podId)?.savedHost) {
+      assertCurrent();
+      return {
+        kind: 'ready',
+        prepared: {
+          ...populationResult,
+          systemInstructions: '',
+          secretEnv: {},
+          mcpServers: [],
+          providerResult: {
+            env: {},
+            containerFiles: [],
+            secretFiles: [],
+            requiresPostExecPersistence: false,
+          },
+        },
+      };
+    }
     const materialsResult = await materials.prepareSessionMaterials(populationResult);
     if (materialsResult.kind === 'halted') return materialsResult;
     assertCurrent();

@@ -1,5 +1,6 @@
 import { readFile, rm } from 'node:fs/promises';
 import {
+  AutopodError,
   DEFAULT_MAX_PR_FIX_ATTEMPTS,
   PROVIDER_FAILOVER_HANDOFF_PATH,
   WORKSPACE_PI_HANDOFF_PATH,
@@ -66,6 +67,47 @@ export function createProvisioningWorkspacePopulation(
     const { emitStatus } = input.run;
     const setupTimeout = (localTimeout: number) =>
       provisioningExecTimeout(pod.executionTarget, localTimeout);
+    const assertCandidate = input.assertSavedHostCandidate;
+    if (assertCandidate || podRepo.retainedCheckpoints?.latest(podId)?.savedHost) {
+      if (!assertCandidate || !containerManager.execRetainedSandbox)
+        throw new AutopodError(
+          'Owned Sandbox materialization is unavailable',
+          'SAVED_HOST_CHECKS_ONLY',
+          409,
+        );
+      assertCandidate();
+      // Work only with the separately uploaded private bare store. No baked
+      // source, original worktree, remote, alternates, or agent inputs survive.
+      const cloned = await containerManager.execRetainedSandbox(
+        containerId,
+        [
+          'sh',
+          '-ceu',
+          [
+            'test -d /workspace && test ! -L /workspace',
+            'find /workspace -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +',
+            'GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file git clone --no-local --template= --branch "$1" -- /mnt/saved-checkout.git /workspace',
+            'git -C /workspace remote remove origin',
+            'test ! -e /workspace/.git/objects/info/alternates',
+            'mkdir -p /workspace/.git/info',
+            "printf '/.autopod/evidence/\\n/.autopod/screenshots/\\n' > /workspace/.git/info/exclude",
+          ].join('; '),
+          'autopod-saved-host-checkout',
+          pod.branch,
+        ],
+        { cwd: '/', assertCurrent: assertCandidate },
+      );
+      assertCandidate();
+      if (cloned.exitCode !== 0)
+        throw new Error('Fresh saved-host checkout materialization failed');
+      pod = transition(pod, 'running', {
+        containerId,
+        worktreePath,
+        previewUrl: null,
+        runningAt: new Date().toISOString(),
+      });
+      return { ...input, kind: 'ready' as const, pod, launchConfig, profile };
+    }
     // Copy worktree content from bind mount to container's native filesystem.
     // VirtioFS bind mounts break getcwd() on Docker Desktop for Mac — overlayfs does not.
     // Dependency/tooling caches are intentionally skipped: they contain native binaries

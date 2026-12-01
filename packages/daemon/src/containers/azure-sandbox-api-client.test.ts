@@ -834,6 +834,85 @@ describe('AzureSandboxApiClient', () => {
     });
   });
 
+  it.each([
+    'accepted',
+    'wrong-label',
+    'alias',
+    'rejected',
+  ] as const)('retained Sandbox create: %s checks custody before polling and never replays the create', async (outcome) => {
+    const requestHash = 'f'.repeat(64);
+    const label = `s${Buffer.from(requestHash, 'hex').toString('base64url')}s`;
+    const { client, requests } = makeClient(
+      [
+        { status: 200, body: [] },
+        { status: 200, body: { id: 'disk' } },
+        { status: 200, body: { id: 'disk', status: { state: 'Ready' } } },
+        outcome === 'rejected'
+          ? { status: 429 }
+          : { status: 200, body: { id: outcome === 'alias' ? 'original' : 'candidate' } },
+        {
+          status: 200,
+          body: {
+            id: 'candidate',
+            state: 'Running',
+            labels: {
+              savedHostRequest: outcome === 'wrong-label' ? 'other' : label,
+              podId: 'pod-1',
+              managedBy: 'autopod',
+            },
+          },
+        },
+      ],
+      { assumeGroupExists: true, retry: { baseDelayMs: 0, maxAttempts: 3 } },
+    );
+    let bound: string | null = null;
+    const acceptCreated = vi.fn((id: string) => {
+      expect(requests.filter((r) => r.url.includes('/sandboxes/'))).toHaveLength(0);
+      if (id === 'original') throw new Error('original is not a candidate');
+      bound = id;
+    });
+    const assertCandidate = vi.fn((id: string) => {
+      expect(bound).toBe(id);
+    });
+    const create = client.createRetainedSandbox(
+      {
+        image: 'mcr.microsoft.com/example:latest',
+        podId: 'pod-1',
+        tier: 'S',
+        egressPolicy: { defaultAction: 'Deny', hostRules: [] },
+      },
+      {
+        requestHash,
+        assertCurrent: () => {
+          expect(bound).toBeNull();
+        },
+        acceptCreated,
+        assertCandidate,
+      },
+    );
+    if (outcome === 'accepted') await expect(create).resolves.toBe('candidate');
+    else await expect(create).rejects.toThrow();
+    const puts = requests.filter((r) => r.url.includes('/sandboxes?') && r.init?.method === 'PUT');
+    expect(puts).toHaveLength(1);
+    expect(puts[0]?.init?.redirect).toBe('error');
+    expect(jsonBody(puts[0] ?? failRequest())).toMatchObject({
+      labels: { savedHostRequest: label, podId: 'pod-1' },
+    });
+    if (outcome === 'rejected') expect(acceptCreated).not.toHaveBeenCalled();
+    else
+      expect(acceptCreated).toHaveBeenCalledExactlyOnceWith(
+        outcome === 'alias' ? 'original' : 'candidate',
+      );
+    if (outcome === 'accepted' || outcome === 'wrong-label') {
+      expect(assertCandidate).toHaveBeenCalledWith('candidate');
+      expect(requests.filter((r) => r.url.includes('/sandboxes/candidate?'))).toHaveLength(1);
+    } else {
+      expect(assertCandidate).not.toHaveBeenCalled();
+      expect(requests.filter((r) => r.url.includes('/sandboxes/'))).toHaveLength(0);
+    }
+    expect(requests.every((r) => r.init?.method !== 'DELETE')).toBe(true);
+  });
+
   it('allows disk image creation requests up to 15 minutes', async () => {
     vi.useFakeTimers();
     try {

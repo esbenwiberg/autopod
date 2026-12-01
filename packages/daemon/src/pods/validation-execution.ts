@@ -162,10 +162,12 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
     const cm = containerManagerFactory.get(
       validationConfig.executionTarget ?? podRepo.getOrThrow(podId).executionTarget,
     );
-    validationConfig.captureEvidenceIdentity ??= createValidationIdentityCollector(
-      cm,
-      validationConfig,
-    );
+    const savedHostChecks = Boolean(podRepo.retainedCheckpoints?.latest(podId)?.savedHost);
+    if (!savedHostChecks)
+      validationConfig.captureEvidenceIdentity ??= createValidationIdentityCollector(
+        cm,
+        validationConfig,
+      );
 
     const infrastructureBackoffs = retrySource.validationInfrastructureRetryBackoffMs ?? [
       1_000, 5_000,
@@ -310,7 +312,8 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
         }
         const verifyRepair = async () => {
           if (
-            (memoryRecovery ||
+            (savedHostChecks ||
+              memoryRecovery ||
               (repair &&
                 isOrdinaryRetainedContinuation(repair) &&
                 !podRepo.retainedCoding?.get(repair.id)) ||
@@ -357,8 +360,8 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
                 ...infrastructureBackoffs,
               ])
             : null;
-        if (bindDocker && !admission)
-          throw new TaskRetryBlockedError('Docker checks require a durable validation admission');
+        if ((bindDocker || savedHostChecks) && !admission)
+          throw new TaskRetryBlockedError('Checks require a durable validation admission');
         let dispatchId: string | null | undefined = null;
         if (admission && retryLedger) {
           try {
@@ -415,8 +418,8 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
                 attempt,
                 bindDocker ? resourceScope : cm.executionResourceScope,
               );
-              if (bindDocker && !dispatchId)
-                throw new TaskRetryBlockedError('Exact Docker validation dispatch is unavailable');
+              if ((bindDocker || savedHostChecks) && !dispatchId)
+                throw new TaskRetryBlockedError('Exact validation dispatch is unavailable');
               if (recoveryBudget) {
                 if (!dispatchId)
                   throw new TaskRetryBlockedError(
@@ -469,7 +472,7 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
               'after repository preparation',
             );
           const checkedSource = observation?.source;
-          if (checkedSource && admission && validationConfig.reviewSource)
+          if (!savedHostChecks && checkedSource && admission && validationConfig.reviewSource)
             sourceAdmission = podRepo.validationSources?.begin(
               sourcePod,
               resolveEffectiveBoundProfile(sourcePod),
@@ -483,6 +486,10 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
           )
             throw new TaskRetryBlockedError('Docker engine/resource changed before checks');
           ownership.assertCurrent();
+          if (savedHostChecks) {
+            await verifyRepair();
+            validationConfig.verifyFreshSavedSource = verifyRepair;
+          }
           engineStarted = true;
           result = await validationEngine.validate(
             withReviewerLaunchPreflight(
@@ -673,6 +680,7 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
       let result = await runValidation();
       for (const [index, waitMs] of infrastructureBackoffs.entries()) {
         if (
+          savedHostChecks ||
           retainedBudgetWasSelected ||
           requiresValidationSettlement({ lastValidationResult: result }) ||
           !result.infrastructureFailure?.retryable ||

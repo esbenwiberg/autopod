@@ -35,6 +35,7 @@ import type {
   ExposedPort,
   ExposePortOptions,
   FileWriteOptions,
+  RetainedSandboxCreate,
   StreamingExecResult,
   TerminalSession,
   TerminalSessionOptions,
@@ -101,6 +102,21 @@ export interface SandboxContainerManagerOptions {
 }
 
 const SANDBOX_VOLUME_EXTRACT_TIMEOUT_MS = 5 * 60 * 1000;
+// One native bounded result only. Expiry holds the resource; no supervisor cleanup or replay.
+const RETAINED_SANDBOX_MUTATION_TIMEOUT_MS = 30_000;
+
+async function retainedMutation<T>(
+  assertCurrent: () => void,
+  dispatch: () => Promise<T>,
+): Promise<T> {
+  assertCurrent();
+  try {
+    return await dispatch();
+  } finally {
+    assertCurrent();
+  }
+}
+
 const SANDBOX_VOLUME_UPLOAD_CHUNK_BYTES = 64 * 1024 * 1024;
 const SANDBOX_VOLUME_ARCHIVE_ATTEMPTS = 3;
 const SANDBOX_ARCHIVE_UID = 1000;
@@ -382,6 +398,50 @@ export class SandboxContainerManager implements ContainerManager {
       }
     }
     return metadata;
+  }
+
+  async spawnRetainedSandbox(
+    config: ContainerSpawnConfig,
+    custody: RetainedSandboxCreate,
+  ): Promise<string> {
+    const [volume, ...extras] = config.volumes ?? [];
+    if (
+      !this.client.createRetainedSandbox ||
+      this.client.supportsBoundedExec !== true ||
+      !volume ||
+      extras.length ||
+      !volume.readOnly ||
+      volume.container !== '/mnt/saved-checkout.git' ||
+      !lstatSync(volume.host).isDirectory()
+    )
+      throw new AutopodError(
+        'Retained Sandbox creation unavailable',
+        'SAVED_HOST_CHECKS_ONLY',
+        409,
+      );
+    assertRegistryQualifiedImage(config.image);
+    const tier = resolveSandboxTier(config.memoryBytes, this.defaultTier);
+    const egressPolicy = egressPolicyForMode(config.networkPolicyMode, config.allowedHosts ?? []);
+    custody.assertCurrent();
+    const id = await this.client.createRetainedSandbox(
+      {
+        image: config.image,
+        tier,
+        egressPolicy,
+        env: config.env,
+        podId: config.podId,
+      },
+      custody,
+    );
+    const assertCandidate = () => custody.assertCandidate(id);
+    assertCandidate();
+    this.egressPolicies.set(id, egressPolicy);
+    // Never use ordinary spawn's delete-on-upload-failure block: a created
+    // resource or an uncertain create/upload stays under the saved-host hold.
+    config.onProgress?.('Uploading exact saved source to retained Sandbox…');
+    await this.uploadPath(id, volume.host, volume.container, 0, false, assertCandidate);
+    assertCandidate();
+    return id;
   }
 
   async spawn(config: ContainerSpawnConfig): Promise<string> {
@@ -853,6 +913,38 @@ for root in sys.argv[1:]:
     return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
   }
 
+  async execRetainedSandbox(
+    containerId: string,
+    command: string[],
+    options: { assertCurrent(): void; cwd?: string; user?: string },
+  ): Promise<ExecResult> {
+    if (this.client.supportsBoundedExec !== true)
+      throw new AutopodError(
+        'Observed retained Sandbox exec is unavailable',
+        'EXEC_OUTPUT_BOUND_UNSUPPORTED',
+        409,
+      );
+    const assertCurrent = () => {
+      options.assertCurrent();
+      if (this.managedDatabase)
+        assertFinalizationResourceAvailable(this.managedDatabase, containerId);
+    };
+    const result = await retainedMutation(assertCurrent, () =>
+      this.client.exec(containerId, command, {
+        cwd: options.cwd,
+        user: options.user,
+        timeoutMs: RETAINED_SANDBOX_MUTATION_TIMEOUT_MS,
+        maxOutputBytes: 32 * 1024,
+        singleAttempt: true,
+        rejectRedirect: true,
+        beforeSend: assertCurrent,
+      }),
+    );
+    if (!isObservedExitCode(result.exitCode))
+      throw new AutopodError('Retained Sandbox exec exit unverified', 'EXEC_EXIT_UNVERIFIED', 409);
+    return result;
+  }
+
   async execObserved(
     containerId: string,
     command: string[],
@@ -1119,8 +1211,11 @@ for root in sys.argv[1:]:
     containerPath: string,
     volumeIndex: number,
     workspaceExclusions = true,
+    assertCurrent?: () => void,
   ): Promise<void> {
     const stat = lstatSync(hostPath);
+    if (assertCurrent && !stat.isDirectory())
+      throw new Error('Retained Sandbox upload store changed');
     if (stat.isDirectory()) {
       const startedAt = Date.now();
       const archive = await this.createVolumeArchive(hostPath, workspaceExclusions);
@@ -1138,30 +1233,41 @@ for root in sys.argv[1:]:
           archive.content.byteLength <= this.volumeUploadChunkBytes
             ? archivePath
             : `${archivePath}.part-${part.toString().padStart(4, '0')}`;
-        await this.client.writeFile(sandboxId, partPath, archive.content.subarray(offset, end));
+        const content = archive.content.subarray(offset, end);
+        if (assertCurrent)
+          await retainedMutation(assertCurrent, () =>
+            this.client.writeFile(sandboxId, partPath, content, {
+              beforeSend: assertCurrent,
+              singleAttempt: true,
+              rejectRedirect: true,
+            }),
+          );
+        else await this.client.writeFile(sandboxId, partPath, content);
         archiveParts.push(partPath);
       }
 
-      const extraction = await this.client.exec(
-        sandboxId,
+      const command = [
+        'sh',
+        '-c',
         [
-          'sh',
-          '-c',
-          [
-            'destination=$1; archive=$2; shift 2',
-            'mkdir -p -- "$destination" || exit $?',
-            'if [ "$#" -eq 1 ] && [ "$1" = "$archive" ]; then source=$archive; else cat -- "$@" > "$archive" || exit $?; source=$archive; fi',
-            'tar -xzf "$source" -C "$destination"; status=$?',
-            'rm -f -- "$archive" "$@"',
-            'exit $status',
-          ].join('; '),
-          'autopod-volume-extract',
-          normalizeSandboxPath(containerPath),
-          archivePath,
-          ...archiveParts,
-        ],
-        { user: 'root', timeoutMs: SANDBOX_VOLUME_EXTRACT_TIMEOUT_MS },
-      );
+          'destination=$1; archive=$2; shift 2',
+          'mkdir -p -- "$destination" || exit $?',
+          'if [ "$#" -eq 1 ] && [ "$1" = "$archive" ]; then source=$archive; else cat -- "$@" > "$archive" || exit $?; source=$archive; fi',
+          'tar -xzf "$source" -C "$destination"; status=$?',
+          'rm -f -- "$archive" "$@"',
+          'exit $status',
+        ].join('; '),
+        'autopod-volume-extract',
+        normalizeSandboxPath(containerPath),
+        archivePath,
+        ...archiveParts,
+      ];
+      const extraction = assertCurrent
+        ? await this.execRetainedSandbox(sandboxId, command, { user: 'root', assertCurrent })
+        : await this.client.exec(sandboxId, command, {
+            user: 'root',
+            timeoutMs: SANDBOX_VOLUME_EXTRACT_TIMEOUT_MS,
+          });
       if (extraction.exitCode !== 0) {
         throw new Error(
           `Sandbox volume extraction failed for ${containerPath} (exit ${extraction.exitCode}): ${(

@@ -151,6 +151,7 @@ export async function captureReviewSource(
   limit: number | undefined,
   since: string | undefined,
   log?: { warn(details: object, message: string): void },
+  exactBase = false,
 ) {
   try {
     const before = await manager.inspectSourceAdoption?.(worktreePath, branch);
@@ -159,7 +160,11 @@ export async function captureReviewSource(
       manager.getCommitLog(worktreePath, base, undefined, since),
     ]);
     const changedPathsAgainstBase = manager.getChangedPathsAgainstBase
-      ? await manager.getChangedPathsAgainstBase(worktreePath, base)
+      ? await manager.getChangedPathsAgainstBase(
+          worktreePath,
+          base,
+          ...(exactBase && since ? [since] : []),
+        )
       : parseDiffFilePaths(diff);
     const after = await manager.inspectSourceAdoption?.(worktreePath, branch);
     let reviewSource: { head: string; tree: string } | undefined;

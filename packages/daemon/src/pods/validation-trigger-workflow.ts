@@ -53,6 +53,12 @@ import { waitForContainerReachable } from './workspace-transfer.js';
 export function createValidationTriggerWorkflow(
   deps: ValidationWorkflowLiveDependencies,
   captured: ValidationTriggerCaptured,
+  savedHostOwner?: () =>
+    | Pick<
+        ReturnType<typeof import('./saved-host-checks.js').createSavedHostChecks>,
+        'verify' | 'finish'
+      >
+    | undefined,
 ) {
   const {
     buildManualReworkReason,
@@ -128,6 +134,14 @@ export function createValidationTriggerWorkflow(
     assertExecutionTerminationVerified(podId);
     assertNoInfrastructureBlocker(podRepo, podId);
     let pod = podRepo.getOrThrow(podId);
+    const isSavedHost = Boolean(podRepo.retainedCheckpoints?.latest(podId)?.savedHost);
+    const savedHost = isSavedHost ? savedHostOwner?.() : undefined;
+    if (isSavedHost && (!savedHost || !options?.validationOnly || options.force))
+      throw new AutopodError(
+        'Saved-host checks do not authorize a retry or rework',
+        'SAVED_HOST_CHECKS_ONLY',
+        409,
+      );
     if (pod.completionPolicy === 'accept-findings')
       throw new AutopodError(
         'Research findings have no native validation phases; resume interrupted finalization or launch new work explicitly',
@@ -535,7 +549,8 @@ export function createValidationTriggerWorkflow(
       // Sync workspace back before reading diff/commit log from host worktree
       emitActivityStatus(podId, 'Syncing workspace…');
       let validationSyncOk = true;
-      if (pod.containerId && pod.worktreePath) {
+      if (savedHost) await savedHost.verify(podId, true);
+      if (!savedHost && pod.containerId && pod.worktreePath) {
         try {
           if (pod.executionTarget === 'sandbox') {
             const checkpoint = await checkpointSandboxWorkspaceForPod(s1);
@@ -604,6 +619,12 @@ export function createValidationTriggerWorkflow(
         );
         ownership.assertCurrent();
         emitActivityStatus(podId, 'Validation checks finished — finalizing result…');
+        if (savedHost) {
+          if (!requiresValidationSettlement({ lastValidationResult: result }))
+            await savedHost.verify(podId, true);
+          savedHost.finish(podId, result);
+          return;
+        }
         validationSyncOk = await collectValidationEvidence(
           podId,
           s1,
@@ -1137,7 +1158,7 @@ export function createValidationTriggerWorkflow(
         }
       }
     } catch (err) {
-      if (err instanceof RetainedCheckpointReportsError) throw err;
+      if (savedHost || err instanceof RetainedCheckpointReportsError) throw err;
       if (
         err instanceof AgentContinuationSupersededError ||
         err instanceof ValidationSupersededError

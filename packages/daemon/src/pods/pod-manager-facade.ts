@@ -10,6 +10,7 @@ import type {
   ProviderCredentials,
   ProviderFailoverTarget,
   RuntimeEvent,
+  SavedHostChecksRequest,
   SpawnFixResponse,
   UpdateFromBaseResponse,
 } from '@autopod/shared';
@@ -398,6 +399,21 @@ export function createPodManagerFacade(captured: PodFacadeOwners) {
       return (
         captured.checkpointRecovery ?? checkpointError('Retained continuation unavailable')
       ).continueRetained(podId, input, actor);
+    },
+    inspectSavedHostChecks(podId: string, sequence: number, actor: OperatorActor) {
+      return (
+        captured.checkpointRecovery ?? checkpointError('Saved-host checks unavailable')
+      ).savedHostChecks.inspect(podId, sequence, actor);
+    },
+    selectSavedHostChecks(podId: string, input: SavedHostChecksRequest, actor: OperatorActor) {
+      return (
+        captured.checkpointRecovery ?? checkpointError('Saved-host checks unavailable')
+      ).savedHostChecks.select(podId, input, actor);
+    },
+    observeSavedHostChecks(podId: string, id: string, actor: OperatorActor) {
+      return (
+        captured.checkpointRecovery ?? checkpointError('Saved-host checks unavailable')
+      ).savedHostChecks.observe(podId, id, actor);
     },
     previewRetainedChecks(podId: string) {
       return (

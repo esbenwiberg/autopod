@@ -62,6 +62,8 @@ export interface ContainerManagerFactory {
 }
 
 export interface PodManagerDependencies {
+  /** Internal test seam until a supported upgrade/rollback fence is wired. No production configuration override. */
+  savedHostChecksRolloutQualified?(): boolean;
   podRepo: PodRepository;
   providerAttemptRepo?: ProviderAttemptRepository;
   /** Passive provider account health (#566): recorded on attempt close, read for failover. */
@@ -572,6 +574,15 @@ export interface PodManager {
   continueRetained: ReturnType<
     typeof import('./retained-checkpoint-recovery.js').createRetainedCheckpointRecovery
   >['continueRetained'];
+  inspectSavedHostChecks: ReturnType<
+    typeof import('./saved-host-checks.js').createSavedHostChecks
+  >['inspect'];
+  selectSavedHostChecks: ReturnType<
+    typeof import('./saved-host-checks.js').createSavedHostChecks
+  >['select'];
+  observeSavedHostChecks: ReturnType<
+    typeof import('./saved-host-checks.js').createSavedHostChecks
+  >['observe'];
   previewRetainedChecks: ReturnType<
     typeof import('./retained-checkpoint-recovery.js').createRetainedCheckpointRecovery
   >['previewRetainedChecks'];

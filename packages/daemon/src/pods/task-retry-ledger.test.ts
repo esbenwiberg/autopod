@@ -48,6 +48,85 @@ function fixture() {
 }
 
 describe('durable task validation retry admission', () => {
+  it('keeps an authorized rewrite validation repair separate from a previously passing Sandbox startup', () => {
+    const { db, repo, ledger } = fixture();
+    try {
+      db.prepare("UPDATE pods SET execution_target='sandbox' WHERE id='root'").run();
+      const startup = createTaskRetryLedger(db, 'sandbox_startup');
+      const originalStartup = startup.admit('root', 1, identity, binding, []);
+      startup.start(originalStartup.id);
+      startup.finish(originalStartup.id, 'pass', 1);
+      const failedValidation = ledger.admit('root', 1, identity, binding, []);
+      ledger.start(failedValidation.id);
+      ledger.finish(failedValidation.id, 'nonretryable', 1);
+      const head = 'a'.repeat(40),
+        tree = 'b'.repeat(40);
+      const actor = { type: 'human' as const, userId: 'user' };
+      const target = { recoveryId: 'rewrite-repair', candidateHead: head, candidateTree: tree };
+      const task = repo.taskExecutions?.snapshot('root');
+      const recoveryBinding = {
+        configurationHash: binding,
+        approvalRewrite: { id: 'rewrite', dispatchId: 'failed-dispatch' },
+      };
+      db.prepare(
+        'INSERT INTO retained_checkpoint_recoveries VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      ).run(
+        target.recoveryId,
+        'root',
+        task?.taskId,
+        1,
+        'original-sandbox',
+        'resource-key',
+        '/original',
+        binding,
+        JSON.stringify(actor),
+        'rewrite recovery',
+        JSON.stringify(recoveryBinding),
+        '{}',
+        new Date().toISOString(),
+      );
+      const event = db.prepare(
+        'INSERT INTO retained_checkpoint_recovery_events(recovery_id,kind,evidence,created_at) VALUES(?,?,?,?)',
+      );
+      const append = (kind: string, value: unknown) =>
+        event.run(target.recoveryId, kind, JSON.stringify(value), new Date().toISOString());
+      append('prepared', { head, tree, worktree: '/candidate' });
+      const authorization = ledger.authorize(
+        'root',
+        'selected-repair',
+        'Authorize exact rewrite repair',
+        actor,
+        undefined,
+        target,
+      );
+      db.prepare('INSERT INTO retained_continuation_sources VALUES (?,?,?,?)').run(
+        target.recoveryId,
+        binding,
+        JSON.stringify({ head, tree }),
+        new Date().toISOString(),
+      );
+      if (!repo.retainedCheckpoints) throw new Error('Missing checkpoint ledger');
+      repo.retainedCheckpoints.owned(target.recoveryId, () => {
+        repo.incrementLifecycleGeneration('root');
+        repo.update('root', { worktreePath: '/candidate' });
+        append('activated', { generation: 2 });
+        append('checking', { generation: 2 });
+        const next = startup.admit('root', 2, identity, binding, []);
+        expect(next.retryKind).toBeNull();
+        startup.start(next.id);
+        startup.finish(next.id, 'pass', 1);
+        expect(ledger.state('root').authorizations[0]?.usedByAttemptId).toBeNull();
+        const repair = ledger.admit('root', 2, identity, binding, []);
+        expect(repair.retryKind).toBe('override');
+        expect(ledger.state('root').authorizations[0]).toMatchObject({
+          id: authorization.id,
+          usedByAttemptId: repair.id,
+        });
+      });
+    } finally {
+      db.close();
+    }
+  });
   it('blocks admission and execution when a pending pod question survives with a stale running status', () => {
     const { db, ledger } = fixture();
     try {

@@ -601,6 +601,7 @@ export type {
   SpawnConfig,
   StdioMcpServerConfig,
 } from './types/runtime.js';
+export type { SavedHostChecksRequest } from './types/saved-host-checks.js';
 export type * from './types/saved-work-draft-pr.js';
 export type {
   CreateScheduledJobRequest,

@@ -7,11 +7,12 @@ import { requiresValidationSettlement } from './validation-recovery-policy.js';
 
 interface ValidationInfrastructureDependencies {
   logger: Pick<Logger, 'info' | 'warn'>;
-  podRepo: Pick<PodRepository, 'update'>;
+  podRepo: Pick<PodRepository, 'update' | 'retainedCheckpoints'>;
   containerManagerFactory: { get(target: Pod['executionTarget']): ContainerManager };
   transition(pod: Pod, to: 'review_required', extraUpdates?: Partial<PodUpdates>): Pod;
   stopSandboxPreviewProxy(podId: string): Promise<void>;
   emitActivityStatus(podId: string, message: string): void;
+  savedHostChecksRolloutQualified?(): boolean;
 }
 
 export function isValidationInfrastructureOnlyFailure(result: ValidationResult): boolean {
@@ -88,6 +89,13 @@ export function createValidationInfrastructure(deps: ValidationInfrastructureDep
     emitActivityStatus(pod.id, error.message);
     transition(pod, 'review_required', { failureReason: error.message });
     podRepo.update(pod.id, { validationAttempts: Math.max(0, pod.validationAttempts - 1) });
+    // Supplementary evidence cannot roll back the ordinary park. No collection
+    // or table access while the saved-host mode is inactive.
+    if (
+      deps.savedHostChecksRolloutQualified?.() &&
+      podRepo.retainedCheckpoints?.savedHost.recordRefusal(pod, error.code) === 'rejected'
+    )
+      logger.warn({ podId: pod.id }, 'Supplemental saved-host refusal receipt was not recorded');
     if (pod.containerId) {
       try {
         await stopSandboxPreviewProxy(pod.id);
