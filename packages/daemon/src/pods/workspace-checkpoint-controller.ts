@@ -4,6 +4,11 @@ import {
   CHECKPOINT_CAPTURE_UNVERIFIED,
   type WorkspaceCheckpointResult,
 } from '../worktrees/sandbox-workspace-checkpoint.js';
+import type {
+  CapturedSavedCheckpoint,
+  CaptureSavedCheckpoint,
+  SavedCheckpointWitness,
+} from './saved-checkpoint-capture.js';
 import { ValidationSupersededError } from './validation-ownership.js';
 
 export type CheckpointReason = 'interval' | 'completion' | 'destructive' | 'reconcile';
@@ -40,7 +45,7 @@ export interface CheckpointRecord {
 
 export interface CheckpointRecordStore {
   list?(podId: string): Promise<CheckpointRecord[]>;
-  save(record: CheckpointRecord): Promise<void>;
+  save(record: CheckpointRecord, captured?: CapturedSavedCheckpoint): Promise<void>;
   latest(podId: string): Promise<CheckpointRecord | null>;
   latestVerified(podId: string): Promise<CheckpointRecord | null>;
   incomplete(): Promise<CheckpointRecord[]>;
@@ -56,6 +61,7 @@ export interface WorkspaceCheckpointControllerDependencies {
     assertCurrent: () => void,
   ): Promise<WorkspaceCheckpointResult>;
   records: CheckpointRecordStore;
+  captureSavedCheckpoint?: CaptureSavedCheckpoint;
   now?: () => number;
   random?: () => number;
   sleep?: (ms: number) => Promise<void>;
@@ -313,19 +319,26 @@ export class WorkspaceCheckpointController {
       assertCurrent();
       const observed = fingerprint ?? (await this.deps.observe(podId, assertCurrent));
       assertCurrent();
+      let witness: SavedCheckpointWitness | undefined;
+      let requestedSequence: number;
       do {
         attempts++;
         assertCurrent();
-        const sequence = await this.nextSequence(podId);
+        requestedSequence = await this.nextSequence(podId);
         assertCurrent();
-        result = await this.deps.checkpoint(podId, reason, sequence, assertCurrent);
+        // Only a freshly dispatched completion capture can produce this proof.
+        witness =
+          reason === 'completion'
+            ? this.deps.captureSavedCheckpoint?.(podId, assertCurrent)
+            : undefined;
+        result = await this.deps.checkpoint(podId, reason, requestedSequence, assertCurrent);
         if (result.error?.code === CHECKPOINT_CAPTURE_UNVERIFIED) {
           this.uncertainCapture.add(podId);
           // This is a receipt of uncertainty for an attempted capture, not a
           // source mutation or verified proof. Keep it even after owner drift.
           await this.deps.records.save({
             podId,
-            sequence,
+            sequence: requestedSequence,
             fingerprint: observed,
             result,
             attempts,
@@ -355,7 +368,10 @@ export class WorkspaceCheckpointController {
         assertCurrent();
       } while (shouldRetry);
       const verified = result.lineageVerified && result.promoted && result.materialized;
-      await this.deps.records.save({
+      const captured =
+        verified && result.sequence === requestedSequence && witness ? await witness(result) : null;
+      assertCurrent();
+      const record = {
         podId,
         sequence: result.sequence,
         fingerprint: observed,
@@ -363,7 +379,9 @@ export class WorkspaceCheckpointController {
         attempts,
         verifiedAt: verified ? new Date(this.now()).toISOString() : null,
         error: result.error,
-      });
+      };
+      if (captured) await this.deps.records.save(record, captured);
+      else await this.deps.records.save(record);
       this.deps.emit?.({
         podId,
         phase: result.error?.phase ?? 'complete',
