@@ -19,9 +19,11 @@ export function readinessForOperator(pod: Pod): ReadinessReview | null {
     return review;
   }
 
-  const summary = 'Validation is pending for the current rework.';
+  const pending = 'Validation is pending for the current rework.';
   const areas = review.areas.map((area) =>
-    area.area === 'validation' ? { ...area, status: 'not_available' as const, summary } : area,
+    area.area === 'validation'
+      ? { ...area, status: 'not_available' as const, summary: pending }
+      : area,
   );
   const findings = review.findings.filter(({ id }) => id !== 'validation-failed');
   const status =
@@ -34,5 +36,11 @@ export function readinessForOperator(pod: Pod): ReadinessReview | null {
             findings.some((item) => item.severity === 'warning')
           ? 'needs_review'
           : 'not_available';
+  const summary =
+    status === 'risky'
+      ? `${pending} Other risks require a human decision.`
+      : status === 'needs_review'
+        ? `${pending} Other findings need operator review.`
+        : pending;
   return { ...review, status, summary, areas, findings };
 }

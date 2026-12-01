@@ -308,7 +308,38 @@ describe('serializePodForWire', () => {
     expect(serializePodForWire(pod)).toMatchObject({
       readinessReview: { status: 'needs_review', findings },
     });
+    expect(operatorTarget(pod).readiness).toEqual({
+      status: 'needs_review',
+      summary: 'Validation is pending for the current rework. Other findings need operator review.',
+    });
     expect(operatorTarget(pod).expectedTarget).toBe(operatorTarget(activeRework).expectedTarget);
+  });
+
+  it('distinguishes pending validation from another risk in the compact operator summary', () => {
+    const finding = {
+      id: 'security-critical',
+      area: 'security',
+      severity: 'error',
+      title: 'Security risk',
+      detail: 'Existing security risk needs a decision.',
+      sourceRefs: [],
+    } satisfies ReadinessReview['findings'][number];
+    const pod: Pod = {
+      ...activeRework,
+      readinessReview: {
+        ...previousFailure,
+        findings: [...previousFailure.findings, finding],
+      },
+    };
+    const readiness = {
+      status: 'risky',
+      summary:
+        'Validation is pending for the current rework. Other risks require a human decision.',
+    };
+    expect(operatorTarget(pod).readiness).toEqual(readiness);
+    expect(serializePodForWire(pod)).toMatchObject({
+      readinessReview: { ...readiness, findings: [finding] },
+    });
   });
 
   it('rewrites lastValidationResult.smoke.pages[].screenshot to DTO shape', () => {
