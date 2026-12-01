@@ -109,6 +109,7 @@ import {
 } from './pods/sandbox-checkpoint-policy.js';
 import { SandboxOrphanReaper } from './pods/sandbox-orphan-reaper.js';
 import { SandboxTerminalReaper } from './pods/sandbox-terminal-reaper.js';
+import { createSavedCheckpointCaptureWitness } from './pods/saved-checkpoint-capture.js';
 import { ScreenshotRetention } from './pods/screenshot-retention.js';
 import { createScreenshotStore, resolveDataDir } from './pods/screenshot-store.js';
 import { createTokenTelemetryRepair } from './pods/token-telemetry-repair.js';
@@ -823,6 +824,11 @@ const workspaceCheckpointController = new WorkspaceCheckpointController({
     return captureSandboxCheckpointAuthority(pod, captureValidationMutationGuard(podRepo, pod));
   },
   records: createWorkspaceCheckpointRepository(db),
+  captureSavedCheckpoint: createSavedCheckpointCaptureWitness(
+    db,
+    (podId) => podRepo.getOrThrow(podId),
+    () => containerManagerFactory.get('sandbox').executionResourceScope,
+  ),
   observe: async (podId, assertCurrent) => {
     assertCurrent();
     const pod = podRepo.getOrThrow(podId);
