@@ -190,6 +190,7 @@ public struct DetailPanelView: View {
     }
 
     @State private var requestedEvidenceSection: EvidenceSection?
+    @State private var deviationsPodID: String?
     @State private var showSavedWorkDraft = false
     @State private var isInfrastructureResumePending = false
     @State private var didCopyName: Bool = false
@@ -405,6 +406,8 @@ public struct DetailPanelView: View {
                     seriesReadiness: seriesReadiness,
                     loadQuality: loadQuality,
                     loadPreviewStatus: loadPreviewStatus,
+                    onOpenLogs: { selectedTab = .logs },
+                    onOpenDeviations: { deviationsPodID = pod.id; selectedTab = .work },
                     onOpenReadiness: { selectedTab = .readiness },
                     onOpenResearchReports: {
                         requestedEvidenceSection = .artifacts
@@ -426,7 +429,8 @@ public struct DetailPanelView: View {
                     actions: actions,
                     loadQuality: loadQuality,
                     loadCost: loadCost,
-                    configurationActions: configurationActions
+                    configurationActions: configurationActions,
+                    deviationsPodID: $deviationsPodID
                 )
                 case .validation: ValidationTab(
                     pod: pod,
@@ -490,6 +494,7 @@ public struct DetailPanelView: View {
         .onChange(of: pod.id) { _, _ in
             resolveSelectedTabForCurrentPod()
             requestedEvidenceSection = nil
+            deviationsPodID = nil
         }
         .onChange(of: requestedTab) { _, tab in
             consumeRequestedTab(tab)
@@ -624,6 +629,7 @@ public struct DetailPanelView: View {
             HStack(spacing: 8) {
                 Circle().fill(pod.status.color).frame(width: 5, height: 5)
                 Text(pod.status.label.capitalized).font(.system(size: 10, weight: .semibold)).foregroundStyle(pod.status.color)
+                creationTimestamp
                 Spacer()
                 Button { copyPodName() } label: {
                     Text(pod.id).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
@@ -639,12 +645,8 @@ public struct DetailPanelView: View {
                         .foregroundStyle(DesktopTheme.accent).lineLimit(1).truncationMode(.middle)
                 }.buttonStyle(.plain).help(repository.isSnapshot ? "Filter by captured repository" : "Current profile repository; original snapshot unavailable")
             } else { Text(pod.desktopRepositoryPlaceholder).font(.caption).foregroundStyle(.secondary) }
-            Label(pod.branch, systemImage: "arrow.triangle.branch")
-                .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-            creationTimestamp
-            if !pod.task.isEmpty {
-                Text(pod.task).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            }
+            // Branch is shown in the Overview snapshot.
+            // Full task and launch details live in Work.
             if let fixLifecycle = pod.prFixLifecycleLabel {
                 Text(fixLifecycle).font(.caption2).foregroundStyle(.secondary)
             }

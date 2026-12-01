@@ -13,6 +13,8 @@ struct WorkTab: View {
     var loadCost: ((String) async throws -> PodCostBreakdownResponse)? = nil
     var configurationActions: LaunchConfigurationActions? = nil
 
+    var deviationsPodID: Binding<String?> = .constant(nil)
+
     @State private var quality: PodQualitySignals? = nil
     @State private var cost: PodCostBreakdownResponse? = nil
     @State private var costFailedPodId: String? = nil
@@ -66,12 +68,13 @@ struct WorkTab: View {
         .task(id: pod.id) {
             await fetchQuality()
         }
-        .onAppear {
-            selectedSection = defaultSection
-        }
-        .onChange(of: pod.id) { _, _ in
-            selectedSection = defaultSection
-        }
+        .onAppear { selectInitialSection() }
+        .onChange(of: pod.id) { _, _ in selectInitialSection() }
+    }
+
+    private func selectInitialSection() {
+        if deviationsPodID.wrappedValue == pod.id { selectedSection = .deviations; deviationsPodID.wrappedValue = nil }
+        else { selectedSection = defaultSection }
     }
 
     private var workContent: some View {

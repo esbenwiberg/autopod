@@ -38,12 +38,13 @@ struct RetainedFinalizationCard: View {
 struct RetainedFinalizationSheet: View {
   let actions: RetainedFinalizationActions
   let embedded: Bool
+  let initialMode: RetainedFinalizationMode?
   @State private var model: RetainedFinalizationModel
   @State private var confirmation: RetainedFinalizationMode?
   @Environment(\.dismiss) private var dismiss
 
-  init(podId: String, actions: RetainedFinalizationActions, model: RetainedFinalizationModel? = nil, embedded: Bool = false) {
-    self.actions = actions; self.embedded = embedded
+  init(podId: String, actions: RetainedFinalizationActions, model: RetainedFinalizationModel? = nil, embedded: Bool = false, initialMode: RetainedFinalizationMode? = nil) {
+    self.actions = actions; self.embedded = embedded; self.initialMode = initialMode
     _model = State(initialValue: model ?? RetainedFinalizationModel(podId: podId, actions: actions))
   }
 
@@ -52,8 +53,10 @@ struct RetainedFinalizationSheet: View {
       HStack {
         Text("Finalize retained work").font(.title3.weight(.semibold))
         Spacer()
-        Button("Check status") { Task { await model.refresh(actions) } }
-          .disabled(model.busy || !actions.available).accessibilityIdentifier("retained-finalization-refresh")
+        if model.pending != nil || model.error != nil {
+          Button("Reload outcome") { Task { await model.refresh(actions) } }
+            .disabled(model.busy || !actions.available).accessibilityIdentifier("retained-finalization-refresh")
+        }
         if !embedded { Button("Done") { dismiss() }.disabled(model.busy).keyboardShortcut(.cancelAction) }
       }.controlSize(.small)
       Text(model.podId).font(.caption.monospaced()).foregroundStyle(RecoveryPalette.secondary).textSelection(.enabled)
@@ -95,23 +98,29 @@ struct RetainedFinalizationSheet: View {
                   .font(.caption).foregroundStyle(RecoveryPalette.secondary)
               }
             }
-          } else {
+          } else if let snapshot = model.snapshot, (initialMode != .completeMerged && snapshot.canStop) || (initialMode != .stopRetain && snapshot.canCompleteMerged) {
             VStack(alignment: .leading, spacing: 10) {
               RecoverySectionTitle(title: "Decision reason", subtitle: "10–4000 characters. Stopping and delivery verification remain separate decisions.")
               TextField("Reason (10–4000 characters)", text: $model.reason, axis: .vertical)
                 .textFieldStyle(.roundedBorder).lineLimit(2...5).disabled(model.busy)
                 .accessibilityIdentifier("retained-finalization-reason")
             }.recoverySurface()
-            Text("Verify merged delivery checks the recorded PR and proves it includes the retained source. An open PR cannot complete this pod.")
-              .font(.callout).foregroundStyle(RecoveryPalette.secondary)
-            Button("Verify merged delivery…") { confirmation = .completeMerged }
-              .disabled(!model.canSubmit(.completeMerged))
-              .accessibilityIdentifier("retained-finalization-complete")
-            Text("Stop and retain ends the pod only after execution is confirmed stopped. It does not merge the PR or claim the task succeeded.")
-              .font(.callout).foregroundStyle(RecoveryPalette.secondary)
-            Button("Stop and retain work…") { confirmation = .stopRetain }
-              .disabled(!model.canSubmit(.stopRetain))
-              .accessibilityIdentifier("retained-finalization-stop")
+            if initialMode != .stopRetain && snapshot.canCompleteMerged {
+              Text("Verify merged delivery checks the recorded PR and proves it includes the retained source. An open PR cannot complete this pod.")
+                .font(.callout).foregroundStyle(RecoveryPalette.secondary)
+              Button("Verify merged delivery…") { confirmation = .completeMerged }
+                .disabled(!model.canSubmit(.completeMerged))
+                .accessibilityIdentifier("retained-finalization-complete")
+            }
+            if initialMode != .completeMerged && snapshot.canStop {
+              Text("Stop and retain ends the pod only after execution is confirmed stopped. It does not merge the PR or claim the task succeeded.")
+                .font(.callout).foregroundStyle(RecoveryPalette.secondary)
+              Button("Stop and retain work…") { confirmation = .stopRetain }
+                .disabled(!model.canSubmit(.stopRetain))
+                .accessibilityIdentifier("retained-finalization-stop")
+            }
+          } else if model.snapshot != nil && model.error == nil && !model.busy {
+            Text("No eligible finalization action for this selection.").foregroundStyle(.secondary)
           }
         }.frame(maxWidth: .infinity, alignment: .leading)
       }

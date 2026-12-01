@@ -6,6 +6,39 @@ import Testing
 @testable import AutopodUI
 
 @MainActor @Suite(.serialized) struct RecoveryHubTests {
+  @Test func monitorOptionSelectsWithoutSubmittingAndSendsExactText() async throws {
+    let option = String(repeating: "A paragraph of instructions. ", count: 8) + "\n" + String(repeating: "x", count: 75)
+    var pod = MockData.awaitingInput
+    pod.escalationId = "decision"; pod.escalationOptions = [option]; pod.escalationType = nil
+    var actions = PodActions.preview
+    var draft = "", submissions: [String] = []
+    actions.decisionReply = DecisionReplyActions(snapshot: { _, _ in
+      var snapshot = DecisionReplySnapshot(); snapshot.canEdit = true; snapshot.canSubmit = true; snapshot.text = draft
+      return snapshot
+    }, edit: { _, _, text in draft = text }, submit: { _, _ in
+      submissions.append(draft); return Task { .unconfirmed }
+    })
+    let host = LaunchComposerHost(OverviewTab(pod: pod, events: [], actions: actions), width: 420)
+    defer { host.close() }
+    try await host.wait { host.has("monitor-review-question") }
+    for cancel in [true, false] {
+      try host.press("monitor-review-question")
+      try await host.wait { host.window.attachedSheet != nil }
+      let sheet = try #require(host.window.attachedSheet?.contentView)
+      func button(_ label: String) -> NSObject? {
+        hubNodes(sheet).first { hubValue($0, "accessibilityLabel") as? String == label && $0.responds(to: NSSelectorFromString("accessibilityPerformPress")) }
+      }
+      try await host.wait { button(option) != nil }
+      #expect(hubValue(try #require(button("Send reply")), "accessibilityEnabled") as? Bool == false)
+      _ = hubValue(try #require(button(option)), "accessibilityPerformPress")
+      try await host.wait { button("Send reply").map { hubValue($0, "accessibilityEnabled") as? Bool == true } == true }
+      #expect(submissions.isEmpty)
+      _ = hubValue(try #require(button(cancel ? "Cancel" : "Send reply")), "accessibilityPerformPress")
+      if cancel { try await host.wait { host.window.attachedSheet == nil }; #expect(submissions.isEmpty) }
+    }
+    #expect(submissions == [option])
+  }
+
   @Test func inspectionExplainsUnknownsWithoutMutating() async throws {
     let f = RecoverySandboxFixture(); defer { f.clean() }
     let model = RecoveryHubModel(podId: "pod", actions: f.podActions)
@@ -146,8 +179,24 @@ import Testing
     try host.press("recovery-hub-back")
     try await host.wait { host.has("recovery-route-freeStorage") }
     try host.press("recovery-route-freeStorage")
+    try await host.wait { host.has("sandbox-review-deletion") }
+    #expect(!host.has("sandbox-recovery-reason") && !host.has("sandbox-recovery-abandon"))
+    #expect(f.requests.isEmpty)
+    try host.press("sandbox-review-deletion")
     try await host.wait { host.has("sandbox-recovery-abandon") }
     #expect(!host.has("sandbox-recovery-start") && host.containsText("I accept losing"))
+    #expect(f.requests.isEmpty)
+  }
+
+  @Test(arguments: [false, true]) func emptyAndUnavailableStorageNeverRequestConsent(loadFails: Bool) async throws {
+    let f = RecoverySandboxFixture(); defer { f.clean() }
+    f.emptyResources = true; f.loadFailure = loadFails
+    let host = LaunchComposerHost(SandboxRecoverySheet(podId: "pod", actions: f.actions, purpose: .storage), width: 720)
+    defer { host.close() }
+    try await host.wait { host.containsText(loadFails ? "Could not check" : "Nothing available to delete") }
+    #expect(!host.has("sandbox-recovery-reason") && !host.has("sandbox-recovery-accept-loss"))
+    #expect(!host.has("sandbox-review-deletion") && !host.has("sandbox-recovery-abandon"))
+    #expect(host.containsText("Nothing available to delete") == !loadFails)
     #expect(f.requests.isEmpty)
   }
 
@@ -336,16 +385,12 @@ import Testing
       frames.append(frame)
       #expect(hubValue(button, "accessibilityEnabled") as? Bool == (scenario != "pending" || route != "continueWork"))
     }
-    if scenario.hasSuffix("narrow") {
-      #expect(abs(frames[0].midY - frames[1].midY) > 30) // One readable column, not squeezed tiles.
-    } else {
-      #expect(abs(frames[0].midY - frames[1].midY) < 2)
-    }
+    #expect(abs(frames[0].midY - frames[1].midY) > 30) // One ordered list at both widths.
     let copy = nodes.flatMap { node in
       [hubValue(node, "accessibilityLabel") as? String, hubValue(node, "accessibilityValue") as? String].compactMap { $0 }
     }.joined(separator: "\n")
     for fact in [model.savedWork, model.execution, model.storage] { #expect(copy.contains(fact)) }
-    #expect(copy.contains("what cannot be proven"))
+    #expect(copy.contains("Review retained resources before deletion."))
     if scenario == "pending" { #expect(copy.contains("A missing response does not prove failure")) }
     #expect(f.requests.count == requestsBeforeRendering)
     if let directory = ProcessInfo.processInfo.environment["AUTOPOD_HUB_SCREENSHOTS"] {
@@ -386,11 +431,12 @@ import Testing
     _ = hubValue(storage, "accessibilityPerformPress")
     for _ in 0..<50 {
       view.layoutSubtreeIfNeeded()
-      if hubNodes(view).contains(where: { hubValue($0, "accessibilityIdentifier") as? String == "sandbox-recovery-abandon" }) { break }
+      if hubNodes(view).contains(where: { hubValue($0, "accessibilityIdentifier") as? String == "sandbox-review-deletion" }) { break }
       try await Task.sleep(for: .milliseconds(20))
     }
     let destinationNodes = hubNodes(view)
-    #expect(destinationNodes.contains { hubValue($0, "accessibilityIdentifier") as? String == "sandbox-recovery-abandon" })
+    #expect(destinationNodes.contains { hubValue($0, "accessibilityIdentifier") as? String == "sandbox-review-deletion" })
+    #expect(!destinationNodes.contains { hubValue($0, "accessibilityIdentifier") as? String == "sandbox-recovery-reason" })
     #expect(!destinationNodes.contains { hubValue($0, "accessibilityIdentifier") as? String == "sandbox-recovery-start" })
     #expect(f.requests.count == requestsBeforeRendering)
   }
@@ -427,10 +473,10 @@ import Testing
     } else if screen == "overview" {
       for route in ["continueWork", "recoverFiles", "freeStorage"] { #expect(!identified("recovery-route-\(route)").isEmpty) }
     } else {
-      let visible = screen == "files" ? "sandbox-recovery-start" : "sandbox-recovery-abandon"
+      let visible = screen == "files" ? "sandbox-recovery-start" : "sandbox-review-deletion"
       let absent = screen == "files" ? "sandbox-recovery-abandon" : "sandbox-recovery-start"
       #expect(!identified(visible).isEmpty && identified(absent).isEmpty)
-      #expect(identified(visible).contains { hubValue($0, "accessibilityEnabled") as? Bool == false })
+      #expect(identified(visible).contains { hubValue($0, "accessibilityEnabled") as? Bool == (screen == "storage") })
     }
     #expect(f.requests.isEmpty)
     if let directory = ProcessInfo.processInfo.environment["AUTOPOD_HUB_SCREENSHOTS"] {
@@ -489,6 +535,7 @@ private struct HubStatusView: View {
   var definiteRejection = false
   var current = true
   var unknownStart = false
+  var emptyResources = false
   var loadFailure = false
   var returnedPod = "pod"
   var onLoad: (() -> Void)?
@@ -509,7 +556,7 @@ private struct HubStatusView: View {
           "observedAt": "2026-11-10T06:00:00Z", "pendingIntentIds": self.unknownStart ? ["unknown-start"] : [],
           "startBlocked": self.unknownStart ? "Original start outcome is unknown" : NSNull(), "abandonBlocked": NSNull(), "abandonment": NSNull()]
         return try JSONDecoder().decode(SandboxRecoveryState.self, from: JSONSerialization.data(withJSONObject:
-          ["podId": self.returnedPod, "generation": self.generation, "currentUserId": "human", "resources": [resource],
+          ["podId": self.returnedPod, "generation": self.generation, "currentUserId": "human", "resources": self.emptyResources ? [] : [resource],
             "operations": try self.operations.map { try JSONSerialization.jsonObject(with: JSONEncoder().encode($0)) }, "wakeups": []]))
       }, submit: { _, request in
         self.requests.append(request)

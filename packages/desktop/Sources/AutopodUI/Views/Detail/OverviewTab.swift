@@ -20,9 +20,15 @@ struct OverviewTab: View {
     /// Optional closure for fetching preview server status. When nil, the
     /// Preview card is static (shows last cached status or nil). Polled every 5 s.
     var loadPreviewStatus: ((String) async throws -> PreviewStatus)? = nil
+    var onOpenLogs: () -> Void = {}
+    var onOpenDeviations: () -> Void = {}
     var onOpenReadiness: () -> Void = {}
     var onOpenResearchReports: (() -> Void)? = nil
 
+    @State private var showingReason = false
+    @State private var reviewingQuestion = false
+    @State private var selectedOption: String?
+    @State private var customReply = false
     @State private var replySurface = DecisionReplySurface()
     private var replyContext: DecisionReplyContext {
         .init(handlerID: actions.decisionReply.contextID, podID: pod.id, decisionID: pod.escalationId, awaitingInput: pod.status == .awaitingInput)
@@ -84,11 +90,22 @@ struct OverviewTab: View {
                         }
                     }
                 }
-                overviewStatusStrip
-                OperatorDisposalControls(pod: pod, actions: actions)
+                if redesign { monitorStatus } else { overviewStatusStrip }
+                if redesign {
+                    if pod.worktreeCompromised { WorktreeCompromisedBanner() }
+                    if pod.status == .awaitingInput && !pod.isFixDeliveryFailure { monitorDecision }
+                    if let phase = pod.phase { monitorMilestone(phase) }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .top, spacing: 20) {
+                            monitorActivity.frame(minWidth: 350)
+                            monitorSnapshot.frame(width: 245)
+                        }
+                        VStack(alignment: .leading, spacing: 16) { monitorActivity; monitorSnapshot }
+                    }
+                } else { OperatorDisposalControls(pod: pod, actions: actions) }
 
                 if [.failed, .reviewRequired, .killed].contains(pod.status) {
-                    OverviewFailureReason(detail: pod.currentFailureDetail)
+                    if !redesign { OverviewFailureReason(detail: pod.currentFailureDetail) }
                     if pod.status == .failed {
                         FailureCloseoutControl(pod: pod, close: actions.closeFailure).id(pod.id)
                     }
@@ -106,11 +123,11 @@ struct OverviewTab: View {
                     )
                 }
 
-                if pod.worktreeCompromised {
+                if !redesign && pod.worktreeCompromised {
                     WorktreeCompromisedBanner()
                 }
 
-                if pod.status == .awaitingInput, !pod.isFixDeliveryFailure {
+                if !redesign, pod.status == .awaitingInput, !pod.isFixDeliveryFailure {
                     let question = pod.escalationQuestion ?? "Agent needs input"
                     if pod.escalationType == "action_approval" {
                         actionApprovalCard(question)
@@ -123,7 +140,7 @@ struct OverviewTab: View {
                     reviewRequiredSection
                 }
 
-                if let phase = pod.phase {
+                if !redesign, let phase = pod.phase {
                     progressSection(phase)
                 }
 
@@ -131,7 +148,7 @@ struct OverviewTab: View {
                     memorySuggestionsSection
                 }
 
-                overviewSnapshotGrid
+                if !redesign { overviewSnapshotGrid }
 
                 if redesign {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), alignment: .top)], alignment: .leading, spacing: 16) {
@@ -147,10 +164,19 @@ struct OverviewTab: View {
                     chainSection
                 }
 
-                activityFeed
+                if redesign { OperatorDisposalControls(pod: pod, actions: actions) } else { activityFeed }
             }
             .padding(redesign ? 24 : 20)
         }
+        .sheet(isPresented: $showingReason) {
+            VStack(alignment: .trailing) {
+                ScrollView { OverviewFailureReason(detail: pod.currentFailureDetail) }
+                Button("Done") { showingReason = false }.keyboardShortcut(.cancelAction)
+            }.padding().frame(idealWidth: 520, idealHeight: 300)
+        }
+        .onChange(of: pod.id) { _, _ in showingReason = false }
+        .sheet(isPresented: $reviewingQuestion) { monitorReplySheet }
+        .onChange(of: replyContext) { _, _ in reviewingQuestion = false; selectedOption = nil; customReply = false }
         .sheet(item: $parentReviewSheet) { target in
             if let bundleActions = actions.parentBundle {
                 let model = parentFamilyModel
@@ -196,7 +222,7 @@ struct OverviewTab: View {
 
     @ViewBuilder
     private var resourceCards: some View {
-                if pod.hasWebUi {
+                if !redesign && pod.hasWebUi {
                     compactPreviewCard
                 }
 
@@ -321,6 +347,163 @@ struct OverviewTab: View {
                 snapshotTile(icon: "checkmark.seal", label: "Process", value: "—")
             }
         }
+    }
+
+    private var monitorStatus: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Label(pod.status.label.capitalized, systemImage: overviewStatusIcon)
+                    .font(.headline).foregroundStyle(DesktopTheme.statusColor(pod.status))
+                Spacer()
+                if let time = events.last?.timestamp {
+                    HStack(spacing: 4) { Text("Last event"); Text(time, style: .time) }
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if pod.needsExecutionInspection || pod.worktreeCompromised || pod.isFixDeliveryFailure {
+                Text(overviewStatusSubtitle).font(.callout)
+            }
+            if [.failed, .killed, .reviewRequired].contains(pod.status) {
+                if let reason = pod.currentFailureDetail?.reason ?? pod.errorSummary {
+                    Text(verbatim: reason).lineLimit(2).font(.callout)
+                }
+                Button("View recorded reason…") { showingReason = true }.buttonStyle(.link)
+            } else if pod.phase == nil, let latest = pod.latestActivity {
+                Text(latest).lineLimit(2).font(.callout)
+            }
+        }
+    }
+
+    private var monitorActivity: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("Recent activity").font(.headline)
+                Button(action: onOpenLogs) { Image(systemName: "list.bullet.rectangle") }
+                    .buttonStyle(.borderless).help("View full logs").accessibilityLabel("View full logs")
+            }
+            ActivityFeedList(events: events, maxCount: 6, showHeader: false, newestFirst: true)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func monitorMilestone(_ phase: PhaseProgress) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let token = pod.desktopMilestoneToken {
+                Text("Milestone · \(token)").font(.caption.weight(.medium))
+                if phase.total <= 12 {
+                    HStack(spacing: 4) {
+                        ForEach(0..<phase.total, id: \.self) { i in
+                            Capsule().fill(i + 1 == phase.current ? DesktopTheme.statusColor(pod.status)
+                                : i < phase.current ? DesktopTheme.accent : DesktopTheme.line).frame(height: 4)
+                        }
+                    }.accessibilityHidden(true)
+                } else { ProgressView(value: Double(phase.current), total: Double(phase.total)) }
+            }
+            Text(phase.description).font(.callout)
+        }
+    }
+
+    private var monitorSnapshot: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("Run snapshot").font(.headline)
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 5) {
+                GridRow {
+                    Text("Profile").foregroundStyle(.secondary)
+                    if let profile = pod.profileDisplay, profile.canOpen, let id = profile.id, let openProfile {
+                        Button(pod.profileLabel) { openProfile(id) }.buttonStyle(.link)
+                            .accessibilityIdentifier("pod-open-profile")
+                    } else { Text(pod.profileLabel) }
+                }
+                snapshotRow("Branch", pod.branch)
+                snapshotRow("Duration", pod.duration)
+                snapshotRow("Cost", String(format: "$%.3f", pod.costUsd))
+                snapshotRow("Process grade", quality.map { $0.score.map { "\($0)/100" } ?? $0.grade.capitalized } ?? "Not reported")
+                if let diff = pod.diffStats { snapshotRow("Diff", "\(diff.files) files · +\(diff.added)/−\(diff.removed)") }
+                GridRow {
+                    Text("Deviations").foregroundStyle(.secondary)
+                    if let count = pod.taskSummary?.deviationCount, count > 0 {
+                        Button("\(count) · View", action: onOpenDeviations).buttonStyle(.link)
+                    } else { Text(pod.taskSummary == nil ? "Not reported" : "0") }
+                }
+            }.font(.caption)
+            if pod.hasWebUi { compactPreviewCard }
+        }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            .background(DesktopTheme.canvas, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func snapshotRow(_ label: String, _ value: String) -> some View {
+        GridRow { Text(label).foregroundStyle(.secondary); Text(value).textSelection(.enabled) }
+    }
+
+    @ViewBuilder private var monitorDecision: some View {
+        let question = pod.escalationQuestion ?? "Agent needs input"
+        if pod.escalationType == "action_approval" { actionApprovalCard(question) }
+        else {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(question).font(.callout).lineLimit(3)
+                Button("Review question & reply…") {
+                    selectedOption = nil
+                    customReply = !replySnapshot.text.isEmpty || (pod.escalationOptions ?? []).isEmpty
+                    reviewingQuestion = true
+                }.buttonStyle(.borderedProminent).tint(.orange).accessibilityIdentifier("monitor-review-question")
+            }
+        }
+    }
+
+    private var monitorReplySheet: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Awaiting input · \(pod.id)").font(.caption).foregroundStyle(.secondary)
+                    Markdown(pod.escalationQuestion ?? "Agent needs input").markdownTheme(.autopod)
+                    let options = pod.escalationOptions ?? []
+                    ForEach(Array(options.enumerated()), id: \.offset) { _, option in
+                        replyChoice(option, selected: !customReply && selectedOption == option) {
+                            selectedOption = option; customReply = false
+                        }
+                    }
+                    if !options.isEmpty {
+                        replyChoice("Write a different reply…", selected: customReply) { customReply = true; selectedOption = nil }
+                    }
+                    if customReply || options.isEmpty {
+                        TextField("Your reply", text: replyText, axis: .vertical)
+                            .textFieldStyle(.roundedBorder).disabled(!replySnapshot.canEdit)
+                    }
+                    replyNotice
+                }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Divider()
+            HStack {
+                Spacer()
+                Button("Cancel") { reviewingQuestion = false }.keyboardShortcut(.cancelAction)
+                Button("Send reply") {
+                    guard replySurface.context == replyContext, replyContext.awaitingInput else { return }
+                    if !customReply { guard let selectedOption, (pod.escalationOptions ?? []).contains(selectedOption) else { return } }
+                    let context = replyContext
+                    let lease = replySurface.lease
+                    let interaction = DecisionReplyInteraction(context: context, actions: actions.decisionReply)
+                    let task = interaction.submit(selected: customReply ? nil : selectedOption)
+                    let record = interaction.snapshot.recordID
+                    Task {
+                        if await task.value == .acknowledged,
+                           replySurface.canDismiss(context, lease: lease, actions: actions.decisionReply, record: record) {
+                            reviewingQuestion = false
+                        }
+                    }
+                }.buttonStyle(.borderedProminent)
+                    .disabled(!replySnapshot.canSubmit || (customReply ? replySnapshot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : selectedOption == nil))
+            }.padding()
+        }.frame(minWidth: 340, idealWidth: 530, maxWidth: 620, minHeight: 280, idealHeight: 440, maxHeight: 620)
+    }
+
+    private func replyChoice(_ text: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                Text(verbatim: text).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }.padding(10).background(selected ? Color.orange.opacity(0.15) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+        }.buttonStyle(.plain).disabled(!replySnapshot.canEdit)
+            .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var readinessCompactCard: some View {

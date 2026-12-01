@@ -10,6 +10,8 @@ public struct DesktopDesignPreview: View {
   @State private var performanceSelectedID: String? = "perf-0000"
   @State private var simulateAnalyticsFailure = false
   @State private var scanFixtures = DesktopScanFixtures()
+  @State private var fixtureReplyText = ""
+  @State private var fixtureReplyID = UUID()
   @State private var recoveryFixtures = DesktopRecoveryFixtures()
   @State private var namedRunnerFixtures = NamedRunnerFixtures.sample()
   @State private var selectedID: String? = ProcessInfo.processInfo.arguments.contains("--recovery-preview") ? "cleanup-demo" : "retry-demo"
@@ -30,7 +32,7 @@ public struct DesktopDesignPreview: View {
       } else {
     MainView(pods: visiblePods, managedPods: DesktopKnowledgeFixtures.managedPods, managedPodAPI: knowledge.api, selectedManagedPodId: $knowledge.selectedManagedID, scheduledJobs: scheduleFixtures.jobs, scheduledJobTemplates: scheduleFixtures.templates, selectedSessionId: $selectedID,
       isConnected: true, connectionLabel: "Design fixtures", connectionState: staging?.isReal == true ? "Private local VM" : staging == nil ? "Sample data" : "Private staging",
-      actions: recoveryFixtures.applying(to: Self.fixtureActions),
+      actions: previewActions,
       profileNames: MockProfiles.all.map(\.name), profileDetails: MockProfiles.all,
       configurationActions: configurationActions,
       selectedSessionEvents: selectedID == "retry-demo" ? Self.events : [],
@@ -202,6 +204,28 @@ public struct DesktopDesignPreview: View {
     catch { preconditionFailure("Invalid desktop design fixture: \(error)") }
   }
 
+  private var previewActions: PodActions {
+    var actions = recoveryFixtures.applying(to: Self.fixtureActions)
+    actions.decisionReply = DecisionReplyActions(contextID: fixtureReplyID,
+      pod: { id in Self.pods.first { $0.id == id } },
+      snapshot: { id, decision in
+        var state = DecisionReplySnapshot()
+        guard id == "input-demo", decision == "fixture-db-choice" else { return state }
+        state.text = fixtureReplyText; state.recordID = fixtureReplyID
+        state.canEdit = true; state.canSubmit = true
+        return state
+      },
+      isCurrent: { id, decision, record in id == "input-demo" && decision == "fixture-db-choice" && record == fixtureReplyID },
+      edit: { id, decision, text in if id == "input-demo", decision == "fixture-db-choice" { fixtureReplyText = text } },
+      discard: { _, _ in fixtureReplyText = "" },
+      submit: { id, decision in
+        let admitted = id == "input-demo" && decision == "fixture-db-choice" && !fixtureReplyText.isEmpty
+        if admitted { fixtureReplyText = "" }
+        return Task { admitted ? .acknowledged : .notAdmitted }
+      })
+    return actions
+  }
+
   private static var fixtureActions: PodActions {
     var actions = PodActions.preview
     actions.loadRetryState = { id, stage in decodeFixture(TaskRetryState.self, """
@@ -252,7 +276,11 @@ public struct DesktopDesignPreview: View {
         phase: PhaseProgress(current: 3, total: 9, description: "Verify container cleanup"), errorSummary: "The validation container could not start.", costUsd: 2.16,
         profileSnapshot: MockProfiles.backend, briefTitle: "Repair container cleanup"),
     Pod(id: "input-demo", status: .awaitingInput, branch: "fix/integration-fixture", profileName: "backend", task: "Choose a database fixture and verify the integration workspace.", model: "Codex", startedAt: Date().addingTimeInterval(-720),
-        escalationQuestion: "Which database fixture should the agent use?", phase: PhaseProgress(current: 2, total: 3, description: "Choose the database fixture"), costUsd: 0.92,
+        escalationId: "fixture-db-choice", escalationQuestion: "Which database fixture should the agent use?",
+        escalationOptions: [
+          "Restore the last known-good database snapshot so the integration tests can exercise existing migrations and account relationships without writing to the original workspace.",
+          "Create a new database with the smallest reproducible dataset. Keep the saved snapshot for comparison, and record which relationships the smaller fixture does not cover."
+        ], phase: PhaseProgress(current: 2, total: 3, description: "Choose the database fixture"), costUsd: 0.92,
         profileSnapshot: MockProfiles.backend, briefTitle: "Recover the integration test workspace"),
     Pod(id: "launch-demo", status: .running, branch: "feat/launch-summary", profileName: "my-app", task: "Make repository, model, workflow, and validation choices clear before launch.", model: "Codex", startedAt: Date().addingTimeInterval(-540),
         phase: PhaseProgress(current: 3, total: 4, description: "Build the confirmation view"), costUsd: 0.73,

@@ -64,7 +64,7 @@ import Testing
         #expect(!host.contains("Select a pod"))
         #expect(host.contains("fixture/repository-0"))
         #expect(host.window.frame == frame)
-        #expect(host.press(try #require(host.find(label: "Fixture pod perf-0000"))))
+        #expect(host.press(try #require(host.find(label: "Open Fixture pod perf-0000"))))
         try await host.wait { host.destination("work") }
         #expect(host.press(try #require(host.find(id: "detail-close"))))
         try await host.wait { host.find(id: "detail-close") == nil }
@@ -72,7 +72,7 @@ import Testing
         host.inputs.selectedID = "perf-0010"
         host.layout()
         #expect(host.find(id: "detail-close") == nil)
-        #expect(host.press(try #require(host.find(label: "Fixture pod perf-0010"))))
+        #expect(host.press(try #require(host.find(label: "Open Fixture pod perf-0010"))))
         try await host.wait { host.inputs.selectedID == "perf-0010" && host.destination("work") }
     }
 
@@ -134,7 +134,7 @@ import Testing
         try host.key(15, characters: "r", modifiers: .command)
         try await host.wait { refreshes == 1 }
         #expect(host.find(id: "detail-close") == nil)
-        #expect(host.press(try #require(host.find(label: "Fixture pod perf-0010"))))
+        #expect(host.press(try #require(host.find(label: "Open Fixture pod perf-0010"))))
         try await host.wait { host.destination("work") }
         #expect(host.contains("1 pod · fixture/repository-0"))
     }

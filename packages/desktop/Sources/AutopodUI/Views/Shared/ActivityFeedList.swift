@@ -6,24 +6,28 @@ public struct ActivityFeedList: View {
     public let events: [AgentEvent]
     public let maxCount: Int
     public let showHeader: Bool
+    public let newestFirst: Bool
     public let title: String
 
     public init(
         events: [AgentEvent],
         maxCount: Int = 6,
         showHeader: Bool = true,
-        title: String = "Recent Activity"
+        title: String = "Recent Activity",
+        newestFirst: Bool = false
     ) {
         self.events = events
         self.maxCount = maxCount
         self.showHeader = showHeader
         self.title = title
+        self.newestFirst = newestFirst
     }
 
     @State private var expandedEventId: Int?
 
     private var visibleEvents: [AgentEvent] {
-        Array(groupReviewCouncilActivity(events.filter { $0.type.isOverviewWorthy }).suffix(maxCount))
+        let recent = groupReviewCouncilActivity(events.filter { $0.type.isOverviewWorthy }).suffix(maxCount)
+        return newestFirst ? Array(recent.reversed()) : Array(recent)
     }
 
     public var body: some View {
