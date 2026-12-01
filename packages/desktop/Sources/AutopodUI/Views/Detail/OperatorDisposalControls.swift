@@ -12,6 +12,23 @@ struct OperatorDisposalControls: View {
                     .help("Request stop and retain files. Completion requires independent confirmation.")
                 Button("Delete…", role: .destructive) { confirmDelete = true }
             }
+            OperatorDisposalReceiptView(pod: pod)
+        }
+        .confirmationDialog("Permanently discard unpublished resources for \(pod.id)?", isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button("Acknowledge data loss and request Delete", role: .destructive) {
+                Task { await actions.delete(pod.id) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Delete requests stop and permanent discard of this exact pod’s unpublished files and resources. History remains. Acceptance clears attention immediately; unknown or partial cleanup remains pending. Already admitted external effects require reconciliation.")
+        }
+    }
+}
+
+struct OperatorDisposalReceiptView: View {
+    let pod: Pod
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
             if let receipt = pod.operatorDisposal {
                 Text("History/Recovery · \(receipt.intent.capitalized) · \(receipt.state)")
                     .font(.caption).textSelection(.enabled)
@@ -24,14 +41,6 @@ struct OperatorDisposalControls: View {
                     Text(diagnostic).font(.caption).textSelection(.enabled)
                 }
             }
-        }
-        .confirmationDialog("Permanently discard unpublished resources for \(pod.id)?", isPresented: $confirmDelete, titleVisibility: .visible) {
-            Button("Acknowledge data loss and request Delete", role: .destructive) {
-                Task { await actions.delete(pod.id) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Delete requests stop and permanent discard of this exact pod’s unpublished files and resources. History remains. Acceptance clears attention immediately; unknown or partial cleanup remains pending. Already admitted external effects require reconciliation.")
         }
     }
 }

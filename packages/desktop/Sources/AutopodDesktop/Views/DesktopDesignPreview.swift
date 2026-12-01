@@ -10,9 +10,12 @@ public struct DesktopDesignPreview: View {
   @State private var performanceSelectedID: String? = "perf-0000"
   @State private var simulateAnalyticsFailure = false
   @State private var scanFixtures = DesktopScanFixtures()
+  @State private var fixtureReplyText = ""
+  @State private var fixtureReplyID = UUID()
   @State private var recoveryFixtures = DesktopRecoveryFixtures()
   @State private var namedRunnerFixtures = NamedRunnerFixtures.sample()
-  @State private var selectedID: String? = ProcessInfo.processInfo.arguments.contains("--recovery-preview") ? "cleanup-demo" : "retry-demo"
+  @State private var selectedID: String? = ProcessInfo.processInfo.arguments.contains("--recovery-preview") ? "cleanup-demo" : (ProcessInfo.processInfo.arguments.contains("--runbook-preview") ? "docs-demo" : "retry-demo")
+  @State private var showRunbook = false
   @State private var showSettings = false
   @State private var configurationDocuments = DesktopConfigurationFixtures.documents
   @State private var simulateConfigurationConflict = false
@@ -30,11 +33,11 @@ public struct DesktopDesignPreview: View {
       } else {
     MainView(pods: visiblePods, managedPods: DesktopKnowledgeFixtures.managedPods, managedPodAPI: knowledge.api, selectedManagedPodId: $knowledge.selectedManagedID, scheduledJobs: scheduleFixtures.jobs, scheduledJobTemplates: scheduleFixtures.templates, selectedSessionId: $selectedID,
       isConnected: true, connectionLabel: "Design fixtures", connectionState: staging?.isReal == true ? "Private local VM" : staging == nil ? "Sample data" : "Private staging",
-      actions: recoveryFixtures.applying(to: Self.fixtureActions),
+      actions: previewActions,
       profileNames: MockProfiles.all.map(\.name), profileDetails: MockProfiles.all,
       configurationActions: configurationActions,
-      selectedSessionEvents: selectedID == "retry-demo" ? Self.events : [],
-      eventsForPod: { $0 == "retry-demo" ? Self.events : [] },
+      selectedSessionEvents: Self.monitorEvents(selectedID),
+      eventsForPod: { Self.monitorEvents($0) },
       sessionDiffs: ["retry-demo": Self.fixtureDiff],
       onShowSettings: { showSettings = true },
       settingsWorkspace: { route in
@@ -44,8 +47,18 @@ public struct DesktopDesignPreview: View {
             configurationActions: configurationActions, isPresented: $showSettings,
             embedded: true, initialRoute: route))
       },
-      loadFiles: { _ in Self.fixtureFiles }, loadArtifacts: { _ in Self.fixtureFiles },
-      loadContent: { _, path in SessionFileContent(path: path, content: "# Recovery review\n\nSaved checkpoint restored before reconnecting.\n\n- No repeated side effects\n- Regression checks recorded", size: 130) },
+      loadFiles: { id in id == "docs-demo" ? Self.runbookFiles : Self.fixtureFiles }, loadArtifacts: { id in
+        if id == "docs-demo" { return Self.runbookFiles }
+        if id == "research-demo" {
+          return Self.decodeFixture([SessionFileEntry].self, "[{\"path\":\"findings.md\",\"size\":66,\"modified\":\(Date().timeIntervalSince1970 * 1000)}]")
+        }
+        return Self.fixtureFiles
+      },
+      loadContent: { id, path in
+        if id == "docs-demo" {
+          return SessionFileContent(path: path, content: Self.runbookSource, size: Self.runbookSource.utf8.count)
+        }
+        return SessionFileContent(path: path, content: "# Recovery review\n\nSaved checkpoint restored before reconnecting.\n\n- No repeated side effects\n- Regression checks recorded", size: 130) },
       loadQuality: { id in Self.fixtureQuality(id) },
       loadCost: { id in PodCostBreakdownResponse(podId: id, model: "Codex", totalCostUsd: 1.84, inputTokens: 12000, outputTokens: 3400, segments: [PodCostSegment(bucket: "work", label: "Implementation", costUsd: 1.52, inputTokens: 10000, outputTokens: 2800, sourcePhases: ["worker"]), PodCostSegment(bucket: "validation", label: "Validation", costUsd: 0.32, inputTokens: 2000, outputTokens: 600, sourcePhases: ["review"])]) },
       loadValidationHistory: { _ in Self.validationHistory },
@@ -87,6 +100,10 @@ public struct DesktopDesignPreview: View {
           Text(staging?.isReal == true ? "This MacBook · Real Linux VM" :
             staging == nil ? "Design fixtures · sample data" : "Design fixtures · private staging").font(.caption)
           if staging?.isReal != true { Menu("Fixture options") {
+            Button("Full pod example · Recovery runbook") {
+              usePerformanceFleet = false
+              selectedID = "docs-demo"
+            }
             Menu("Recovery scenario") {
               ForEach(DesktopRecoveryFixtures.Scenario.allCases) { scenario in
                 Button(scenario.rawValue) {
@@ -111,6 +128,23 @@ public struct DesktopDesignPreview: View {
           .disabled(!connectionManager.allowsLiveConnections)
           .help(connectionManager.allowsLiveConnections ? "Leave sample data and configure a connection" : "This fixture build has live connections and sign-in disabled")
         }
+      }
+      .sheet(isPresented: $showRunbook) {
+        VStack(alignment: .leading, spacing: 16) {
+          HStack {
+            Label("Document preview · RECOVERY.md", systemImage: "doc.text").foregroundStyle(.secondary)
+            Spacer()
+            Button("Done") { showRunbook = false }.keyboardShortcut(.cancelAction)
+          }
+          Divider()
+          Text("Hosted daemon recovery").font(.title.bold())
+          ForEach(Self.runbookSections, id: \.0) { section in
+            VStack(alignment: .leading, spacing: 5) {
+              Text(section.0).font(.headline)
+              Text(section.1).textSelection(.enabled)
+            }
+          }
+        }.padding(24).frame(width: 520).presentationBackground(DesktopTheme.surface)
       }
       .sheet(isPresented: $showSettings) {
         SettingsView(connectionManager: connectionManager, profiles: MockProfiles.all,
@@ -203,13 +237,88 @@ public struct DesktopDesignPreview: View {
     catch { preconditionFailure("Invalid desktop design fixture: \(error)") }
   }
 
+  private var previewActions: PodActions {
+    var actions = recoveryFixtures.applying(to: Self.fixtureActions)
+    let openPreview = actions.openLiveApp
+    actions.openLiveApp = { id in
+      if id == "docs-demo" { showRunbook = true } else { await openPreview(id) }
+    }
+    actions.decisionReply = DecisionReplyActions(contextID: fixtureReplyID,
+      pod: { id in Self.pods.first { $0.id == id } },
+      snapshot: { id, decision in
+        var state = DecisionReplySnapshot()
+        guard id == "input-demo", decision == "fixture-db-choice" else { return state }
+        state.text = fixtureReplyText; state.recordID = fixtureReplyID
+        state.canEdit = true; state.canSubmit = true
+        return state
+      },
+      isCurrent: { id, decision, record in id == "input-demo" && decision == "fixture-db-choice" && record == fixtureReplyID },
+      edit: { id, decision, text in if id == "input-demo", decision == "fixture-db-choice" { fixtureReplyText = text } },
+      discard: { _, _ in fixtureReplyText = "" },
+      submit: { id, decision in
+        let admitted = id == "input-demo" && decision == "fixture-db-choice" && !fixtureReplyText.isEmpty
+        if admitted { fixtureReplyText = "" }
+        return Task { admitted ? .acknowledged : .notAdmitted }
+      })
+    return actions
+  }
+
   private static var fixtureActions: PodActions {
     var actions = PodActions.preview
+    actions.loadFindingsContent = { _, _, path in
+      SessionFileContent(path: path, content: "# Recovery findings\n\nRestore the saved checkpoint before reconnecting.", size: 66)
+    }
     actions.loadRetryState = { id, stage in decodeFixture(TaskRetryState.self, """
       {"taskId":"\(id)","stage":"\(stage)","admissionCount":0,"executedCount":0,"transientRetryCount":0,"interruptedCount":0,"authorizations":[],"telemetry":"unavailable"}
       """) }
     return actions
   }
+
+  private static func monitorEvents(_ id: String?) -> [AgentEvent] {
+    switch id {
+    case "retry-demo": events
+    case "input-demo": questionEvents
+    case "docs-demo": runbookEvents
+    default: []
+    }
+  }
+
+  private static let runbookSections = [
+    ("1. Identify the interrupted run", "Match the pod ID and branch to the last saved checkpoint. Record the last confirmed event before reconnecting."),
+    ("2. Preserve the checkpoint", "Inspect saved files first. If the checkpoint is missing, keep the workspace and ask the operator before retrying."),
+    ("3. Verify before resuming", "Compare the recovered files with the checkpoint and confirm the last completed step. Resume from the first unfinished step.")
+  ]
+  private static var runbookSource: String {
+    (["# Hosted daemon recovery"] + runbookSections.map { "## " + $0.0 + "\n\n" + $0.1 }).joined(separator: "\n\n")
+  }
+  private static let runbookEnd = Date().addingTimeInterval(-120)
+  private static let runbookSteps = ["Trace the recovery path", "Write the operator runbook", "Verify the finished guide"]
+  private static let runbookEvents: [AgentEvent] = {
+    let rows: [(Double, AgentEventType, String, String?)] = [
+      (-1920, .status, "Recovery workspace opened.", nil),
+      (-1900, .plan, "Planned a three-step recovery guide.", runbookSteps.joined(separator: "\n")),
+      (-1800, .progress, "M1/3 · Trace the recovery path", nil),
+      (-1510, .toolUse, "Compared the checkpoint and reconnect flows.", "Read the recovery notes and matched each step to the operator controls."),
+      (-1300, .status, "Confirmed the last saved checkpoint.", nil),
+      (-1050, .progress, "M2/3 · Write the operator runbook", nil),
+      (-930, .fileChange, "Drafted the reconnect sequence.", "RECOVERY.md · Identify the interrupted run"),
+      (-670, .fileChange, "Added a missing-checkpoint stop condition.", "RECOVERY.md · Preserve the checkpoint"),
+      (-350, .progress, "M3/3 · Verify the finished guide", nil),
+      (-280, .status, "Link checker could not reach the external guide.", "Outbound request blocked."),
+      (-160, .status, "Verified the guide against a saved copy.", nil),
+      (-70, .taskSummary, "Recorded two changes from the plan.", "Added the stop condition and verified with a saved fixture instead of a hosted restart."),
+      (0, .complete, "Published the recovery runbook.", "RECOVERY.md · 3 sections")
+    ]
+    return rows.enumerated().map { index, row in
+      AgentEvent(id: index + 1, timestamp: runbookEnd.addingTimeInterval(row.0), type: row.1, summary: row.2, detail: row.3)
+    }
+  }()
+
+  private static let questionEvents = [
+    AgentEvent(id: 1, timestamp: Date().addingTimeInterval(-440), type: .plan, summary: "Planned the integration workspace recovery."),
+    AgentEvent(id: 2, timestamp: Date().addingTimeInterval(-180), type: .progress, summary: "Compared the saved snapshot with a fresh database."),
+    AgentEvent(id: 3, timestamp: Date().addingTimeInterval(-60), type: .escalation, summary: "Asked which database fixture to use.")
+  ]
 
   private static let events: [AgentEvent] = [
     AgentEvent(id: 1, timestamp: Date().addingTimeInterval(-120), type: .status, summary: "Checkpoint restored after reconnect."),
@@ -219,10 +328,22 @@ public struct DesktopDesignPreview: View {
     AgentEvent(id: 5, timestamp: Date().addingTimeInterval(-30), type: .status, summary: "Validation completed; human review required.")
   ]
 
+  private static let runbookReadiness: ReadinessReview = {
+    let source = ReadinessSourceRef(kind: .evidence, label: "Network evidence", anchor: "network")
+    let detail = "The link checker could not reach guides.example.test. The guide was checked against a saved copy."
+    return ReadinessReview(status: .needsReview, summary: detail, computedAt: runbookEnd,
+      areas: [ReadinessAreaReview(area: .network, status: .needsReview, title: "Network", summary: detail, sourceRefs: [source])],
+      findings: [ReadinessFinding(id: "network-denied-egress", area: .network, severity: .warning,
+        title: "Outbound request blocked", detail: detail, sourceRefs: [source])])
+  }()
+
   private static let fixtureReadiness = ReadinessReview(status: .risky, summary: "Review checkpoint compatibility before approval.", computedAt: Date(), areas: ReadinessArea.allCases.map { area in
     ReadinessAreaReview(area: area, status: area == .validation ? .risky : .ready, title: area.label, summary: area == .validation ? "Confirm compatibility with older saved checkpoints." : "Recorded sources support this area.", sourceRefs: [ReadinessSourceRef(kind: .validation, label: "Validation")])
   }, findings: [ReadinessFinding(id: "checkpoint-compatibility", area: .validation, severity: .warning, title: "Older checkpoint compatibility", detail: "Inspect the fallback path and recorded recovery checks before approving.", sourceRefs: [ReadinessSourceRef(kind: .diff, label: "Changed files")])])
 
+  private static var runbookFiles: [SessionFileEntry] {
+    decodeFixture([SessionFileEntry].self, "[{\"path\":\"RECOVERY.md\",\"size\":\(runbookSource.utf8.count),\"modified\":\(runbookEnd.timeIntervalSince1970 * 1000)}]")
+  }
   private static var fixtureFiles: [SessionFileEntry] { decodeFixture([SessionFileEntry].self, #"[{"path":"RECOVERY.md","size":130,"modified":1792274400000},{"path":"validation-report.txt","size":120,"modified":1792274400000}]"#) }
   private static var fixtureDiff: DiffApiResponse { decodeFixture(DiffApiResponse.self, #"{"files":[{"path":"src/pods/reconnect.ts","status":"modified","diff":"diff --git a/src/pods/reconnect.ts b/src/pods/reconnect.ts\n--- a/src/pods/reconnect.ts\n+++ b/src/pods/reconnect.ts\n@@ -1,2 +1,3 @@\n function reconnect() {\n+  restoreCheckpoint();\n }"}],"stats":{"added":1,"removed":0,"changed":1},"commits":[]}"#) }
   private static var validationHistory: [StoredValidationResponse] { decodeFixture([StoredValidationResponse].self, #"[{"id":"fixture-run-1","podId":"retry-demo","attempt":1,"sequence":1,"cycle":0,"createdAt":"2026-10-17T10:00:00Z","result":{"podId":"retry-demo","attempt":1,"timestamp":"2026-10-17T10:00:00Z","smoke":{"status":"fail","build":{"status":"fail","output":"Missing checkpoint version","duration":1200},"health":{"status":"skip","url":"http://localhost/health","responseCode":null,"duration":0,"responseBody":null},"pages":[]},"overall":"fail","duration":1200}}]"#) }
@@ -230,7 +351,18 @@ public struct DesktopDesignPreview: View {
     {"podId":"\(id)","inspectionAvailability":"available","readCount":12,"editCount":3,"modifiedFileCount":3,"readEditRatio":4,"editsWithoutPriorRead":0,"userInterrupts":0,"editChurnCount":0,"tellsCount":0,"prFixAttempts":0,"validationPassed":true,"tokens":{"input":12000,"output":3400,"costUsd":1.84},"grade":"green","score":84,"model":"Codex"}
     """) }
 
+  private static var completedResearch: Pod {
+    var pod = Pod(id: "research-demo", status: .complete, branch: "research/recovery", profileName: "research",
+        task: "Investigate checkpoint recovery", model: "Codex", startedAt: Date().addingTimeInterval(-3600),
+        hasWebUi: true, briefTitle: "Investigate checkpoint recovery")
+    pod.completionPolicy = "accept-findings"
+    pod.researchFindings = decodeFixture(ResearchFindingsResponse.self,
+        #"{"generation":1,"cycle":0,"configDigest":"fixture","evidenceHash":"fixture","readyAt":"2026-10-17T10:00:00Z","summary":{"actualSummary":"Restore the saved checkpoint before reconnecting.","deviations":[]}}"#)
+    return pod
+  }
+
   static let pods: [Pod] = [
+    completedResearch,
     Pod(id: "retry-demo", status: .validated, branch: "fix/reconnect-retry", profileName: "backend",
         task: "Preserve active work when a daemon connection drops, then resume safely after reconnecting.", model: "Codex", startedAt: Date().addingTimeInterval(-1080),
         diffStats: DiffStats(added: 86, removed: 24, files: 3),
@@ -253,7 +385,11 @@ public struct DesktopDesignPreview: View {
         phase: PhaseProgress(current: 3, total: 9, description: "Verify container cleanup"), errorSummary: "The validation container could not start.", costUsd: 2.16,
         profileSnapshot: MockProfiles.backend, briefTitle: "Repair container cleanup"),
     Pod(id: "input-demo", status: .awaitingInput, branch: "fix/integration-fixture", profileName: "backend", task: "Choose a database fixture and verify the integration workspace.", model: "Codex", startedAt: Date().addingTimeInterval(-720),
-        escalationQuestion: "Which database fixture should the agent use?", phase: PhaseProgress(current: 2, total: 3, description: "Choose the database fixture"), costUsd: 0.92,
+        escalationId: "fixture-db-choice", escalationQuestion: "Which database fixture should the agent use?",
+        escalationOptions: [
+          "Restore the last known-good database snapshot so the integration tests can exercise existing migrations and account relationships without writing to the original workspace.",
+          "Create a new database with the smallest reproducible dataset. Keep the saved snapshot for comparison, and record which relationships the smaller fixture does not cover."
+        ], hasWebUi: true, phase: PhaseProgress(current: 2, total: 3, description: "Choose the database fixture"), costUsd: 0.92,
         profileSnapshot: MockProfiles.backend, briefTitle: "Recover the integration test workspace"),
     Pod(id: "launch-demo", status: .running, branch: "feat/launch-summary", profileName: "my-app", task: "Make repository, model, workflow, and validation choices clear before launch.", model: "Codex", startedAt: Date().addingTimeInterval(-540),
         phase: PhaseProgress(current: 3, total: 4, description: "Build the confirmation view"), costUsd: 0.73,
@@ -262,9 +398,13 @@ public struct DesktopDesignPreview: View {
         plan: SessionPlan(summary: "Recover artifact collection without losing verified outputs.", steps: ["Inspect handoff", "Preserve outputs", "Reconnect collector", "Resume collection", "Handle interrupted downloads", "Check integrity", "Validate sync-back", "Exercise retry paths", "Verify artifacts", "Write summary"]),
         phase: PhaseProgress(current: 3, total: 10, description: "Reconnect the collector"), costUsd: 1.02,
         profileSnapshot: MockProfiles.backend, briefTitle: "Harden artifact collection"),
-    Pod(id: "docs-demo", status: .complete, pod: PodConfig(output: .artifact, validate: false), branch: "docs/recovery", profileName: "webapp", task: "Document hosted recovery and verify the runbook links.", model: "Claude", startedAt: Date().addingTimeInterval(-1920),
-        phase: PhaseProgress(current: 2, total: 2, description: "Check commands and links"), costUsd: 0.46,
-        profileSnapshot: MockProfiles.webapp, briefTitle: "Document hosted daemon recovery"),
+    Pod(id: "docs-demo", status: .complete, pod: PodConfig(output: .artifact, validate: false), branch: "docs/recovery", profileName: "webapp", task: "Document hosted recovery and verify the runbook links.", model: "Claude", startedAt: runbookEnd.addingTimeInterval(-1920), updatedAt: runbookEnd,
+        hasWebUi: true, plan: SessionPlan(summary: "Publish a verified recovery runbook.", steps: runbookSteps),
+        phase: PhaseProgress(current: 3, total: 3, description: runbookSteps[2]), costUsd: 0.46,
+        taskSummary: TaskSummary(actualSummary: "Published a three-step recovery guide with an explicit stop condition for missing checkpoints.", deviations: [
+          DeviationItem(step: runbookSteps[1], planned: "Document the normal reconnect sequence.", actual: "Added a stop condition for a missing checkpoint.", reason: "Retrying without saved files could repeat completed work."),
+          DeviationItem(step: runbookSteps[2], planned: "Verify by restarting the hosted daemon.", actual: "Walked the guide against a saved recovery fixture.", reason: "A hosted restart would interrupt active pods.")
+        ]), profileSnapshot: MockProfiles.webapp, briefTitle: "Document hosted daemon recovery", readinessReview: runbookReadiness),
     Pod(id: "queued-demo", status: .queued, branch: "audit/schedule-catchup", profileName: "backend", model: "Codex", startedAt: Date().addingTimeInterval(-120),
         profileSnapshot: MockProfiles.backend, briefTitle: "Review schedule catch-up rules"),
     Pod(id: "setup-demo", status: .provisioning, branch: "audit/job-recovery", profileName: "backend", model: "Claude", startedAt: Date().addingTimeInterval(-60),

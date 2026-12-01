@@ -3,16 +3,19 @@ import SwiftUI
 
 /// One entry replaces subsystem banners. Availability is discovery, not permission.
 struct RecoveryHubCard: View {
+  let requestedRecovery: UUID?
   let pod: Pod
   let actions: PodActions
   var onOpenValidation: () -> Void = {}
   var onOpenEvidence: (() -> Void)?
   @State private var model: RecoveryHubModel
+  @Environment(\.desktopRedesign) private var redesign
   @State private var destinationRoute: RecoveryRoute?
 
-  init(pod: Pod, actions: PodActions, onOpenValidation: @escaping () -> Void = {},
+  init(pod: Pod, actions: PodActions, requestedRecovery: UUID? = nil, onOpenValidation: @escaping () -> Void = {},
        onOpenEvidence: (() -> Void)? = nil, model: RecoveryHubModel? = nil) {
     self.pod = pod; self.actions = actions; self.onOpenValidation = onOpenValidation; self.onOpenEvidence = onOpenEvidence
+    self.requestedRecovery = requestedRecovery
     _model = State(initialValue: model ?? RecoveryHubModel(podId: pod.id, actions: actions))
   }
 
@@ -22,7 +25,15 @@ struct RecoveryHubCard: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      if needsAttention {
+      if redesign {
+        Button { destinationRoute = .overview } label: {
+          Image(systemName: "lifepreserver")
+            .foregroundStyle(needsAttention ? DesktopTheme.accent : DesktopTheme.choice.adaptive(\.secondary))
+        }.buttonStyle(.borderless)
+          .accessibilityLabel(model.pendingRoute != nil ? "View earlier recovery decision" : "Recovery options")
+          .help(model.pendingRoute != nil ? "View earlier recovery decision" : "Recovery options")
+          .accessibilityIdentifier("recovery-hub-open")
+      } else if needsAttention {
         HStack(alignment: .center, spacing: 12) {
           RecoveryIcon(symbol: "lifepreserver")
           VStack(alignment: .leading, spacing: 4) {
@@ -43,7 +54,7 @@ struct RecoveryHubCard: View {
             .controlSize(.small).accessibilityIdentifier("recovery-hub-open")
         }.padding(.horizontal, 16).padding(.vertical, 6)
       }
-      if pod.usesRetainedDockerControls || pod.usesValidationHeldDockerControls {
+      if !redesign && (pod.usesRetainedDockerControls || pod.usesValidationHeldDockerControls) {
         HStack {
           if pod.status != .killed {
             Button("Stop and retain…") { destinationRoute = .finalization }
@@ -59,6 +70,7 @@ struct RecoveryHubCard: View {
       model.invalidateObservation()
       if pod.status != .running || pod.needsExecutionInspection || model.fork.needsObservation { await model.refresh(pod: pod, actions: actions) }
     }
+    .onChange(of: requestedRecovery) { _, _ in destinationRoute = .overview }
     .sheet(item: $destinationRoute, onDismiss: { Task { await model.refresh(pod: pod, actions: actions) } }) { route in
       RecoveryHubSheet(pod: pod, actions: actions, model: model, onOpenValidation: onOpenValidation,
         onOpenEvidence: onOpenEvidence, initialRoute: route)
@@ -72,6 +84,8 @@ struct RecoveryHubSheet: View {
   @State var model: RecoveryHubModel
   var onOpenValidation: () -> Void = {}
   var onOpenEvidence: (() -> Void)?
+  @State private var finalizationChoice: RetainedFinalizationMode?
+  @State private var showDiagnostics = false
   @State private var route: RecoveryRoute
   @Environment(\.dismiss) private var dismiss
 
@@ -119,9 +133,9 @@ struct RecoveryHubSheet: View {
           .lineLimit(1).truncationMode(.middle).help("\(pod.profileLabel) / \(pod.branch)")
       }
       Spacer(minLength: 12)
-      if route == .overview {
+      if route == .overview && (model.observationsDisagree || !model.errors.isEmpty) {
         Button { Task { await model.refresh(pod: pod, actions: actions) } } label: {
-          Label("Check status", systemImage: "arrow.clockwise")
+          Label("Try again", systemImage: "arrow.clockwise")
         }.disabled(model.busy)
       }
       Button("Done") { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.busy)
@@ -169,7 +183,7 @@ struct RecoveryHubSheet: View {
         ValidationHeldDockerControlView(actions: actions.validationHeldDocker, model: model.heldDocker,
           discard: { route = .freeStorage })
       } else if actions.retainedFinalization.available {
-        RetainedFinalizationSheet(podId: pod.id, actions: actions.retainedFinalization, model: model.finalization, embedded: true)
+        RetainedFinalizationSheet(podId: pod.id, actions: actions.retainedFinalization, model: model.finalization, embedded: true, initialMode: finalizationChoice)
       } else {
         RecoveryNotice(title: "Stop and retain unavailable", message: "Use a compatible daemon to inspect Stop and retain. Do not substitute Kill; stopping does not reclaim storage.")
       }
@@ -212,49 +226,21 @@ struct RecoveryHubSheet: View {
           }.frame(maxWidth: .infinity, alignment: .leading)
         }
       } else {
-        GeometryReader { geometry in
-          ScrollView { overviewContents(compact: geometry.size.width < 700) }
-        }
+        ScrollView { overviewContents }
       }
     }
   }
 
-  private func overviewContents(compact: Bool) -> some View {
+  private var overviewContents: some View {
     VStack(alignment: .leading, spacing: 18) {
-        VStack(alignment: .leading, spacing: 12) {
-          HStack(alignment: .firstTextBaseline) {
-            Text("Recovery overview").font(.title2.weight(.semibold))
-            Spacer(minLength: 8)
-            RecoveryBadge(title: model.pendingRoute != nil ? "Decision pending" : "Review before acting")
-          }
-          Text("WHAT HAPPENED").font(.caption2.weight(.semibold)).tracking(1).foregroundStyle(RecoveryPalette.secondary)
-          Text(model.explanation(for: pod)).font(.body).textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-          if let failure = model.failureSummary(for: pod) {
-            HStack(alignment: .top, spacing: 8) {
-              Image(systemName: "exclamationmark.circle").foregroundStyle(RecoveryTone.attention.color).padding(.top, 2).accessibilityHidden(true)
-              Text(failure).font(.callout).textSelection(.enabled).lineLimit(4)
-                .accessibilityIdentifier("recovery-hub-failure")
+        VStack(alignment: .leading, spacing: 6) {
+          Text(pod.failureWarningTitle ?? pod.status.label.capitalized).font(.headline)
+          if let reason = model.failureSummary(for: pod) ?? pod.executionRecoveryNote {
+            Text(reason).textSelection(.enabled).accessibilityIdentifier("recovery-hub-failure")
+            if let note = pod.executionRecoveryNote, note != reason {
+              Text(note).font(.callout).textSelection(.enabled)
             }
-          }
-          if let note = pod.executionRecoveryNote { Text(note).font(.callout).foregroundStyle(RecoveryPalette.secondary).textSelection(.enabled) }
-        }.frame(maxWidth: .infinity, alignment: .leading).recoverySurface()
-
-        VStack(alignment: .leading, spacing: 12) {
-          RecoverySectionTitle(title: "What is safe to rely on?", subtitle: "Saved work, execution and storage are checked separately.")
-          if !compact {
-            HStack(alignment: .top, spacing: 12) {
-              statusCard("Saved work", symbol: "doc.text", detail: model.savedWork)
-              statusCard("Execution", symbol: "waveform.path", detail: model.execution)
-              statusCard("Storage", symbol: "externaldrive", detail: model.storage)
-            }.fixedSize(horizontal: false, vertical: true)
-          } else {
-            VStack(spacing: 10) {
-              statusCard("Saved work", symbol: "doc.text", detail: model.savedWork)
-              statusCard("Execution", symbol: "waveform.path", detail: model.execution)
-              statusCard("Storage", symbol: "externaldrive", detail: model.storage)
-            }
-          }
+          } else { Text(model.explanation(for: pod)).foregroundStyle(.secondary) }
         }
         if model.refreshing { ProgressView("Checking recovery records…").controlSize(.small) }
         if model.observationsDisagree {
@@ -268,49 +254,45 @@ struct RecoveryHubSheet: View {
               .disabled(model.busy).accessibilityIdentifier("recovery-hub-pending")
           }
         }
-        VStack(alignment: .leading, spacing: 12) {
-          RecoverySectionTitle(title: "How would you like to proceed?", subtitle: "Choose an outcome. Nothing runs when you open an option.")
-          if !compact {
-            HStack(alignment: .top, spacing: 12) {
-              goalCard("Continue work", detail: "Retry, repair, or continue a checkpoint in a fresh pod. No implicit publish or merge.",
-                icon: "arrow.right.circle", destination: .continueWork)
-              goalCard("Recover files", detail: "Browse saved copies, inspect the original if needed, and save selected files to this Mac.",
-                icon: "doc.on.doc", destination: .recoverFiles)
-              goalCard("Free storage", detail: "Inspect what can be deleted, what is kept, and what cannot be proven.",
-                icon: "externaldrive.badge.minus", destination: .freeStorage)
-            }.fixedSize(horizontal: false, vertical: true)
-          } else {
-            VStack(spacing: 10) {
-              option("Continue work", detail: "Retry, repair, or continue a checkpoint in a fresh pod. No implicit publish or merge.", icon: "arrow.right.circle", destination: .continueWork)
-              option("Recover files", detail: "Browse saved copies, inspect the original if needed, and save selected files to this Mac.", icon: "doc.on.doc", destination: .recoverFiles)
-              option("Free storage", detail: "Inspect what can be deleted, what is kept, and what cannot be proven.", icon: "externaldrive.badge.minus", destination: .freeStorage)
-            }
-          }
+        VStack(alignment: .leading, spacing: 7) {
+          Text("Recovery options").font(.headline)
+          option("Continue work", detail: "Review ways to continue this task.", icon: "arrow.right.circle", destination: .continueWork)
+          option("Recover files", detail: "Save selected files to this Mac.", icon: "doc.on.doc", destination: .recoverFiles)
+          option("Free storage", detail: "Review retained resources before deletion.", icon: "externaldrive.badge.minus", destination: .freeStorage)
         }
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 7) {
+          GridRow { Text("Saved work"); Text(model.savedWork) }
+          GridRow { Text("Execution"); Text(model.execution) }
+          GridRow { Text("Storage"); Text(model.storage) }
+        }.font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
         if !model.errors.isEmpty {
           RecoveryNotice(title: "Some observations are unavailable", message: "Unknown does not mean safe to resume or delete.")
         }
-        DisclosureGroup("Technical details and unavailable observations") {
+        Button("View inspection details…") { showDiagnostics = true }
+          .sheet(isPresented: $showDiagnostics) {
+            ScrollView {
           VStack(alignment: .leading, spacing: 8) {
             Text("Pod: \(pod.id) · recorded status: \(pod.status.rawValue)")
             if let checkedAt = model.checkedAt { Text("Last inspection: \(checkedAt.formatted())") }
             if let failure = model.failureSummary(for: pod) { Text(failure) }
-            if let failure = pod.errorSummary, !failure.isEmpty { Text(failure) }
+            if let failure = pod.errorSummary, !failure.isEmpty, failure != model.failureSummary(for: pod) { Text(failure) }
             ForEach(Array(model.errors.enumerated()), id: \.offset) { _, error in Text(error) }
             Text("Each action refreshes its owning policy. This overview does not grant permission or settle unknown execution.")
-          }.font(.caption).textSelection(.enabled).padding(.top, 8)
-        }.font(.callout).foregroundStyle(RecoveryPalette.secondary)
+          }.font(.caption).textSelection(.enabled).padding()
+            }
+            Button("Done") { showDiagnostics = false }.padding()
+          }
     }.frame(maxWidth: .infinity, alignment: .leading)
   }
 
   private var continueWork: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 16) {
-        RecoverySectionTitle(title: "Continue work", subtitle: "Choose the smallest next step. Opening an option checks eligibility; it does not start execution.")
+        RecoverySectionTitle(title: "Continue work", subtitle: "Choose how to continue. Opening a choice does not start it.")
         if !pod.isWorkspace {
-          option("Continue in a fresh pod", detail: actions.recoveryFork.available
-            ? "Prepare a saved-work handoff without execution, or separately review a fresh start. Keep the original and share task limits."
-            : "Fresh-pod recovery is unavailable on this connection. Open to inspect the missing prerequisites; no launch is enabled.", icon: "arrow.triangle.branch", destination: .freshPod)
+          if actions.recoveryFork.available {
+            option("Continue in a fresh pod", detail: "Prepare a handoff or review a fresh start.", icon: "arrow.triangle.branch", destination: .freshPod)
+          }
           option("Retry checks or fix validation", detail: "Review the failed checks and current retry permission first.", icon: "checkmark.circle", destination: .checks)
           if actions.retainedChecks.available && ([.failed, .reviewRequired].contains(pod.status) || model.retainedChecks.pending != nil) {
             option("Run fresh checks on saved work", detail: "Check an exact saved Git commit in a separate container. No coding or delivery.", icon: "checkmark.seal", destination: .retainedChecks)
@@ -322,7 +304,10 @@ struct RecoveryHubSheet: View {
             option("Inspect and stop a stalled run", detail: "Supported Docker runs only. Retain work and verify the stop before deciding what to do next.", icon: "pause.circle", destination: .stalled)
           }
           if actions.retainedFinalization.available && (RecoveryHubModel.canInspectSandbox(pod) || pod.usesRetainedDockerControls) {
-            option("Stop and retain, or verify an existing merge", detail: "Keeps storage. Does not publish, merge or delete anything.", icon: "lock.doc", destination: .finalization)
+            option("Stop and retain work", detail: "Keep the original environment.", icon: "lock.doc", destination: .finalization, mode: .stopRetain)
+            if !pod.usesValidationHeldDockerControls && (pod.prUrl != nil || model.finalization.snapshot?.canCompleteMerged == true) {
+              option("Verify an existing merge", detail: "Verify delivery without merging anything.", icon: "checkmark.seal", destination: .finalization, mode: .completeMerged)
+            }
           }
         } else { Text("This is an interactive workspace. Agent repair controls do not apply.") }
         Button("Open validation and reports", action: openValidation).controlSize(.small)
@@ -330,29 +315,8 @@ struct RecoveryHubSheet: View {
     }
   }
 
-  private func statusCard(_ title: String, symbol: String, detail: String) -> some View {
-    RecoveryStatusCard(title: title, symbol: symbol, detail: detail)
-  }
-
-  private func goalCard(_ title: String, detail: String, icon: String, destination: RecoveryRoute) -> some View {
-    Button { route = destination } label: {
-      VStack(alignment: .leading, spacing: 12) {
-        RecoveryIcon(symbol: icon, tone: destination == .freeStorage ? .destructive : .standard)
-        Text(title).font(.headline)
-        Text(detail).font(.callout).foregroundStyle(RecoveryPalette.secondary).fixedSize(horizontal: false, vertical: true)
-        Spacer(minLength: 4)
-        HStack {
-          Text(destination == .freeStorage ? "Review consequences" : "Review options").font(.caption.weight(.semibold))
-          Spacer(minLength: 0)
-          Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
-        }.foregroundStyle(destination == .freeStorage ? RecoveryTone.destructive.color : DesktopTheme.accent)
-      }.padding(16).frame(minWidth: 210, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }.buttonStyle(RecoveryNavigationStyle()).disabled(!model.canOpen(destination))
-      .accessibilityIdentifier("recovery-route-\(destination.rawValue)")
-  }
-
-  private func option(_ title: String, detail: String, icon: String, destination: RecoveryRoute) -> some View {
-    Button { route = destination } label: {
+  private func option(_ title: String, detail: String, icon: String, destination: RecoveryRoute, mode: RetainedFinalizationMode? = nil) -> some View {
+    Button { finalizationChoice = mode; route = destination } label: {
       HStack(alignment: .center, spacing: 12) {
         RecoveryIcon(symbol: icon, tone: destination == .freeStorage ? .destructive : .standard)
         VStack(alignment: .leading, spacing: 4) {

@@ -1,4 +1,5 @@
 import AppKit
+import AutopodClient
 import Observation
 import SwiftUI
 import Testing
@@ -52,6 +53,21 @@ import Testing
         try await host.wait { host.containsText(label) }
     }
 
+    @Test(arguments: [true, false]) func completedResearchOpensResultInsteadOfPreview(redesign: Bool) async throws {
+        let inputs = DetailNavigationInputs()
+        inputs.pod.status = .complete
+        inputs.pod.completionPolicy = "accept-findings"
+        inputs.pod.hasWebUi = true
+        let json = #"{"generation":1,"cycle":0,"configDigest":"config","evidenceHash":"hash","readyAt":"now","summary":{"actualSummary":"Recorded conclusion","deviations":[]}}"#
+        inputs.pod.researchFindings = try JSONDecoder().decode(ResearchFindingsResponse.self, from: Data(json.utf8))
+        let host = LaunchComposerHost(DetailNavigationFixtureView(inputs: inputs), width: 800, redesign: redesign)
+        defer { host.close() }
+        try await host.wait { host.has("view-research-result") }
+        #expect(!host.containsText("Preview"))
+        try host.press("view-research-result")
+        try await host.wait { host.containsText("Show all files") }
+    }
+
     @Test func closeKeepsSelectionAndCardReopensSamePodWithTabRetained() async throws {
         let host = try DesktopSelectionPerformanceHost(width: 1_100)
         defer { host.close() }
@@ -64,7 +80,7 @@ import Testing
         #expect(!host.contains("Select a pod"))
         #expect(host.contains("fixture/repository-0"))
         #expect(host.window.frame == frame)
-        #expect(host.press(try #require(host.find(label: "Fixture pod perf-0000"))))
+        #expect(host.press(try #require(host.find(label: "Open Fixture pod perf-0000"))))
         try await host.wait { host.destination("work") }
         #expect(host.press(try #require(host.find(id: "detail-close"))))
         try await host.wait { host.find(id: "detail-close") == nil }
@@ -72,7 +88,7 @@ import Testing
         host.inputs.selectedID = "perf-0010"
         host.layout()
         #expect(host.find(id: "detail-close") == nil)
-        #expect(host.press(try #require(host.find(label: "Fixture pod perf-0010"))))
+        #expect(host.press(try #require(host.find(label: "Open Fixture pod perf-0010"))))
         try await host.wait { host.inputs.selectedID == "perf-0010" && host.destination("work") }
     }
 
@@ -134,7 +150,7 @@ import Testing
         try host.key(15, characters: "r", modifiers: .command)
         try await host.wait { refreshes == 1 }
         #expect(host.find(id: "detail-close") == nil)
-        #expect(host.press(try #require(host.find(label: "Fixture pod perf-0010"))))
+        #expect(host.press(try #require(host.find(label: "Open Fixture pod perf-0010"))))
         try await host.wait { host.destination("work") }
         #expect(host.contains("1 pod · fixture/repository-0"))
     }

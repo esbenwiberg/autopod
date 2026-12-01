@@ -6,6 +6,7 @@ struct DecisionReplySheet: View {
   let podID: String
   let actions: DecisionReplyActions
   let dismiss: () -> Void
+  @Environment(\.desktopRedesign) private var redesign
   @State private var surface = DecisionReplySurface()
 
   var body: some View {
@@ -60,7 +61,7 @@ struct DecisionReplySheet: View {
               .textFieldStyle(.plain)
               .fixedSize(horizontal: false, vertical: true)
               .padding(8)
-              .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+              .background(redesign ? DesktopTheme.canvas : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
               .layoutPriority(1)
               .disabled(!snapshot.canEdit)
               .onSubmit { submit(interaction) }
@@ -82,6 +83,8 @@ struct DecisionReplySheet: View {
       }.padding(20)
     }
     .frame(minWidth: 560, maxWidth: 760, minHeight: 200, maxHeight: 600)
+    .background(redesign ? DesktopTheme.surface : Color.clear)
+    .tint(redesign ? DesktopTheme.accent : nil)
     .onAppear { prepareSurface(context) }
     .onChange(of: context) { _, value in prepareSurface(value) }
     .onDisappear { surface.unmount() }

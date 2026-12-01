@@ -6,24 +6,28 @@ public struct ActivityFeedList: View {
     public let events: [AgentEvent]
     public let maxCount: Int
     public let showHeader: Bool
+    public let newestFirst: Bool
     public let title: String
 
     public init(
         events: [AgentEvent],
         maxCount: Int = 6,
         showHeader: Bool = true,
-        title: String = "Recent Activity"
+        title: String = "Recent Activity",
+        newestFirst: Bool = false
     ) {
         self.events = events
         self.maxCount = maxCount
         self.showHeader = showHeader
         self.title = title
+        self.newestFirst = newestFirst
     }
 
     @State private var expandedEventId: Int?
 
     private var visibleEvents: [AgentEvent] {
-        Array(groupReviewCouncilActivity(events.filter { $0.type.isOverviewWorthy }).suffix(maxCount))
+        let recent = groupReviewCouncilActivity(events.filter { $0.type.isOverviewWorthy }).suffix(maxCount)
+        return newestFirst ? Array(recent.reversed()) : Array(recent)
     }
 
     public var body: some View {
@@ -39,7 +43,31 @@ public struct ActivityFeedList: View {
                 }
             }
 
-            if visibleEvents.isEmpty {
+            if newestFirst {
+                if visibleEvents.isEmpty {
+                    Text("No activity yet").font(.body).foregroundStyle(.secondary)
+                } else {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(visibleEvents) { event in
+                            DesktopTheme.line.frame(height: 1)
+                            let fullText = [event.summary, event.detail].compactMap { $0 }.joined(separator: "\n\n")
+                            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                                Text(event.timeString).font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary).fixedSize()
+                                Image(systemName: event.displayIcon)
+                                    .font(.system(size: 11)).foregroundStyle(event.displayColor)
+                                    .frame(width: 14)
+                                Text(event.summary).font(.system(size: 12, design: .monospaced))
+                                    .lineLimit(1).truncationMode(.tail)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }.padding(.vertical, 5).contentShape(Rectangle())
+                                .help(fullText)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel("\(event.timeString), \(event.type.label), \(fullText)")
+                        }
+                    }
+                }
+            } else if visibleEvents.isEmpty {
                 Text("No activity yet")
                     .font(.caption)
                     .foregroundStyle(.tertiary)

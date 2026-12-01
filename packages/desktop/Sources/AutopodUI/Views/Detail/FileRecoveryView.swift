@@ -22,7 +22,9 @@ struct FileRecoveryView: View {
         HStack {
           RecoverySectionTitle(title: "Save a copy of your files", subtitle: "Browse a known source, select files, then choose where to save them on this Mac.")
           Spacer()
-          Button("Refresh files") { Task { await refresh() } }.disabled(model.busy || sandbox.busy)
+          if model.error != nil || sandbox.error != nil || sandbox.pendingStart != nil || sandbox.recordedPending?.action == "start" {
+            Button("Reload file sources") { Task { await refresh() } }.disabled(model.busy || sandbox.busy)
+          }
         }
         if actions.fileRecovery.isFixture {
           RecoveryNotice(title: "Sample files only", message: "These are example files, not your actual task. Saving creates a real local copy of sample data; no daemon or cloud environment is contacted.", tone: .standard, symbol: "info.circle")
@@ -30,54 +32,54 @@ struct FileRecoveryView: View {
         if model.busy { ProgressView(model.copying ? "Copying selected files…" : "Checking available files…").controlSize(.small) }
         if let error = model.error { RecoveryNotice(title: "Files need attention", message: error) }
         if let snapshot = model.snapshot {
-          VStack(alignment: .leading, spacing: 12) {
-            RecoverySectionTitle(title: "1. Files already saved", subtitle: "These copies are on the daemon host. They may be older than files in the original environment.")
-            let saved = snapshot.sources.filter { $0.kind == .saved }
-            if saved.isEmpty { Text("No saved file locations are recorded. This does not mean the original environment is empty.").font(.callout) }
-            ForEach(saved) { source in sourceChoice(source) }
-          }.recoverySurface()
-          VStack(alignment: .leading, spacing: 12) {
-            RecoverySectionTitle(title: "2. Other files in the original environment", subtitle: "Use this if the saved copies do not contain what you need. Starting the machine does not resume the coding agent.")
-            let originals = snapshot.sources.filter { $0.kind == .original }
-            if originals.isEmpty { Text("No supported current retained sandbox is available here. Historical resources may still be held by another recovery.").font(.callout) }
-            ForEach(originals) { source in
-              if source.status == .available || source.status == .ready { sourceChoice(source) }
-              else {
-                Text(source.status == .stopped ? "The old environment is powered off." : "Original files are not available yet.").font(.callout.weight(.semibold))
-                Text(source.detail).font(.callout).foregroundStyle(RecoveryPalette.secondary).textSelection(.enabled)
-                if let resource = sandbox.snapshot?.resources.first(where: { $0.sandboxId == source.sandboxId }) {
-                  if source.status == .stopped {
-                    Button("Start old environment to inspect files…") { startGeneration = sandbox.snapshot?.generation; startResource = resource }
-                      .disabled(!sandbox.canReviewStart(resource) || model.busy || model.snapshot?.generation != sandbox.snapshot?.generation)
-                      .accessibilityIdentifier("file-recovery-review-start")
-                    if let blocker = resource.startBlocked { Text(blocker).font(.callout).foregroundStyle(RecoveryPalette.secondary) }
+          if snapshot.sources.isEmpty && model.error == nil && sandbox.error == nil && !model.busy && sandbox.pendingStart == nil && sandbox.recordedPending == nil {
+            Text("No files available to copy here. Files may still exist in the original environment.")
+          } else {
+            VStack(alignment: .leading, spacing: 12) {
+              RecoverySectionTitle(title: "Saved copies", subtitle: "These copies are on the daemon host. They may be older than files in the original environment.")
+              let saved = snapshot.sources.filter { $0.kind == .saved }
+              if saved.isEmpty { Text("No saved file locations are recorded. This does not mean the original environment is empty.").font(.callout) }
+              ForEach(saved) { source in sourceChoice(source) }
+            }.recoverySurface()
+            VStack(alignment: .leading, spacing: 12) {
+              RecoverySectionTitle(title: "Original environment", subtitle: "Use this if the saved copies do not contain what you need. Starting the machine does not resume the coding agent.")
+              let originals = snapshot.sources.filter { $0.kind == .original }
+              if originals.isEmpty { Text("No supported current retained sandbox is available here. Historical resources may still be held by another recovery.").font(.callout) }
+              ForEach(originals) { source in
+                if source.status == .available || source.status == .ready { sourceChoice(source) }
+                else {
+                  Text(source.status == .stopped ? "The old environment is powered off." : "Original files are not available yet.").font(.callout.weight(.semibold))
+                  Text(source.detail).font(.callout).foregroundStyle(RecoveryPalette.secondary).textSelection(.enabled)
+                  if let resource = sandbox.snapshot?.resources.first(where: { $0.sandboxId == source.sandboxId }) {
+                    if source.status == .stopped {
+                      Button("Start old environment to inspect files…") { startGeneration = sandbox.snapshot?.generation; startResource = resource }
+                        .disabled(!sandbox.canReviewStart(resource) || model.busy || model.snapshot?.generation != sandbox.snapshot?.generation)
+                        .accessibilityIdentifier("file-recovery-review-start")
+                      if let blocker = resource.startBlocked { Text(blocker).font(.callout).foregroundStyle(RecoveryPalette.secondary) }
+                    }
                   }
                 }
               }
+              if sandbox.pendingStart != nil || sandbox.recordedPending?.action == "start" {
+                RecoveryNotice(title: "Check the earlier start", message: "Its outcome has not been confirmed. Refresh status; another start will not be sent.", symbol: "clock")
+              }
+              if sandbox.canDiscardRejectedStart {
+                Button("Review a new start after confirmed rejection") { Task { await sandbox.discardRejected(actions.sandboxRecovery); await model.refresh(actions.fileRecovery) } }
+              }
+              if let error = sandbox.error { Text(error).font(.callout).foregroundStyle(RecoveryPalette.secondary) }
+            }.frame(maxWidth: .infinity, alignment: .leading).recoverySurface()
+            if let source = model.source, source.status == .available { browser(source, snapshot: snapshot).id("file-selection") }
+            if !model.results.isEmpty { copyResults.id("copy-results") }
+            if model.source != nil {
+              Text("Selected files only, not a backup. Links, special files, oversized files and credential paths may be omitted. Use a trusted destination.")
+                .font(.caption).foregroundStyle(.secondary)
             }
-            if sandbox.pendingStart != nil || sandbox.recordedPending?.action == "start" {
-              RecoveryNotice(title: "Check the earlier start", message: "Its outcome has not been confirmed. Refresh status; another start will not be sent.", symbol: "clock")
-            }
-            if sandbox.canDiscardRejectedStart {
-              Button("Review a new start after confirmed rejection") { Task { await sandbox.discardRejected(actions.sandboxRecovery); await model.refresh(actions.fileRecovery) } }
-            }
-            if let error = sandbox.error { Text(error).font(.callout).foregroundStyle(RecoveryPalette.secondary) }
-          }.frame(maxWidth: .infinity, alignment: .leading).recoverySurface()
-          if let source = model.source, source.status == .available { browser(source, snapshot: snapshot).id("file-selection") }
-          if !model.results.isEmpty { copyResults.id("copy-results") }
-          DisclosureGroup("What this browser does not include") {
-            VStack(alignment: .leading, spacing: 8) {
-              Text("This is a selected-file copy, not a complete backup. Symlinks, hardlinks, special files, oversized files and common credential/cache locations are omitted. Content is not scanned for secrets; choose a trusted destination.")
-              Text("Excluded names: \(snapshot.excludes.joined(separator: ", ")). Maximum file size: \(bytes(snapshot.limits.maxFileBytes)). Lists may be bounded or incomplete.")
-              Text("A successful copy does not prove the environment is fully preserved, release source custody, or authorize deletion. Nothing is deleted automatically.")
-            }.font(.caption).foregroundStyle(RecoveryPalette.secondary).padding(.top, 8)
           }
         }
         if onOpenEvidence != nil {
           Button("Open existing evidence and reports", action: { onOpenEvidence?() }).controlSize(.small).disabled(model.busy || sandbox.busy)
         }
-        Text("No coding, checks, publication or deletion runs from file browsing or copying.")
-          .font(.caption).foregroundStyle(RecoveryPalette.secondary)
+
       }.frame(maxWidth: .infinity, alignment: .leading)
     }
     .onChange(of: scrollRequest) { _, _ in proxy.scrollTo(scrollTarget, anchor: .top) }

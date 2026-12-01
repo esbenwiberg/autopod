@@ -4,6 +4,7 @@ import SwiftUI
 struct RetainedCleanupView: View {
   let actions: RetainedCleanupActions
   let model: RetainedCleanupModel
+  @State private var reviewedBinding: String?
 
   var body: some View {
     @Bindable var input = model
@@ -12,10 +13,12 @@ struct RetainedCleanupView: View {
         RecoverySectionTitle(title: "Delete & free resources",
           subtitle: "Delete only the listed retained Docker and host resources. This never stops a pod or completes the task.")
         Spacer()
-        Button(model.requestId == nil ? "Check eligibility" : "Observe request") {
-          Task { await model.refresh(actions) }
-        }.disabled(model.busy || !actions.available)
-          .accessibilityIdentifier("retained-cleanup-observe")
+        if model.error != nil || model.requestId != nil || !model.blockers.isEmpty {
+          Button(model.requestId == nil ? "Try again" : "Observe request") {
+            Task { await model.refresh(actions) }
+          }.disabled(model.busy || !actions.available)
+            .accessibilityIdentifier("retained-cleanup-observe")
+        }
       }
       if model.busy { ProgressView("Checking exact cleanup state…").controlSize(.small) }
       ScrollView {
@@ -38,15 +41,21 @@ struct RetainedCleanupView: View {
           }
           if let plan = model.plan {
             consequences(plan)
-            if model.requestId == nil {
-              Toggle("I accept permanent loss of the listed resources and unpublished work.", isOn: $input.acknowledgesLoss)
-                .accessibilityIdentifier("retained-cleanup-acknowledge")
-              TextField("Reason (10–4000 characters)", text: $input.reason, axis: .vertical)
-                .textFieldStyle(.roundedBorder).lineLimit(2...4).accessibilityIdentifier("retained-cleanup-reason")
-              Button("Delete these exact resources", role: .destructive) {
-                Task { await model.apply(reviewed: plan, actions: actions) }
-              }.disabled(!model.canSubmit || !actions.isCurrent())
-                .accessibilityIdentifier("retained-cleanup-apply")
+            if model.requestId == nil, model.inspection?.state == .eligible {
+              if reviewedBinding == plan.binding {
+                Toggle("I accept permanent loss of the listed resources and unpublished work.", isOn: $input.acknowledgesLoss)
+                  .accessibilityIdentifier("retained-cleanup-acknowledge")
+                TextField("Reason (10–4000 characters)", text: $input.reason, axis: .vertical)
+                  .textFieldStyle(.roundedBorder).lineLimit(2...4).accessibilityIdentifier("retained-cleanup-reason")
+                Button("Delete these exact resources", role: .destructive) {
+                  Task { await model.apply(reviewed: plan, actions: actions) }
+                }.disabled(!model.canSubmit || !actions.isCurrent())
+                  .accessibilityIdentifier("retained-cleanup-apply")
+              } else {
+                Button("Review deletion…") {
+                  model.acknowledgesLoss = false; model.reason = ""; reviewedBinding = plan.binding
+                }.disabled(model.busy || !actions.isCurrent()).accessibilityIdentifier("retained-cleanup-review")
+              }
             }
           }
           if model.requestId != nil && model.receipt?.state != .deleted {

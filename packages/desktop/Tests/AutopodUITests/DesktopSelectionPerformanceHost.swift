@@ -163,14 +163,14 @@ import Testing
         case "logs": marker = "Fixture event"
         default: return false
         }
-        return current.contains { label($0).contains(marker)
-            || (value($0, "accessibilityValue") as? String ?? "").contains(marker) }
+        return current.contains { label($0).localizedCaseInsensitiveContains(marker)
+            || (value($0, "accessibilityValue") as? String ?? "").localizedCaseInsensitiveContains(marker) }
     }
     func transition(tab: String?, podID: String) async throws -> Double {
         layout()
         let node: NSObject
         if let tab { node = try #require(find(id: "detail-tab-\(tab)")) }
-        else { node = try #require(find(label: "Fixture pod \(podID)")) }
+        else { node = try #require(find(label: "Open Fixture pod \(podID)")) }
         let clock = ContinuousClock()
         let start = clock.now
         try #require(press(node), "Native selection control must acknowledge its press")

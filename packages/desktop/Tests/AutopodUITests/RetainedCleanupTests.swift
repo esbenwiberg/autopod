@@ -15,6 +15,9 @@ import Testing
     try await host.wait { host.enabled("recovery-route-freeStorage") }
     #expect(f.inspections.isEmpty && f.requests.isEmpty)
     try host.press("recovery-route-freeStorage")
+    try await host.wait { host.enabled("retained-cleanup-review") }
+    #expect(!host.has("retained-cleanup-reason") && f.requests.isEmpty)
+    try host.press("retained-cleanup-review")
     try await host.wait { host.has("retained-cleanup-apply") }
     #expect(host.containsText("Guest execution") && host.containsText("Owned Docker bridge"))
     #expect(host.containsText("/fixture-private/worktrees/retained-task"))
