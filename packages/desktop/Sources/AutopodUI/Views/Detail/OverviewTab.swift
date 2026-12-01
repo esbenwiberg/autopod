@@ -130,7 +130,8 @@ struct OverviewTab: View {
             guard redesign, let loadOutputArtifacts else { return }
             let id = pod.id
             guard let files = try? await loadOutputArtifacts(id), !Task.isCancelled else { return }
-            artifactList = (id, Array(files.sorted { $0.modified > $1.modified }.prefix(2)))
+            let pivot = (pod.runningAt ?? pod.startedAt).timeIntervalSince1970 * 1000
+            artifactList = (id, Array(files.filter { $0.modified >= pivot }.sorted { $0.modified > $1.modified }.prefix(2)))
         }
         .task(id: validationHistoryKey) {
             guard redesign, let loadValidationHistory else { return }
@@ -718,6 +719,8 @@ struct OverviewTab: View {
                 .init("Setup", status: result.setup?.status), .init("Build", status: result.smoke.build.status),
                 .init("Tests", status: result.test?.status), .init("Lint", status: result.lint?.status),
                 .init("SAST", status: result.sast?.status), .init("Health", status: result.smoke.health.status),
+                .init("Facts", status: result.factValidation?.status),
+                .init("Dependency audit", passed: OverviewCheck.auditPassed(result.dependencyAudit, result.infrastructureFailure)),
                 .init("Review", status: result.taskReview?.status)
             ]
         }
@@ -726,6 +729,8 @@ struct OverviewTab: View {
             .init("Setup", passed: checks.setup), .init("Build", passed: checks.build),
             .init("Tests", passed: checks.tests), .init("Lint", passed: checks.lint),
             .init("SAST", passed: checks.sast), .init("Smoke", passed: checks.smoke),
+            .init("Facts", passed: checks.factValidation),
+            .init("Dependency audit", passed: OverviewCheck.auditPassed(checks.dependencyAudit, checks.infrastructureFailure)),
             .init("Review", passed: checks.review)
         ]
     }

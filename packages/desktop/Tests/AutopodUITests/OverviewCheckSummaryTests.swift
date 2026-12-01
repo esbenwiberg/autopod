@@ -208,6 +208,12 @@ import Testing
         }
     }
 
+    @Test func failingFactsCountWithoutStoredHistory() throws {
+        let fixture = try OverviewFixture(milestones: false, validation: false)
+        fixture.pod.validationChecks = ValidationChecks(smoke: true, factValidation: false)
+        #expect(OverviewValidationSummary(pod: fixture.pod, lastCompleted: nil).message == "1 passed · 1 failed")
+    }
+
     @Test func absentActivePhaseNeverTurnsAnOldResultIntoCurrentWork() throws {
         let fixture = try OverviewFixture(milestones: false, validation: true)
         fixture.pod.validationProgress = .initial(attempt: 3)

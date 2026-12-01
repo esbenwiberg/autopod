@@ -46,7 +46,8 @@ struct OverviewValidationSummary {
         } else {
             caption = "Validation"
             if let checks = pod.validationChecks {
-                let outcomes = [checks.setup, checks.build, checks.tests, checks.lint, checks.sast, checks.smoke, checks.review].compactMap { $0 }
+                let outcomes = [checks.setup, checks.build, checks.tests, checks.lint, checks.sast, checks.smoke, checks.review,
+                                checks.factValidation, OverviewCheck.auditPassed(checks.dependencyAudit, checks.infrastructureFailure)].compactMap { $0 }
                 message = outcomes.isEmpty ? "No individual check outcomes reported."
                     : "\(outcomes.filter { $0 }.count) passed · \(outcomes.filter { !$0 }.count) failed"
             } else {
@@ -59,6 +60,11 @@ struct OverviewValidationSummary {
 struct OverviewCheck {
     let name: String
     let status: String?
+
+    static func auditPassed(_ audit: DependencyAuditResponse?, _ failure: ValidationInfrastructureFailureResponse?) -> Bool? {
+        if failure?.phase == ValidationPhase.dependencyAudit.rawValue { return false }
+        return audit.map { !$0.thresholdFailed }
+    }
 
     init(_ name: String, status: String?) {
         self.name = name
