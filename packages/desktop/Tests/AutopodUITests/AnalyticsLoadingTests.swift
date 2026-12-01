@@ -5,6 +5,21 @@ import Testing
 @testable import AutopodUI
 
 @Suite(.serialized) struct AnalyticsLoadingTests {
+    @Test func throughputDeliveryWaitDistinguishesZeroFromMissingEvidence() throws {
+        let payload = #"""
+        [
+          {"kind":"queueProvisioning","measuredSeconds":0,"measuredTasks":1,"incompleteTasks":0},
+          {"kind":"pullRequest","measuredSeconds":null,"measuredTasks":0,"incompleteTasks":2},
+          {"kind":"human","measuredSeconds":125,"measuredTasks":3,"incompleteTasks":1}
+        ]
+        """#
+        let waits = try JSONDecoder().decode([DeliveryWaitEvidence].self, from: Data(payload.utf8))
+        #expect(waits.map(\.throughputDuration) == ["0s", "No measured time", "2m"])
+        #expect(waits[1].throughputTitle == "PR wait (including external gates)")
+        #expect(waits[1].throughputCoverage == "0 tasks measured · 2 with incomplete evidence")
+        #expect(waits[2].throughputCoverage == "3 tasks measured · 1 with incomplete evidence")
+    }
+
     @Test func outcomeQualityHighlightsConfirmedCatchesAndLabelsUnsupportedEvidence() throws {
         let legacy = #"{"firstPassRate":0.75,"firstPassRateSparkline":[],"firstPassRateDelta":{"value":0,"direction":"flat"},"funnel":{"bands":[],"drops":[]},"stageFailures":[],"profileHeatmap":[],"summary":{"topFailureStage":"","avgReworkCount":0,"totalPodsInWindow":8}}"#
         let baseline = try JSONDecoder().decode(ReliabilityAnalyticsResponse.self, from: Data(legacy.utf8))

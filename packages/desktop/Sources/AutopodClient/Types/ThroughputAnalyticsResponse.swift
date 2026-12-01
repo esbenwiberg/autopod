@@ -8,6 +8,24 @@ public struct ThroughputAnalyticsResponse: Decodable, Equatable, Sendable {
     public let cohortTruncated: Bool
     public let queueDepth: [QueueDepthBucket]
     public let timeInStatus: [TimeInStatusBox]
+    public let deliveryRecovery: DeliveryRecoveryAnalytics?
+}
+
+public struct DeliveryRecoveryAnalytics: Decodable, Equatable, Sendable {
+    public let taskCount: Int
+    public let unlinkedPods: Int
+    public let waits: [DeliveryWaitEvidence]
+    public let tasksWithCodingEvidence: Int
+    public let recoveredWithoutCoding: Int
+    public let verifiedBudgetStops: Int
+    public let linkedPrRepairs: Int
+}
+
+public struct DeliveryWaitEvidence: Decodable, Equatable, Sendable {
+    public let kind: String
+    public let measuredSeconds: Double?
+    public let measuredTasks: Int
+    public let incompleteTasks: Int
 }
 
 // MARK: - Summary

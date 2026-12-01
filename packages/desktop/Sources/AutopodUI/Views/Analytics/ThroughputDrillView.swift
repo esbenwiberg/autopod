@@ -13,10 +13,7 @@ nonisolated(unsafe) private let _tputIsoBasicFmt = ISO8601DateFormatter()
 
 // MARK: - ThroughputDrillView
 
-/// Right-pane drill for the Throughput card — three sections:
-/// 1. Hour-of-day × day-of-week heatmap (client-side bucketed from cohort)
-/// 2. Hourly queue-depth time-series (mean area + max line)
-/// 3. Time-in-status box plot (p25/p50/p75 box, p90 whisker, max marker)
+/// Right-pane drill for the Throughput card.
 struct ThroughputDrillView: View {
     let load: ((Int) async throws -> ThroughputAnalyticsResponse)?
     let onSelectPod: ((String) -> Void)?
@@ -43,11 +40,13 @@ struct ThroughputDrillView: View {
                     ProgressView()
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 40)
-                } else if response != nil {
+                } else if let response {
                     DesktopAnalyticsColumns {
                         heatmapSection.desktopAnalyticsPanel()
                         queueDepthSection.desktopAnalyticsPanel()
                         timeInStatusSection.desktopAnalyticsPanel()
+                        ThroughputDeliveryRecoverySection(evidence: response.deliveryRecovery)
+                            .desktopAnalyticsPanel()
                     }
                 }
             }
@@ -131,6 +130,73 @@ struct ThroughputDrillView: View {
         } catch {
             loadError = error.localizedDescription
         }
+    }
+}
+
+struct ThroughputDeliveryRecoverySection: View {
+    let evidence: DeliveryRecoveryAnalytics?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Delivery & recovery").font(.headline)
+            if let evidence {
+                Text("\(evidence.taskCount) logical tasks with a terminal pod in this window")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if evidence.unlinkedPods > 0 {
+                    Text("\(evidence.unlinkedPods) terminal pods without a verified task link")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(evidence.waits, id: \.kind) { wait in
+                    if let title = wait.throughputTitle {
+                        VStack(alignment: .leading, spacing: 2) {
+                            LabeledContent(title, value: wait.throughputDuration)
+                            Text(wait.throughputCoverage)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Text("Wait totals cover the selected window. Conflicting intervals are excluded.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Divider()
+                LabeledContent("Verified recovery without more coding", value: evidence.recoveredWithoutCoding.formatted())
+                LabeledContent("Tasks with a verified budget stop", value: evidence.verifiedBudgetStops.formatted())
+                LabeledContent("Tasks with a linked PR repair", value: evidence.linkedPrRepairs.formatted())
+                Text("Coding runs recorded for \(evidence.tasksWithCodingEvidence) of \(evidence.taskCount) tasks")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Delivery and recovery evidence unavailable from this daemon.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+extension DeliveryWaitEvidence {
+    var throughputTitle: String? {
+        switch kind {
+        case "human": "Human approval or input"
+        case "queueProvisioning": "Queue and provisioning"
+        case "validation": "Validation"
+        case "pullRequest": "PR wait (including external gates)"
+        default: nil
+        }
+    }
+
+    var throughputDuration: String {
+        guard let measuredSeconds else { return "No measured time" }
+        if measuredSeconds > 0 && measuredSeconds < 1 { return "<1s" }
+        return formatMttmSeconds(measuredSeconds) ?? "0s"
+    }
+
+    var throughputCoverage: String {
+        if incompleteTasks == 0 { return "\(measuredTasks) tasks measured" }
+        return "\(measuredTasks) tasks measured · \(incompleteTasks) with incomplete evidence"
     }
 }
 
