@@ -190,6 +190,7 @@ public struct DetailPanelView: View {
     }
 
     @State private var requestedEvidenceSection: EvidenceSection?
+    @State private var requestedDiffPath: String?
     @State private var deviationsPodID: String?
     @State private var requestedRecovery: UUID?
     @State private var showSavedWorkDraft = false
@@ -408,7 +409,13 @@ public struct DetailPanelView: View {
                     onOpenResearchReports: {
                         requestedEvidenceSection = .artifacts
                         selectedTab = .evidence
-                    }
+                    },
+                    onOpenValidation: { selectedTab = .validation },
+                    loadValidationHistory: loadValidationHistory,
+                    outputFiles: diffResponse?.files ?? [],
+                    onOpenOutputFile: { requestedDiffPath = $0; selectedTab = .diff },
+                    onOpenProof: { requestedEvidenceSection = $0; selectedTab = .evidence },
+                    loadOutputArtifacts: loadArtifacts
                 )
                 case .logs:       LogStreamView(
                     events: events,
@@ -419,7 +426,7 @@ public struct DetailPanelView: View {
                     onReload: onReloadLogs,
                     onLoadAll: onLoadAllLogs
                 )
-                case .diff:       DiffTab(pod: pod, diffResponse: diffResponse, onRefresh: onRefreshDiff)
+                case .diff:       DiffTab(pod: pod, diffResponse: diffResponse, onRefresh: onRefreshDiff, initialFilePath: requestedDiffPath)
                 case .work:       WorkTab(
                     pod: pod,
                     actions: actions,
@@ -481,7 +488,7 @@ public struct DetailPanelView: View {
         // Hard floor on the panel's intrinsic height so transient content
         // (banners, expanded headers) can't propagate a larger min upwards
         // through NavigationSplitView and grow the whole window.
-        .frame(maxWidth: .infinity, minHeight: 320, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, minHeight: 320, idealHeight: 720, maxHeight: .infinity)
         .background(redesign ? DesktopTheme.surface : Color(nsColor: .windowBackgroundColor))
         .onAppear {
             resolveSelectedTabForCurrentPod()
@@ -490,6 +497,7 @@ public struct DetailPanelView: View {
         .onChange(of: pod.id) { _, _ in
             resolveSelectedTabForCurrentPod()
             requestedEvidenceSection = nil
+            requestedDiffPath = nil
             deviationsPodID = nil
         }
         .onChange(of: requestedTab) { _, tab in

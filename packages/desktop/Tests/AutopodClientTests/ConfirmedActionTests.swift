@@ -91,7 +91,7 @@ func confirmedDeleteRoutesOnlyRecordedDockerCustodyToRecovery(custody: Bool?) as
     pod.executionTarget = "local"
     pod.retainedDockerCustody = custody
     fixture.store.upsertSession(pod)
-    let task = fixture.start { await fixture.handler.actions.delete(fixture.id) }
+    let task = fixture.start { await fixture.legacyControls.delete(fixture.id) }
     if custody == true {
       await task.value
       #expect(fixture.peer.requests.isEmpty)
@@ -103,6 +103,38 @@ func confirmedDeleteRoutesOnlyRecordedDockerCustodyToRecovery(custody: Bool?) as
       #expect(fixture.peer.requests.count == 1)
       #expect(fixture.store.pods.isEmpty)
     }
+  }
+}
+
+@MainActor @Test(arguments: ["kill", "delete", "killAndDelete"])
+func currentDesktopDestructionRequiresGenerationBoundReceipt(control: String) async throws {
+  try await withConfirmedActionFixture { f in
+    let actions = f.handler.actions
+    let task = f.start {
+      switch control {
+      case "kill": await actions.kill(f.id)
+      case "delete": await actions.delete(f.id)
+      default: await actions.killAndDelete(f.id)
+      }
+    }
+    let intent = control == "kill" ? "kill" : "delete"
+    let snapshot = f.snapshot(status: .running).replacingOccurrences(of: "\"userId\":", with: "\"lifecycleGeneration\":7,\"userId\":")
+    try await f.next("GET").respond(body: snapshot)
+    let post = try await f.peer.next()
+    #expect(post.request.httpMethod == "POST")
+    #expect(post.request.url?.path == "/pods/\(f.id)/operator-disposal")
+    let body = try #require(JSONSerialization.jsonObject(with: cleanupBody(post.request)) as? [String: Any])
+    #expect(body["intent"] as? String == intent)
+    #expect(body["expectedGeneration"] as? Int == 7)
+    #expect(body["acknowledgeDataLoss"] as? Bool == (intent == "delete" ? true : nil))
+    let key = try #require(body["requestKey"] as? String)
+    let receipt = #"{"contract":"operator-disposal-v1","podId":"\#(f.id)","generation":7,"requestKey":"\#(key)","intent":"\#(intent)","acceptedAt":"2026-11-27","state":"cleanup_pending","diagnostics":[]}"#
+    post.respond(status: 202, body: receipt)
+    try await f.next("GET").respond(body: snapshot.replacingOccurrences(of: "\"userId\":", with: "\"operatorDisposal\":\(receipt),\"userId\":"))
+    await task.value
+    #expect(f.store.selectedSession?.operatorDisposal?.state == "cleanup_pending")
+    f.expectState(.running)
+    #expect(f.peer.requests.count == 3)
   }
 }
 
@@ -193,8 +225,18 @@ func withConfirmedActionFixture(
     ConfirmedActionRegistry.shared.add(peer)
   }
 
+  // Exercise the retained legacy endpoint contract without changing production routing.
+  // Current UI disposal routing is covered separately against its generation-bound receipt.
+  var legacyControls: PodActions {
+    var actions = handler.actions
+    actions.kill = { [handler] in await handler.kill($0) }
+    actions.killAndDelete = { [handler] in await handler.killAndDelete($0) }
+    actions.delete = { [handler] in await handler.deletePod($0) }
+    return actions
+  }
+
   func start(_ action: ConfirmedAction) -> Task<Void, Never> {
-    start { await action.call(self.handler.actions, id: self.id) }
+    start { await action.call(self.legacyControls, id: self.id) }
   }
 
   func start(_ operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {

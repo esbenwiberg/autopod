@@ -60,7 +60,7 @@ import AutopodUI
     NSApplication.shared.accessibilitySetValue(true, forAttribute: enhanced)
     let defaults = UserDefaults(suiteName: suite)!
     hosting = NSHostingView(rootView: AnyView(InlineControlHost(fixture: fixture,
-      actions: fixture.handler.actions, surface: surface).defaultAppStorage(defaults)
+      actions: fixture.legacyControls, surface: surface).defaultAppStorage(defaults)
       // Snapshots prove settled presentation, not animation timing.
       .transaction { $0.disablesAnimations = true }))
     hosting.sizingOptions = []
@@ -244,7 +244,7 @@ import AutopodUI
       try await inlineWait { !view.window.sheets.isEmpty }
       let sheet = try #require(view.window.sheets.first)
       let confirm = try #require(inlineElements(sheet).first { inlineAX($0, "accessibilityIdentifier") as? String == "pod-control-delete-confirm-\(f.id)" })
-      #expect(view.text(confirm) == "Kill and delete")
+      #expect(view.text(confirm).contains("Acknowledge data loss and request Delete"))
       if let directory = ProcessInfo.processInfo.environment["AUTOPOD_INLINE_RENDER_DIR"] {
         let content = try #require(sheet.contentView)
         content.layoutSubtreeIfNeeded()
@@ -276,8 +276,8 @@ import AutopodUI
         defer { view.close() }
         try await view.wait(f, pending: nil, status: .running)
         let task = f.start {
-          if combined { await f.handler.actions.killAndDelete(f.id) }
-          else { await f.handler.actions.pause(f.id) }
+          if combined { await f.legacyControls.killAndDelete(f.id) }
+          else { await f.legacyControls.pause(f.id) }
         }
         let post = try await f.next("POST", action: combined ? .kill : .pause)
         let held: ConfirmedActionRequest
@@ -314,7 +314,7 @@ import AutopodUI
       let view = InlineRenderWindow(f, surface: "detailed", width: 276)
       defer { view.close() }
       try await view.wait(f, pending: nil, status: .running)
-      let task = f.start { await f.handler.actions.killAndDelete(f.id) }
+      let task = f.start { await f.legacyControls.killAndDelete(f.id) }
       let post = try await f.next("POST", action: .kill)
       try await view.wait(f, pending: .killAndDelete, status: .running)
       try await view.capture("combined-kill-pending")

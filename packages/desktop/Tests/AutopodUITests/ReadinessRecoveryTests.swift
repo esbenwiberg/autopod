@@ -159,6 +159,8 @@ func readinessExplainsPendingDecisionInsteadOfOfferingApproval(width: Double, or
   var pod = Pod(id: "pending-decision-fixture", status: .validated, branch: "fix/example",
     profileName: "fixture", model: "fixture", startedAt: Date(timeIntervalSince1970: 0),
     escalationId: orphaned ? nil : "pending-question", pendingDecisionId: "pending-question")
+  // Reapply is available for non-delivery output; PR/branch cannot bypass checked delivery.
+  pod.pod.output = .artifact
   pod.validationWaiver = ValidationWaiver(waivedAt: Date(), waivedBy: "Fixture human",
     reason: "PR-only waiver; no merge or additional agent run.", attempt: 1, failedPhases: ["tests"], failedFactIds: [])
   pod.readinessReview = ReadinessReview(status: .waived, summary: "Validation proof was waived.", computedAt: Date(), areas: [], findings: [])
