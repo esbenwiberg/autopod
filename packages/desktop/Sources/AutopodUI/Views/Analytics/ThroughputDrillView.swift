@@ -24,7 +24,7 @@ struct ThroughputDrillView: View {
     private var days: Int { workspaceDays ?? localDays }
     @State private var isLoading = false
     @State private var loadError: String?
-    @State private var heatmapGrid: [[HeatmapCellData]] = []
+    @State private var completions = ThroughputCompletions(cohort: [])
     @State private var parsedQueueDepth: [(date: Date, max: Double, mean: Double)] = []
 
     var body: some View {
@@ -42,6 +42,8 @@ struct ThroughputDrillView: View {
                         .padding(.top, 40)
                 } else if let response {
                     DesktopAnalyticsColumns {
+                        ThroughputHourlyChart(completions: completions, truncated: response.cohortTruncated)
+                            .desktopAnalyticsPanel()
                         heatmapSection.desktopAnalyticsPanel()
                         queueDepthSection.desktopAnalyticsPanel()
                         timeInStatusSection.desktopAnalyticsPanel()
@@ -87,7 +89,7 @@ struct ThroughputDrillView: View {
 
     private var heatmapSection: some View {
         ThroughputHeatmapSectionView(
-            grid: heatmapGrid,
+            grid: completions.grid,
             days: days,
             cohortTruncated: response?.cohortTruncated ?? false,
             onSelectPod: onSelectPod
@@ -117,17 +119,19 @@ struct ThroughputDrillView: View {
     private func fetchData() async {
         guard let load else { return }
         isLoading = true
-        defer { isLoading = false }
+        defer { if !Task.isCancelled { isLoading = false } }
         do {
             let r = try await load(days)
+            guard !Task.isCancelled else { return }
             response = r
-            heatmapGrid = buildHeatmapGrid(from: r.cohort)
+            completions = ThroughputCompletions(cohort: r.cohort)
             parsedQueueDepth = r.queueDepth.compactMap { b in
                 guard let date = _tputIsoBasicFmt.date(from: b.hour) else { return nil }
                 return (date: date, max: b.max, mean: b.mean)
             }
             loadError = nil
         } catch {
+            guard !Task.isCancelled else { return }
             loadError = error.localizedDescription
         }
     }
@@ -202,16 +206,80 @@ extension DeliveryWaitEvidence {
 
 // MARK: - Heatmap cell data
 
-private struct HeatmapCellData {
+struct HeatmapCellData {
     let pods: [ThroughputCohortPod]
     var count: Int { pods.count }
 }
 
 // MARK: - Heatmap grid builder
 
-private func buildHeatmapGrid(from cohort: [ThroughputCohortPod]) -> [[HeatmapCellData]] {
+struct ThroughputCompletions {
+    let grid: [[HeatmapCellData]]
+    let hourlyCounts: [Int]
+    let timeZone: TimeZone
+
+    init(cohort: [ThroughputCohortPod], calendar: Calendar = .current) {
+        timeZone = calendar.timeZone
+        let cells = buildHeatmapGrid(from: cohort, calendar: calendar)
+        grid = cells
+        hourlyCounts = (0..<24).map { hour in cells.reduce(0) { $0 + $1[hour].count } }
+    }
+
+    var busiestHours: [Int] {
+        guard let peak = hourlyCounts.max(), peak > 0 else { return [] }
+        return hourlyCounts.indices.filter { hourlyCounts[$0] == peak }
+    }
+
+    var peakSummary: String {
+        let hours = busiestHours
+        guard let first = hours.first else { return "No pods finished in this window." }
+        let count = hourlyCounts[first]
+        let pods = count == 1 ? "pod" : "pods"
+        if hours.count == 1 { return "Busiest hour: \(Self.label(first)) · \(count) \(pods)" }
+        return "Busiest hours: \(hours.map(Self.label).joined(separator: ", ")) · \(count) \(pods) each"
+    }
+
+    static func label(_ hour: Int) -> String { String(format: "%02d:00", hour) }
+}
+
+private struct ThroughputHourlyChart: View {
+    let completions: ThroughputCompletions
+    let truncated: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Completions by hour").font(.headline)
+            Text("\(completions.hourlyCounts.reduce(0, +)) finished pods · Local time (\(completions.timeZone.identifier))")
+                .font(.caption).foregroundStyle(.secondary)
+            if !completions.busiestHours.isEmpty {
+                Chart(completions.hourlyCounts.indices, id: \.self) { hour in
+                    BarMark(x: .value("Hour", hour), y: .value("Pods", completions.hourlyCounts[hour]))
+                        .foregroundStyle(Color.accentColor)
+                        .accessibilityLabel(ThroughputCompletions.label(hour))
+                        .accessibilityValue("\(completions.hourlyCounts[hour]) pods")
+                }
+                .chartXScale(domain: -0.5...23.5)
+                .chartXAxis {
+                    AxisMarks(values: [0, 6, 12, 18, 23]) { value in
+                        AxisTick()
+                        if let hour = value.as(Int.self) {
+                            AxisValueLabel { Text(ThroughputCompletions.label(hour)) }
+                        }
+                    }
+                }
+                .chartYAxis { AxisMarks(values: .automatic(minimumStride: 1, desiredCount: 4)) }
+                .frame(height: 140)
+            }
+            Text(completions.peakSummary).font(.caption.weight(.medium))
+            if truncated {
+                Text("Showing the most recent 5,000 pods.").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private func buildHeatmapGrid(from cohort: [ThroughputCohortPod], calendar cal: Calendar) -> [[HeatmapCellData]] {
     var buckets = [String: [ThroughputCohortPod]]()
-    let cal = Calendar.current
 
     for pod in cohort {
         let date = _tputIsoFullFmt.date(from: pod.completedAt) ?? _tputIsoBasicFmt.date(from: pod.completedAt)
