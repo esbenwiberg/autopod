@@ -144,7 +144,7 @@ export async function qualifyNativeGoal(input: {
         (async () => {
           for await (const value of session.observations()) {
             guard();
-            if (value.cumulativeTokens >= 40_000) {
+            if (value.cumulativeTokens >= 120_000) {
               input.recordProgress('observed-token-stop', {
                 observedTokens: value.cumulativeTokens,
               });
