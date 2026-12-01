@@ -35,7 +35,7 @@ export async function qualifyNativeGoal(input: {
   auth: ReturnType<typeof readGoalQualificationAuth>;
   deadline: number;
   recordProcess(identity: NativeGoalProcessIdentity): void;
-  recordProgress(phase: string): void;
+  recordProgress(phase: string, counters?: { observedTokens?: number; turns?: number }): void;
 }) {
   const { manager, containerId, deadline } = input;
   const guard = () => {
@@ -73,7 +73,7 @@ export async function qualifyNativeGoal(input: {
   if (home.exitCode !== 0) throw new Error('QUALIFICATION_HOME_UNAVAILABLE');
   input.recordProgress('fresh-qualification-workspace-and-home');
   let owner: NativeGoalProcessIdentity | undefined;
-  const open = async () => {
+  const open = async (afterTurnStarts?: (event: unknown) => Promise<void>) => {
     guard();
     owner = undefined;
     const process = await manager.execStreaming(
@@ -102,7 +102,6 @@ export async function qualifyNativeGoal(input: {
       },
     );
     const client = new CodexAppServerClient(process);
-    let turns = 0;
     const session = new CodexAppServerGoalSession(
       {
         request: client.request.bind(client),
@@ -111,7 +110,7 @@ export async function qualifyNativeGoal(input: {
         async *events() {
           for await (const event of client.events()) {
             guard();
-            if (event.method === 'turn/started') turns++;
+            if (event.method === 'turn/started') await afterTurnStarts?.(event.params);
             yield event;
           }
         },
@@ -126,7 +125,7 @@ export async function qualifyNativeGoal(input: {
       (path) => manager.readFile(containerId, codexGoalRolloutPath(path)),
       () => loginGoalQualification(client, input.auth),
     );
-    return { session, client, turns: () => turns };
+    return { session, client };
   };
   const terminate = async (recoveryManager: ContainerManager) => {
     if (!owner || !recoveryManager.terminateRecordedExec)
@@ -145,7 +144,12 @@ export async function qualifyNativeGoal(input: {
         (async () => {
           for await (const value of session.observations()) {
             guard();
-            if (value.cumulativeTokens >= 40_000) throw new Error('QUALIFICATION_BUDGET_STOP');
+            if (value.cumulativeTokens >= 40_000) {
+              input.recordProgress('observed-token-stop', {
+                observedTokens: value.cumulativeTokens,
+              });
+              throw new Error('QUALIFICATION_BUDGET_STOP');
+            }
             if (await done(value)) return value;
             if (!['active', 'paused'].includes(value.state)) break;
           }
@@ -214,22 +218,31 @@ export async function qualifyNativeGoal(input: {
     if (paused?.state !== 'paused' || paused.cumulativeTokens < before.cumulativeTokens)
       throw new Error('QUALIFICATION_RECOVERY_NOT_RECONCILED');
     guard();
-    input.recordProgress('fresh-transport-recovered-paused-goal');
-    // Require at least two native turns on the resumed thread before releasing the marker.
-    const resumed = await open();
+    input.recordProgress('fresh-transport-recovered-paused-goal', {
+      observedTokens: paused.cumulativeTokens,
+    });
+    // Release on the second distinct native turn, not on the next usage notification.
+    // A cached input charge can cross the stop before that notification yields.
+    const turns = new Set<string>();
+    const resumed = await open(async (event) => {
+      const params = event as { threadId?: unknown; turn?: { id?: unknown } } | undefined;
+      if (params?.threadId !== threadId || typeof params.turn?.id !== 'string')
+        throw new Error('QUALIFICATION_TURN_IDENTITY_MISMATCH');
+      if (turns.has(params.turn.id)) return;
+      turns.add(params.turn.id);
+      input.recordProgress('resumed-native-turn-started', { turns: turns.size });
+      if (turns.size === 2) {
+        await manager.writeFile(containerId, releaseFile, 'operator-release', { mode: 0o400 });
+        input.recordProgress('automatic-continuation-observed', { turns: turns.size });
+      }
+    });
     if (
       (await resumed.session.open(threadId)) !== threadId ||
       (await resumed.session.resume(12_000)).state !== 'active'
     )
       throw new Error('QUALIFICATION_RESUME_FAILED');
-    await observeUntil(
-      resumed.session,
-      (value) => value.state === 'active' && resumed.turns() >= 2,
-    );
-    input.recordProgress('automatic-continuation-observed');
-    await manager.writeFile(containerId, releaseFile, 'operator-release', { mode: 0o400 });
     const complete = await observeUntil(resumed.session, (value) => value.state === 'achieved');
-    if (!(await marker(afterFile, 'DONE')))
+    if (turns.size < 2 || !(await marker(afterFile, 'DONE')))
       throw new Error('QUALIFICATION_TERMINAL_OUTPUT_MISSING');
     const raw = await resumed.client.request('thread/goal/get', { threadId });
     const nativeTokens = (raw as { goal?: { tokensUsed?: unknown } })?.goal?.tokensUsed;
@@ -255,7 +268,7 @@ export async function qualifyNativeGoal(input: {
       imageDigest: expected,
       runtimeVersion: cliVersion,
       model: input.model,
-      resumedTurns: resumed.turns(),
+      resumedTurns: turns.size,
       nativeTokens,
       fullThreadTokens: final.cumulativeTokens,
       checks: {

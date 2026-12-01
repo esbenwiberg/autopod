@@ -141,8 +141,8 @@ async function main() {
       recordProcess(identity) {
         record({ stage: 'process-created', containerId: created, identity });
       },
-      recordProgress(phase) {
-        record({ stage: 'proof-progress', phase });
+      recordProgress(phase, counters) {
+        record({ stage: 'proof-progress', phase, ...counters });
       },
     });
     record({ stage: 'protocol-proof', evidence });
