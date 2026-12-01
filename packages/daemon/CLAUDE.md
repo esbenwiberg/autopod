@@ -388,6 +388,12 @@ Current preview caveats:
   spawn, pod provisioning copies `/mnt/worktree` staging into writable `/workspace`, and sync-back
   extracts `/workspace` through `extractDirectoryFromContainer`. Host edits after spawn are not
   live-mounted into the sandbox.
+- Volume archives (the worktree and the whole bare repository) are spooled to a host temporary
+  file and uploaded chunk by chunk, with bounded concurrency and a size limit
+  (`SANDBOX_VOLUME_UPLOAD_CONCURRENCY`, `SANDBOX_VOLUME_MAX_ARCHIVE_BYTES`). Never buffer a
+  volume archive in memory: the bare repository can be gigabytes and several pods provision at
+  once. Sandbox checkpoints import incremental bundles for the same reason; a complete-history
+  bundle is stored as a duplicate pack on every checkpoint.
 - `AUTOPOD_CONTAINER_HOST` must be reachable from Azure sandboxes for MCP. Do not rely on
   `host.docker.internal` outside Docker; use a Tailscale/private/public route and make sure
   restricted network policy allowlists the derived MCP host.

@@ -356,6 +356,8 @@ Each runtime (`claude-runtime.ts`, `codex-runtime.ts`, `copilot-runtime.ts`) has
 | `SANDBOX_TERMINAL_REAPER_INTERVAL_MS` | `300000` | no | How often the DB-driven terminal sandbox reaper sweeps. Clamped to 1 s–24 h. |
 | `SANDBOX_ORPHAN_REAPER_INTERVAL_MS` | `1800000` | no | How often the platform-driven orphan sandbox reaper sweeps. Clamped to 1 s–24 h. |
 | `SANDBOX_ORPHAN_REAPER_MIN_AGE_MS` | `3600000` | no | Grace period before an unreferenced `managedBy: autopod` sandbox is eligible for deletion. Must exceed worst-case provisioning time. See `docs/azure-container-apps-sandboxes.md`. |
+| `SANDBOX_VOLUME_UPLOAD_CONCURRENCY` | `2` | no | Sandbox volume archives built and uploaded at once. Archives are spooled to the host temporary directory, not held in memory. |
+| `SANDBOX_VOLUME_MAX_ARCHIVE_BYTES` | `4294967296` | no | Largest compressed volume archive a sandbox pod may upload; larger fails the pod with `SANDBOX_VOLUME_TOO_LARGE`. See `docs/azure-container-apps-sandboxes.md`. |
 | `AUTOPOD_SANDBOX_NATIVE_PREVIEW_EMAILS` | — | no | Comma/space-separated Entra emails. When set, sandbox pod previews use the platform's native public URL (Entra-gated to these addresses) instead of the daemon exec proxy. Falls back to the proxy if unset or on failure. See `docs/azure-container-apps-sandboxes.md`. |
 
 ## Environment Gotchas

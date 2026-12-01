@@ -664,7 +664,9 @@ let sandboxContainerManager:
   | import('./containers/sandbox-container-manager.js').SandboxContainerManager
   | undefined;
 if (SANDBOX_SUBSCRIPTION_ID && SANDBOX_RESOURCE_GROUP) {
-  const { SandboxContainerManager } = await import('./containers/sandbox-container-manager.js');
+  const { SandboxContainerManager, sandboxVolumeUploadOptions } = await import(
+    './containers/sandbox-container-manager.js'
+  );
   sandboxContainerManager = SandboxContainerManager.withAzureClient(
     {
       subscriptionId: SANDBOX_SUBSCRIPTION_ID,
@@ -680,7 +682,11 @@ if (SANDBOX_SUBSCRIPTION_ID && SANDBOX_RESOURCE_GROUP) {
       tier: SANDBOX_TIER,
     },
     logger,
-    { managedDatabase: db, wakeupJournal: podRepo.sandboxWakeups },
+    {
+      managedDatabase: db,
+      wakeupJournal: podRepo.sandboxWakeups,
+      ...sandboxVolumeUploadOptions(process.env),
+    },
   );
   logger.info(
     {
