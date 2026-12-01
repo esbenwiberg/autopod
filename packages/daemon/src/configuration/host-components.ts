@@ -320,18 +320,23 @@ export function createHostConfigurationComponents(
         const imageKey = config.resolvedEnvironment.imageKey;
         const target = config.execution.target;
         // A promoted artifact survives a rebuild/move of the cache tag for the same inputs.
-        const promoted = settings.nativeGoalEvidence
+        const promotedRecords = settings.nativeGoalEvidence
           .filter((record) => record.environmentImageKey === imageKey && record.backend === target)
           .sort(
             (a, b) =>
               Date.parse(b.observedAt) - Date.parse(a.observedAt) ||
               a.imageDigest.localeCompare(b.imageDigest),
-          )
-          .find((record) =>
-            goalRoutes(config).every((route) =>
-              goalRouteAccepted(config, route, record.imageDigest, 'run-only'),
-            ),
           );
+        const routes = goalRoutes(config);
+        const supports = (digest: string, scope: 'recoverable' | 'run-only') =>
+          routes.every((route) => goalRouteAccepted(config, route, digest, scope));
+        // A newly enrolled limited artifact must not displace a qualified
+        // recoverable artifact for the same environment and routes.
+        const promoted =
+          promotedRecords.find((record) => supports(record.imageDigest, 'recoverable')) ??
+          (config.worker || config.ai.main.failover.length
+            ? undefined
+            : promotedRecords.find((record) => supports(record.imageDigest, 'run-only')));
         let reference: string | null | undefined;
         try {
           reference = await options.images?.findEnvironmentImage?.(
@@ -354,13 +359,10 @@ export function createHostConfigurationComponents(
             'GOAL_UNAVAILABLE',
             409,
           );
-        const recoverable = goalRoutes(config).every((route) =>
-          goalRouteAccepted(config, route, digest),
-        );
+        const recoverable = supports(digest, 'recoverable');
         return {
           nativeGoalImage: reference,
-          ...(!recoverable &&
-          goalRoutes(config).every((route) => goalRouteAccepted(config, route, digest, 'run-only'))
+          ...(!recoverable && supports(digest, 'run-only')
             ? { nativeGoalRunOnly: true as const }
             : {}),
         };

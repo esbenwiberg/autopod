@@ -300,6 +300,19 @@ describe('configuration host composition', () => {
       await expect(components.launchConfiguration.prepareEnvironment(frozen)).rejects.toMatchObject(
         { code: 'GOAL_UNAVAILABLE' },
       );
+      const limitedRecord = settings.nativeGoalEvidence[0];
+      if (!limitedRecord) throw new Error('Missing fixture run-only evidence');
+      settings.nativeGoalEvidence.splice(0, 1, record, {
+        ...limitedRecord,
+        imageDigest: `sha256:${'b'.repeat(64)}`,
+        observedAt: '2026-10-20T00:00:00Z',
+      });
+      lookup.mockImplementation(async (_key, _target, digest) =>
+        digest === record.imageDigest ? accepted : unaccepted,
+      );
+      const preferred = await resolveLaunch(request, components.resolution);
+      expect(preferred.nativeGoalImage).toBe(accepted);
+      expect(preferred.nativeGoalRunOnly).toBeUndefined();
       recovery = false;
       expect(await components.routes.capabilities()).toMatchObject({ nativeGoals: [] });
       await expect(resolveLaunch(request, components.resolution)).rejects.toMatchObject({
