@@ -27,7 +27,6 @@ struct OverviewTab: View {
     var onOpenResearchReports: (() -> Void)? = nil
 
     @State private var paneWidth: CGFloat = 0
-    @State private var showRunDetails = false
     @Environment(\.colorScheme) private var monitorScheme
     @State private var showingReason = false
     @State private var reviewingQuestion = false
@@ -98,7 +97,7 @@ struct OverviewTab: View {
 
                 if [.failed, .reviewRequired, .killed].contains(pod.status) {
                     if !redesign { OverviewFailureReason(detail: pod.currentFailureDetail) }
-                    if !redesign && pod.status == .failed {
+                    if pod.status == .failed {
                         FailureCloseoutControl(pod: pod, close: actions.closeFailure).id(pod.id)
                     }
                 }
@@ -142,7 +141,13 @@ struct OverviewTab: View {
 
                 if !redesign { overviewSnapshotGrid }
 
-                if !redesign {
+                if redesign {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if pod.operatorDisposal != nil { OperatorDisposalReceiptView(pod: pod) }
+                        resourceCards
+                        if pod.linkedSessionId != nil { chainSection }
+                    }.padding(.horizontal, 24)
+                } else {
                     resourceCards
                     if let checks = pod.validationChecks { validationSummary(checks) }
                     if pod.linkedSessionId != nil { chainSection }
@@ -152,27 +157,13 @@ struct OverviewTab: View {
             .padding(redesign ? 0 : 20)
         }
         .background(redesign ? DesktopTheme.surface : Color.clear)
-        .sheet(isPresented: $showRunDetails) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    HStack { Text("Run details").font(.title2.bold()); Spacer(); Button("Done") { showRunDetails = false } }
-                    readinessCompactCard
-                    resourceCards
-                    if let checks = pod.validationChecks { validationSummary(checks) }
-                    if pod.linkedSessionId != nil { chainSection }
-                    if pod.status == .failed { FailureCloseoutControl(pod: pod, close: actions.closeFailure).id(pod.id) }
-                    OperatorDisposalControls(pod: pod, actions: actions)
-                }.padding(24)
-            }.frame(minWidth: 380, idealWidth: 540, minHeight: 300, idealHeight: 460)
-                .presentationBackground(DesktopTheme.surface).tint(DesktopTheme.accent)
-        }
         .sheet(isPresented: $showingReason) {
             VStack(alignment: .trailing) {
                 ScrollView { OverviewFailureReason(detail: pod.currentFailureDetail) }
                 Button("Done") { showingReason = false }.keyboardShortcut(.cancelAction)
             }.padding().frame(idealWidth: 520, idealHeight: 300)
         }
-        .onChange(of: pod.id) { _, _ in showingReason = false; showRunDetails = false }
+        .onChange(of: pod.id) { _, _ in showingReason = false }
         .sheet(isPresented: $reviewingQuestion) { monitorReplySheet }
         .onChange(of: replyContext) { _, _ in reviewingQuestion = false; selectedOption = nil; customReply = false }
         .sheet(item: $parentReviewSheet) { target in
@@ -390,13 +381,14 @@ struct OverviewTab: View {
             DesktopTheme.line.frame(height: 1)
             if paneWidth > 680 {
                 HStack(alignment: .top, spacing: 0) {
-                    monitorActivity.padding(.horizontal, 26).padding(.vertical, 20)
-                    monitorSnapshot.frame(width: paneWidth * 0.39)
+                    monitorDetails.frame(width: paneWidth * 0.56)
+                    Divider()
+                    monitorActivity.padding(.horizontal, 20).padding(.vertical, 22)
                 }
             } else {
-                monitorActivity.padding(.horizontal, 22).padding(.vertical, 18)
+                monitorDetails
                 DesktopTheme.line.frame(height: 1)
-                monitorSnapshot
+                monitorActivity.padding(.horizontal, 24).padding(.vertical, 20)
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { paneWidth = $0 }
@@ -421,7 +413,7 @@ struct OverviewTab: View {
     private var monitorActivity: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Text("Recent activity").font(.system(size: 17, weight: .semibold))
+                Text("Recent activity").font(.system(size: 14, weight: .semibold))
                 Button(action: onOpenLogs) { Image(systemName: "list.bullet.rectangle") }
                     .buttonStyle(.borderless).help("View full logs").accessibilityLabel("View full logs")
             }
@@ -446,13 +438,9 @@ struct OverviewTab: View {
         }.frame(maxWidth: 608, alignment: .leading).padding(.vertical, 6)
     }
 
-    private var monitorSnapshot: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text("Run snapshot").font(.system(size: 15, weight: .semibold)); Spacer()
-                Button { showRunDetails = true } label: { Image(systemName: "ellipsis.circle") }
-                    .buttonStyle(.borderless).help("More run details and actions").accessibilityLabel("More run details and actions")
-            }.padding(.bottom, 5)
+    private var monitorDetails: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Details").font(.system(size: 17, weight: .semibold))
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 9) {
                 GridRow {
                     Text("Profile").foregroundStyle(.secondary)
@@ -463,12 +451,9 @@ struct OverviewTab: View {
                 }
                 GridRow {
                     Text("Branch").foregroundStyle(.secondary)
-                    Text(pod.branch).font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(DesktopTheme.accent).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: pod.branch).font(.system(size: 12, design: .monospaced))
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 }
-                snapshotRow("Duration", pod.duration)
-                snapshotRow("Cost", String(format: "$%.3f", pod.costUsd))
-                snapshotRow("Process grade", quality.map { $0.score.map { "\($0)/100" } ?? $0.grade.capitalized } ?? "Not reported")
                 if let diff = pod.diffStats { snapshotRow("Diff", "\(diff.files) files · +\(diff.added)/−\(diff.removed)") }
                 GridRow {
                     Text("Deviations").foregroundStyle(.secondary)
@@ -477,22 +462,38 @@ struct OverviewTab: View {
                     } else { Text(pod.taskSummary == nil ? "Not reported" : "0") }
                 }
             }.font(.system(size: 13))
+            HStack(alignment: .top, spacing: 12) {
+                metric("Duration", pod.duration)
+                metric("Cost", String(format: "$%.3f", pod.costUsd))
+                metric("Process grade", quality.map { $0.score.map { "\($0)/100" } ?? $0.grade.capitalized } ?? "Not reported")
+            }.padding(12)
+                .background(DesktopTheme.line.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
             if pod.hasWebUi {
-                DesktopTheme.line.frame(height: 1).padding(.vertical, 6)
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Preview").font(.system(size: 13, weight: .semibold))
-                        Text(compactPreviewSubtitle(running: poller.status?.running ?? false, reachable: poller.status?.reachable ?? false, urlString: poller.status?.previewUrl))
-                            .font(.system(size: 12)).foregroundStyle(.secondary).textSelection(.enabled)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label("Preview", systemImage: "macwindow").font(.subheadline.weight(.semibold))
+                        Text(previewDetail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                         if let restarts = poller.status?.restartCount, restarts > 0 { Text("\(restarts) restarts").font(.caption) }
                     }
                     Spacer(minLength: 0)
-                    Button("Open ↗") { Task { await actions.openLiveApp(pod.id) } }
-                        .buttonStyle(.bordered).controlSize(.small)
+                    Button(poller.status?.running == true ? "Open preview ↗" : "Start preview…") {
+                        Task { await actions.openLiveApp(pod.id) }
+                    }.buttonStyle(.bordered).controlSize(.small)
                 }
             }
-        }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
-            .background(DesktopTheme.line.opacity(0.26)).overlay(alignment: .leading) { if paneWidth > 680 { DesktopTheme.line.frame(width: 1) } }
+        }.padding(.horizontal, 24).padding(.vertical, 22).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var previewDetail: String {
+        if poller.status == nil && poller.lastFetchError == nil { return "Status unavailable" }
+        return compactPreviewSubtitle(running: poller.status?.running ?? false, reachable: poller.status?.reachable ?? false, urlString: poller.status?.previewUrl)
+    }
+
+    private func metric(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.system(size: 14, weight: .medium)).monospacedDigit()
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func snapshotRow(_ label: String, _ value: String) -> some View {

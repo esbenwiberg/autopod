@@ -599,6 +599,33 @@ public struct DetailPanelView: View {
         if redesign { redesignedHeader } else { legacyDetailHeader }
     }
 
+    private var unifiedDisposalMenu: Bool { redesign && !presentsOnlyActions }
+
+    private var killAction: some View {
+        Button {
+            Task { await actions.kill(pod.id) }
+        } label: {
+            Label(pendingControl?.isKill == true ? "Killing…" : "Kill", systemImage: "xmark.circle")
+        }
+        .disabled(pendingControl != nil)
+        .accessibilityIdentifier("pod-control-kill-\(pod.id)")
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .tint(.red)
+    }
+
+    private var deleteAction: some View {
+        Button(role: .destructive) {
+            showDeleteConfirmation = true
+        } label: {
+            Label("Delete", systemImage: "trash")
+        }
+        .disabled(pendingControl != nil)
+        .accessibilityIdentifier("pod-control-delete-\(pod.id)")
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+    }
+
     private var actionMenu: some View {
         Menu {
             if needsActionDetails {
@@ -607,6 +634,11 @@ public struct DetailPanelView: View {
             } else {
                 headerActions
                 extraFleetActions
+                if unifiedDisposalMenu {
+                    Divider()
+                    killAction
+                    deleteAction
+                }
             }
         } label: { Image(systemName: "ellipsis").frame(width: 24, height: 22) }
             .onHover { hoveringActions = $0 }
@@ -931,16 +963,7 @@ public struct DetailPanelView: View {
                 .controlSize(.small)
                 .tint(.blue)
                 .help("Re-enqueue this pod. Use if it's stuck queued while slots are free.")
-                Button {
-                    Task { await actions.kill(pod.id) }
-                } label: {
-                    Label(pendingControl?.isKill == true ? "Killing…" : "Kill", systemImage: "xmark.circle")
-                }
-                .disabled(pendingControl != nil)
-                .accessibilityIdentifier("pod-control-kill-\(pod.id)")
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .tint(.red)
+                if !unifiedDisposalMenu { killAction }
 
             case .provisioning:
                 // Kick — stops the container and force-fails. Use when provisioning is hung.
@@ -954,16 +977,7 @@ public struct DetailPanelView: View {
                 .controlSize(.small)
                 .tint(.orange)
                 .help("Stop the container and mark this pod failed so the slot frees up.")
-                Button {
-                    Task { await actions.kill(pod.id) }
-                } label: {
-                    Label(pendingControl?.isKill == true ? "Killing…" : "Kill", systemImage: "xmark.circle")
-                }
-                .disabled(pendingControl != nil)
-                .accessibilityIdentifier("pod-control-kill-\(pod.id)")
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .tint(.red)
+                if !unifiedDisposalMenu { killAction }
 
             case .running:
                 if pod.pod.agentMode == .interactive {
@@ -1029,16 +1043,7 @@ public struct DetailPanelView: View {
                     .controlSize(.small)
                     .tint(.yellow)
                 }
-                Button {
-                    Task { await actions.kill(pod.id) }
-                } label: {
-                    Label(pendingControl?.isKill == true ? "Killing…" : "Kill", systemImage: "xmark.circle")
-                }
-                .disabled(pendingControl != nil)
-                .accessibilityIdentifier("pod-control-kill-\(pod.id)")
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .tint(.red)
+                if !unifiedDisposalMenu { killAction }
                 Button {
                     kickReasonText = ""
                     showKickSheet = true
@@ -1051,16 +1056,7 @@ public struct DetailPanelView: View {
                 .help("Force-fail this pod (stops the container) so its slot frees up. Reach for this when the pod looks hung.")
 
             case .validating:
-                Button {
-                    Task { await actions.kill(pod.id) }
-                } label: {
-                    Label(pendingControl?.isKill == true ? "Killing…" : "Kill", systemImage: "xmark.circle")
-                }
-                .disabled(pendingControl != nil)
-                .accessibilityIdentifier("pod-control-kill-\(pod.id)")
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .tint(.red)
+                if !unifiedDisposalMenu { killAction }
                 Button {
                     kickReasonText = ""
                     showKickSheet = true
@@ -1081,16 +1077,7 @@ public struct DetailPanelView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .tint(.green)
-                Button {
-                    Task { await actions.kill(pod.id) }
-                } label: {
-                    Label(pendingControl?.isKill == true ? "Killing…" : "Kill", systemImage: "xmark.circle")
-                }
-                .disabled(pendingControl != nil)
-                .accessibilityIdentifier("pod-control-kill-\(pod.id)")
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .tint(.red)
+                if !unifiedDisposalMenu { killAction }
 
             case .awaitingInput:
                 if pod.isFixDeliveryFailure {
@@ -1201,16 +1188,7 @@ public struct DetailPanelView: View {
                 .controlSize(.small)
                 forkButton
                 if !pod.usesDedicatedDockerControls {
-                    Button {
-                        Task { await actions.kill(pod.id) }
-                    } label: {
-                        Label(pendingControl?.isKill == true ? "Killing…" : "Kill", systemImage: "xmark.circle")
-                    }
-                    .disabled(pendingControl != nil)
-                    .accessibilityIdentifier("pod-control-kill-\(pod.id)")
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .tint(.red)
+                    if !unifiedDisposalMenu { killAction }
                 }
 
             case .mergePending:
@@ -1224,16 +1202,7 @@ public struct DetailPanelView: View {
                 .controlSize(.small)
                 .tint(.orange)
                 .help("Spawn a fix pod — optionally include reviewer comments")
-                Button {
-                    Task { await actions.kill(pod.id) }
-                } label: {
-                    Label(pendingControl?.isKill == true ? "Killing…" : "Kill", systemImage: "xmark.circle")
-                }
-                .disabled(pendingControl != nil)
-                .accessibilityIdentifier("pod-control-kill-\(pod.id)")
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .tint(.red)
+                if !unifiedDisposalMenu { killAction }
 
             case .failed:
                 if pod.isWorkspace {
@@ -1320,15 +1289,7 @@ public struct DetailPanelView: View {
                     .help("Admin override — mark this pod complete without pushing/PR/merge. May unblock dependent pods.")
                 }
                 if !pod.usesDedicatedDockerControls {
-                    Button(role: .destructive) {
-                        showDeleteConfirmation = true
-                    } label: {
-                        Label("Delete", systemImage: "trash")
-                    }
-                    .disabled(pendingControl != nil)
-                    .accessibilityIdentifier("pod-control-delete-\(pod.id)")
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    if !unifiedDisposalMenu { deleteAction }
                 }
 
             case .killed:
@@ -1346,15 +1307,7 @@ public struct DetailPanelView: View {
                     : "Re-run the agent from scratch with feedback. Spends tokens.")
                 forkButton
                 if !pod.usesDedicatedDockerControls {
-                    Button(role: .destructive) {
-                        showDeleteConfirmation = true
-                    } label: {
-                        Label("Delete", systemImage: "trash")
-                    }
-                    .disabled(pendingControl != nil)
-                    .accessibilityIdentifier("pod-control-delete-\(pod.id)")
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    if !unifiedDisposalMenu { deleteAction }
                 }
 
             default:
@@ -1409,15 +1362,7 @@ public struct DetailPanelView: View {
                         }
                     }
                     forkButton
-                    Button(role: .destructive) {
-                        showDeleteConfirmation = true
-                    } label: {
-                        Label("Delete", systemImage: "trash")
-                    }
-                    .disabled(pendingControl != nil)
-                    .accessibilityIdentifier("pod-control-delete-\(pod.id)")
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    if !unifiedDisposalMenu { deleteAction }
                 }
             }
 
