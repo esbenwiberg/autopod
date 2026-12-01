@@ -392,6 +392,11 @@ export type {
   ProviderCredentials,
 } from './types/model-provider.js';
 export type {
+  NamedRunnerCapabilities,
+  NamedRunnerDevice,
+  NamedRunnerInventory,
+} from './types/named-runner.js';
+export type {
   NotificationPayload,
   NotificationType,
   PodErrorNotification,
