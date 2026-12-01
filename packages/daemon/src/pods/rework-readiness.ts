@@ -11,7 +11,9 @@ export function readinessForOperator(pod: Pod): ReadinessReview | null {
     review?.scope !== 'pod' ||
     review.status !== 'risky' ||
     pod.lastValidationResult !== null ||
-    !['queued', 'provisioning', 'running', 'validating'].includes(pod.status) ||
+    !['queued', 'provisioning', 'running', 'awaiting_input', 'paused', 'validating'].includes(
+      pod.status,
+    ) ||
     !(pod.reworkReason || pod.lastCorrectionMessage?.startsWith(`${REWORK_IN_PROGRESS_PREFIX} `)) ||
     !review.findings.some(({ id }) => id === 'validation-failed') ||
     review.findings.some(({ id }) => id === 'source-custody-unreleased' || id === 'pr-blocked')

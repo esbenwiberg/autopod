@@ -260,6 +260,22 @@ describe('serializePodForWire', () => {
     expect(previousFailure.areas[0]?.status).toBe('risky');
   });
 
+  it.each([
+    'awaiting_input',
+    'paused',
+  ] as const)('keeps validation pending while the current rework is %s', (status) => {
+    const pod = { ...activeRework, status };
+    const readiness = {
+      status: 'not_available',
+      summary: 'Validation is pending for the current rework.',
+    };
+    expect(serializePodForWire(pod)).toMatchObject({
+      status,
+      readinessReview: { ...readiness, findings: [] },
+    });
+    expect(operatorTarget(pod)).toMatchObject({ status, validation: null, readiness });
+  });
+
   it('calls queued rework pending without waiting for the agent to consume its rework reason', () => {
     const queued: Pod = {
       ...activeRework,
