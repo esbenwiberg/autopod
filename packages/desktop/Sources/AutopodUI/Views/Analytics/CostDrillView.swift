@@ -17,12 +17,20 @@ struct CostDrillView: View {
     @State private var retryCount = 0
 
     var body: some View {
+        GeometryReader { geo in
+            content(width: geo.size.width)
+        }
+        .background(DesktopAnalyticsBackground())
+        .task(id: [days, retryCount]) { await fetchCost() }
+    }
+
+    private func content(width: CGFloat) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Image(systemName: "dollarsign.circle")
                         .foregroundStyle(.secondary)
-                    Text("Cost Analytics")
+                    Text("Spend on completed pods")
                         .font(.title3.weight(.semibold))
                     Spacer()
                     if isLoadingCost { ProgressView().controlSize(.small) }
@@ -46,19 +54,14 @@ struct CostDrillView: View {
                 }
 
                 if let data = costData {
-                    CostCohortSummaryView(total: data.total, compute: data.sandboxCompute)
-                        .desktopAnalyticsPanel()
-                    Text("Model cost telemetry: \(data.telemetry?.completeness ?? "unavailable").")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if let diagnostics = data.telemetry?.diagnostics, !diagnostics.isEmpty {
-                        Text("Unreadable cost records: " + diagnostics.map { "\($0.podId): \($0.field)" }.joined(separator: ", "))
-                            .font(.caption).foregroundStyle(.orange)
+                    CostCohortSummaryView(total: data.total, compute: data.sandboxCompute, completeness: data.telemetry?.completeness, compact: width < 565)
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .topLeading), count: width < 590 ? 1 : 2), alignment: .leading, spacing: 12) {
+                        CostPhaseBarSectionView(byPhase: data.byPhase.filter { $0.costUsd > 0 }).desktopAnalyticsPanel()
+                        CostDriverSection(cells: data.byProfileModel).desktopAnalyticsPanel()
                     }
-                    CostEvidenceView(evidence: data.costEvidence).desktopAnalyticsPanel()
-                    DesktopAnalyticsColumns {
-                        CostPhaseBarSectionView(byPhase: data.byPhase).desktopAnalyticsPanel()
-                        CostProfileModelSectionView(byProfileModel: data.byProfileModel).desktopAnalyticsPanel()
-                        CostTop10SectionView(top10: data.top10, onSelectPod: onSelectPod).desktopAnalyticsPanel()
+                    CostEvidenceDetails(data: data)
+                    CostTop10SectionView(top10: data.top10.filter { $0.costUsd > 0 }, onSelectPod: onSelectPod).desktopAnalyticsPanel()
+                    if data.waste.total > 0 || data.telemetry?.completeness == "recorded" {
                         CostWasteCalloutView(waste: data.waste).desktopAnalyticsPanel()
                     }
                 } else if isLoadingCost {
@@ -71,8 +74,6 @@ struct CostDrillView: View {
             }
             .padding(24)
         }
-        .background(DesktopAnalyticsBackground())
-        .task(id: [days, retryCount]) { await fetchCost() }
     }
 
     private func fetchCost() async {
@@ -122,6 +123,8 @@ struct CostDrillView: View {
 struct CostCohortSummaryView: View {
     let total: Double
     let compute: SandboxComputeAnalytics?
+    var completeness: String? = nil
+    var compact = false
 
     var computeAmount: String {
         guard let estimate = compute?.estimateUsd else { return "Unavailable" }
@@ -130,38 +133,77 @@ struct CostCohortSummaryView: View {
     }
 
     var coverage: String {
-        guard let compute else { return "Coverage unavailable" }
-        return "\(compute.usablePodCount) of \(compute.eligiblePodCount) sandbox pods with usable estimates"
+        guard let compute else { return "Unavailable" }
+        return "\(compute.usablePodCount) of \(compute.eligiblePodCount)"
+    }
+
+    var modelAmount: String {
+        guard total > 0 || completeness == "recorded" else { return "Unavailable" }
+        return total.formatted(.currency(code: "USD"))
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Pods completed in the selected window")
-                .font(.subheadline.weight(.semibold))
-            HStack(alignment: .top, spacing: 16) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Model spend").font(.caption)
-                    Text(total.formatted(.currency(code: "USD"))).monospacedDigit()
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Azure sandbox active compute").font(.caption)
-                    Text(computeAmount).monospacedDigit()
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                Text(coverage)
-                if let compute {
-                    Text("\(compute.partialPodCount) partial estimates · \(compute.unavailablePodCount) unavailable")
-                    Text("Latest sandbox observation: \(compute.observationCutoff ?? "Unavailable")")
-                }
-                Text("Compute estimates use observed active compute at public retail rates. Billing is unverified.")
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .textSelection(.enabled)
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .topLeading), count: compact ? 1 : 3), alignment: .leading, spacing: 8) {
+            metric("Stored model spend", modelAmount, "Telemetry: \(completeness ?? "unavailable") · billing unverified")
+            metric("Sandbox estimate", computeAmount, "Observed compute · retail rates")
+            metric("Sandbox coverage", coverage, compute.map {
+                "Usable estimates · \($0.partialPodCount) partial · \($0.unavailablePodCount) unavailable"
+            } ?? "No coverage reported")
         }
+    }
+
+    private func metric(_ title: String, _ amount: String, _ note: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).font(.subheadline.weight(.medium))
+            Text(amount).font(.title2.weight(.semibold)).monospacedDigit()
+            Text(note).font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(minHeight: 70, alignment: .topLeading)
+        .desktopAnalyticsPanel()
+    }
+}
+
+struct CostWarningGroup: Identifiable {
+    var id: String { reason }
+    let reason: String
+    let pods: [String]
+
+    static func grouped(_ evidence: CostEvidence?, _ telemetry: CostTelemetry?) -> [Self] {
+        var reasons: [String: Set<String>] = [:]
+        for item in evidence?.diagnostics ?? [] {
+            reasons[item.message, default: []].insert(item.podId)
+        }
+        for item in telemetry?.diagnostics ?? [] {
+            reasons["\(item.field): \(item.code)", default: []].insert(item.podId)
+        }
+        return reasons.map { Self(reason: $0.key, pods: $0.value.sorted()) }.sorted {
+            $0.pods.count == $1.pods.count ? $0.reason < $1.reason : $0.pods.count > $1.pods.count
+        }
+    }
+}
+
+private struct CostEvidenceDetails: View {
+    let data: CostAnalyticsResponse
+
+    var body: some View {
+        let groups = CostWarningGroup.grouped(data.costEvidence, data.telemetry)
+        let label = groups.isEmpty ? "Measurement details" : "Measurement details · \(groups.count) warning \(groups.count == 1 ? "reason" : "reasons")"
+        DisclosureGroup(label) {
+            VStack(alignment: .leading, spacing: 8) {
+                if let e = data.costEvidence {
+                    Text("Known model estimates: \(e.knownEstimatedCostUsd.formatted(.currency(code: "USD").precision(.fractionLength(2...6)))) · \(e.unavailablePhaseCount) phases unavailable · \(e.conflictingPodCount) pods with conflicting attribution")
+                    if e.omittedDiagnosticCount > 0 { Text("\(e.omittedDiagnosticCount) additional diagnostics omitted.") }
+                } else { Text("Model cost provenance unavailable.") }
+                if let cutoff = data.sandboxCompute?.observationCutoff {
+                    Text("Latest sandbox observation: \(cutoff)")
+                }
+                ForEach(groups) { group in
+                    DisclosureGroup("\(group.reason) (\(group.pods.count) \(group.pods.count == 1 ? "pod" : "pods"))") {
+                        ForEach(group.pods, id: \.self) { Text($0) }
+                    }
+                }
+            }.font(.caption).textSelection(.enabled).padding(.top, 6)
+        }.desktopAnalyticsPanel()
     }
 }
 
@@ -216,7 +258,7 @@ private struct CostPhaseBarSectionView: View {
         let segments = displaySegments
         let total = segments.reduce(0.0) { $0 + $1.costUsd }
         VStack(alignment: .leading, spacing: 12) {
-            Text("Attributed Cost Subtotal by Phase")
+            Text("Attributed spend by phase")
                 .font(.headline)
 
             if total > 0 {
@@ -238,7 +280,7 @@ private struct CostPhaseBarSectionView: View {
                             RoundedRectangle(cornerRadius: 2)
                                 .fill(phaseColor(seg.phase))
                                 .frame(width: 10, height: 10)
-                            Text(seg.phase)
+                            Text(seg.phase.replacingOccurrences(of: "_", with: " ").capitalized)
                                 .font(.system(.caption, design: .monospaced))
                                 .lineLimit(1)
                             Spacer()
@@ -249,7 +291,7 @@ private struct CostPhaseBarSectionView: View {
                     }
                 }
             } else {
-                Text("No phase data.")
+                Text("No positive phase spend recorded.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -257,81 +299,34 @@ private struct CostPhaseBarSectionView: View {
     }
 }
 
-// MARK: - CostProfileModelSectionView
-
-/// Profile × model cost matrix — rows are profiles, columns are models.
-private struct CostProfileModelSectionView: View {
-    let byProfileModel: [ProfileModelCell]
-
-    private var models: [String] {
-        Array(Set(byProfileModel.map { $0.model ?? "—" })).sorted()
-    }
-
-    private var profiles: [String] {
-        Array(Set(byProfileModel.map(\.profile))).sorted()
-    }
-
-    /// O(1) lookup pre-built from byProfileModel.
-    private var cellMap: [String: [String: ProfileModelCell]] {
-        var map: [String: [String: ProfileModelCell]] = [:]
-        for c in byProfileModel {
-            let modelKey = c.model ?? "—"
-            map[c.profile, default: [:]][modelKey] = c
-        }
-        return map
-    }
+private struct CostDriverSection: View {
+    let cells: [ProfileModelCell]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Cost by Profile & Model")
-                .font(.headline)
-
-            if byProfileModel.isEmpty {
-                Text("No profile / model data.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                let map = cellMap
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyVGrid(
-                        columns: [GridItem(.fixed(160))] + models.map { _ in GridItem(.fixed(110)) },
-                        alignment: .leading,
-                        spacing: 6
-                    ) {
-                        Text("Profile")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        ForEach(models, id: \.self) { model in
-                            Text(model)
-                                .font(.system(.caption, design: .monospaced).weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-
-                        ForEach(profiles, id: \.self) { profile in
-                            Text(profile)
-                                .font(.system(.caption).weight(.medium))
-                                .lineLimit(1)
-                            ForEach(models, id: \.self) { model in
-                                if let c = map[profile]?[model] {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(String(format: "$%.2f", c.costUsd))
-                                            .font(.system(.caption, design: .monospaced).weight(.semibold))
-                                        Text("\(c.podCount) pod\(c.podCount == 1 ? "" : "s")")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                } else {
-                                    Text("—")
-                                        .font(.system(.caption, design: .monospaced))
-                                        .foregroundStyle(.tertiary)
-                                }
-                            }
-                        }
-                    }
-                    .padding(2) // prevent clipping of focus rings at scroll edges
+        let ranked = cells.filter { $0.costUsd > 0 }.sorted { $0.costUsd > $1.costUsd }
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Top cost drivers").font(.headline)
+            Text("Stored model spend by profile and model").font(.caption).foregroundStyle(.secondary)
+            if ranked.isEmpty { Text("No positive spend recorded.").font(.caption) }
+            rows(Array(ranked.prefix(4)))
+            if ranked.count > 4 {
+                DisclosureGroup("More drivers (\(ranked.count - 4))") {
+                    rows(Array(ranked.dropFirst(4)))
                 }
+            }
+        }
+    }
+
+    private func rows(_ cells: [ProfileModelCell]) -> some View {
+        ForEach(cells.indices, id: \.self) { index in
+            let cell = cells[index]
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(cell.profile).font(.subheadline.weight(.medium))
+                    Text(cell.model ?? "Model not recorded").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(cell.costUsd.formatted(.currency(code: "USD"))).monospacedDigit()
             }
         }
     }
@@ -350,11 +345,11 @@ private struct CostTop10SectionView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Top 10 Most Expensive")
+            Text("Highest recorded pod spend")
                 .font(.headline)
 
             if top10.isEmpty {
-                Text("No pods in window.")
+                Text("No positive pod spend recorded.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -381,7 +376,7 @@ private struct CostTop10SectionView: View {
 
     private func podRow(_ entry: TopPodEntry) -> some View {
         HStack(spacing: 10) {
-            Text(String(entry.podId.prefix(8)))
+            Text(entry.podId).lineLimit(1).truncationMode(.middle)
                 .font(.system(.caption, design: .monospaced).weight(.medium))
                 .foregroundStyle(.primary)
 
@@ -426,11 +421,11 @@ private struct CostWasteCalloutView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Cost waste")
+            Text("Stored spend on unsuccessful pods")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
             Text(String(format: "$%.2f", waste.total))
-                .font(.largeTitle.bold())
+                .font(.title2.weight(.semibold))
             Text("across \(waste.podCount) pod\(waste.podCount == 1 ? "" : "s")")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -438,16 +433,6 @@ private struct CostWasteCalloutView: View {
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
-        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color(nsColor: .controlBackgroundColor))
-                .shadow(color: .black.opacity(0.03), radius: 3, y: 1)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(Color.white.opacity(0.15), lineWidth: 1.5)
-        )
     }
 }
