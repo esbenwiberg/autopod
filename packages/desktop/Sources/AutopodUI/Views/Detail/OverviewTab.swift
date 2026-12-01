@@ -40,7 +40,7 @@ struct OverviewTab: View {
     var loadValidationHistory: ((String) async throws -> [StoredValidationResponse])? = nil
 
     var outputFiles: [DiffApiFile] = []
-    var onOpenOutputFile: (String) -> Void = { _ in }
+    var onOpenOutputFile: (String?) -> Void = { _ in }
     var onOpenProof: (EvidenceSection) -> Void = { _ in }
     var loadOutputArtifacts: ((String) async throws -> [SessionFileEntry])?
     @State private var artifactList: (podID: String, files: [SessionFileEntry])?
@@ -611,8 +611,7 @@ struct OverviewTab: View {
             HStack(spacing: 6) {
                 Text("Recent activity").font(.system(size: 16, weight: .semibold))
                 Spacer()
-                Button(action: onOpenLogs) { Image(systemName: "list.bullet.rectangle") }
-                    .buttonStyle(.borderless).help("View full logs").accessibilityLabel("View full logs")
+                OverviewDestination("View full logs", action: onOpenLogs)
             }
             if rows.isEmpty {
                 Text("No activity yet").font(.system(size: 14)).foregroundStyle(.secondary)
@@ -662,7 +661,7 @@ struct OverviewTab: View {
             HStack {
                 Text("Validation detail").font(.system(size: 16, weight: .semibold))
                 Spacer(minLength: 8)
-                Button("Open Validation", action: onOpenValidation).buttonStyle(.link)
+                OverviewDestination("Open Validation", action: onOpenValidation)
             }
             let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 28))
                 : AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
@@ -752,7 +751,7 @@ struct OverviewTab: View {
         HStack(alignment: .top, spacing: 0) {
             if !outputFiles.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Changed files").font(.system(size: 16, weight: .semibold))
+                    HStack { Text("Changed files").font(.headline); Spacer(); OverviewDestination("Open Diff") { onOpenOutputFile(nil) } }
                     ForEach(Array(outputFiles.prefix(3)), id: \.path) { file in
                         Button { onOpenOutputFile(file.path) } label: {
                             HStack {
@@ -768,12 +767,12 @@ struct OverviewTab: View {
             }
             if let shot = proofShot {
                 VStack(alignment: .leading, spacing: 8) {
-                    Button("Captured evidence") { onOpenProof(.screenshots) }.buttonStyle(.link)
+                    HStack { Text("Captured evidence").font(.headline); Spacer(); OverviewDestination("Open Evidence") { onOpenProof(.screenshots) } }
                     ScreenshotThumbnail(ref: shot, allRefs: [shot], onOpen: { _ in onOpenProof(.screenshots) }, maxHeight: 84)
                 }.overviewInsetBox()
             } else if !outputArtifacts.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Evidence files").font(.system(size: 16, weight: .semibold))
+                    HStack { Text("Evidence files").font(.headline); Spacer(); OverviewDestination("Open Evidence") { onOpenProof(.artifacts) } }
                     ForEach(outputArtifacts) { file in
                         Button { onOpenProof(.artifacts) } label: {
                             Label(file.path, systemImage: "doc.text").font(.system(size: 12, design: .monospaced))

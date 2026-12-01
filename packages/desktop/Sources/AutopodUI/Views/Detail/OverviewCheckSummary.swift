@@ -76,6 +76,38 @@ struct OverviewCheck {
     }
 }
 
+struct OverviewDestination: View {
+    let title: String
+    let action: () -> Void
+    init(_ title: String, action: @escaping () -> Void) { self.title = title; self.action = action }
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "arrow.up.right").font(.system(size: 12, weight: .semibold))
+                .frame(width: 22, height: 20).contentShape(Rectangle())
+        }.buttonStyle(.borderless).help(title).accessibilityLabel(title)
+    }
+}
+
+private enum TimelineKind: String, CaseIterable {
+    case run = "Run", tool = "Tools", file = "Files", attention = "Attention"
+    init(_ event: AgentEventType) {
+        switch event {
+        case .toolUse, .toolResult: self = .tool
+        case .fileChange: self = .file
+        case .escalation, .error, .firewallDenied: self = .attention
+        default: self = .run
+        }
+    }
+    @MainActor var color: Color {
+        switch self {
+        case .run: .cyan
+        case .tool: DesktopTheme.accent
+        case .file: DesktopTheme.success
+        case .attention: .orange
+        }
+    }
+}
+
 /// Equal-width bins count observed events, not inferred time spent working.
 struct OverviewEventTimeline: View {
     let events: [AgentEvent]
@@ -84,21 +116,32 @@ struct OverviewEventTimeline: View {
     var body: some View {
         if let start = events.map(\.timestamp).min(), let end = events.map(\.timestamp).max(), end > start {
             let span = end.timeIntervalSince(start)
-            let bins = events.reduce(into: Array(repeating: 0, count: 36)) { counts, event in
+            let bins = events.reduce(into: Array(repeating: [TimelineKind: Int](), count: 36)) { counts, event in
                 let index = min(35, Int(event.timestamp.timeIntervalSince(start) / span * 36))
-                counts[index] += 1
+                counts[index][TimelineKind(event.type), default: 0] += 1
             }
+            let peak = max(1, bins.map { $0.values.reduce(0, +) }.max() ?? 1)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("Activity timeline").font(.system(size: 16, weight: .semibold))
                     Spacer()
-                    Button("Open logs", action: open).buttonStyle(.link)
+                    ForEach(TimelineKind.allCases, id: \.self) { kind in
+                        HStack(spacing: 3) { Circle().fill(kind.color).frame(width: 6, height: 6); Text(kind.rawValue).font(.caption2) }
+                    }
+                    OverviewDestination("Open logs", action: open)
                 }
                 HStack(alignment: .bottom, spacing: 3) {
                     ForEach(bins.indices, id: \.self) { i in
-                        RoundedRectangle(cornerRadius: 2)
-                            .fill(bins[i] == 0 ? DesktopTheme.line : DesktopTheme.accent)
-                            .frame(height: bins[i] == 0 ? 2 : 5 + 13 * CGFloat(bins[i]) / CGFloat(bins.max() ?? 1))
+                        let bin = bins[i]
+                        VStack(spacing: 0) {
+                            if bin.isEmpty { DesktopTheme.line.frame(height: 2) }
+                            ForEach(TimelineKind.allCases, id: \.self) { kind in
+                                if let n = bin[kind] {
+                                    kind.color.frame(height: max(1, 24 * CGFloat(n) / CGFloat(peak)))
+                                }
+                            }
+                        }.clipShape(RoundedRectangle(cornerRadius: 2))
+                        .help(TimelineKind.allCases.compactMap { k in bin[k].map { "\(k.rawValue): \($0)" } }.joined(separator: " · "))
                     }
                 }.accessibilityHidden(true)
                 HStack {

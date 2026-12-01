@@ -8,6 +8,7 @@ public struct DesktopDesignPreview: View {
   @State private var scheduleFixtures = DesktopScheduleFixtures()
   @State private var usePerformanceFleet = false
   @State private var performanceSelectedID: String? = "perf-0000"
+  @State private var denseTimeline = ProcessInfo.processInfo.arguments.contains("--dense-timeline")
   @State private var simulateAnalyticsFailure = false
   @State private var scanFixtures = DesktopScanFixtures()
   @State private var fixtureReplyText = ""
@@ -36,8 +37,8 @@ public struct DesktopDesignPreview: View {
       actions: previewActions,
       profileNames: MockProfiles.all.map(\.name), profileDetails: MockProfiles.all,
       configurationActions: configurationActions,
-      selectedSessionEvents: Self.monitorEvents(selectedID),
-      eventsForPod: { Self.monitorEvents($0) },
+      selectedSessionEvents: previewEvents(selectedID),
+      eventsForPod: { previewEvents($0) },
       sessionDiffs: ["retry-demo": Self.fixtureDiff],
       onShowSettings: { showSettings = true },
       settingsWorkspace: { route in
@@ -114,6 +115,7 @@ public struct DesktopDesignPreview: View {
               }
             }
             Divider()
+            Toggle("Busy activity timeline (retry demo)", isOn: $denseTimeline)
             Toggle("Use 1,000 pod performance fixture", isOn: $usePerformanceFleet)
               .onChange(of: usePerformanceFleet) { _, _ in performanceSelectedID = "perf-0000" }
             Toggle("Simulate configuration save conflict", isOn: $simulateConfigurationConflict)
@@ -273,6 +275,22 @@ public struct DesktopDesignPreview: View {
       """) }
     return actions
   }
+
+  private func previewEvents(_ id: String?) -> [AgentEvent] {
+    guard denseTimeline, id == "retry-demo" else { return Self.monitorEvents(id) }
+    return Self.busyEvents + Self.events
+  }
+
+  private static let busyEvents: [AgentEvent] = {
+    let end = events.map(\.timestamp).min() ?? Date()
+    let types: [AgentEventType] = [.toolUse, .toolResult, .fileChange, .status, .progress, .error]
+    return (0..<240).map { i in
+      let cluster = i / 40
+      let second = cluster * 120 + (i % 40) * (1 + cluster % 3)
+      let type = types[(i % 19 == 0) ? 5 : i % 5]
+      return AgentEvent(id: 1000 + i, timestamp: end.addingTimeInterval(Double(second - 720)), type: type, summary: "Sample \(type.label) event")
+    }
+  }()
 
   private static func monitorEvents(_ id: String?) -> [AgentEvent] {
     switch id {
