@@ -47,12 +47,11 @@ struct DesktopInsightsHeader<Actions: View>: View {
 }
 
 extension AnalyticsCardKind {
-    static let desktopCases: [Self] = [.cost, .reliability, .throughput, .quality, .safety, .escalations, .models, .memory, .schedules, .status]
+    static let desktopCases: [Self] = [.cost, .reliability, .throughput, .quality, .safety, .escalations, .models, .memory, .schedules]
     var desktopLabel: String {
         switch self {
         case .cost: "Cost"
         case .quality: "Process health"
-        case .status: "Status distribution"
         case .reliability: "Outcome quality"
         case .safety: "Safety"
         case .throughput: "Throughput"
@@ -66,7 +65,6 @@ extension AnalyticsCardKind {
         switch self {
         case .cost: "Stored cost subtotal; billing unverified. Infrastructure cost is separate."
         case .quality: "Comparable execution-process scores. Validation outcomes are measured separately."
-        case .status: "Current status of loaded pods, including workspace and active records."
         case .reliability: "Lifecycle outcomes, validation stages and first-pass success without rework."
         case .safety: "Recorded sanitization, network enforcement, host worktree and audit-chain evidence."
         case .throughput: "Completed work, queue measurements and recorded time in status."

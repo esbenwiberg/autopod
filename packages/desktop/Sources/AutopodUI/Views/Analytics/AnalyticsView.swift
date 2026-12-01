@@ -72,10 +72,6 @@ public struct AnalyticsView: View {
 
     // MARK: - Computed stats (card values)
 
-    private var statusCounts: [StatusCount] {
-        analyticsStatusCounts(pods: pods)
-    }
-
     private var qualityCardValue: String {
         if loadErrors["Process health"] != nil { return "Error" }
         if let qualityData { return qualityData.processHealthCardValue }
@@ -96,11 +92,6 @@ public struct AnalyticsView: View {
     /// Non-nil only when there is actual data in the window; nil means "no data" (show "—").
     private var reliabilityDataIfPopulated: ReliabilityAnalyticsResponse? {
         reliabilityData.flatMap { $0.summary.totalPodsInWindow > 0 ? $0 : nil }
-    }
-
-    private var dominantStatusValue: String {
-        guard let top = statusCounts.max(by: { $0.count < $1.count }) else { return "—" }
-        return "\(top.count) \(top.status.label)"
     }
 
     private var safetyCardValue: String {
@@ -275,7 +266,7 @@ public struct AnalyticsView: View {
             VStack(alignment: .leading, spacing: 24) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(redesign ? "The fleet at a glance" : "Overview").font(.title2.weight(.semibold))
-                    if redesign { Text("Select an area to inspect its cohort, breakdown and evidence. Status reflects loaded records; other metrics use the selected trailing window.").font(.caption).foregroundStyle(.secondary) }
+                    if redesign { Text("Select an area to inspect its cohort, breakdown and evidence.").font(.caption).foregroundStyle(.secondary) }
                 }
 
                 LazyVGrid(
@@ -405,12 +396,6 @@ public struct AnalyticsView: View {
                         isSelected: selectedCard == .schedules,
                         onClick: { selectedCard = selectedCard == .schedules ? nil : .schedules }
                     )
-                    AnalyticsCard(
-                        title: "Status distribution",
-                        value: dominantStatusValue,
-                        isSelected: selectedCard == .status,
-                        onClick: { selectedCard = selectedCard == .status ? nil : .status }
-                    )
                 }
                 if !loadErrors.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
@@ -448,78 +433,6 @@ public struct AnalyticsView: View {
             loadErrors[label] = error.localizedDescription
         }
         completedWindows[kind] = requestedDays
-    }
-}
-
-// MARK: - StatusDrillView
-
-/// Expanded status proportion bar + row-style legend — right-pane drill for the Status card.
-struct StatusDrillView: View {
-    let pods: [Pod]
-
-    private var statusCounts: [StatusCount] { analyticsStatusCounts(pods: pods) }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Status Distribution")
-                    .font(.title3.weight(.semibold))
-
-                if statusCounts.isEmpty {
-                    Text("No pod data available yet.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 4)
-                } else {
-                    proportionBar
-                    Divider()
-                    legendRows
-                }
-            }
-            .padding(24)
-        }
-        .background(DesktopAnalyticsBackground())
-    }
-
-    private var proportionBar: some View {
-        let total = statusCounts.reduce(0) { $0 + $1.count }
-        return GeometryReader { geo in
-            HStack(spacing: 1) {
-                ForEach(statusCounts) { item in
-                    let fraction = CGFloat(item.count) / CGFloat(max(total, 1))
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(item.status.color)
-                        .frame(width: max(fraction * geo.size.width - 1, 4))
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 4))
-        }
-        .frame(height: 12)
-    }
-
-    private var legendRows: some View {
-        let lastId = statusCounts.last?.id
-        return VStack(spacing: 0) {
-            ForEach(statusCounts) { item in
-                HStack(spacing: 10) {
-                    Circle()
-                        .fill(item.status.color)
-                        .frame(width: 10, height: 10)
-                    Text(item.status.label)
-                        .font(.body)
-                    Spacer()
-                    Text("\(item.count)")
-                        .font(.system(.body, design: .monospaced).weight(.medium))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 8)
-                .padding(.horizontal, 4)
-                if item.id != lastId {
-                    Divider()
-                }
-            }
-        }
     }
 }
 
@@ -632,18 +545,6 @@ private func analyticsParseDate(_ s: String) -> Date {
     _isoFullFmt.date(from: s) ?? _isoBasicFmt.date(from: s) ?? Date.distantPast
 }
 
-private func analyticsStatusCounts(pods: [Pod]) -> [StatusCount] {
-    let relevantStatuses: [PodStatus] = [
-        .complete, .failed, .reviewRequired, .running, .validated,
-        .validating, .awaitingInput, .killed, .queued, .provisioning,
-    ]
-    return relevantStatuses.compactMap { status in
-        let count = pods.filter { $0.status == status }.count
-        guard count > 0 else { return nil }
-        return StatusCount(status: status, count: count)
-    }
-}
-
 func analyticsScoreColor(_ score: Int) -> Color {
     switch score {
     case 80...: return .green
@@ -671,12 +572,6 @@ private func analyticsDailyAverages(for group: [PodQualityScore]) -> [Double] {
 }
 
 // MARK: - Supporting types
-
-struct StatusCount: Identifiable {
-    let status: PodStatus
-    let count: Int
-    var id: String { status.rawValue }
-}
 
 struct RuntimeModelStat: Identifiable {
     let runtime: String

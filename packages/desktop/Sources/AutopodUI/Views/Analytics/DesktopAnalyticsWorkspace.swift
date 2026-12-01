@@ -28,12 +28,12 @@ public struct DesktopAnalyticsWorkspace: View {
                     .font(.caption).foregroundStyle(.secondary).padding(14).frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack {
-                Text(selected == .status ? "Current loaded-pod snapshot · date window does not apply" : "All repositories · retained evidence included where supported")
+                Text("All repositories · retained evidence included where supported")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Picker("Window", selection: $days) {
                     ForEach([7, 14, 30, 60, 90], id: \.self) { Text("Last \($0) days").tag($0) }
-                }.fixedSize().controlSize(.small).disabled(selected == .status)
+                }.fixedSize().controlSize(.small)
                     .accessibilityIdentifier("analytics-window")
             }.padding(.horizontal, 26).padding(.vertical, 13).background(DesktopTheme.canvas)
             if let selected {

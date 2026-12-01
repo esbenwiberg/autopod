@@ -90,8 +90,6 @@ public struct AnalyticsRightPaneView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        case .status:
-            StatusDrillView(pods: pods)
         case .reliability:
             ReliabilityDrillView(loadReliability: loadReliability, onSelectPod: onSelectPod)
         case .safety:
@@ -134,7 +132,6 @@ public struct AnalyticsRightPaneView: View {
         switch card {
         case .cost: "cost"
         case .quality: "quality"
-        case .status: "status"
         case .reliability: "reliability"
         case .safety: "safety"
         case .throughput: "throughput"
@@ -156,10 +153,5 @@ public struct AnalyticsRightPaneView: View {
 
 #Preview("AnalyticsRightPaneView — cost drill") {
     AnalyticsRightPaneView(card: .cost, pods: MockData.all)
-        .frame(width: 300, height: 400)
-}
-
-#Preview("AnalyticsRightPaneView — status drill") {
-    AnalyticsRightPaneView(card: .status, pods: MockData.all)
         .frame(width: 300, height: 400)
 }
