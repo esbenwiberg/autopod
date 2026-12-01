@@ -163,6 +163,19 @@ import Testing
         }
     }
 
+    @Test func loadingValidationDoesNotMoveCommitsInFullOverview() async throws {
+        let fixture = try OverviewFixture(milestones: false, validation: false)
+        let validated = try OverviewFixture(milestones: true, validation: true)
+        let host = LaunchComposerHost(OverviewFixtureView(fixture: fixture), width: 740, height: 900)
+        defer { host.close() }
+        try await host.wait { host.has("overview-commits") && host.containsText("Green") }
+        let before = try #require(host.accessibilityFrame("overview-commits"))
+        fixture.pod.validationChecks = validated.pod.validationChecks
+        fixture.pod.phase = validated.pod.phase
+        try await host.wait { host.containsText("Validation detail") }
+        #expect(host.accessibilityFrame("overview-commits") == before)
+    }
+
     @Test func compactPreviewAndLongActivityRemainActionable() async throws {
         let fixture = try OverviewFixture(milestones: true, validation: false)
         let host = LaunchComposerHost(OverviewFixtureView(fixture: fixture), width: 388, height: 552)

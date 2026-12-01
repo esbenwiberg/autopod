@@ -406,10 +406,10 @@ struct OverviewTab: View {
                                     .overviewInsetBox()
                             }
                             .padding(.vertical, 4)
+                            monitorFooter
                             if hasValidationDetail {
                                 monitorPanel(.validation, wide: true)
                             }
-                            monitorFooter
                     }
                     .frame(maxHeight: .infinity, alignment: .top)
                     monitorCompact(panels, wide: true)
@@ -722,6 +722,7 @@ struct OverviewTab: View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
                 Text("Commits").font(.system(size: 15, weight: .semibold))
+                    .accessibilityIdentifier("overview-commits")
                 HStack(spacing: 4) {
                     ForEach(0..<max(0, min(pod.commitCount, 12)), id: \.self) { _ in
                         Circle().fill(DesktopTheme.success).frame(width: 11, height: 11)
@@ -820,7 +821,7 @@ struct OverviewTab: View {
                 }
                 snapshotRow("Diff", pod.diffStats.map { "\($0.files) files · +\($0.added) / −\($0.removed)" } ?? "Not reported")
                 GridRow {
-                    Text("Deviations").foregroundStyle(.secondary)
+                    Text("Deviations").foregroundStyle(.secondary).frame(minHeight: 24)
                     if let count = pod.taskSummary?.deviationCount, count > 0 {
                         Button(action: onOpenDeviations) {
                             Text(count.formatted())
