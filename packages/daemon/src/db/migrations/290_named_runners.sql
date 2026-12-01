@@ -11,6 +11,7 @@ CREATE TABLE named_runner_enrollments (
 
 CREATE TABLE named_runner_challenges (
   challenge_digest BLOB PRIMARY KEY NOT NULL CHECK(length(challenge_digest) = 32),
+  device_id TEXT NOT NULL UNIQUE,
   label TEXT NOT NULL,
   expires_at INTEGER NOT NULL
 );

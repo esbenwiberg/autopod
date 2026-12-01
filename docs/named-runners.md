@@ -59,20 +59,27 @@ The following paths are on the private TLS listener. Send JSON bodies with
 
 | Method and path | Authorization | Contract |
 | --- | --- | --- |
-| `POST /v1/challenges` | `Bearer <delegated admin token>` | Send `{"label":"Build Mac"}`. Receives `201` with `challenge` and `expiresAt`. Deliver the challenge to the intended runner through a protected channel. |
-| `POST /v1/enroll` | `Pairing <challenge>` | Send a `NamedRunnerCapabilities` object. Receives `201` with `deviceId`, `enrollmentGeneration` and `credential` exactly once per challenge. |
+| `POST /v1/challenges` | `Bearer <delegated admin token>` | Send `{"label":"Build Mac"}`. Receives `201` with `deviceId`, `challenge` and `expiresAt`. Keep the prospective device ID and expiry for reconciliation. Deliver the challenge to the intended runner through a protected channel. |
+| `POST /v1/enroll` | `Pairing <challenge>` | Send a `NamedRunnerCapabilities` object. Receives `201` with the issued `deviceId`, a new `enrollmentGeneration` and `credential` exactly once per challenge. |
 | `GET /v1/session` | `Runner <deviceId>.<credential>` | Receives an SSE `admitted` event, then heartbeat comments. Reconnect after expiry or transient disconnect with backoff. A duplicate active session receives `409`. |
 | `PATCH /v1/devices/<deviceId>` | `Bearer <delegated admin token>` | Send a replacement label. Receives `204` for an existing identity. |
 | `DELETE /v1/devices/<deviceId>` | `Bearer <delegated admin token>` | Receives `204` for an existing identity. Revocation persists and closes any active session for that device. |
 
 The daemon generates each challenge and device credential with 256 random bits and stores
 only purpose-specific SHA-256 digests. The runner should store its credential in protected
-storage and present it only to this private TLS endpoint. A lost enrollment response requires
-a fresh challenge and revocation of the previously created identity. Each enrollment gets a
-fresh device ID and generation, including when a label is reused. Pair again to change a
-device's reported capabilities and revoke the superseded identity. Revoked records are
-retained for inventory. Backups preserve the registry state as of the snapshot. If restoring
-an older database, reconcile revocations before reopening private ingress.
+storage and present it only to this private TLS endpoint. The prospective device ID is not a
+credential and does not appear in inventory until enrollment succeeds. Each issued challenge
+gets a fresh device ID, and successful enrollment assigns a new generation even when a label
+is reused. Pair again to change a device's reported capabilities and revoke the superseded
+identity. Revoked records remain in inventory. Backups preserve the registry state as of the
+snapshot. If restoring an older database, reconcile revocations before reopening private ingress.
+
+If the enrollment reply is lost, the issuing admin should look up the exact saved `deviceId`
+in inventory and revoke that ID if it exists. If it is not listed, wait until the issued
+`expiresAt` has passed and read inventory again before replacing it: an earlier absence does
+not rule out a late enrollment. Once the original ID is revoked or still absent after expiry,
+issue a fresh challenge. Never choose by label or replay an enrollment to recover its
+credential; a consumed challenge cannot replay credential delivery.
 
 The daemon accepts pairing challenges for five minutes and caps pending challenges at 64 and
 historical enrollments at 1,024. The private listener limits JSON bodies to 2 KiB, TLS handshakes

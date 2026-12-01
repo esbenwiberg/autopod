@@ -39,10 +39,13 @@ export function createNamedRunnerRegistry(
     .prepare<[], number>('SELECT count(*) FROM named_runner_challenges')
     .pluck();
   const prune = db.prepare('DELETE FROM named_runner_challenges WHERE expires_at <= ?');
-  const insertChallenge = db.prepare('INSERT INTO named_runner_challenges VALUES (?, ?, ?)');
-  const consume = db.prepare<[Buffer, number], { label: string }>(`
+  const insertChallenge = db.prepare(`
+    INSERT INTO named_runner_challenges (challenge_digest, device_id, label, expires_at)
+    VALUES (?, ?, ?, ?)
+  `);
+  const consume = db.prepare<[Buffer, number], { device_id: string; label: string }>(`
     DELETE FROM named_runner_challenges WHERE challenge_digest = ? AND expires_at > ?
-    RETURNING label
+    RETURNING device_id, label
   `);
   const insertDevice = db.prepare(`
     INSERT INTO named_runner_enrollments
@@ -71,9 +74,10 @@ export function createNamedRunnerRegistry(
     )
       return null;
     const challenge = secret();
+    const deviceId = randomUUID();
     const expiresAt = time + challengeLifetime;
-    insertChallenge.run(digest('challenge', challenge), label, expiresAt);
-    return { challenge, expiresAt: new Date(expiresAt).toISOString() };
+    insertChallenge.run(digest('challenge', challenge), deviceId, label, expiresAt);
+    return { deviceId, challenge, expiresAt: new Date(expiresAt).toISOString() };
   });
   const enroll = db.transaction((challenge: string, capabilities: NamedRunnerCapabilities) => {
     const time = now();
@@ -81,7 +85,7 @@ export function createNamedRunnerRegistry(
       return { status: 'full' } as const;
     const grant = consume.get(digest('challenge', challenge), time);
     if (!grant) return { status: 'denied' } as const;
-    const deviceId = randomUUID();
+    const deviceId = grant.device_id;
     const credential = secret();
     const result = insertDevice.run(
       deviceId,

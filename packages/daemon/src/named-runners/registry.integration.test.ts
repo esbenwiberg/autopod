@@ -274,6 +274,85 @@ function privateClient(socketPath: string, tls: Awaited<ReturnType<typeof tlsFix
   return { open, send };
 }
 
+it('uses the issued device ID to revoke an enrollment whose response was discarded', async () => {
+  const f = await fixture();
+  const tls = await tlsFixture(f.dir);
+  const app = await f.start(loadNamedRunnerConfig(f.env, true));
+  const { open, send } = privateClient(f.socketPath, tls);
+  const readInventory = async () => {
+    const result = await app.inject({
+      url: '/named-runners',
+      headers: { authorization: f.auth.viewer },
+    });
+    expect(result.statusCode).toBe(200);
+    return result.json<NamedRunnerInventory>().devices;
+  };
+  const label = 'Same MacBook label';
+  const issue = async () => {
+    const result = await send('POST', '/v1/challenges', f.auth.admin, { label }, 'operator');
+    expect(result.status).toBe(201);
+    expect(Object.keys(result.body).sort()).toEqual(['challenge', 'deviceId', 'expiresAt']);
+    expect(typeof result.body.challenge).toBe('string');
+    expect(typeof result.body.deviceId).toBe('string');
+    expect(typeof result.body.expiresAt).toBe('string');
+    return result.body as { challenge: string; deviceId: string };
+  };
+  const [lost, healthy] = await Promise.all([issue(), issue()]);
+  expect(lost.deviceId).not.toBe(healthy.deviceId);
+  expect(await readInventory()).toEqual([]);
+
+  const completeLostEnrollment = async () => {
+    // The test transport drains the reply without reading its device ID or credential.
+    const response = await open('POST', '/v1/enroll', `Pairing ${lost.challenge}`, capabilities);
+    expect(response.statusCode).toBe(201);
+    response.resume();
+    await finished(response);
+  };
+  const [, healthyEnrollment] = await Promise.all([
+    completeLostEnrollment(),
+    send('POST', '/v1/enroll', `Pairing ${healthy.challenge}`, capabilities),
+  ]);
+  expect(healthyEnrollment.status).toBe(201);
+  expect(healthyEnrollment.body.deviceId).toBe(healthy.deviceId);
+  const runnerAuth = `Runner ${healthy.deviceId}.${healthyEnrollment.body.credential}`;
+  const healthyStream = await open('GET', '/v1/session', runnerAuth);
+  expect(healthyStream.statusCode).toBe(200);
+  healthyStream.resume();
+
+  const before = await readInventory();
+  expect(before).toHaveLength(2);
+  expect(before.find(({ deviceId }) => deviceId === lost.deviceId)).toMatchObject({
+    label,
+    revokedAt: null,
+    connected: false,
+  });
+  const healthyBefore = before.find(({ deviceId }) => deviceId === healthy.deviceId);
+  expect(healthyBefore).toMatchObject({ label, revokedAt: null, connected: true });
+  const revoked = await send(
+    'DELETE',
+    `/v1/devices/${lost.deviceId}`,
+    f.auth.admin,
+    undefined,
+    'operator',
+  );
+  expect(revoked.status).toBe(204);
+  const after = await readInventory();
+  expect(after.find(({ deviceId }) => deviceId === lost.deviceId)).toMatchObject({
+    revokedAt: expect.any(String),
+    connected: false,
+    executionEligible: false,
+  });
+  expect(after.find(({ deviceId }) => deviceId === healthy.deviceId)).toEqual(healthyBefore);
+  expect(healthyStream.destroyed).toBe(false);
+  expect((await send('GET', '/v1/session', runnerAuth)).status).toBe(409);
+  const replay = await send('POST', '/v1/enroll', `Pairing ${lost.challenge}`, capabilities);
+  expect(replay).toMatchObject({ status: 401, body: { error: 'Request denied' } });
+  expect(JSON.stringify(after)).not.toContain(lost.challenge);
+  expect(JSON.stringify(after)).not.toContain(healthy.challenge);
+  expect(JSON.stringify(after)).not.toContain(healthyEnrollment.body.credential);
+  healthyStream.destroy();
+});
+
 it('keeps the existing API and authentication with named runners off by default', async () => {
   const f = await fixture();
   const app = await f.start(
@@ -369,11 +448,12 @@ it('admits only private authenticated devices, persists identity, and disconnect
   expect((await send('POST', '/v1/challenges', undefined, origin)).status).toBe(401);
   expect((await send('POST', '/v1/challenges', viewer, origin, 'operator')).status).toBe(403);
   expect((await send('POST', '/v1/challenges', appAdmin, origin, 'operator')).status).toBe(403);
-  const issue = async (label = origin.label) => {
+  const issueGrant = async (label = origin.label) => {
     const result = await send('POST', '/v1/challenges', admin, { label }, 'operator');
     expect(result.status).toBe(201);
-    return result.body.challenge as string;
+    return result.body as { challenge: string; deviceId: string };
   };
+  const issue = async (label?: string) => (await issueGrant(label)).challenge;
   const enroll = (challenge: string, claims = capabilities) =>
     send('POST', '/v1/enroll', `Pairing ${challenge}`, claims);
   const expired = await issue();
@@ -476,7 +556,7 @@ it('admits only private authenticated devices, persists identity, and disconnect
   expect(
     (await send('GET', '/v1/session', `Runner ${replacement.deviceId}.${first.credential}`)).status,
   ).toBe(401);
-  const outstanding = await issue('Issued before restart');
+  const outstanding = await issueGrant('Issued before restart');
   const before = await inventory();
   expect(before[2]).toMatchObject({
     label: origin.label,
@@ -498,7 +578,9 @@ it('admits only private authenticated devices, persists identity, and disconnect
   const restartedStream = await open('GET', '/v1/session', secondAuth);
   expect(restartedStream.statusCode).toBe(200);
   restartedStream.destroy();
-  expect((await enroll(outstanding)).status).toBe(201);
+  const enrolledAfterRestart = await enroll(outstanding.challenge);
+  expect(enrolledAfterRestart.status).toBe(201);
+  expect(enrolledAfterRestart.body.deviceId).toBe(outstanding.deviceId);
   const evidence = JSON.stringify(await inventory());
   expect(evidence).not.toMatch(/credential|challenge/i);
   const sqliteFiles = (await readdir(f.dir)).filter((name) => name.startsWith('registry.db'));
@@ -510,7 +592,8 @@ it('admits only private authenticated devices, persists identity, and disconnect
     firstChallenge,
     secondChallenge,
     replacementChallenge,
-    outstanding,
+    outstanding.challenge,
+    enrolledAfterRestart.body.credential,
     first.credential,
     second.credential,
     replacement.credential,
