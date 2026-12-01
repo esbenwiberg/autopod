@@ -177,6 +177,8 @@ describe('computeThroughputAnalytics', () => {
 
     member('root', 'root', 0);
     member('repair', 'root', 3);
+    db.prepare(`UPDATE pods SET pr_url = 'https://github.com/example/project/pull/42'
+      WHERE id IN ('root', 'repair')`).run();
     db.prepare("UPDATE pods SET launch_config_digest = 'fix-digest' WHERE id = 'repair'").run();
     db.prepare(`INSERT INTO task_history_pod_launch_snapshots
       VALUES ('repair', 'fix-digest', ?, NULL, 'request-digest', ?)`).run(
@@ -226,10 +228,11 @@ describe('computeThroughputAnalytics', () => {
 
     member('fresh', 'fresh', 0);
     member('fresh-child', 'fresh', 24, 'failed');
+    db.prepare("UPDATE pods SET fix_pod_id = 'fresh-child' WHERE id = 'fresh'").run();
     retryValidation('fresh', 'fresh');
     run('fresh-initial', 'fresh', 10, 15, null);
     run('fresh-rerun', 'fresh-child', 24, 26, null);
-    // Generic linkage and a mutable failure label cannot establish either fact.
+    // Even an explicit fix link needs PR evidence. A failure label cannot prove a stop.
     db.prepare(
       "UPDATE pods SET failure_reason = 'Token budget exceeded (100)' WHERE id = 'fresh-child'",
     ).run();

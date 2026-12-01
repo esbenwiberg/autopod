@@ -21,7 +21,7 @@ const cohort = `
     SELECT DISTINCT task_id FROM terminal WHERE task_id IS NOT NULL
   ), members AS MATERIALIZED (
     SELECT e.task_id, e.parent_pod_id, p.id, p.status, p.created_at, p.completed_at,
-           p.readiness_review, p.lifecycle_generation, p.launch_config_digest, p.fix_pod_id
+           p.readiness_review, p.lifecycle_generation, p.launch_config_digest, p.fix_pod_id, p.pr_url
     FROM tasks JOIN retained_task_executions e USING (task_id)
     JOIN retained_pods p ON p.id = e.pod_id
     WHERE p.output_mode != 'workspace' AND COALESCE(julianday(p.created_at) <= julianday(@end), 1)
@@ -272,12 +272,19 @@ export function computeDeliveryRecovery(
         JOIN members parent ON parent.id = child.parent_pod_id AND parent.task_id = child.task_id
         LEFT JOIN retained_pod_launch_snapshots s ON s.pod_id = child.id
         WHERE julianday(child.created_at) BETWEEN julianday(@start) AND julianday(@end)
-          AND (parent.fix_pod_id = child.id OR
-            (s.digest = child.launch_config_digest AND CASE WHEN json_valid(s.payload) THEN
-              json_extract(s.payload, '$.derivation.kind') = 'fix'
-              AND json_extract(s.payload, '$.derivation.podId') = parent.id END) OR
-            EXISTS (SELECT 1 FROM fix_source_handoffs h
-              WHERE h.parent_id = parent.id AND h.fix_id = child.id))) AS linkedPrRepairs,
+          AND (
+            (parent.pr_url = child.pr_url
+              AND (parent.pr_url LIKE 'https://_%' OR parent.pr_url LIKE 'http://_%')
+              AND (parent.fix_pod_id = child.id OR
+                (s.digest = child.launch_config_digest AND CASE WHEN json_valid(s.payload) THEN
+                  json_extract(s.payload, '$.derivation.kind') = 'fix'
+                  AND json_extract(s.payload, '$.derivation.podId') = parent.id END)))
+            OR EXISTS (SELECT 1 FROM fix_source_handoffs h
+              JOIN merge_intents i ON i.id = h.prior_merge_intent_id
+                AND i.pod_id = parent.id AND i.task_id = parent.task_id
+                AND i.generation = h.parent_generation
+              WHERE h.parent_id = parent.id AND h.fix_id = child.id AND trim(i.pr_identity) <> '')
+          )) AS linkedPrRepairs,
       (SELECT COUNT(DISTINCT r.task_id) FROM recovery r
         JOIN members m ON m.task_id = r.task_id AND m.id = r.pod_id
           AND m.lifecycle_generation = r.generation
