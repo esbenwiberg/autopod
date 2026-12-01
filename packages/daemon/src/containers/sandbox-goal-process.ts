@@ -67,13 +67,22 @@ export function sandboxGoalInput(
 const receipt = z.object({
   execId: z.string(),
   observedExit: z.boolean(),
+  childStarted: z.boolean().optional(),
   exitCode: z.number().int().min(-127).max(255).optional(),
 });
 
 export function sandboxGoalExit(identity: NativeGoalProcessIdentity, raw: string): number | null {
-  const value = receipt.parse(JSON.parse(raw));
+  return sandboxProcessExit(identity, JSON.parse(raw));
+}
+
+export function sandboxProcessExit(
+  identity: NativeGoalProcessIdentity,
+  raw: unknown,
+  requireStartedChild = false,
+): number | null {
+  const value = receipt.parse(raw);
   if (value.execId !== identity.execId) throw new Error('Sandbox Goal process ownership changed');
-  if (!value.observedExit) return null;
+  if (!value.observedExit || (requireStartedChild && value.childStarted !== true)) return null;
   if (value.exitCode === undefined) throw new Error('Sandbox Goal process exit is unconfirmed');
   // Python reports signal termination as -signal; ContainerManager uses shell exit codes.
   return value.exitCode < 0 ? 128 - value.exitCode : value.exitCode;
@@ -228,7 +237,7 @@ reap()
 if descendants():raise RuntimeError('termination-unconfirmed')
 for reader in readers:reader.join(timeout=1)
 if any(reader.is_alive() for reader in readers):raise RuntimeError('output-unconfirmed')
-publish({'observedExit':True,'exitCode':child.returncode,**({'output':output,'timedOut':timed_out} if buffered else {})})
+publish({'observedExit':True,'childStarted':True,'exitCode':child.returncode,**({'output':output,'timedOut':timed_out} if buffered else {})})
 sys.exit(child.returncode if child.returncode>=0 else 128-child.returncode)
 `;
 }

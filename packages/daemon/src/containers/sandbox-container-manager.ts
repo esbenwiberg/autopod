@@ -873,9 +873,32 @@ for root in sys.argv[1:]:
   ): Promise<StreamingExecResult> {
     if (this.managedDatabase)
       assertFinalizationResourceAvailable(this.managedDatabase, containerId);
+    let sandboxOptions = toSandboxExecOptions(options);
+    if (options?.assertObservedProcessOwner) {
+      const assertQualified = () => {
+        const qualified =
+          this.supportsExecRecovery &&
+          this.client.execStream &&
+          this.client.hasOrdinaryCodexReceiptQualification?.(containerId);
+        if (qualified !== true)
+          throw new AutopodError(
+            'Ordinary Sandbox Codex exit receipts require supervisor qualification for the exact admitted image and backend; Codex was not dispatched.',
+            'SANDBOX_CODEX_EXIT_RECEIPT_UNQUALIFIED',
+            409,
+          );
+      };
+      assertQualified();
+      const assertOwnerBeforeSend = sandboxOptions?.beforeSend;
+      sandboxOptions = {
+        ...sandboxOptions,
+        beforeSend: () => {
+          assertOwnerBeforeSend?.();
+          assertQualified();
+        },
+      };
+    }
     if (options?.onProcessCreated && !this.supportsExecRecovery)
       throw new Error('Recoverable native Goal processes are unavailable on this backend');
-    const sandboxOptions = toSandboxExecOptions(options);
 
     if (this.client.execStream) {
       return this.streamNative(containerId, command, sandboxOptions);
@@ -1338,6 +1361,9 @@ function toSandboxExecOptions(options?: ExecOptions): SandboxExecOptions | undef
     stdin: options.stdin,
     onProcessCreated: options.onProcessCreated,
     onProcessStarted: options.onProcessStarted,
+    ...(options.assertObservedProcessOwner && {
+      assertObservedProcessOwner: options.assertObservedProcessOwner,
+    }),
   };
 }
 
