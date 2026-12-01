@@ -46,56 +46,109 @@ const BOUNDED_SANDBOX_GIT =
   (SOURCE_PROBE_MAX_BYTES + 1) +
   ' && printf %s "$trailer"';
 
+export const validationSourceRefusals = {
+  resource_unrecorded: 'Workspace resource or worktree is not recorded.',
+  exec_failed: 'Workspace probe execution did not return a result.',
+  command_failed: 'Workspace probe command exited unsuccessfully.',
+  incomplete_output: 'Workspace probe output could not be verified complete.',
+  output_limit: 'Workspace probe exceeded its output limit.',
+  source_policy: 'Git source policy did not verify branch, cleanliness, or source identity.',
+  unclassified: 'Workspace source observation failed without a classified reason.',
+} as const;
+
+type SourceRefusal = keyof typeof validationSourceRefusals;
+type ProbeRefusal = Extract<
+  SourceRefusal,
+  'exec_failed' | 'command_failed' | 'incomplete_output' | 'output_limit'
+>;
+
+class ValidationSourceProbeError extends Error {
+  constructor(readonly reason: ProbeRefusal) {
+    super(validationSourceRefusals[reason]);
+  }
+}
+
+export type ValidationSourceObservation =
+  | { source: CheckedSource; refusal?: never }
+  | { source: null; refusal: SourceRefusal };
+
 /** An unavailable observation grants no publication or historical delivery authority. */
+export async function inspectValidationSource(
+  cm: ContainerManager,
+  pod: Pod,
+): Promise<ValidationSourceObservation> {
+  if (!pod.containerId || !pod.worktreePath)
+    return { source: null, refusal: 'resource_unrecorded' };
+  const containerId = pod.containerId;
+  try {
+    const source = await inspectAdoptionGit(async (args) => {
+      const sandbox = pod.executionTarget === 'sandbox';
+      const trailer = sandbox ? randomUUID() : '';
+      const result = await cm
+        .execInContainer(
+          containerId,
+          [
+            '/usr/bin/env',
+            '-i',
+            'AUTOPOD_SOURCE_PROBE=autopod-validation-source-v1',
+            `AUTOPOD_EXPECTED_BRANCH=${pod.branch}`,
+            'PATH=/usr/bin:/bin',
+            'GIT_CONFIG_NOSYSTEM=1',
+            'GIT_CONFIG_GLOBAL=/dev/null',
+            'GIT_OPTIONAL_LOCKS=0',
+            'GIT_NO_REPLACE_OBJECTS=1',
+            'GIT_NO_LAZY_FETCH=1',
+            'GIT_TERMINAL_PROMPT=0',
+            ...(sandbox
+              ? ['/bin/bash', '-o', 'pipefail', '-c', BOUNDED_SANDBOX_GIT, '--', trailer]
+              : []),
+            '/usr/bin/git',
+            '-C',
+            '/workspace',
+            ...args,
+          ],
+          {
+            cwd: '/workspace',
+            timeout: 15_000,
+            ...(sandbox ? {} : { maxOutputBytes: SOURCE_PROBE_MAX_BYTES }),
+          },
+        )
+        .catch((error: unknown) => {
+          throw new ValidationSourceProbeError(
+            error instanceof AutopodError && error.code === 'EXEC_OUTPUT_LIMIT'
+              ? 'output_limit'
+              : 'exec_failed',
+          );
+        });
+      if (result.exitCode !== 0) throw new ValidationSourceProbeError('command_failed');
+      if (sandbox && !result.stdout.endsWith(trailer))
+        throw new ValidationSourceProbeError('incomplete_output');
+      const stdout = sandbox ? result.stdout.slice(0, -trailer.length) : result.stdout;
+      if (Buffer.byteLength(stdout) > SOURCE_PROBE_MAX_BYTES)
+        throw new ValidationSourceProbeError('output_limit');
+      return { stdout, stderr: result.stderr };
+    }, pod.branch);
+    return { source };
+  } catch (error) {
+    return {
+      source: null,
+      refusal:
+        error instanceof ValidationSourceProbeError
+          ? error.reason
+          : error instanceof AutopodError && error.code === 'SOURCE_ADOPTION_BLOCKED'
+            ? 'source_policy'
+            : 'unclassified',
+    };
+  }
+}
+
 export async function observeValidationSource(
   cm: ContainerManager,
   pod: Pod,
 ): Promise<CheckedSource | null> {
-  if (!pod.containerId || !pod.worktreePath) return null;
-  const containerId = pod.containerId;
-  try {
-    return await inspectAdoptionGit(async (args) => {
-      const sandbox = pod.executionTarget === 'sandbox';
-      const trailer = sandbox ? randomUUID() : '';
-      const result = await cm.execInContainer(
-        containerId,
-        [
-          '/usr/bin/env',
-          '-i',
-          'AUTOPOD_SOURCE_PROBE=autopod-validation-source-v1',
-          `AUTOPOD_EXPECTED_BRANCH=${pod.branch}`,
-          'PATH=/usr/bin:/bin',
-          'GIT_CONFIG_NOSYSTEM=1',
-          'GIT_CONFIG_GLOBAL=/dev/null',
-          'GIT_OPTIONAL_LOCKS=0',
-          'GIT_NO_REPLACE_OBJECTS=1',
-          'GIT_NO_LAZY_FETCH=1',
-          'GIT_TERMINAL_PROMPT=0',
-          ...(sandbox
-            ? ['/bin/bash', '-o', 'pipefail', '-c', BOUNDED_SANDBOX_GIT, '--', trailer]
-            : []),
-          '/usr/bin/git',
-          '-C',
-          '/workspace',
-          ...args,
-        ],
-        {
-          cwd: '/workspace',
-          timeout: 15_000,
-          ...(sandbox ? {} : { maxOutputBytes: SOURCE_PROBE_MAX_BYTES }),
-        },
-      );
-      if (result.exitCode !== 0 || (sandbox && !result.stdout.endsWith(trailer)))
-        throw new Error('Validation source observation unavailable');
-      const stdout = sandbox ? result.stdout.slice(0, -trailer.length) : result.stdout;
-      if (Buffer.byteLength(stdout) > SOURCE_PROBE_MAX_BYTES)
-        throw new Error('Validation source observation exceeded its output limit');
-      return { stdout, stderr: result.stderr };
-    }, pod.branch);
-  } catch {
-    return null;
-  }
+  return (await inspectValidationSource(cm, pod)).source;
 }
+
 export function validationSourceError(detail: string): never {
   throw new AutopodError(
     `Exact validation-source evidence unavailable. ${detail} Retain source and reports; inspect source-recovery and the owning validation/rewrite operation. A coding rerun is not delivery proof.`,

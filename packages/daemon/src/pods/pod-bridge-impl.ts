@@ -33,6 +33,7 @@ import type { ActionEngine } from '../actions/action-engine.js';
 import { resolveEffectiveActionPolicy } from '../actions/policy-resolver.js';
 import { isPrivateIp } from '../api/ssrf-guard.js';
 import { configurationDigest } from '../configuration/configuration-digest.js';
+import { ExecInterruptedError, ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
 import { atomicPodChange } from '../db/unit-of-work.js';
 import type { ContainerManager } from '../interfaces/container-manager.js';
 import type { PodExecutionSettings } from '../interfaces/pod-execution-settings.js';
@@ -1600,7 +1601,7 @@ export function createSessionBridge(deps: SessionBridgeDependencies): PodBridge 
         podManager.touchHeartbeat(podId);
         emitValidationActivity(
           podId,
-          `Self-validation ${phase} ${isTimeoutMessage(message) ? 'timed out' : 'errored'} (${formatElapsedSeconds(durationMs)} elapsed)`,
+          `Self-validation ${phase} ${isSelfValidationTimeout(err, message) ? 'timed out' : 'errored'} (${formatElapsedSeconds(durationMs)} elapsed)`,
         );
         return {
           phase,
@@ -1874,8 +1875,21 @@ function formatElapsedSeconds(elapsedMs: number): string {
   return `${Math.max(0, Math.floor(elapsedMs / 1_000))}s`;
 }
 
-function isTimeoutMessage(message: string): boolean {
-  return /timed?\s*out|timeout/i.test(message);
+function isSelfValidationTimeout(error: unknown, message: string): boolean {
+  const cause = error instanceof ExecNotDispatchedError ? error.cause : error;
+  if (cause instanceof ExecInterruptedError) return cause.execution?.cause === 'timeout';
+  if (cause instanceof AutopodError) {
+    if (cause.code === 'AZURE_SANDBOX_TIMEOUT') return true;
+    if (cause.code === 'EXEC_EXIT_UNVERIFIED') {
+      // Buffered staging exceptions serialize timeoutMs even for non-timeout failures.
+      const { transport } = cause as AutopodError & {
+        transport?: { operation?: unknown; failure?: unknown };
+      };
+      return transport?.operation === 'exec' && transport.failure === 'timeout';
+    }
+  }
+  // Retain legacy untyped timeout diagnostics without matching metadata names.
+  return /\b(?:timed?\s*out|timeout)\b/i.test(message);
 }
 
 interface ResolvedPhase {

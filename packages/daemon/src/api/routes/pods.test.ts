@@ -1616,6 +1616,51 @@ describe('GET /pods/analytics/reliability', () => {
     expect(JSON.parse(stored.readiness_review)).toEqual(readinessReview);
   });
 
+  it('projects active rework readiness in pod reads without rewriting the prior generation snapshot', async () => {
+    const cached: ReadinessReview = {
+      ...readinessReview,
+      status: 'risky',
+      summary: '1 risky finding(s) require a human decision.',
+      areas: readinessReview.areas.map((area) =>
+        area.area === 'validation'
+          ? { ...area, status: 'risky', summary: 'Blocking validation failed.' }
+          : area,
+      ),
+      findings: [
+        {
+          id: 'validation-failed',
+          area: 'validation',
+          severity: 'error',
+          title: 'Blocking validation failed',
+          detail: 'Latest validation overall status is fail.',
+          sourceRefs: [],
+        },
+      ],
+    };
+    const id = insertPod(db, {
+      id: 'readiness-rework',
+      status: 'running',
+      readinessReview: cached,
+    });
+    db.prepare('UPDATE pods SET lifecycle_generation=3, last_correction_message=? WHERE id=?').run(
+      '[REWORK IN PROGRESS] Prior review found issues.',
+      id,
+    );
+
+    type Response = { id: string; readinessReview: ReadinessReview | null };
+    for (const url of ['/pods', `/pods/${id}`]) {
+      const res = await app.inject({ method: 'GET', url, headers: authHeaders });
+      expect(res.statusCode).toBe(200);
+      const body = res.json<Response | Response[]>();
+      const result = Array.isArray(body) ? body.find((pod) => pod.id === id) : body;
+      expect(result?.readinessReview).toMatchObject({ status: 'not_available', findings: [] });
+    }
+    const stored = db.prepare('SELECT readiness_review FROM pods WHERE id=?').get(id) as {
+      readiness_review: string;
+    };
+    expect(JSON.parse(stored.readiness_review)).toEqual(cached);
+  });
+
   it('redacts profile credentials from profile API responses', async () => {
     const secretFields = {
       providerCredentials: {

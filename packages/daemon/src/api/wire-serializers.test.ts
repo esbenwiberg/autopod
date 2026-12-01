@@ -1,5 +1,12 @@
-import type { Pod, ScreenshotRef, TaskReviewResult, ValidationResult } from '@autopod/shared';
+import type {
+  Pod,
+  ReadinessReview,
+  ScreenshotRef,
+  TaskReviewResult,
+  ValidationResult,
+} from '@autopod/shared';
 import { describe, expect, it } from 'vitest';
+import { operatorTarget } from '../pods/operator-target.js';
 import {
   serializePodForWire,
   serializeSystemEventForWire,
@@ -189,6 +196,165 @@ describe('serializePodForWire', () => {
       id: 'p1',
       lastValidationResult: null,
       readinessReview: null,
+    });
+  });
+
+  const previousFailure: ReadinessReview = {
+    status: 'risky',
+    summary: '1 risky finding(s) require a human decision.',
+    computedAt: '2026-05-10T00:00:00Z',
+    scope: 'pod',
+    areas: [
+      {
+        area: 'validation',
+        status: 'risky',
+        title: 'Validation',
+        summary: 'Blocking validation failed.',
+        sourceRefs: [],
+      },
+    ],
+    findings: [
+      {
+        id: 'validation-failed',
+        area: 'validation',
+        severity: 'error',
+        title: 'Blocking validation failed',
+        detail: 'Latest validation overall status is fail.',
+        sourceRefs: [],
+      },
+    ],
+  };
+  const activeRework = {
+    id: 'p1',
+    status: 'running',
+    lifecycleGeneration: 3,
+    validationAttempts: 0,
+    lastValidationResult: null,
+    lastCorrectionMessage: '[REWORK IN PROGRESS] Prior review found issues.',
+    readinessReview: previousFailure,
+  } as unknown as Pod;
+
+  it('reports pending readiness during rework, not the previous review hold', () => {
+    const view = {
+      status: 'not_available',
+      summary: 'Validation is pending for the current rework.',
+    };
+    expect(serializePodForWire(activeRework)).toMatchObject({
+      lastValidationResult: null,
+      readinessReview: {
+        ...view,
+        areas: [{ area: 'validation', status: 'not_available' }],
+        findings: [],
+      },
+    });
+    expect(operatorTarget(activeRework)).toMatchObject({
+      lifecycleGeneration: 3,
+      status: 'running',
+      validation: null,
+      readiness: view,
+    });
+    expect(
+      operatorTarget({ ...activeRework, status: 'validating', validationAttempts: 1 }),
+    ).toMatchObject({ validation: null, readiness: view });
+    expect(previousFailure.findings.map(({ id }) => id)).toEqual(['validation-failed']);
+    expect(previousFailure.areas[0]?.status).toBe('risky');
+  });
+
+  it.each([
+    'awaiting_input',
+    'paused',
+  ] as const)('keeps validation pending while the current rework is %s', (status) => {
+    const pod = { ...activeRework, status };
+    const readiness = {
+      status: 'not_available',
+      summary: 'Validation is pending for the current rework.',
+    };
+    expect(serializePodForWire(pod)).toMatchObject({
+      status,
+      readinessReview: { ...readiness, findings: [] },
+    });
+    expect(operatorTarget(pod)).toMatchObject({ status, validation: null, readiness });
+  });
+
+  it('calls queued rework pending without waiting for the agent to consume its rework reason', () => {
+    const queued: Pod = {
+      ...activeRework,
+      status: 'queued',
+      lastCorrectionMessage: null,
+      reworkReason: 'Prior review found issues.',
+    };
+    expect(serializePodForWire(queued)).toMatchObject({
+      readinessReview: { status: 'not_available' },
+    });
+  });
+
+  it('keeps current review holds and does not infer a rework from a missing result alone', () => {
+    const holds: Pod[] = [
+      { ...activeRework, status: 'review_required' },
+      { ...activeRework, lastCorrectionMessage: null },
+      { ...activeRework, lastValidationResult: { ...baseValidation(), overall: 'fail' } },
+    ];
+    for (const pod of holds) {
+      expect(serializePodForWire(pod)).toMatchObject({ readinessReview: previousFailure });
+      expect(operatorTarget(pod).readiness).toEqual({
+        status: previousFailure.status,
+        summary: previousFailure.summary,
+      });
+    }
+  });
+
+  it('keeps independent findings visible during rework', () => {
+    const findings = [
+      {
+        id: 'network-denied-egress',
+        area: 'network',
+        severity: 'warning',
+        title: 'Denied egress observed',
+        detail: 'Denied egress was logged.',
+        sourceRefs: [],
+      },
+    ] satisfies ReadinessReview['findings'];
+    const pod: Pod = {
+      ...activeRework,
+      readinessReview: {
+        ...previousFailure,
+        findings: [...previousFailure.findings, ...findings],
+      },
+    };
+    expect(serializePodForWire(pod)).toMatchObject({
+      readinessReview: { status: 'needs_review', findings },
+    });
+    expect(operatorTarget(pod).readiness).toEqual({
+      status: 'needs_review',
+      summary: 'Validation is pending for the current rework. Other findings need operator review.',
+    });
+    expect(operatorTarget(pod).expectedTarget).toBe(operatorTarget(activeRework).expectedTarget);
+  });
+
+  it('distinguishes pending validation from another risk in the compact operator summary', () => {
+    const finding = {
+      id: 'security-critical',
+      area: 'security',
+      severity: 'error',
+      title: 'Security risk',
+      detail: 'Existing security risk needs a decision.',
+      sourceRefs: [],
+    } satisfies ReadinessReview['findings'][number];
+    const pod: Pod = {
+      ...activeRework,
+      readinessReview: {
+        ...previousFailure,
+        findings: [...previousFailure.findings, finding],
+      },
+    };
+    const readiness = {
+      status: 'risky',
+      summary:
+        'Validation is pending for the current rework. Other risks require a human decision.',
+    };
+    expect(operatorTarget(pod).readiness).toEqual(readiness);
+    expect(serializePodForWire(pod)).toMatchObject({
+      readinessReview: { ...readiness, findings: [finding] },
     });
   });
 

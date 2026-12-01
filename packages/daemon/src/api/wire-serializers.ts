@@ -9,6 +9,7 @@ import type {
   TaskReviewResult,
   ValidationResult,
 } from '@autopod/shared';
+import { readinessForOperator } from '../pods/rework-readiness.js';
 import { redactProfileSecrets } from './profile-redaction.js';
 
 export interface ScreenshotRefDto {
@@ -103,7 +104,7 @@ export function serializePodForWire(pod: Pod): unknown {
     ...(hasProfileSnapshotField
       ? { profileSnapshot: pod.profileSnapshot ? redactProfileSecrets(pod.profileSnapshot) : null }
       : {}),
-    readinessReview: pod.readinessReview ?? null,
+    readinessReview: readinessForOperator(pod),
   };
   if (!pod.lastValidationResult && !hasSpecFilesField && !hasSpecContextFilesField) {
     return basePod;

@@ -1733,6 +1733,17 @@ export class AutopodClient {
       case 403:
         throw new AutopodError(message, errorBody.code ?? 'FORBIDDEN', 403);
       case 404: {
+        if (
+          /^\/pods\/[^/]+\/logs\?build=true$/.test(path) &&
+          errorBody.code !== 'POD_NOT_FOUND' &&
+          errorBody.error !== 'POD_NOT_FOUND'
+        ) {
+          throw new AutopodError(
+            'Build logs are unavailable. Inspect recorded outcomes with `ap status <id>` or `ap logs <id>`.',
+            'BUILD_LOGS_UNAVAILABLE',
+            404,
+          );
+        }
         if (/^\/pods\/[^/]+\/retained-cleanup(?:\/|$)/.test(path)) {
           throw new AutopodError(message, errorBody.code ?? 'ROUTE_NOT_FOUND', 404);
         }

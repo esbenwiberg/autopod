@@ -671,14 +671,22 @@ describe('validation execution durable effects', () => {
   ])('holds %s sandbox source before validation dispatch', async (scenario) => {
     const f = fixture(true);
     try {
-      f.config.reviewSource = { head: 'c'.repeat(40), tree: 'b'.repeat(40) };
+      f.config.reviewSource = {
+        head: (scenario === 'unavailable' ? 'a' : 'c').repeat(40),
+        tree: 'b'.repeat(40),
+      };
       if (scenario === 'unavailable')
-        vi.mocked(f.cm.execInContainer).mockResolvedValue({ stdout: '', stderr: '', exitCode: 0 });
+        vi.mocked(f.cm.execInContainer).mockResolvedValue({
+          stdout: 'private unframed stdout',
+          stderr: 'private stderr',
+          exitCode: 0,
+        });
       await expect(f.run()).rejects.toMatchObject({
         code: 'REVIEW_SOURCE_UNAVAILABLE',
-        message: expect.stringContaining(
-          scenario === 'unavailable' ? 'could not verify' : 'differs',
-        ),
+        message:
+          scenario === 'unavailable'
+            ? 'Autopod could not verify the workspace source before validation admission. Workspace probe output could not be verified complete. Inspect workspace and checkpoint status before retrying; no checks ran.'
+            : 'Workspace HEAD or tree differs from the captured review input. Reconcile the workspace and review source before retrying; no checks ran.',
       });
       expect(f.engine).not.toHaveBeenCalled();
       expect(f.admitted).not.toHaveBeenCalled();
@@ -699,7 +707,10 @@ describe('validation execution durable effects', () => {
     }
   });
 
-  it('records unchanged packet source and refuses source changed by repository preparation before checks', async () => {
+  it.each([
+    'unavailable',
+    'different',
+  ])('refuses %s review source after repository preparation without running checks', async (scenario) => {
     const f = fixture();
     try {
       f.config.reviewSource = { head: 'a'.repeat(40), tree: 'b'.repeat(40) };
@@ -707,21 +718,29 @@ describe('validation execution durable effects', () => {
       const execute = vi.mocked(f.cm.execInContainer).getMockImplementation();
       if (!execute) throw new Error('Missing source probe adapter');
       vi.mocked(f.cm.execInContainer).mockImplementation(async (...args) => {
+        if (!changed || !args[1][2]?.includes('autopod-validation-source-v1'))
+          return execute(...args);
+        if (scenario === 'unavailable') throw new Error('private adapter diagnostic');
         const value = await execute(...args);
-        return changed && args[1][2]?.includes('autopod-validation-source-v1')
-          ? {
-              ...value,
-              stdout: value.stdout
-                .replaceAll('a'.repeat(40), 'c'.repeat(40))
-                .replaceAll('b'.repeat(40), 'd'.repeat(40)),
-            }
-          : value;
+        return {
+          ...value,
+          stdout: value.stdout
+            .replaceAll('a'.repeat(40), 'c'.repeat(40))
+            .replaceAll('b'.repeat(40), 'd'.repeat(40)),
+        };
       });
       f.dependencies.prepareValidationRepository = async () => {
         changed = true;
       };
       const result = await f.run();
-      expect(result.infrastructureFailure?.code).toBe('REVIEW_SOURCE_UNAVAILABLE');
+      expect(result.infrastructureFailure).toMatchObject({
+        code: 'REVIEW_SOURCE_UNAVAILABLE',
+        retryable: false,
+        message:
+          scenario === 'unavailable'
+            ? 'Autopod could not verify the workspace source after repository preparation. Workspace probe execution did not return a result. Inspect workspace and checkpoint status before retrying; no checks ran.'
+            : 'Repository preparation changed source after review input capture; no checks ran.',
+      });
       expect(result.smoke.build.status).toBe('skip');
       expect(f.engine).not.toHaveBeenCalled();
       expect(f.db().prepare('SELECT count(*) AS n FROM validation_source_results').get()).toEqual({

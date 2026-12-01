@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 import type { PodBridge } from '@autopod/escalation-mcp';
-import type { EffectiveLaunchConfig } from '@autopod/shared';
+import { AutopodError, type EffectiveLaunchConfig } from '@autopod/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveLaunch } from '../configuration/launch-resolver.js';
+import { ExecInterruptedError, ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
 import type { ContainerManager } from '../interfaces/container-manager.js';
 import { createTestConfiguration } from '../test-utils/configuration-helpers.js';
 import { createTestDb, insertTestProfile, logger } from '../test-utils/mock-helpers.js';
@@ -462,6 +463,64 @@ describe('PodBridge.runValidationPhase', () => {
 
     expect(result).toMatchObject({ passed: false, exitCode: null });
     expect(validationActivityMessages(eventEmit)).toContain(expected);
+  });
+
+  it.each([
+    ['staging network failure', 'errored', 'network'],
+    ['staging transport timeout', 'timed out', 'timeout'],
+    ['unavailable stream result', 'errored', null],
+    ['stream command timeout', 'timed out', null],
+    ['observed nonzero exit', 'failed', null],
+  ] as const)('labels Sandbox self-validation setup after %s', async (scenario, activity, stagingFailure) => {
+    const transport = { operation: 'exec', failure: stagingFailure, timeoutMs: null };
+    const error = stagingFailure
+      ? new ExecNotDispatchedError(
+          'wrapper-staging',
+          Object.assign(
+            new AutopodError(
+              `Buffered sandbox execution result was not observed; reconcile before another execution. ${JSON.stringify(transport)}`,
+              'EXEC_EXIT_UNVERIFIED',
+              409,
+            ),
+            { transport },
+          ),
+        )
+      : scenario === 'observed nonzero exit'
+        ? null
+        : new ExecInterruptedError(
+            scenario === 'stream command timeout'
+              ? { cause: 'timeout', timeoutMs: 40_000, cleanup: 'unverified' }
+              : undefined,
+          );
+    const kill = vi.fn(async () => {});
+    const streamImpl = vi.fn(async () => {
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.end();
+      stderr.end('fixture backend detail');
+      return { stdout, stderr, exitCode: error ? Promise.reject(error) : Promise.resolve(7), kill };
+    });
+    const { bridge, podId, eventEmit, execMock } = buildBridge({
+      executionTarget: 'sandbox',
+      profileOverrides: { validationSetupCommand: 'fixture-setup' },
+      streamImpl,
+    });
+
+    const result = await bridge.runValidationPhase(podId, 'setup');
+
+    expect(result).toMatchObject({ passed: false, exitCode: error ? null : 7 });
+    expect(result.output).toContain('fixture backend detail');
+    expect(validationActivityMessages(eventEmit)).toEqual([
+      'Self-validation setup started',
+      expect.stringMatching(
+        new RegExp(
+          `^Self-validation setup ${activity} \\(\\d+s elapsed${error ? '' : ', exit 7'}\\)$`,
+        ),
+      ),
+    ]);
+    expect(streamImpl).toHaveBeenCalledTimes(1);
+    expect(execMock).not.toHaveBeenCalled();
+    expect(kill).not.toHaveBeenCalled();
   });
 
   it('uses /workspace/<buildWorkDir> as cwd when set', async () => {
