@@ -13,6 +13,7 @@ public struct CostRecordDiagnostic: Decodable, Equatable, Sendable {
 public struct CostAnalyticsResponse: Decodable, Equatable, Sendable {
     public let telemetry: CostTelemetry?
     public let costEvidence: CostEvidence?
+    public let sandboxCompute: SandboxComputeAnalytics?
     public let total: Double
     public let sparkline: [SparklinePoint]
     public let deltaVsPrior: CostDelta
@@ -20,6 +21,15 @@ public struct CostAnalyticsResponse: Decodable, Equatable, Sendable {
     public let byProfileModel: [ProfileModelCell]
     public let top10: [TopPodEntry]
     public let waste: WasteSummary
+}
+
+public struct SandboxComputeAnalytics: Decodable, Equatable, Sendable {
+    public let estimateUsd: Double?
+    public let eligiblePodCount: Int
+    public let usablePodCount: Int
+    public let partialPodCount: Int
+    public let unavailablePodCount: Int
+    public let observationCutoff: String?
 }
 
 public struct SparklinePoint: Decodable, Equatable, Sendable {
