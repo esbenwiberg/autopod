@@ -201,6 +201,7 @@ func fleetCardOpensPullRequestWithoutSelectingPod(status: PodStatus) async throw
     let id = "fleet-pr-link-\(pod.id)"
     try await host.wait { host.has(id) }
     let node = try #require(host.matches(id).first)
+    #expect(node.value(forKey: "accessibilityLabel") as? String == "Open pull request #15124")
     let frame = try #require(node.value(forKey: "accessibilityFrame") as? NSValue).rectValue
     let point = host.window.convertPoint(fromScreen: NSPoint(x: frame.midX, y: frame.midY))
     for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {

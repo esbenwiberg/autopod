@@ -22,6 +22,26 @@ public enum CardDensity: String, CaseIterable {
     }
 }
 
+/// The two rails and the pull arrow distinguish this from a generic branch icon.
+private struct FleetPullRequestGlyph: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        for (x, y) in [(2.25, 1.75), (2.25, 10.75), (10.25, 10.75)] {
+            path.addEllipse(in: CGRect(x: x, y: y, width: 3.5, height: 3.5))
+        }
+        path.move(to: CGPoint(x: 4, y: 5.25))
+        path.addLine(to: CGPoint(x: 4, y: 10.75))
+        path.move(to: CGPoint(x: 12, y: 10.75))
+        path.addLine(to: CGPoint(x: 12, y: 7))
+        path.addQuadCurve(to: CGPoint(x: 8, y: 3.5), control: CGPoint(x: 12, y: 3.5))
+        path.move(to: CGPoint(x: 9.5, y: 1.8))
+        path.addLine(to: CGPoint(x: 7.8, y: 3.5))
+        path.addLine(to: CGPoint(x: 9.5, y: 5.2))
+        return path.applying(CGAffineTransform(translationX: rect.minX, y: rect.minY)
+            .scaledBy(x: rect.width / 16, y: rect.height / 16))
+    }
+}
+
 /// Two-state pod card: compact for fleet scanning, detailed for at-a-glance actions.
 /// Mix of A (status dots, shadows) and B (accent stripe, density).
 public struct SessionCardFinal: View {
@@ -314,10 +334,16 @@ public struct SessionCardFinal: View {
                     .buttonStyle(.plain).accessibilityLabel("Open pod · \(host.rawValue)").help(host.rawValue)
                 if let url = pod.prUrl {
                     Link(destination: url) {
-                        Label("Open pull request #\(url.lastPathComponent)", systemImage: "arrow.up.right.square")
-                            .labelStyle(.iconOnly)
-                            .foregroundStyle(DesktopTheme.accent)
-                            .frame(width: 20, height: 20)
+                        Label {
+                            Text("Open pull request #\(url.lastPathComponent)")
+                        } icon: {
+                            FleetPullRequestGlyph()
+                                .stroke(style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
+                                .frame(width: 15, height: 15)
+                        }
+                        .labelStyle(.iconOnly)
+                        .foregroundStyle(DesktopTheme.accent)
+                        .frame(width: 20, height: 20)
                     }
                     .buttonStyle(DesktopCardLinkStyle())
                     .help("Open pull request #\(url.lastPathComponent)")
