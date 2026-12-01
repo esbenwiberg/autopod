@@ -168,6 +168,9 @@ struct SandboxRecoverySheet: View {
   }
 
   @ViewBuilder private func resourceCard(_ resource: SandboxRecoveryResource, snapshot: SandboxRecoveryState) -> some View {
+    let savedReason = model.pendingAbandons[resource.resourceKey]?.reason ?? resource.abandonment.flatMap {
+      $0.userId == snapshot.currentUserId ? $0.reason : nil
+    }
     VStack(alignment: .leading, spacing: 10) {
       HStack {
         Text("Retained environment").font(.headline)
@@ -192,7 +195,7 @@ struct SandboxRecoverySheet: View {
           .accessibilityIdentifier("sandbox-review-deletion")
         if let blocked = resource.abandonBlocked { Text(blocked).font(.caption) }
       } else {
-          if (purpose != .storage && selectedDecision == nil) || (purpose == .storage && model.pendingAbandons[resource.resourceKey] == nil && resource.abandonment == nil) {
+          if (purpose != .storage && selectedDecision == nil) || (purpose == .storage && savedReason == nil) {
             VStack(alignment: .leading, spacing: 10) {
               RecoverySectionTitle(title: purpose == .storage ? "Deletion reason" : "Recovery reason",
                 subtitle: purpose == .storage && model.pendingAbandon != nil
@@ -225,12 +228,12 @@ struct SandboxRecoverySheet: View {
         if let onOpenFiles { Button("View files and saved evidence", action: onOpenFiles).disabled(model.busy) }
       }
       if purpose != .files {
-        if let saved = model.pendingAbandons[resource.resourceKey] {
-          Text("Saved deletion reason: \(saved.reason). Continuing uses this exact decision, not edited fields.")
+        if let savedReason {
+          Text("Saved deletion reason: \(savedReason). Continuing uses this exact decision, not edited fields.")
             .font(.callout).foregroundStyle(RecoveryPalette.secondary)
         }
         if let blocked = resource.abandonBlocked { Text("Cannot delete yet: \(blocked)").font(.callout).foregroundStyle(RecoveryPalette.secondary) }
-        Button(resource.abandonment == nil ? "Discard unsaved data and delete…" : "Continue the recorded deletion…", role: .destructive) {
+        Button(savedReason == nil ? "Discard unsaved data and delete…" : "Continue the recorded deletion…", role: .destructive) {
           confirmationGeneration = snapshot.generation
           confirmation = resource
         }.buttonStyle(.bordered).tint(RecoveryTone.destructive.color).controlSize(.small)
