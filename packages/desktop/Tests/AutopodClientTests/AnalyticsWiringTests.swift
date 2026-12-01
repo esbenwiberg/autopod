@@ -23,14 +23,6 @@ import Testing
     #expect(card == nil)
 }
 
-@MainActor @Test func toggleOffStatusCard() {
-    var card: AnalyticsCardKind? = nil
-    card = MainView.toggleAnalyticsCard(card, tapping: .status)
-    #expect(card == .status)
-    card = MainView.toggleAnalyticsCard(card, tapping: .status)
-    #expect(card == nil)
-}
-
 @MainActor @Test func toggleOffMemoryCard() {
     var card: AnalyticsCardKind? = nil
     card = MainView.toggleAnalyticsCard(card, tapping: .memory)
@@ -48,18 +40,6 @@ import Testing
     // Clicking Quality while Cost is selected switches directly — no nil intermediate
     card = MainView.toggleAnalyticsCard(card, tapping: .quality)
     #expect(card == .quality)
-}
-
-@MainActor @Test func switchDrillQualityToStatus() {
-    var card: AnalyticsCardKind? = .quality
-    card = MainView.toggleAnalyticsCard(card, tapping: .status)
-    #expect(card == .status)
-}
-
-@MainActor @Test func switchDrillStatusToCost() {
-    var card: AnalyticsCardKind? = .status
-    card = MainView.toggleAnalyticsCard(card, tapping: .cost)
-    #expect(card == .cost)
 }
 
 @MainActor @Test func switchDrillModelsToMemory() {

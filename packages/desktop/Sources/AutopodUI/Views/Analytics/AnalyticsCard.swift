@@ -105,7 +105,7 @@ public struct AnalyticsCard: View {
                 }
                 Spacer(minLength: 0)
                 Rectangle().fill(DesktopTheme.line).frame(height: 1)
-                Text(title == "Status distribution" ? "Loaded records · current snapshot" : "Trailing \(window ?? 30) days · inspect evidence ↗")
+                Text("Trailing \(window ?? 30) days · inspect evidence ↗")
                     .font(.caption2).foregroundStyle(.secondary)
             }.padding(22).frame(maxWidth: .infinity, alignment: .leading)
                 .frame(height: 214, alignment: .topLeading)

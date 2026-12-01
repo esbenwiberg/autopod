@@ -81,7 +81,7 @@ import Testing
         .environment(\.desktopAnalyticsWindow, 7), width: 900, path: nil)
     #expect(observed == [7, 7])
     observed = []
-    for card in AnalyticsCardKind.desktopCases where card != .status {
+    for card in AnalyticsCardKind.desktopCases {
         try await renderInsights(AnalyticsRightPaneView(card: card, pods: [],
             loadCost: { days in observed.append(days); return try DesktopAnalyticsFixtures.cost(days) },
             loadReliability: { days in observed.append(days); return try DesktopAnalyticsFixtures.reliability(days) },

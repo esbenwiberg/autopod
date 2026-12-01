@@ -142,7 +142,7 @@ extension AnalyticsLoadingTests {
 
         try await wait { cost.pending[30] != nil && scores.pending[30] != nil && value("Cost") == "Loading" }
         #expect(value("Process Health") == "Loading")
-        #expect(value("Status distribution") != "Loading")
+        #expect(node("Status distribution") == nil)
         // Finish the native window/scrollbar layout while both responses are held.
         // In the full UI suite AppKit may reserve its scrollbar gutter one turn later.
         var settledFrame = try frame("Cost")
