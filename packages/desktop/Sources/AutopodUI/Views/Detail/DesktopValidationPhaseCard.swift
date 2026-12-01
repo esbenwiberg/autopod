@@ -49,6 +49,10 @@ struct ValidationPhaseClock {
   }
 }
 
+extension ValidationPhase {
+  var shortDisplayName: String { self == .dependencyAudit ? "SCA" : displayName }
+}
+
 struct DesktopValidationPhaseCard: View {
   let phase: ValidationPhase
   let state: ValidationPhaseState
@@ -111,8 +115,7 @@ struct DesktopValidationPhaseCard: View {
               .font(.caption2).foregroundStyle(color)
           }
         }
-        Text(phase.displayName).font(.callout.weight(.semibold))
-          .lineLimit(phase == .dependencyAudit ? 1 : nil).minimumScaleFactor(0.75)
+        Text(phase.shortDisplayName).font(.callout.weight(.semibold))
         Text(label).font(.caption2).monospacedDigit().foregroundStyle(color)
           .lineLimit(1)
       }
@@ -132,7 +135,8 @@ struct DesktopValidationPhaseCard: View {
       .contentShape(RoundedRectangle(cornerRadius: 8))
     }
     .buttonStyle(.plain)
-    .help([phase.displayName, status, subLabel, clock?.detail].compactMap { $0 }.joined(separator: " · "))
+    .help([phase.displayName, status, subLabel == status ? nil : subLabel, clock?.detail]
+      .compactMap { $0 }.joined(separator: " · "))
     .accessibilityLabel("\(phase.displayName), \(status)")
     .accessibilityValue(clock?.detail ?? subLabel ?? "")
     .accessibilityIdentifier("validation-phase-\(phase.rawValue)")

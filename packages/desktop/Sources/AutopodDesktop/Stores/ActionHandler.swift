@@ -212,6 +212,11 @@ public final class ActionHandler {
         await self?.updateFromBase(id) ?? nil
       }
     )
+    result.frozenDependencyAuditConnectionID = replyContextID
+    result.loadFrozenDependencyAuditEnabled = { [weak self] id in
+      guard let self else { throw URLError(.notConnectedToInternet) }
+      return try await self.perform { try await self.api.getFrozenDependencyAuditEnabled(id) }
+    }
     result.savedWorkDraft = SavedWorkDraftActions(
       scope: "\(replySource?.connectionID?.uuidString ?? "direct"):\(api.baseURL.absoluteString)",
       isCurrent: { [weak self] in

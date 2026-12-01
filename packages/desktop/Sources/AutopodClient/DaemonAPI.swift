@@ -901,6 +901,12 @@ public actor DaemonAPI {
     return results.map(\.id)
   }
 
+  /// Nil means the frozen launch did not record whether the check was configured.
+  public func getFrozenDependencyAuditEnabled(_ id: String) async throws -> Bool? {
+    let launch: FrozenDependencyAuditConfiguration = try await request("GET", "/pods/\(id)/configuration")
+    return launch.enabled
+  }
+
   public func getValidationHistory(_ id: String) async throws -> [StoredValidationResponse] {
     try await request("GET", "/pods/\(id)/validations")
   }

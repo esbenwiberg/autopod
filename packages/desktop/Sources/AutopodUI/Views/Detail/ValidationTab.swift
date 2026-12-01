@@ -225,6 +225,11 @@ public struct ValidationTab: View {
   @State private var validationHistory: [StoredValidationResponse] = []
   @State private var isLoadingHistory = false
   @State private var historyError: String?
+  private struct AuditLookup: Equatable {
+    let podID: String
+    let connectionID: UUID?
+  }
+  @State private var frozenDependencyAudit: (lookup: AuditLookup, enabled: Bool)?
   @State private var expandedBuildOutput = false
   @State private var expandedSetupOutput = false
   @State private var expandedTestOutput = false
@@ -536,15 +541,31 @@ public struct ValidationTab: View {
   }
 
   private var displayedPhases: [ValidationPhase] {
-    var phases: [ValidationPhase] = [.setup, .lint, .sast, .build, .test, .health, .pages, .facts, .review]
-    if dependencyAuditPresentation != nil
-        || (selectedHistory == nil && progress?.dependencyAudit.status == .running) {
-      phases.insert(.dependencyAudit, at: 3)
-    }
+    var phases: [ValidationPhase] = [.setup, .lint, .sast, .dependencyAudit, .build, .test, .health, .pages, .facts, .review]
     if pod.pod.advisoryBrowserQaEnabled == true || displayedAdvisoryQa != nil {
       phases.append(.advisory)
     }
     return phases
+  }
+
+  private var auditLookup: AuditLookup {
+    AuditLookup(podID: pod.id, connectionID: actions.frozenDependencyAuditConnectionID)
+  }
+
+  private var dependencyAuditAvailability: DependencyAuditAvailability {
+    DependencyAuditAvailability(
+      enabled: frozenDependencyAudit?.lookup == auditLookup ? frozenDependencyAudit?.enabled : nil,
+      isHistorical: selectedHistory != nil,
+      hasValidationResult: checks != nil && pod.status != .validating,
+      isRunning: progress?.dependencyAudit.status == .running
+    )
+  }
+
+  private var countedPhases: [ValidationPhase] {
+    displayedPhases.filter {
+      $0 != .dependencyAudit || dependencyAuditPresentation != nil
+        || dependencyAuditAvailability.countsAsCheck
+    }
   }
 
   private var dependencyAuditPresentation: DependencyAuditPresentation? {
@@ -627,8 +648,7 @@ public struct ValidationTab: View {
   /// Per-phase status, derived from either live progress or the final checks result.
   private func phaseStatus(_ phase: ValidationPhase) -> PhaseStatus {
     if phase == .dependencyAudit {
-      let liveStatus = selectedHistory == nil ? progress?.dependencyAudit.status : nil
-      return dependencyAuditPresentation?.status ?? liveStatus ?? .notStarted
+      return dependencyAuditPresentation?.status ?? dependencyAuditAvailability.status
     }
     if displayedChecks?.infrastructureFailure?.phase == phase.rawValue { return .failed }
     if let p = progress { return p.state(for: phase).status }
@@ -697,7 +717,7 @@ public struct ValidationTab: View {
   }
 
   private func chipSubLabel(_ phase: ValidationPhase) -> String? {
-    if phase == .dependencyAudit { return dependencyAuditPresentation?.label }
+    if phase == .dependencyAudit { return dependencyAuditPresentation?.label ?? dependencyAuditAvailability.label }
     if let p = progress {
       switch phase {
       case .pages:
@@ -815,6 +835,13 @@ public struct ValidationTab: View {
     }
     .task(id: pod.id) {
       await fetchValidationHistory()
+    }
+    .task(id: auditLookup) { [lookup = auditLookup] in
+      frozenDependencyAudit = nil
+      guard pod.completionPolicy != "accept-findings",
+            let enabled = try? await actions.loadFrozenDependencyAuditEnabled(lookup.podID),
+            !Task.isCancelled else { return }
+      frozenDependencyAudit = (lookup, enabled)
     }
     .onChange(of: progress?.attempt) { _, _ in
       selectedPhase = nil
@@ -1148,7 +1175,7 @@ public struct ValidationTab: View {
         ForEach(displayedPhases, id: \.self) { phase in
           PhaseChip(
             phase: phase,
-            state: hasAnyData ? phaseState(phase) : ValidationPhaseState(status: .notStarted),
+            state: hasAnyData || phase == .dependencyAudit ? phaseState(phase) : .notStarted,
             isSelected: displayPhase == phase,
             subLabel: chipSubLabel(phase),
             warning: phase == .dependencyAudit && dependencyAuditPresentation?.warning == true
@@ -1226,7 +1253,7 @@ public struct ValidationTab: View {
         )
         summaryChip(
           label: "Phases",
-          value: "\(displayedPhases.filter { phaseStatus($0) == .passed }.count)/\(displayedPhases.count)",
+          value: "\(countedPhases.filter { phaseStatus($0) == .passed }.count)/\(countedPhases.count)",
           color: validationSummaryColor
         )
         if let contract {
@@ -1513,6 +1540,7 @@ public struct ValidationTab: View {
 
   @ViewBuilder
   private var dependencyAuditDetail: some View {
+    Text("Dependency Audit").font(.subheadline.weight(.semibold))
     if let presentation = dependencyAuditPresentation {
       let result = presentation.result
       VStack(alignment: .leading, spacing: 10) {
@@ -1543,8 +1571,11 @@ public struct ValidationTab: View {
           }
         }
       }
-    } else {
+    } else if dependencyAuditAvailability == .running {
       ProgressView("Running npm audit…").controlSize(.small)
+    } else {
+      Label(dependencyAuditAvailability.detail, systemImage: dependencyAuditAvailability.status.icon)
+        .foregroundStyle(.secondary)
     }
   }
 
@@ -3057,6 +3088,46 @@ private struct ReviewFindingItem: Identifiable {
   let location: String?
 }
 
+enum DependencyAuditAvailability: Equatable {
+  case off, notStarted, notRecorded, running
+
+  init(enabled: Bool?, isHistorical: Bool, hasValidationResult: Bool, isRunning: Bool) {
+    if isHistorical { self = .notRecorded }
+    else if isRunning { self = .running }
+    else if enabled == false { self = .off }
+    else if enabled == true && !hasValidationResult { self = .notStarted }
+    else { self = .notRecorded }
+  }
+
+  var countsAsCheck: Bool { self == .notStarted || self == .running }
+
+  var status: PhaseStatus {
+    switch self {
+    case .off, .notRecorded: .skipped
+    case .notStarted: .notStarted
+    case .running: .running
+    }
+  }
+
+  var label: String {
+    switch self {
+    case .off: "Off"
+    case .notStarted: "Not started"
+    case .notRecorded: "Not recorded"
+    case .running: "Running"
+    }
+  }
+
+  var detail: String {
+    switch self {
+    case .off: "Dependency audit is off for this launch."
+    case .notStarted: "Dependency audit is enabled but hasn’t started."
+    case .notRecorded: "No dependency audit was recorded for this attempt."
+    case .running: "Running npm audit…"
+    }
+  }
+}
+
 struct DependencyAuditPresentation {
   let result: DependencyAuditResponse
   var executionFailed = false
@@ -3114,7 +3185,7 @@ private struct PhaseChip: View {
         }
         .frame(width: 20, height: 20)
 
-        Text(phase.displayName)
+        Text(phase.shortDisplayName)
           .font(.caption.weight(.medium))
           .foregroundStyle(.primary)
 
@@ -3138,6 +3209,8 @@ private struct PhaseChip: View {
       .clipShape(RoundedRectangle(cornerRadius: 8))
     }
     .buttonStyle(.plain)
+    .help(phase.displayName)
+    .accessibilityLabel(phase.displayName)
   }
 }
 

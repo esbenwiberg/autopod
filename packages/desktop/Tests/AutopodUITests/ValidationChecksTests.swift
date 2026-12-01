@@ -3,6 +3,23 @@ import Foundation
 import Testing
 @testable import AutopodUI
 
+@Test func dependencyAuditUsesShortCardTitleWithoutRenamingThePhase() {
+  #expect(ValidationPhase.dependencyAudit.shortDisplayName == "SCA")
+  #expect(ValidationPhase.dependencyAudit.displayName == "Dependency Audit")
+  #expect(ValidationPhase.sast.shortDisplayName == ValidationPhase.sast.displayName)
+}
+
+@Test func absentAuditResultDoesNotInheritCurrentSettingsInHistory() {
+  let archived = DependencyAuditAvailability(enabled: true, isHistorical: true,
+    hasValidationResult: true, isRunning: true)
+  #expect(archived.label == "Not recorded")
+  #expect(!archived.countsAsCheck)
+  let running = DependencyAuditAvailability(enabled: nil, isHistorical: false,
+    hasValidationResult: false, isRunning: true)
+  #expect(running.label == "Running")
+  #expect(running.countsAsCheck)
+}
+
 @Test func dependencyAuditLabelsAndGateStatus() throws {
   for (status, blocked, label, warning) in [
     ("clean", false, "Clean", false),

@@ -1,5 +1,25 @@
 import Foundation
 
+// Decode only the audit setting and its provenance from the frozen launch.
+struct FrozenDependencyAuditConfiguration: Decodable {
+  struct Repository: Decodable {
+    struct Setup: Decodable {
+      struct Audit: Decodable { let tool: String }
+      let dependencyAudit: Audit?
+    }
+    let setup: Setup
+  }
+  struct Origin: Decodable { let source: String }
+  let repository: Repository?
+  let provenance: [String: Origin]?
+
+  var enabled: Bool? {
+    guard let setup = repository?.setup else { return nil }
+    if let audit = setup.dependencyAudit { return audit.tool == "npm" ? true : nil }
+    return provenance?["repository.setup.dependencyAudit"]?.source == "default" ? false : nil
+  }
+}
+
 public struct ValidationPhaseEstimateResponse: Codable, Sendable {
   public let durationMs: Int
   public let sampleCount: Int
