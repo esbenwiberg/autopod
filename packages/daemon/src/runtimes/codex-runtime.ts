@@ -38,7 +38,7 @@ import {
 } from '../providers/foundry-endpoint.js';
 import { readNativeCompletionUsage } from './codex-completion-usage.js';
 import { CodexGoalRuntimeSession } from './codex-goal-runtime-session.js';
-import { codexGoalRolloutPath } from './codex-goal-usage.js';
+import { inspectCodexGoalThreadUsage } from './codex-goal-thread-usage.js';
 import { admitCodexRecovery } from './codex-recovery-admission.js';
 import { type CodexSandboxRollout, createCodexSandboxRollout } from './codex-sandbox-rollout.js';
 import { codexStateDirForPod } from './codex-state-store.js';
@@ -284,8 +284,8 @@ export class CodexRuntime implements Runtime {
         this.codexSessionIds.set(config.podId, id);
         this.podRepo.update(config.podId, { codexSessionId: id });
       },
-      readRollout: (path) =>
-        this.containerManager.readFile(config.containerId, codexGoalRolloutPath(path)),
+      readThreadTree: (threadId) =>
+        inspectCodexGoalThreadUsage(this.containerManager, config.containerId, threadId),
       stopped: () => {
         if (this.handles.get(config.podId) === ownedHandle) this.handles.delete(config.podId);
         if (this.goalReservations.get(config.podId) === reservation)

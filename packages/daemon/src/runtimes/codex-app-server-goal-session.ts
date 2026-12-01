@@ -2,6 +2,7 @@ import type { NativeGoalObservation } from '@autopod/shared';
 import { z } from 'zod';
 import type { NativeGoalSession } from '../interfaces/native-goal.js';
 import { type CodexAppServerClient, CodexRpcError } from './codex-app-server-client.js';
+import type { CodexGoalThreadUsage } from './codex-goal-thread-usage.js';
 import { codexGoalRolloutTokens, codexThreadUsageSchema } from './codex-goal-usage.js';
 import {
   type CodexNativeGoal,
@@ -26,12 +27,16 @@ export class CodexAppServerGoalSession implements NativeGoalSession {
   private latest: CodexNativeGoal | null = null;
   private inspectionOnly = false;
   private threadTokens = 0;
+  private childTokens = 0;
+  private childThreads = 0;
+  private lastTreeReadAt = Number.NEGATIVE_INFINITY;
   private rolloutPath: string | null = null;
   constructor(
     private readonly client: Pick<CodexAppServerClient, 'request' | 'notify' | 'events' | 'close'>,
     private readonly config: CodexGoalThreadConfig,
     private readonly readRollout?: (path: string) => Promise<string>,
     private readonly authenticate?: () => Promise<void>,
+    private readonly readThreadTree?: (threadId: string) => Promise<CodexGoalThreadUsage | null>,
   ) {}
 
   /** Binds stored Goal state without loading a thread or permitting continuation. */
@@ -130,27 +135,63 @@ export class CodexAppServerGoalSession implements NativeGoalSession {
   }
   async reconcileUsage(): Promise<NativeGoalObservation | null> {
     if (!this.latest) return null;
-    await this.refreshUsage(this.latest.tokensUsed);
+    await this.refreshUsage(this.latest.tokensUsed, true);
     return this.accept(this.latest);
   }
   async *observations(): AsyncIterable<NativeGoalObservation> {
+    let completionPending = false;
     for await (const notification of this.client.events()) {
+      if (notification.method === 'turn/completed' && completionPending) {
+        const { threadId, turn } = z
+          .object({ threadId: z.string(), turn: z.object({ status: z.string() }) })
+          .parse(notification.params);
+        if (threadId !== this.id()) continue;
+        if (turn.status !== 'completed') throw new CodexRpcError('GOAL_FINAL_TURN_UNCONFIRMED');
+        // The completion tool can run before the final response. A turn boundary
+        // only releases a pending native completion; it never creates one.
+        const result = await this.get();
+        if (result?.state !== 'achieved') throw new CodexRpcError('GOAL_RECONCILIATION_REQUIRED');
+        yield result;
+        return;
+      }
       if (notification.method === 'thread/tokenUsage/updated') {
         const usage = codexThreadUsageSchema.parse(notification.params);
-        if (usage.threadId !== this.id()) throw new CodexRpcError('SESSION_MISMATCH');
-        // Resume can replay an earlier notification; only the durable cumulative maximum advances.
-        if (usage.tokenUsage.total.totalTokens > this.threadTokens) {
-          this.threadTokens = usage.tokenUsage.total.totalTokens;
-          if (!this.rolloutPath) await this.refreshUsage(this.latest?.tokensUsed ?? 0);
-          if (this.latest) yield this.accept(this.latest);
+        const previous = this.threadTokens + this.childTokens;
+        if (usage.threadId === this.id()) {
+          // Resume can replay earlier root notifications; the cumulative maximum advances.
+          this.threadTokens = Math.max(this.threadTokens, usage.tokenUsage.total.totalTokens);
+        } else if (!this.readThreadTree) {
+          throw new CodexRpcError('SESSION_MISMATCH');
         }
+        // Child frames can trigger a durable scan, but cannot attribute their own usage.
+        if (this.readThreadTree) {
+          await this.refreshUsage(this.latest?.tokensUsed ?? 0, false, true);
+        } else if (!this.rolloutPath && this.threadTokens > previous) {
+          await this.refreshUsage(this.latest?.tokensUsed ?? 0);
+        }
+        if (
+          this.latest &&
+          this.latest.status !== 'complete' &&
+          this.threadTokens + this.childTokens > previous
+        )
+          yield this.accept(this.latest);
       } else if (notification.method === 'thread/goal/updated') {
         const params = z
           .object({ threadId: z.string(), goal: codexNativeGoalSchema })
           .parse(notification.params);
         if (params.threadId !== this.id()) throw new CodexRpcError('SESSION_MISMATCH');
-        if (!this.rolloutPath || params.goal.status === 'complete')
+        if (this.readThreadTree && params.goal.status === 'complete') {
+          if (
+            params.goal.threadId !== this.id() ||
+            (this.latest && params.goal.objective !== this.latest.objective)
+          )
+            throw new CodexRpcError('SESSION_MISMATCH');
+          completionPending = true;
+          continue;
+        }
+        if (params.goal.status === 'complete' || (!this.readThreadTree && !this.rolloutPath))
           await this.refreshUsage(params.goal.tokensUsed);
+        else if (this.readThreadTree) await this.refreshUsage(params.goal.tokensUsed, false, true);
         if (
           this.latest &&
           params.goal.updatedAt === this.latest.updatedAt &&
@@ -162,7 +203,9 @@ export class CodexAppServerGoalSession implements NativeGoalSession {
           const previousStatus = this.latest.status;
           const authoritative = await this.get();
           if (!authoritative) throw new CodexRpcError('GOAL_RECONCILIATION_REQUIRED');
-          if (authoritative.nativeStatus !== previousStatus) yield authoritative;
+          if (this.readThreadTree && authoritative.state === 'achieved') {
+            completionPending = true;
+          } else if (authoritative.nativeStatus !== previousStatus) yield authoritative;
           continue;
         }
         // A request response may have already delivered this queued notification's newer state.
@@ -187,8 +230,9 @@ export class CodexAppServerGoalSession implements NativeGoalSession {
       ) {
         throw new CodexRpcError('GOAL_RECONCILIATION_REQUIRED');
       }
-      // In particular, turn/completed and assistant text never mean goal completion.
+      // A turn boundary or assistant text alone cannot mean Goal completion.
     }
+    if (completionPending) throw new CodexRpcError('GOAL_FINAL_TURN_UNCONFIRMED');
   }
   private id(): string {
     if (!this.threadId) throw new CodexRpcError('SESSION_NOT_OPEN');
@@ -203,13 +247,39 @@ export class CodexAppServerGoalSession implements NativeGoalSession {
         goal.timeUsedSeconds < this.latest.timeUsedSeconds)
     )
       throw new CodexRpcError('USAGE_RESET_UNCONFIRMED');
+    const treeTokens = this.threadTokens + this.childTokens;
+    if (!Number.isSafeInteger(treeTokens)) throw new CodexRpcError('USAGE_THREAD_TREE_INCOMPLETE');
     this.latest = goal;
     return {
       ...codexGoalObservation(goal, ++this.sequence),
-      cumulativeTokens: Math.max(this.threadTokens, goal.tokensUsed),
+      cumulativeTokens: Math.max(treeTokens, goal.tokensUsed),
     };
   }
-  private async refreshUsage(nativeTokens: number): Promise<void> {
+  private async refreshUsage(
+    nativeTokens: number,
+    final = false,
+    throttled = false,
+  ): Promise<void> {
+    if (this.readThreadTree) {
+      if (throttled && Date.now() - this.lastTreeReadAt < 5_000) return;
+      const usage = await this.readThreadTree(this.id());
+      // A new zero-use thread may not have flushed its metadata yet.
+      if (!usage && (!final || !(nativeTokens || this.threadTokens || this.childTokens))) return;
+      if (
+        !usage ||
+        usage.childThreads < this.childThreads ||
+        usage.childTokens < this.childTokens ||
+        (final &&
+          (usage.rootTokens < this.threadTokens ||
+            usage.rootTokens + usage.childTokens < nativeTokens))
+      )
+        throw new CodexRpcError('USAGE_THREAD_TREE_INCOMPLETE');
+      this.lastTreeReadAt = Date.now();
+      this.threadTokens = Math.max(this.threadTokens, usage.rootTokens);
+      this.childTokens = usage.childTokens;
+      this.childThreads = usage.childThreads;
+      return;
+    }
     if (!this.readRollout) return;
     if (!this.rolloutPath) {
       try {

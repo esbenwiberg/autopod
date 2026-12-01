@@ -205,6 +205,70 @@ describe('native Codex Goal session', () => {
     });
   });
 
+  it('meters child usage and the final reply before exposing native completion', async () => {
+    const { client } = fixture();
+    let goal = native;
+    let usage = { rootTokens: 100, childTokens: 500, childThreads: 1 };
+    const readTree = vi.fn(async () => usage);
+    client.request.mockImplementation(async (method) => {
+      if (method === 'thread/goal/get') return { goal };
+      if (method === 'thread/start') return { thread: { id: 'native' } };
+      return {};
+    });
+    client.events = async function* () {
+      goal = { ...native, status: 'complete', tokensUsed: 200, updatedAt: 3 };
+      yield { method: 'thread/goal/updated', params: { threadId: 'native', goal } };
+      yield {
+        method: 'turn/completed',
+        params: { threadId: 'another-thread', turn: { status: 'completed' } },
+      };
+      usage = { rootTokens: 900, childTokens: 550, childThreads: 1 };
+      yield {
+        method: 'turn/completed',
+        params: { threadId: 'native', turn: { status: 'completed' } },
+      };
+    };
+    const session = new CodexAppServerGoalSession(
+      client,
+      { model: 'model', cwd: '/', developerInstructions: '' },
+      undefined,
+      undefined,
+      readTree,
+    );
+    await session.open(null);
+    expect(await session.get()).toMatchObject({ cumulativeTokens: 600 });
+    const output = [];
+    for await (const event of session.observations()) output.push(event);
+    expect(output).toEqual([
+      expect.objectContaining({ state: 'achieved', cumulativeTokens: 1450 }),
+    ]);
+    await session.stop();
+    expect(await session.reconcileUsage()).toMatchObject({ cumulativeTokens: 1450 });
+    usage = { rootTokens: 900, childTokens: 0, childThreads: 0 };
+    await expect(session.reconcileUsage()).rejects.toThrow('USAGE_THREAD_TREE_INCOMPLETE');
+  });
+
+  it('does not acknowledge native completion when the root turn boundary is lost', async () => {
+    const { client } = fixture();
+    client.events = async function* () {
+      yield {
+        method: 'thread/goal/updated',
+        params: { threadId: 'native', goal: { ...native, status: 'complete' } },
+      };
+    };
+    const session = new CodexAppServerGoalSession(
+      client,
+      { model: 'model', cwd: '/', developerInstructions: '' },
+      undefined,
+      undefined,
+      async () => null,
+    );
+    await session.open(null);
+    await expect(session.observations()[Symbol.asyncIterator]().next()).rejects.toThrow(
+      'GOAL_FINAL_TURN_UNCONFIRMED',
+    );
+  });
+
   it('changes only the budget, including removing it, without resuming a paused Goal', async () => {
     const { session, client } = fixture();
     await session.open('native');

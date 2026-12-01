@@ -5,6 +5,7 @@ import type { ContainerManager } from '../interfaces/container-manager.js';
 import { inspectNativeGoal } from './inspect-native-goal.js';
 
 it('prepares the isolated Codex home before inspection and never loads or resumes a thread', async () => {
+  const sessionId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const homes = new Set<string>();
   const methods: string[] = [];
   const stdout = new PassThrough();
@@ -16,6 +17,7 @@ it('prepares the isolated Codex home before inspection and never loads or resume
   const execInContainer = vi.fn(async (_id: string, command: string[]) => {
     if (command[0] === 'mkdir') homes.add(command[3] ?? '');
     if (command[0] === 'rm') homes.delete(command[3] ?? '');
+    if (command[0] === 'node') return { stdout: 'null', stderr: '', exitCode: 0 };
     return { stdout: '', stderr: '', exitCode: 0 };
   });
   const execStreaming = vi.fn(async (_id: string, command: string[]) => {
@@ -34,7 +36,7 @@ it('prepares the isolated Codex home before inspection and never loads or resume
               rpc.method === 'thread/goal/get'
                 ? {
                     goal: {
-                      threadId: 'native',
+                      threadId: sessionId,
                       objective: 'Proof',
                       status: 'paused',
                       tokenBudget: 1000,
@@ -68,7 +70,7 @@ it('prepares the isolated Codex home before inspection and never loads or resume
   await inspectNativeGoal({
     manager,
     containerId: 'sandbox',
-    sessionId: 'native',
+    sessionId,
     hooks: { processCreated() {}, processStarted() {} },
     observe: (value) => observed.push(value),
   });

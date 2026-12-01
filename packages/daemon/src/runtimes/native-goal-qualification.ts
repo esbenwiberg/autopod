@@ -7,7 +7,7 @@ import type { ContainerManager } from '../interfaces/container-manager.js';
 import { verifyAgentCli } from './agent-cli-preflight.js';
 import { CodexAppServerClient } from './codex-app-server-client.js';
 import { CodexAppServerGoalSession } from './codex-app-server-goal-session.js';
-import { codexGoalRolloutPath } from './codex-goal-usage.js';
+import { inspectCodexGoalThreadUsage } from './codex-goal-thread-usage.js';
 import { inspectNativeGoal } from './inspect-native-goal.js';
 import { nativeGoalImageDigest } from './native-goal-capability.js';
 import {
@@ -20,7 +20,7 @@ const WORKSPACE = '/tmp/autopod-goal-qualification-workspace';
 const beforeFile = `${WORKSPACE}/goal-proof-before`;
 const releaseFile = `${WORKSPACE}/goal-proof-release`;
 const afterFile = `${WORKSPACE}/goal-proof-after`;
-const objective = `Create goal-proof-before containing READY. The operator will create goal-proof-release externally. Never create or change goal-proof-release. If it is absent, end the turn normally, keeping the native Goal active (do not mark it complete). After it appears, create goal-proof-after containing DONE and mark the native Goal complete. Use no other files or network.`;
+const objective = `Before writing the READY marker, spawn one non-forked child agent to answer 2 + 2, wait for its result, and verify it answered 4. Do this only once, not again after resume. Create goal-proof-before containing READY. The operator will create goal-proof-release externally. Never create or change goal-proof-release. If it is absent, end the turn normally, keeping the native Goal active (do not mark it complete). After it appears, create goal-proof-after containing DONE and mark the native Goal complete. Use no other files or network.`;
 const cancelObjective =
   'Keep the goal active until the operator cancels it. Do not invoke tools or mark the Goal complete.';
 
@@ -122,8 +122,9 @@ export async function qualifyNativeGoal(input: {
         developerInstructions:
           'This is a fixed runtime check in a disposable, empty workspace. Follow only the qualification objective.',
       },
-      (path) => manager.readFile(containerId, codexGoalRolloutPath(path)),
+      undefined,
       () => loginGoalQualification(client, input.auth),
+      (id) => inspectCodexGoalThreadUsage(manager, containerId, id),
     );
     return { session, client };
   };
@@ -255,6 +256,13 @@ export async function qualifyNativeGoal(input: {
       final.cumulativeTokens <= nativeTokens
     )
       throw new Error('QUALIFICATION_FULL_THREAD_USAGE_NOT_PROVEN');
+    const tree = await inspectCodexGoalThreadUsage(manager, containerId, threadId);
+    if (
+      !tree?.childThreads ||
+      !tree.childTokens ||
+      tree.rootTokens + tree.childTokens !== final.cumulativeTokens
+    )
+      throw new Error('QUALIFICATION_CHILD_USAGE_NOT_PROVEN');
     input.recordProgress('terminal-marker-and-full-thread-usage-verified');
     const cancel = await open();
     await cancel.session.open(null);
@@ -271,6 +279,9 @@ export async function qualifyNativeGoal(input: {
       resumedTurns: turns.size,
       nativeTokens,
       fullThreadTokens: final.cumulativeTokens,
+      rootTokens: tree.rootTokens,
+      childTokens: tree.childTokens,
+      childThreads: tree.childThreads,
       checks: {
         start: true,
         continuation: true,
