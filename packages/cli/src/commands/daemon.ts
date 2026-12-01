@@ -7,6 +7,19 @@ import * as configStore from '../config/config-store.js';
 import { withSpinner } from '../output/spinner.js';
 
 /** One-line Docker bridge capacity summary, or null when the daemon does not report it. */
+/** One line on how the daemon process before the current one ended; null when unreported. */
+export function formatPreviousRun(health: DaemonHealthSummary): string | null {
+  const previous = health.process?.previousRun;
+  if (!previous) return null;
+  if (previous.ended === 'stopped')
+    return `Previous run: stopped on request at ${previous.lastSeenAt}`;
+  const gib = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
+  return (
+    `Previous run: ${chalk.red('ENDED UNEXPECTEDLY')} (crash or kill); last seen ${previous.lastSeenAt} ` +
+    `using ${gib(previous.rssBytes)} of ${gib(previous.hostMemoryBytes)} GiB host memory`
+  );
+}
+
 export function formatNetworkCapacity(health: DaemonHealthSummary): string | null {
   const networks = health.docker?.networks;
   if (!networks) return null;
@@ -60,6 +73,8 @@ export function registerDaemonCommands(program: Command): void {
       console.log(
         `Backup: ${health.backup?.state ?? 'unavailable'}; latest ${health.backup?.lastCompletedAt ?? 'unverified'}`,
       );
+      const previousRun = formatPreviousRun(health);
+      if (previousRun) console.log(previousRun);
       const networks = formatNetworkCapacity(health);
       if (networks) console.log(networks);
     });

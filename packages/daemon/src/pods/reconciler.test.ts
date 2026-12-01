@@ -274,6 +274,51 @@ describe('reconcileSandboxSessions', () => {
     }
   });
 
+  it('states why the daemon restarted when the previous process ended unexpectedly', async () => {
+    const f = realProvisioning();
+    const restartCause =
+      'The previous daemon process ended without a stop request (crash or kill). It was last seen at 2026-12-01T11:28:40.000Z using 15.0 GiB of 16.0 GiB host memory, which points to the host running out of memory.';
+    try {
+      await reconcileSandboxSessions({ ...f.deps, restartCause });
+      const reason = f.pod().failureReason;
+      expect(reason).toMatch(
+        /^Sandbox provisioning held after daemon restart: allocation is unverified/,
+      );
+      expect(reason?.endsWith(` ${restartCause}`)).toBe(true);
+      expect(f.pod().lastCorrectionMessage).toBe(reason);
+      expect(f.deps.eventBus.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'pod.agent_activity',
+          event: expect.objectContaining({ message: reason }),
+        }),
+      );
+    } finally {
+      f.ctx.db.close();
+    }
+  });
+
+  it('keeps the first recorded restart cause when a held pod is inspected after later restarts', async () => {
+    // A recorded worktree keeps the held pod in provisioning, so every start sees it again.
+    const f = realProvisioning({ worktreePath: '/tmp/autopod-held-worktree' });
+    try {
+      await reconcileSandboxSessions({ ...f.deps, restartCause: 'First restart cause.' });
+      const held = f.pod();
+      expect(held).toMatchObject({
+        status: 'provisioning',
+        failureReason: expect.stringMatching(/allocation is unverified.* First restart cause\.$/),
+      });
+      const emitted = vi.mocked(f.deps.eventBus.emit).mock.calls.length;
+
+      await reconcileSandboxSessions({ ...f.deps, restartCause: 'Second restart cause.' });
+      await reconcileSandboxSessions(f.deps);
+
+      expect(f.pod().failureReason).toBe(held.failureReason);
+      expect(f.deps.eventBus.emit).toHaveBeenCalledTimes(emitted);
+    } finally {
+      f.ctx.db.close();
+    }
+  });
+
   it('does not use a newer unstarted admission to dismiss an earlier unresolved start', async () => {
     const f = realProvisioning();
     try {
@@ -349,6 +394,20 @@ describe('reconcileSandboxSessions', () => {
         pauseReason: null,
         lastCorrectionMessage: expect.stringContaining('sandbox is suspended'),
         lastRecoveryTrigger: 'restart',
+      }),
+    );
+  });
+
+  it('adds the restart cause to the reason of a preserved sandbox', async () => {
+    const deps = buildDeps('running');
+
+    await reconcileSandboxSessions({ ...deps, logger, restartCause: 'Restart cause.' });
+
+    expect(deps.updates).toContainEqual(
+      expect.objectContaining({
+        status: 'paused',
+        lastCorrectionMessage:
+          'Sandbox workspace and session were preserved after daemon restart. The sandbox is suspended and will resume in place when work continues. Restart cause.',
       }),
     );
   });

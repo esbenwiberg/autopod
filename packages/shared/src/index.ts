@@ -558,6 +558,8 @@ export * from './types/recovery-fork.js';
 export type {
   BackupHealth,
   DaemonHealthSummary,
+  DaemonPreviousRunHealth,
+  DaemonProcessHealth,
   DaemonReleaseInfo,
   DockerNetworkCapacity,
   DockerNetworkCapacitySeverity,

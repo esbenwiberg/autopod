@@ -634,6 +634,12 @@ add a fixture here before touching the parser.
 
 ## Common Gotchas
 
+- **Unexpected restarts** — `util/daemon-run-record.ts` writes `<DB_PATH>.daemon-run.json`
+  (memory sample every 15 s, stop request on shutdown). After a crash or kill the next start
+  logs it, reports it in `/health?detail=full` (`process.previousRun`) and appends it to sandbox
+  restart-recovery reasons. Do not make those reason strings depend on it for matching: the
+  provisioning hold compares by prefix so a held pod keeps its first recorded cause.
+
 - **Commit polling** runs in a background `setInterval` every 60 s while a pod is `running`.
   It never throws — failures are logged and swallowed. Stop it in the pod's cleanup path.
 

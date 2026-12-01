@@ -611,6 +611,16 @@ This does not reconstruct a missing sandbox ID. A matching `podId` label tells t
 reaper to retain possible evidence; it does not prove exact allocation ownership or authorize
 reuse or deletion.
 
+The daemon keeps a small run record next to its database (`<DB_PATH>.daemon-run.json`): start
+time, a memory sample every 15 seconds and whether a stop was requested. When the previous
+process ended without a stop request (a crash, a kill or a host out-of-memory kill), the next
+start logs a warning and adds one sentence to the reasons of the sandbox pods it holds or
+parks, including the last recorded memory use. `ap health` and `/health?detail=full`
+(`process.previousRun`) show the same. A restart that follows a requested stop, such as a
+deploy, adds nothing. The record states what the process last wrote about itself. It is not a
+substitute for the host journal when the exact cause matters. Local Docker pod reconciliation
+does not carry this sentence.
+
 ## Cleanup and Reaping
 
 Three layers, because a leaked sandbox bills cold storage indefinitely — unlike a stopped

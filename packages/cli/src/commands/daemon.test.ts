@@ -4,7 +4,7 @@ import { Command } from 'commander';
 import { expect, it, vi } from 'vitest';
 import { getToken } from '../auth/token-manager.js';
 import * as config from '../config/config-store.js';
-import { formatNetworkCapacity, registerDaemonCommands } from './daemon.js';
+import { formatNetworkCapacity, formatPreviousRun, registerDaemonCommands } from './daemon.js';
 
 vi.mock('../auth/token-manager.js', () => ({
   getToken: vi.fn(async () => {
@@ -90,6 +90,36 @@ it('formats network capacity only when the daemon reports it', () => {
   expect(
     formatNetworkCapacity({ status: 'ok', version: 'x', docker: { networks: { error: 'nope' } } }),
   ).toContain('unavailable');
+});
+
+it('reports how the previous daemon process ended only when the daemon records it', () => {
+  const previousRun = {
+    startedAt: '2026-12-01T10:58:00.000Z',
+    lastSeenAt: '2026-12-01T11:28:40.000Z',
+    rssBytes: 15 * 1024 ** 3,
+    hostMemoryBytes: 16 * 1024 ** 3,
+  };
+  const health = (ended: 'stopped' | 'unexpected') => ({
+    status: 'ok',
+    version: 'x',
+    process: { rssBytes: 1, hostMemoryBytes: 2, previousRun: { ...previousRun, ended } },
+  });
+  expect(formatPreviousRun({ status: 'ok', version: 'old' })).toBeNull();
+  expect(
+    formatPreviousRun({
+      status: 'ok',
+      version: 'x',
+      process: { rssBytes: 1, hostMemoryBytes: 2, previousRun: null },
+    }),
+  ).toBeNull();
+  expect(formatPreviousRun(health('stopped'))).toBe(
+    'Previous run: stopped on request at 2026-12-01T11:28:40.000Z',
+  );
+  const unexpected = formatPreviousRun(health('unexpected'));
+  expect(unexpected).toContain('ENDED UNEXPECTEDLY');
+  expect(unexpected).toContain(
+    'last seen 2026-12-01T11:28:40.000Z using 15.0 of 16.0 GiB host memory',
+  );
 });
 
 it('release-retained-networks dry-runs by default and applies only with --apply', async () => {
