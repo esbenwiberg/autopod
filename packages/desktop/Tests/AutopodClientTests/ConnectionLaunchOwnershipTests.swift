@@ -9,7 +9,7 @@ import AutopodClient
     try await withPodStoreLifetimeFixture { f in
       let request = CreateSessionRequest(profileName: "sample", task: "Sample task")
       let creation = f.track(Task { try? await f.apiA.createPod(request, profileExecutionTarget: target) })
-      let post = try await f.next(f.a, "/pods")
+      let post = try await f.next(f.a, "/pods", method: "POST")
       let stream = try #require(post.request.httpBodyStream ?? post.request.httpBody.map { InputStream(data: $0) })
       stream.open()
       defer { stream.close() }
@@ -26,7 +26,7 @@ import AutopodClient
       var request = ComposableLaunchRequest(repositoryId: "repository", task: "Sample task")
       request.expectedDigest = connectionDigest
       let preview = f.track(Task { try? await f.apiA.resolveLaunch(request) })
-      try await f.next(f.a, "/launch/resolve").respond(
+      try await f.next(f.a, "/launch/resolve", method: "POST").respond(
         body: connectionLaunchConfiguration.replacingOccurrences(of: #""local""#, with: #""macbook""#))
       #expect(await preview.value == nil)
       do {

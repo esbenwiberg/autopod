@@ -48,7 +48,7 @@ private func launchRequestBody(_ request: URLRequest) throws -> Data {
             return try await actions.launch(request)
           } catch { return nil }
         }
-        try await f.next(f.a, "/launch/resolve").respond(body: connectionLaunchConfiguration)
+        try await f.next(f.a, "/launch/resolve", method: "POST").respond(body: connectionLaunchConfiguration)
         let post = try await f.a.next()
         #expect(post.request.httpMethod == "POST" && post.request.url?.path == "/pods")
         let wired = try launchRequestBody(post.request)

@@ -41,7 +41,7 @@ import Testing
 
         let openID = "previously-archived-open-\(target)"
         try await wait("unfiltered archive row") { host.find(id: openID) != nil }
-        #expect(host.contains("Archived pods may still hold resources"))
+        #expect(host.contains("Archived records retain their separate visibility-only meaning"))
         try host.edit("Search archived pods by ID, task, or repository", "perf-0002")
         try await wait("empty search result") { host.contains("No matching archived pods") }
         #expect(host.find(id: openID) == nil)

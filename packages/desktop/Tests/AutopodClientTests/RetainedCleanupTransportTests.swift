@@ -24,7 +24,7 @@ private func cleanupReceipt(_ podId: String, _ input: RetainedCleanupRequest, _ 
   return String(decoding: try JSONSerialization.data(withJSONObject: json), as: UTF8.self)
 }
 
-private func cleanupBody(_ request: URLRequest) throws -> Data {
+func cleanupBody(_ request: URLRequest) throws -> Data {
   if let body = request.httpBody { return body }
   let stream = try #require(request.httpBodyStream)
   stream.open(); defer { stream.close() }
@@ -48,9 +48,9 @@ private func cleanupBody(_ request: URLRequest) throws -> Data {
     row.hasWorktree = true
     row.retainedDockerCustody = true
     f.store.upsertSession(row)
-    await f.handler.actions.kill(f.id)
-    await f.handler.actions.killAndDelete(f.id)
-    await f.handler.actions.delete(f.id)
+    await f.legacyControls.kill(f.id)
+    await f.legacyControls.killAndDelete(f.id)
+    await f.legacyControls.delete(f.id)
     #expect(f.peer.requests.isEmpty)
     #expect(f.handler.lastError?.contains("Do not use ordinary Kill or Delete") == true)
     let actions = f.handler.actions.retainedCleanup

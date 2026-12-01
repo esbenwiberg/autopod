@@ -67,7 +67,7 @@ func confirmedActionRendersObservedState(action: ConfirmedAction, outcome: Strin
 
   var body: some View {
     if let pod = fixture.store.selectedSession {
-      DetailPanelView(pod: pod, events: [], actions: fixture.handler.actions, selectedTab: $selectedTab)
+      DetailPanelView(pod: pod, events: [], actions: fixture.legacyControls, selectedTab: $selectedTab)
         .onAppear { rendered.status = pod.status }
         .onChange(of: pod.status) { _, status in rendered.status = status }
     }

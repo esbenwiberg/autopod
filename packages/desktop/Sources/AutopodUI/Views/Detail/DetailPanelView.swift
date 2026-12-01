@@ -488,7 +488,7 @@ public struct DetailPanelView: View {
         // Hard floor on the panel's intrinsic height so transient content
         // (banners, expanded headers) can't propagate a larger min upwards
         // through NavigationSplitView and grow the whole window.
-        .frame(maxWidth: .infinity, minHeight: 320, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, minHeight: 320, idealHeight: 720, maxHeight: .infinity)
         .background(redesign ? DesktopTheme.surface : Color(nsColor: .windowBackgroundColor))
         .onAppear {
             resolveSelectedTabForCurrentPod()

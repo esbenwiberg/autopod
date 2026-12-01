@@ -55,9 +55,9 @@ import AutopodUI
     tasks.append(task)
     return task
   }
-  func next(_ peer: ConfirmedActionPeer, _ path: String) async throws -> ConfirmedActionRequest {
+  func next(_ peer: ConfirmedActionPeer, _ path: String, method: String = "GET") async throws -> ConfirmedActionRequest {
     let request = try await peer.next()
-    try #require(request.request.httpMethod == "GET")
+    try #require(request.request.httpMethod == method)
     try #require(request.request.url?.path == path)
     return request
   }
