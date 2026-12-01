@@ -57,6 +57,7 @@ public struct DesktopDesignPreview: View {
       loadEscalationsAnalytics: { days in if simulateAnalyticsFailure { throw DaemonError.badRequest("Fictional analytics load failure") }; return try DesktopAnalyticsFixtures.escalations(days) },
       loadModelsAnalytics: { days in if simulateAnalyticsFailure { throw DaemonError.badRequest("Fictional analytics load failure") }; return try DesktopAnalyticsFixtures.models(days) },
       loadMemoryAnalytics: { days in if simulateAnalyticsFailure { throw DaemonError.badRequest("Fictional analytics load failure") }; return try DesktopAnalyticsFixtures.memory(days) },
+      loadScheduleAnalytics: { days in if simulateAnalyticsFailure { throw DaemonError.badRequest("Fictional analytics load failure") }; return try DesktopAnalyticsFixtures.schedules(days) },
       verifyAuditChain: { try DesktopAnalyticsFixtures.verify() },
       scheduledWorkspaceActions: scheduleFixtures.actions,
       scanWorkspace: { job, presented in

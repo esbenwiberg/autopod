@@ -400,6 +400,12 @@ public struct AnalyticsView: View {
                         await loadMetric(.memory, label: "Memory loop", using: loadMemoryAnalytics) { memoryData = $0 }
                     }
                     AnalyticsCard(
+                        title: "Schedules",
+                        value: "Automation health",
+                        isSelected: selectedCard == .schedules,
+                        onClick: { selectedCard = selectedCard == .schedules ? nil : .schedules }
+                    )
+                    AnalyticsCard(
                         title: "Status distribution",
                         value: dominantStatusValue,
                         isSelected: selectedCard == .status,

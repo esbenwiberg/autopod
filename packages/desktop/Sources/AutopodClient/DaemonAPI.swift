@@ -1025,6 +1025,10 @@ public actor DaemonAPI {
     try await request("GET", "/pods/analytics/memory", query: ["days": "\(days)"])
   }
 
+  public func getScheduleAnalytics(days: Int) async throws -> ScheduleAnalyticsResponse {
+    try await request("GET", "/scheduled-jobs/analytics", query: ["days": "\(days)"])
+  }
+
   /// POST /audit-chain/verify — runs a fleet-wide audit-chain integrity check.
   /// Records the result in `audit_chain_verifications` and returns a summary.
   public func verifyAuditChain() async throws -> AuditChainVerifyResponse {

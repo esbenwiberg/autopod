@@ -70,6 +70,7 @@ public struct MainView: View {
     public var loadEscalationsAnalytics: ((Int) async throws -> EscalationsAnalyticsResponse)?
     public var loadModelsAnalytics: ((Int) async throws -> ModelsAnalyticsResponse)?
     public var loadMemoryAnalytics: ((Int) async throws -> MemoryAnalyticsResponse)?
+    public var loadScheduleAnalytics: ((Int) async throws -> ScheduleAnalyticsResponse)?
     public var verifyAuditChain: (() async throws -> AuditChainVerifyResponse)?
     /// Per-pod persisted quality scores keyed by pod id. Used to render the
     /// score pill on completed pod cards. Empty when scores haven't loaded yet.
@@ -181,6 +182,7 @@ public struct MainView: View {
         loadEscalationsAnalytics: ((Int) async throws -> EscalationsAnalyticsResponse)? = nil,
         loadModelsAnalytics: ((Int) async throws -> ModelsAnalyticsResponse)? = nil,
         loadMemoryAnalytics: ((Int) async throws -> MemoryAnalyticsResponse)? = nil,
+        loadScheduleAnalytics: ((Int) async throws -> ScheduleAnalyticsResponse)? = nil,
         verifyAuditChain: (() async throws -> AuditChainVerifyResponse)? = nil,
         qualityScores: [String: PodQualityScore] = [:],
         onRunCatchup: ((ScheduledJob) -> Void)? = nil,
@@ -282,6 +284,7 @@ public struct MainView: View {
         self.loadEscalationsAnalytics = loadEscalationsAnalytics
         self.loadModelsAnalytics = loadModelsAnalytics
         self.loadMemoryAnalytics = loadMemoryAnalytics
+        self.loadScheduleAnalytics = loadScheduleAnalytics
         self.verifyAuditChain = verifyAuditChain
         self.qualityScores = qualityScores
         self.onRunCatchup = onRunCatchup
@@ -879,6 +882,7 @@ public struct MainView: View {
             loadEscalations: loadEscalationsAnalytics,
             loadModels: loadModelsAnalytics,
             loadMemory: loadMemoryAnalytics,
+            loadSchedules: loadScheduleAnalytics,
             verifyAuditChain: isConnected ? verifyAuditChain : nil,
             onSelectPod: { sessionId in
                 openFleetPod(sessionId)
