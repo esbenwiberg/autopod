@@ -33,20 +33,32 @@ import { TaskRetryBlockedError } from './task-retry-ledger.js';
 import type { captureValidationOwnership } from './validation-ownership.js';
 import { requiresValidationSettlement } from './validation-recovery-policy.js';
 import { captureDockerValidationResourceScope } from './validation-resource-scope.js';
-import { type CheckedSource, observeValidationSource } from './validation-source-evidence.js';
+import {
+  type CheckedSource,
+  inspectValidationSource,
+  observeValidationSource,
+  type ValidationSourceObservation,
+  validationSourceRefusals,
+} from './validation-source-evidence.js';
 
 function requireReviewSource(
-  actual: CheckedSource | null,
+  observation: ValidationSourceObservation | null,
   expected: CheckedSource,
   mismatch: string,
+  stage: 'before validation admission' | 'after repository preparation',
 ): void {
-  if (!actual || actual.head !== expected.head || actual.tree !== expected.tree)
+  const actual = observation?.source;
+  if (!actual || actual.head !== expected.head || actual.tree !== expected.tree) {
+    const detail = observation?.refusal
+      ? validationSourceRefusals[observation.refusal]
+      : 'Workspace source observation was not collected.';
     throw new TaskRetryBlockedError(
       actual
         ? mismatch
-        : 'Autopod could not verify the workspace source. Inspect workspace and checkpoint status before retrying; no checks ran.',
+        : `Autopod could not verify the workspace source ${stage}. ${detail} Inspect workspace and checkpoint status before retrying; no checks ran.`,
       'REVIEW_SOURCE_UNAVAILABLE',
     );
+  }
 }
 
 interface ValidationExecutionDependencies {
@@ -167,12 +179,13 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
         if (validationConfig.containerId !== pod.containerId)
           throw new TaskRetryBlockedError('Validation resource differs from current lifecycle');
         if (validationConfig.reviewSource) {
-          const source = await observeValidationSource(cm, pod);
+          const source = await inspectValidationSource(cm, pod);
           ownership.assertCurrent();
           requireReviewSource(
             source,
             validationConfig.reviewSource,
             'Workspace HEAD or tree differs from the captured review input. Reconcile the workspace and review source before retrying; no checks ran.',
+            'before validation admission',
           );
         }
         const retainedBudget = podRepo.retainedCheckpoints?.testBudget(pod, originalTestTimeout);
@@ -444,16 +457,18 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
           );
           ownership.assertCurrent();
           const sourcePod = ownership.assertCurrent();
-          const checkedSource = podRepo.validationSources
-            ? await observeValidationSource(cm, sourcePod)
+          const observation = podRepo.validationSources
+            ? await inspectValidationSource(cm, sourcePod)
             : null;
           ownership.assertCurrent();
           if (validationConfig.reviewSource)
             requireReviewSource(
-              checkedSource,
+              observation,
               validationConfig.reviewSource,
               'Repository preparation changed source after review input capture; no checks ran.',
+              'after repository preparation',
             );
+          const checkedSource = observation?.source;
           if (checkedSource && admission && validationConfig.reviewSource)
             sourceAdmission = podRepo.validationSources?.begin(
               sourcePod,

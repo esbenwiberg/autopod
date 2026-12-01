@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SandboxApiClient } from '../containers/sandbox-api-client.js';
 import { SandboxContainerManager } from '../containers/sandbox-container-manager.js';
 import { logger } from '../test-utils/mock-helpers.js';
-import { observeValidationSource } from './validation-source-evidence.js';
+import { inspectValidationSource, observeValidationSource } from './validation-source-evidence.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -32,16 +32,22 @@ describe('sandbox validation source observation', () => {
     await rm(workspace, { recursive: true, force: true });
   });
 
-  function sandbox(mode?: 'truncated' | 'oversized') {
+  function sandbox(mode?: 'truncated' | 'oversized' | 'adapter_error') {
     // Use the real SandboxContainerManager (which rejects maxOutputBytes).
     // Only the remote transport and /workspace mount are replaced.
     const exec = vi.fn<SandboxApiClient['exec']>(async (_id, [command, ...args]) => {
       if (!command) throw new Error('Missing probe command');
+      if (mode === 'adapter_error') throw new Error('private adapter diagnostic');
+      // A child process exit is an exec result, not a transport rejection.
       const result = await execFileAsync(
         command,
         args.map((arg) => (arg === '/workspace' ? workspace : arg)),
         { cwd: workspace, maxBuffer: 5 * 1024 * 1024 },
-      );
+      ).catch((error: { code?: string | number; stdout: string; stderr: string }) => {
+        if (typeof error.code !== 'number') throw error;
+        return { stdout: error.stdout, stderr: error.stderr, exitCode: error.code };
+      });
+      if ('exitCode' in result) return result;
       const stdout =
         mode === 'truncated'
           ? result.stdout.slice(0, -1)
@@ -62,17 +68,37 @@ describe('sandbox validation source observation', () => {
     expect(exec).toHaveBeenCalled();
   });
 
-  it.each(['truncated', 'oversized'] as const)('rejects %s probe output', async (mode) => {
+  it.each([
+    ['truncated', 'incomplete_output'],
+    ['oversized', 'output_limit'],
+    ['adapter_error', 'exec_failed'],
+  ] as const)('classifies %s without exposing adapter details', async (mode, refusal) => {
     const { cm, exec } = sandbox(mode);
-    await expect(observeValidationSource(cm, pod)).resolves.toBeNull();
+    await expect(inspectValidationSource(cm, pod)).resolves.toEqual({ source: null, refusal });
     expect(exec).toHaveBeenCalledOnce();
   });
 
-  it('rejects changed worktree bytes and a detached HEAD', async () => {
+  it('reports an unrecorded resource without trying to exec', async () => {
+    const { cm, exec } = sandbox();
+    await expect(inspectValidationSource(cm, { ...pod, containerId: null })).resolves.toEqual({
+      source: null,
+      refusal: 'resource_unrecorded',
+    });
+    expect(exec).not.toHaveBeenCalled();
+  });
+
+  it('keeps cleanliness refusals distinct from a failed probe command', async () => {
     const { cm } = sandbox();
     await writeFile(join(workspace, 'tracked.txt'), 'dirty');
+    await expect(inspectValidationSource(cm, pod)).resolves.toEqual({
+      source: null,
+      refusal: 'source_policy',
+    });
     await expect(observeValidationSource(cm, pod)).resolves.toBeNull();
     await git('checkout', '--detach', '--force');
-    await expect(observeValidationSource(cm, pod)).resolves.toBeNull();
+    await expect(inspectValidationSource(cm, pod)).resolves.toEqual({
+      source: null,
+      refusal: 'command_failed',
+    });
   });
 });
