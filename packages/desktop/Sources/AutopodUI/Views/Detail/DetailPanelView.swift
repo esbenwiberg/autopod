@@ -408,7 +408,9 @@ public struct DetailPanelView: View {
                     onOpenResearchReports: {
                         requestedEvidenceSection = .artifacts
                         selectedTab = .evidence
-                    }
+                    },
+                    onOpenValidation: { selectedTab = .validation },
+                    loadValidationHistory: loadValidationHistory
                 )
                 case .logs:       LogStreamView(
                     events: events,

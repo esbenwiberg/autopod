@@ -477,14 +477,14 @@ import Testing
 @MainActor final class LaunchComposerHost {
   let hosting: NSHostingView<AnyView>
   let window: NSWindow
-  init<V: View>(_ view: V, width: Double, light: Bool = false, redesign: Bool = true) {
+  init<V: View>(_ view: V, width: Double, height: Double = 850, light: Bool = false, redesign: Bool = true) {
     // Keep the native accessibility client active for this test process. Toggling it
     // off while other framework views are still tearing down affects WebKit clients.
     NSApplication.shared.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
     hosting = NSHostingView(rootView: AnyView(view.environment(\.desktopRedesign, redesign).environment(\.colorScheme, light ? .light : .dark)
-      .environment(\.controlActiveState, .key).transaction { $0.disablesAnimations = true }.frame(width: width, height: 850)))
+      .environment(\.controlActiveState, .key).transaction { $0.disablesAnimations = true }.frame(width: width, height: height)))
     hosting.sizingOptions = []
-    window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 850), styleMask: [.titled], backing: .buffered, defer: false)
+    window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height), styleMask: [.titled], backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false; window.contentView = hosting
     hosting.appearance = NSAppearance(named: light ? .aqua : .darkAqua); window.orderFront(nil)
   }
@@ -495,13 +495,23 @@ import Testing
     window.contentView = nil; window.close()
   }
   var nodes: [NSObject] { window.layoutIfNeeded(); hosting.layoutSubtreeIfNeeded(); return launchNodes(hosting) }
-  func matches(_ id: String) -> [NSObject] { nodes.filter { launchAX($0, "accessibilityIdentifier") as? String == id } }
-  func containsText(_ text: String) -> Bool { nodes.contains { (launchAX($0, "accessibilityLabel") as? String ?? "").contains(text) || (launchAX($0, "accessibilityValue") as? String ?? "").contains(text) } }
+  func matches(_ id: String, in root: NSView? = nil) -> [NSObject] {
+    (root.map { launchNodes($0) } ?? nodes).filter { launchAX($0, "accessibilityIdentifier") as? String == id }
+  }
+  func containsText(_ text: String, in root: NSView? = nil) -> Bool {
+    (root.map { launchNodes($0) } ?? nodes).contains {
+      (launchAX($0, "accessibilityLabel") as? String ?? "").contains(text)
+        || (launchAX($0, "accessibilityValue") as? String ?? "").contains(text)
+    }
+  }
   func has(_ id: String) -> Bool { !matches(id).isEmpty }
   func enabled(_ id: String) -> Bool { matches(id).contains { launchAX($0, "accessibilityEnabled") as? Bool == true } }
-  func press(_ id: String) throws {
-    let node = try #require(matches(id).first { $0.responds(to: NSSelectorFromString("accessibilityPerformPress")) })
+  func press(_ id: String, in root: NSView? = nil) throws {
+    let node = try #require(matches(id, in: root).first { $0.responds(to: NSSelectorFromString("accessibilityPerformPress")) })
     #expect(launchAX(node, "accessibilityEnabled") as? Bool == true); _ = launchAX(node, "accessibilityPerformPress")
+  }
+  func accessibilityFrame(_ id: String) -> NSRect? {
+    matches(id).compactMap { (launchAX($0, "accessibilityFrame") as? NSValue)?.rectValue }.first
   }
   func pressLabel(_ label: String) throws {
     let node = try #require(nodes.first { launchAX($0, "accessibilityLabel") as? String == label && $0.responds(to: NSSelectorFromString("accessibilityPerformPress")) })
@@ -524,8 +534,8 @@ import Testing
     while !predicate(), Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
     try #require(predicate(), "UI state not reached within 5 s", sourceLocation: sourceLocation)
   }
-  func capture(_ name: String) throws {
-    guard let output = ProcessInfo.processInfo.environment["AUTOPOD_LAUNCH_RENDER_DIR"] else { return }
+  func capture(_ name: String, outputDirectory: String? = ProcessInfo.processInfo.environment["AUTOPOD_LAUNCH_RENDER_DIR"]) throws {
+    guard let output = outputDirectory else { return }
     try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
     window.layoutIfNeeded(); hosting.layoutSubtreeIfNeeded()
     let bitmap = try #require(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds)); hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
