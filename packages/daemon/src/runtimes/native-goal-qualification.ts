@@ -21,6 +21,8 @@ const beforeFile = `${WORKSPACE}/goal-proof-before`;
 const releaseFile = `${WORKSPACE}/goal-proof-release`;
 const afterFile = `${WORKSPACE}/goal-proof-after`;
 export const qualificationObjective = `Before writing the READY marker, spawn one non-forked child agent to answer 2 + 2, wait for its result, and verify it answered 4. Do this only once, not again after resume. Create goal-proof-before containing READY. The operator will create goal-proof-release externally. Never create or change goal-proof-release. If it is absent, end the turn normally, keeping the native Goal active (do not mark it complete). After it appears, create goal-proof-after containing DONE and mark the native Goal complete. Use no other files or network.`;
+const uninterruptedObjective =
+  'On the first turn, write READY to goal-proof-before, then end the turn normally while leaving the Goal active. On the next automatic turn, spawn one non-forked child agent with low reasoning effort to answer 2 + 2. Wait for its answer; if it is 4, write DONE to goal-proof-after and mark the Goal complete. If READY already exists, do not repeat the first step. Do not spawn another child or use network.';
 const cancelObjective =
   'Keep the goal active until the operator cancels it. Do not invoke tools or mark the Goal complete.';
 
@@ -92,6 +94,7 @@ export async function qualifyNativeGoal(input: {
   const open = async (
     afterTurnStarts?: (event: unknown) => Promise<void>,
     attachProcess?: (identity: NativeGoalProcessIdentity) => void,
+    lowEffort = false,
   ) => {
     guard();
     owner = undefined;
@@ -106,6 +109,7 @@ export async function qualifyNativeGoal(input: {
         'codex',
         '-c',
         'cli_auth_credentials_store="ephemeral"',
+        ...(lowEffort ? ['-c', 'model_reasoning_effort="low"'] : []),
         '-c',
         `sqlite_home="${HOME}/sessions/.autopod-goal-state"`,
         'app-server',
@@ -222,24 +226,30 @@ export async function qualifyNativeGoal(input: {
     if (input.uninterrupted) {
       let rootId: string | undefined;
       const turns = new Set<string>();
-      const running = await open(async (event) => {
-        const params = event as { threadId?: unknown; turn?: { id?: unknown } } | undefined;
-        if (params?.threadId !== rootId || typeof params?.turn?.id !== 'string') return;
-        turns.add(params.turn.id);
-      });
+      const running = await open(
+        async (event) => {
+          const params = event as { threadId?: unknown; turn?: { id?: unknown } } | undefined;
+          if (
+            params?.threadId !== rootId ||
+            typeof params?.turn?.id !== 'string' ||
+            turns.has(params.turn.id)
+          )
+            return;
+          turns.add(params.turn.id);
+          input.recordProgress('uninterrupted-root-turn-started', { turns: turns.size });
+        },
+        undefined,
+        true,
+      );
       rootId = await running.session.open(null);
-      if ((await running.session.start(qualificationObjective, 50_000)).state !== 'active')
+      if ((await running.session.start(uninterruptedObjective, 50_000)).state !== 'active')
         throw new Error('QUALIFICATION_START_NOT_ACTIVE');
-      let released = false;
-      await observeUntil(running.session, async (value) => {
-        if (!released && turns.size >= 2 && (await marker(beforeFile, 'READY'))) {
-          await manager.writeFile(containerId, releaseFile, 'operator-release', { mode: 0o400 });
-          released = true;
-          input.recordProgress('uninterrupted-continuation-observed', { turns: turns.size });
-        }
-        return value.state === 'achieved';
-      });
-      if (!released || !(await marker(afterFile, 'DONE')))
+      await observeUntil(running.session, (value) => value.state === 'achieved');
+      if (
+        turns.size < 2 ||
+        !(await marker(beforeFile, 'READY')) ||
+        !(await marker(afterFile, 'DONE'))
+      )
         throw new Error('QUALIFICATION_TERMINAL_OUTPUT_MISSING');
       await terminate(manager);
       const final = await running.session.reconcileUsage();
