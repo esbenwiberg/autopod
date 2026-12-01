@@ -19,8 +19,21 @@ struct EscalationsDrillView: View {
     @State private var isLoading = false
     @State private var loadError: String?
 
+    @Environment(\.desktopRedesign) private var redesign
+
     var body: some View {
-        ScrollView {
+        GeometryReader { pane in
+            scrollContent(sideBySide: redesign && pane.size.width >= 1080)
+        }
+        .background(DesktopAnalyticsBackground())
+        .task(id: days) { await fetchData() }
+    }
+
+    private func scrollContent(sideBySide: Bool) -> some View {
+        let columns = sideBySide
+            ? AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+            : AnyLayout(VStackLayout(alignment: .leading, spacing: 20))
+        return ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 headerRow
 
@@ -33,17 +46,19 @@ struct EscalationsDrillView: View {
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 40)
                 } else if response != nil {
-                    DesktopAnalyticsColumns {
-                        ttrHistogramSection.desktopAnalyticsPanel()
+                    columns {
+                        VStack(alignment: .leading, spacing: 20) {
+                            ttrHistogramSection.desktopAnalyticsPanel()
+                            blockerPatternsSection.desktopAnalyticsPanel()
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         perProfileSection.desktopAnalyticsPanel()
-                        blockerPatternsSection.desktopAnalyticsPanel()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
             .padding(24)
         }
-        .background(DesktopAnalyticsBackground())
-        .task(id: days) { await fetchData() }
     }
 
     // MARK: - Header
@@ -135,6 +150,9 @@ private struct EscalationsTtrSectionView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
+                    Text("Response times for resolved requests only")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     Chart {
                         ForEach(ttr.buckets, id: \.label) { bucket in
                             BarMark(
@@ -186,6 +204,10 @@ private struct EscalationsPerProfileSectionView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
+                Text("Share of terminal pods that escalated")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                 // Column headers
                 HStack(spacing: 0) {
                     Text("Profile")
@@ -208,7 +230,8 @@ private struct EscalationsPerProfileSectionView: View {
                         HStack(spacing: 0) {
                             Text(row.profile)
                                 .font(.body)
-                                .lineLimit(1)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Text("\(row.podCount)")
                                 .font(.system(.body, design: .monospaced).weight(.medium))
@@ -277,21 +300,26 @@ private struct BlockerPatternRow: View {
                 Text(pattern.description)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
                     .padding(.bottom, 4)
 
-                ForEach(pattern.podIds, id: \.self) { podId in
-                    Button {
-                        onSelectPod?(podId)
-                    } label: {
-                        Text(podId)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.blue)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(Color.blue.opacity(0.08))
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), alignment: .leading)],
+                          alignment: .leading, spacing: 4) {
+                    ForEach(pattern.podIds, id: \.self) { podId in
+                        Button {
+                            onSelectPod?(podId)
+                        } label: {
+                            Text(podId)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.blue)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(Color.blue.opacity(0.08))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
 
                 if overflow > 0 {
@@ -300,6 +328,7 @@ private struct BlockerPatternRow: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 4)
         } label: {
             HStack {
@@ -312,6 +341,7 @@ private struct BlockerPatternRow: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .accessibilityIdentifier("escalations-blocker-\(pattern.description)")
         .padding(.vertical, 2)
     }
 }
