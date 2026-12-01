@@ -422,7 +422,7 @@ struct OverviewTab: View {
                 Button(action: onOpenLogs) { Image(systemName: "list.bullet.rectangle") }
                     .buttonStyle(.borderless).help("View full logs").accessibilityLabel("View full logs")
             }
-            ActivityFeedList(events: events, maxCount: 6, showHeader: false, newestFirst: true)
+            ActivityFeedList(events: events, maxCount: 12, showHeader: false, newestFirst: true)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 

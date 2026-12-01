@@ -294,12 +294,17 @@ public struct DesktopDesignPreview: View {
   private static let runbookSteps = ["Trace the recovery path", "Write the operator runbook", "Verify the finished guide"]
   private static let runbookEvents: [AgentEvent] = {
     let rows: [(Double, AgentEventType, String, String?)] = [
-      (-1920, .plan, "Planned a three-step recovery guide.", runbookSteps.joined(separator: "\n")),
+      (-1920, .status, "Recovery workspace opened.", nil),
+      (-1900, .plan, "Planned a three-step recovery guide.", runbookSteps.joined(separator: "\n")),
       (-1800, .progress, "M1/3 · Trace the recovery path", nil),
       (-1510, .toolUse, "Compared the checkpoint and reconnect flows.", "Read the recovery notes and matched each step to the operator controls."),
+      (-1300, .status, "Confirmed the last saved checkpoint.", nil),
       (-1050, .progress, "M2/3 · Write the operator runbook", nil),
+      (-930, .fileChange, "Drafted the reconnect sequence.", "RECOVERY.md · Identify the interrupted run"),
       (-670, .fileChange, "Added a missing-checkpoint stop condition.", "RECOVERY.md · Preserve the checkpoint"),
       (-350, .progress, "M3/3 · Verify the finished guide", nil),
+      (-280, .status, "Link checker could not reach the external guide.", "Outbound request blocked."),
+      (-160, .status, "Verified the guide against a saved copy.", nil),
       (-70, .taskSummary, "Recorded two changes from the plan.", "Added the stop condition and verified with a saved fixture instead of a hosted restart."),
       (0, .complete, "Published the recovery runbook.", "RECOVERY.md · 3 sections")
     ]
