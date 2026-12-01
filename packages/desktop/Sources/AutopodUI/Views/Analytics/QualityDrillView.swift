@@ -29,6 +29,14 @@ enum QualityBand: String, CaseIterable {
 // MARK: - QualityDrillView
 
 extension QualityAnalyticsResponse {
+    var coverageHeadline: String {
+        if let counts = coverage?.counts {
+            return "\(counts.scored) of \(counts.eligible) eligible pods have comparable scores"
+        }
+        let unavailable = summary.unavailableRows.map { "\($0) unavailable" } ?? "unavailable count unknown"
+        return "\(summary.totalPodsScored) comparable score rows · \(unavailable)"
+    }
+
     var processHealthCardValue: String {
         guard let counts = coverage?.counts else {
             return "\(summary.totalPodsScored) scored rows"
@@ -109,8 +117,8 @@ struct QualityDrillView: View {
                         DesktopAnalyticsColumns {
                             histogramSection(r).desktopAnalyticsPanel()
                             reasonTilesSection.desktopAnalyticsPanel()
-                            scoresTableSection.desktopAnalyticsPanel()
                         }
+                        scoresTableSection.desktopAnalyticsPanel()
                     }
                 }
             }
@@ -138,49 +146,74 @@ struct QualityDrillView: View {
 
     private func coverageSection(_ r: QualityAnalyticsResponse) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Score Coverage").font(.subheadline.weight(.semibold))
+            Text("Score coverage").font(.subheadline.weight(.semibold))
+            Text(r.coverageHeadline)
+                .font(.title3.weight(.semibold))
             if let coverage = r.coverage {
-                let counts = coverage.counts
-                Text("\(counts.scored) of \(counts.eligible) eligible pods scored with v\(r.summary.algorithmVersion ?? 3)")
-                    .font(.title3.weight(.semibold))
-                Text("\(days) days · \(String(coverage.from.prefix(10))) to \(String(coverage.through.prefix(10))) UTC")
-                    .help("\(coverage.from) to \(coverage.through)")
-                Text("Includes retained complete and killed pods by completion time. Excludes workspaces and all other statuses, including failed and rejected.")
-                Text(scoreRowBreakdown(counts))
-                Text("Blocking human interruptions · \(counts.interruptionSummary)")
-                    .help("Pods with a blocking request in the retained escalation ledger, independent of their score.")
-
-                ForEach(coverage.byRuntime, id: \.runtime) { row in
-                    Divider()
-                    Text("\(row.runtime) · \(row.counts.scored) / \(row.counts.eligible) scored")
-                        .font(.caption.weight(.semibold))
-                    Text(scoreRowBreakdown(row.counts))
-                    ForEach(row.counts.unavailableReasons, id: \.reason) { reason in
-                        Text("\(unavailableReasonLabel(reason.reason)) · \(reason.count)")
-                            .padding(.leading, 12)
+                Text("Complete or killed pods retained in this window. Workspaces and other statuses do not count.")
+                Text("\(String(coverage.from.prefix(10))) to \(String(coverage.through.prefix(10))) UTC")
+                    .foregroundStyle(.secondary)
+                Divider()
+                Grid(alignment: .trailing, horizontalSpacing: 12, verticalSpacing: 6) {
+                    GridRow {
+                        Text("Runtime").gridColumnAlignment(.leading)
+                        Text("Eligible")
+                        Text("Scored")
+                        Text("Missing")
+                        Text("Legacy")
+                        Text("Unavailable")
                     }
-                    Text("Blocking human interruptions · \(row.counts.interruptionSummary)")
+                    .foregroundStyle(.secondary)
+                    ForEach(coverage.byRuntime, id: \.runtime) { row in
+                        runtimeRow(row.runtime, row.counts)
+                    }
+                    runtimeRow("Total", coverage.counts).bold()
                 }
-                Text("Score comparisons use live score rows. Coverage also counts scores preserved during cleanup.")
+                .monospacedDigit()
+                Divider()
+                Text("Why scores are excluded").fontWeight(.semibold)
+                Text("Missing: no matching score row. Legacy: a different scoring version. Unavailable: the recorded evidence does not support a comparable score.")
+                ForEach(coverage.byRuntime, id: \.runtime) { row in
+                    ForEach(row.counts.unavailableReasons, id: \.reason) { reason in
+                        Text("\(row.runtime) · \(unavailableReasonLabel(reason.reason)) (\(reason.count))")
+                    }
+                }
+                DisclosureGroup("Interruption coverage") {
+                    VStack(alignment: .leading) {
+                        Text("Blocking human interruptions · \(coverage.counts.interruptionSummary)")
+                        ForEach(coverage.byRuntime, id: \.runtime) { row in
+                            Text("\(row.runtime) · \(row.counts.interruptionSummary)")
+                        }
+                    }
+                }
+                Text("Coverage includes scores preserved during cleanup. The comparison below uses live score rows only.")
+                    .foregroundStyle(.secondary)
             } else {
-                Text("Trailing \(days) days · eligible pod count unavailable")
-                Text("\(r.summary.totalPodsScored) comparable score rows · \(r.summary.legacyRowsExcluded.map(String.init) ?? "—") legacy · \(r.summary.unavailableRows.map(String.init) ?? "—") unavailable")
-                Text("Missing score rows, runtime reasons and interruption coverage are unavailable from this daemon.")
+                Text("Eligible pod count unknown")
+                    .font(.subheadline.weight(.semibold))
+                Text("This daemon reports score rows, not all eligible pods. It does not report missing rows or why scores were unavailable by runtime.")
+                Text("Last \(days) days · Legacy rows excluded: \(r.summary.legacyRowsExcluded.map(String.init) ?? "unknown")")
+                    .foregroundStyle(.secondary)
             }
-            Text("Read/edit ordering and churn are unknown when workspace snapshots leave edit timing and counts unresolved.")
         }
-        .font(.caption)
-        .foregroundStyle(.secondary)
+        .font(.callout)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func scoreRowBreakdown(_ counts: ProcessHealthCoverageCounts) -> String {
-        "\(counts.unavailable) unavailable · \(counts.legacy) legacy · \(counts.unrecorded) missing score rows"
+    private func runtimeRow(_ name: String, _ counts: ProcessHealthCoverageCounts) -> some View {
+        GridRow {
+            Text(name)
+            Text(counts.eligible.formatted())
+            Text(counts.scored.formatted())
+            Text(counts.unrecorded.formatted())
+            Text(counts.legacy.formatted())
+            Text(counts.unavailable.formatted())
+        }
     }
 
     private func unavailableReasonLabel(_ reason: String) -> String {
         switch reason {
-        case "unresolved_write": "Unresolved write or workspace snapshot"
+        case "unresolved_write": "Edit timing or counts unresolved (write or workspace snapshot)"
         case "ambiguous_inspection": "Ambiguous inspection"
         case "no_activity": "No qualifying activity"
         case "mixed_pi_runtime": "Mixed Pi and non-Pi runtime evidence"
@@ -304,7 +337,7 @@ struct QualityDrillView: View {
                 .foregroundStyle(.secondary)
             Text("\(count)")
                 .font(.system(.title2, design: .rounded).weight(.bold))
-            Text("of \(total) pod\(total == 1 ? "" : "s")")
+            Text("of \(total) scored rows")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
@@ -319,7 +352,7 @@ struct QualityDrillView: View {
     private var scoresTableSection: some View {
         let rows = filteredScores.sorted(using: sortOrder)
         return VStack(alignment: .leading, spacing: 8) {
-            Text("\(rows.count) pod\(rows.count == 1 ? "" : "s")")
+            Text("Comparable pods · \(rows.count) shown")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Table(rows, sortOrder: $sortOrder) {
