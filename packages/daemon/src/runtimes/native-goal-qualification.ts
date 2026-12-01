@@ -21,8 +21,11 @@ const beforeFile = `${WORKSPACE}/goal-proof-before`;
 const releaseFile = `${WORKSPACE}/goal-proof-release`;
 const afterFile = `${WORKSPACE}/goal-proof-after`;
 export const qualificationObjective = `Before writing the READY marker, spawn one non-forked child agent to answer 2 + 2, wait for its result, and verify it answered 4. Do this only once, not again after resume. Create goal-proof-before containing READY. The operator will create goal-proof-release externally. Never create or change goal-proof-release. If it is absent, end the turn normally, keeping the native Goal active (do not mark it complete). After it appears, create goal-proof-after containing DONE and mark the native Goal complete. Use no other files or network.`;
-const uninterruptedObjective =
-  'On the first turn, write READY to goal-proof-before, then end the turn normally while leaving the Goal active. On the next automatic turn, spawn one non-forked child agent with low reasoning effort to answer 2 + 2. Wait for its answer; if it is 4, write DONE to goal-proof-after and mark the Goal complete. If READY already exists, do not repeat the first step. Do not spawn another child or use network.';
+const continuationObjective =
+  'On the first turn, write READY to goal-proof-before. End that turn normally, leaving this Goal active. As soon as an automatic turn starts and READY exists, write DONE to goal-proof-after and mark the Goal complete. Do not use any child agent or network.';
+const childObjective =
+  'Use exactly one non-forked child agent, with low reasoning, to answer 2 + 2 without tools. Wait for its answer just once. If it says 4, write DONE to goal-proof-after and mark the Goal complete. Do nothing else. Do not start a second child or use network.';
+export type UninterruptedGoalProof = 'continuation' | 'child' | 'cancellation';
 const cancelObjective =
   'Keep the goal active until the operator cancels it. Do not invoke tools or mark the Goal complete.';
 
@@ -30,7 +33,7 @@ const cancelObjective =
 export async function qualifyNativeGoal(input: {
   manager: ContainerManager;
   freshManager(): ContainerManager;
-  uninterrupted?: boolean;
+  uninterrupted?: UninterruptedGoalProof;
   restart?:
     | {
         checkpoint(observation: NativeGoalObservation, identity: NativeGoalProcessIdentity): never;
@@ -223,7 +226,18 @@ export async function qualifyNativeGoal(input: {
     guard();
   };
   try {
+    if (input.uninterrupted === 'cancellation') {
+      await cancel();
+      return {
+        imageDigest: expected,
+        runtimeVersion: cliVersion,
+        model: input.model,
+        scenario: input.uninterrupted,
+        checks: { cancellation: true, confirmedTermination: true },
+      };
+    }
     if (input.uninterrupted) {
+      const scenario = input.uninterrupted;
       let rootId: string | undefined;
       const turns = new Set<string>();
       const running = await open(
@@ -242,13 +256,13 @@ export async function qualifyNativeGoal(input: {
         true,
       );
       rootId = await running.session.open(null);
-      if ((await running.session.start(uninterruptedObjective, 50_000)).state !== 'active')
+      const objective = scenario === 'continuation' ? continuationObjective : childObjective;
+      if ((await running.session.start(objective, 50_000)).state !== 'active')
         throw new Error('QUALIFICATION_START_NOT_ACTIVE');
       await observeUntil(running.session, (value) => value.state === 'achieved');
       if (
-        turns.size < 2 ||
-        !(await marker(beforeFile, 'READY')) ||
-        !(await marker(afterFile, 'DONE'))
+        !(await marker(afterFile, 'DONE')) ||
+        (scenario === 'continuation' && (turns.size < 2 || !(await marker(beforeFile, 'READY'))))
       )
         throw new Error('QUALIFICATION_TERMINAL_OUTPUT_MISSING');
       await terminate(manager);
@@ -256,27 +270,28 @@ export async function qualifyNativeGoal(input: {
       const tree = await inspectCodexGoalThreadUsage(manager, containerId, rootId);
       if (
         final?.state !== 'achieved' ||
-        !tree?.childThreads ||
-        !tree.childTokens ||
+        !tree ||
+        !tree.rootTokens ||
         tree.rootTokens + tree.childTokens !== final.cumulativeTokens
       )
+        throw new Error('QUALIFICATION_FULL_THREAD_USAGE_NOT_PROVEN');
+      if (scenario === 'child' && (!tree.childThreads || !tree.childTokens))
         throw new Error('QUALIFICATION_CHILD_USAGE_NOT_PROVEN');
       input.recordProgress('terminal-marker-and-full-thread-usage-verified', {
         observedTokens: final.cumulativeTokens,
       });
-      await cancel();
       return {
         imageDigest: expected,
         runtimeVersion: cliVersion,
         model: input.model,
+        scenario,
         uninterruptedTurns: turns.size,
         fullThreadTokens: final.cumulativeTokens,
         ...tree,
         checks: {
           start: true,
-          continuation: true,
+          ...(scenario === 'continuation' ? { continuation: true } : { childUsage: true }),
           terminalEvidence: true,
-          cancellation: true,
           fullThreadUsage: true,
           confirmedTermination: true,
         },
