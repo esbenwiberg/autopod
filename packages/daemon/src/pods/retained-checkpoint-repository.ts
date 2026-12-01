@@ -1068,7 +1068,7 @@ export function createRetainedCheckpointRepository(db: Database.Database) {
               source.launchDigest,
             )
         )
-          checkpointError('Saved-host candidate custody changed', SAVED_HOST_CHECKS_HOLD);
+          checkpointError('Saved-host candidate custody changed', 'SAVED_HOST_CANDIDATE_STALE');
         assertAvailable(record.podId);
         return record;
       };

@@ -85,8 +85,14 @@ returned allocation to the held generation before polling, and compares the
 provider readback to the exact create label before uploading. It does not use
 ordinary spawn's cleanup on upload failure. Failed upload retains the known
 allocation; ambiguous create retains the request and its potentially orphaned
-pod-labelled resource, without redispatch. Restart on the current reader does
-not probe, wake, or replay the fresh allocation.
+pod-labelled resource, without redispatch. Retained upload, extraction and
+checkout materialization refuse redirects and recheck candidate custody at
+dispatch and on outcome. Extraction and checkout require a bounded native
+observed exit (30 seconds each). Missing exit, timeout or lost transport holds
+the candidate without cleanup or replay; stale custody cannot advance the pod
+to running. Ordinary Sandbox traffic is unchanged. Before activation, qualify
+the exact backend/image for these limits and receipt semantics. Restart on the
+current reader does not probe, wake, or replay the fresh allocation.
 
 **Required before enabling:** enforce a minimum runnable daemon version on
 the database/daemon startup and rollback path, including every supported

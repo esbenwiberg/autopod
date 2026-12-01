@@ -1,5 +1,6 @@
 import { readFile, rm } from 'node:fs/promises';
 import {
+  AutopodError,
   DEFAULT_MAX_PR_FIX_ATTEMPTS,
   PROVIDER_FAILOVER_HANDOFF_PATH,
   WORKSPACE_PI_HANDOFF_PATH,
@@ -66,10 +67,18 @@ export function createProvisioningWorkspacePopulation(
     const { emitStatus } = input.run;
     const setupTimeout = (localTimeout: number) =>
       provisioningExecTimeout(pod.executionTarget, localTimeout);
-    if (podRepo.retainedCheckpoints?.latest(podId)?.savedHost) {
+    const assertCandidate = input.assertSavedHostCandidate;
+    if (assertCandidate || podRepo.retainedCheckpoints?.latest(podId)?.savedHost) {
+      if (!assertCandidate || !containerManager.execRetainedSandbox)
+        throw new AutopodError(
+          'Owned Sandbox materialization is unavailable',
+          'SAVED_HOST_CHECKS_ONLY',
+          409,
+        );
+      assertCandidate();
       // Work only with the separately uploaded private bare store. No baked
       // source, original worktree, remote, alternates, or agent inputs survive.
-      const cloned = await containerManager.execInContainer(
+      const cloned = await containerManager.execRetainedSandbox(
         containerId,
         [
           'sh',
@@ -86,8 +95,9 @@ export function createProvisioningWorkspacePopulation(
           'autopod-saved-host-checkout',
           pod.branch,
         ],
-        { cwd: '/', timeout: setupTimeout(120_000), requireObservedExit: true },
+        { cwd: '/', assertCurrent: assertCandidate },
       );
+      assertCandidate();
       if (cloned.exitCode !== 0)
         throw new Error('Fresh saved-host checkout materialization failed');
       pod = transition(pod, 'running', {

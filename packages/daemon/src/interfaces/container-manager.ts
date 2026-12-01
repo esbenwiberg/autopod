@@ -310,6 +310,12 @@ export interface ContainerManager {
   ): Promise<ExecResult>;
   /** Long commands supervised once and observed through bounded requests, when supported. */
   execObserved?(containerId: string, command: string[], options: ExecOptions): Promise<ExecResult>;
+  /** One fenced mutation with observed exit; no redirect, replay, or cleanup on uncertainty. */
+  execRetainedSandbox?(
+    containerId: string,
+    command: string[],
+    options: { assertCurrent(): void; cwd?: string },
+  ): Promise<ExecResult>;
   execStreaming(
     containerId: string,
     command: string[],

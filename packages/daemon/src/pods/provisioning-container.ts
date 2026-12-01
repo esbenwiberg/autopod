@@ -506,6 +506,7 @@ export function createProvisioningContainer(
     }
     if (podRepo.retainedCoding?.isOwner(podId)) podRepo.retainedCoding.assertOwned(podId);
     let containerId: string;
+    let assertSavedHostCandidate: (() => void) | undefined;
     try {
       const spawnConfig: ContainerSpawnConfig = {
         image: spawnImage,
@@ -577,7 +578,11 @@ export function createProvisioningContainer(
         onProgress: emitStatus,
       };
       if (savedHost && checkpoint && checkpointRepo) {
-        if (!containerManager.spawnRetainedSandbox || inputBundle)
+        if (
+          !containerManager.spawnRetainedSandbox ||
+          !containerManager.execRetainedSandbox ||
+          inputBundle
+        )
           throw new AutopodError(
             'Owned Sandbox create is unavailable',
             'SAVED_HOST_CHECKS_ONLY',
@@ -588,7 +593,8 @@ export function createProvisioningContainer(
           () => containerManager.executionResourceScope,
         );
         containerId = await containerManager.spawnRetainedSandbox(spawnConfig, custody);
-        custody.assertCandidate(containerId);
+        assertSavedHostCandidate = () => custody.assertCandidate(containerId);
+        assertSavedHostCandidate();
       } else {
         containerId = await containerManager.spawn(spawnConfig);
       }
@@ -670,6 +676,7 @@ export function createProvisioningContainer(
       hostPreviewUrl,
       launchRegistry,
       effectiveRegistryPat,
+      ...(assertSavedHostCandidate ? { assertSavedHostCandidate } : {}),
     };
   }
   return { prepareContainer };

@@ -14,6 +14,7 @@ import { resolveLaunchAgentRoute } from '../configuration/agent-route-resolution
 import { admitLaunch } from '../configuration/launch-admission.js';
 import { resolveLaunchExecutionSettings } from '../configuration/launch-execution-settings.js';
 import { createLaunchSnapshotRepository } from '../configuration/launch-snapshot.js';
+import { AzureSandboxApiClient } from '../containers/azure-sandbox-api-client.js';
 import type { SandboxApiClient } from '../containers/sandbox-api-client.js';
 import { SandboxContainerManager } from '../containers/sandbox-container-manager.js';
 import { createDatabase } from '../db/connection.js';
@@ -112,6 +113,8 @@ async function fixture(
     realQueue?: boolean;
     rejectRefusal?: boolean;
     createFailure?: 'upload' | 'unknown' | 'alias';
+    redirectAt?: 'upload' | 'extraction' | 'materialization';
+    materializationFailure?: 'stale-before-send' | 'stale-after-response' | 'missing-exit';
   } = {},
 ) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'saved-host-checks-')));
@@ -358,10 +361,35 @@ async function fixture(
   };
   const candidate = path.join(root, 'fresh-guest');
   let uploadedStore: string | undefined;
+  const materialized = vi.fn();
+  const redirect = vi.fn(async (_url: string | URL, init?: RequestInit) => {
+    expect(init?.redirect).toBe('error');
+    return new Response(null, {
+      status: 307,
+      headers: { Location: 'https://redirect.invalid/never-sent' },
+    });
+  });
+  const transport = new AzureSandboxApiClient(
+    {
+      subscriptionId: 'fixture',
+      resourceGroup: 'fixture',
+      location: 'swedencentral',
+      sandboxGroup: 'fixture',
+      retry: { maxAttempts: 3, baseDelayMs: 0 },
+      credential: {
+        getToken: async () => ({ token: 'fixture', expiresOnTimestamp: Date.now() + 60_000 }),
+      },
+      fetch: redirect,
+    },
+    logger,
+  );
+  const supersedeCandidate = () =>
+    db.prepare("UPDATE pods SET worktree_path='/different-owner' WHERE id=?").run(podId);
   const provider: Pick<
     SandboxApiClient,
-    'createRetainedSandbox' | 'destroy' | 'writeFile' | 'exec'
+    'createRetainedSandbox' | 'destroy' | 'writeFile' | 'exec' | 'supportsBoundedExec'
   > = {
+    supportsBoundedExec: true,
     createRetainedSandbox: vi.fn(async (_cfg, custody) => {
       custody.assertCurrent();
       if (options.createFailure === 'unknown') throw new Error('fixture lost the create response');
@@ -373,31 +401,51 @@ async function fixture(
     destroy: vi.fn(async () => {
       throw new Error('fixture must never delete');
     }),
-    writeFile: vi.fn(async (id, _path, _content, writeOptions) => {
+    writeFile: vi.fn(async (id, file, content, writeOptions) => {
       expect(id).toBe(replacement);
       expect(pod().containerId).toBe(id);
-      expect(writeOptions?.singleAttempt).toBe(true);
+      expect(writeOptions).toMatchObject({ singleAttempt: true, rejectRedirect: true });
+      if (options.redirectAt === 'upload')
+        return transport.writeFile(id, file, content, writeOptions);
       writeOptions?.beforeSend?.();
       if (options.createFailure === 'upload') throw new Error('fixture files API failed');
     }),
-    exec: vi.fn(async (id, _command, opts) => {
+    exec: vi.fn(async (id, argv, opts) => {
       expect(pod().containerId).toBe(id);
-      opts?.beforeSend?.();
-      return { stdout: '', stderr: '', exitCode: 0 };
-    }),
-  };
-  const sandbox = new SandboxContainerManager(provider as SandboxApiClient, logger);
-  cm.spawnRetainedSandbox = vi.fn(async (cfg, custody) => {
-    expect(cfg.volumes?.map((v) => v.container)).toEqual(['/mnt/saved-checkout.git']);
-    uploadedStore = cfg.volumes?.[0]?.host;
-    expect(uploadedStore).not.toBe(bare);
-    return sandbox.spawnRetainedSandbox(cfg, custody);
-  });
-  const defaultExec = present(vi.mocked(cm.execInContainer).getMockImplementation());
-  vi.mocked(cm.execInContainer).mockImplementation(async (id, argv, opts) => {
-    guard(id);
-    if (argv[3] === 'autopod-saved-host-checkout') {
+      expect(opts).toMatchObject({
+        singleAttempt: true,
+        rejectRedirect: true,
+        maxOutputBytes: expect.any(Number),
+      });
+      if (argv[3] === 'autopod-volume-extract') {
+        if (options.redirectAt === 'extraction') return transport.exec(id, argv, opts);
+        opts?.beforeSend?.();
+        return { stdout: '', stderr: '', exitCode: 0 };
+      }
+      expect(argv[3]).toBe('autopod-saved-host-checkout');
       expect(argv[4]).toBe(branch);
+      if (options.redirectAt === 'materialization') return transport.exec(id, argv, opts);
+      if (options.materializationFailure === 'missing-exit') {
+        const pending = new AzureSandboxApiClient(
+          {
+            subscriptionId: 'fixture',
+            resourceGroup: 'fixture',
+            location: 'swedencentral',
+            sandboxGroup: 'fixture',
+            credential: {
+              getToken: async () => ({ token: 'fixture', expiresOnTimestamp: Date.now() + 60_000 }),
+            },
+            fetch: async () => Response.json({ stdout: 'queued', stderr: '' }),
+          },
+          logger,
+        );
+        return pending.exec(id, argv, opts);
+      }
+      await Promise.resolve(); // Model transport authorization or staging before the send.
+      if (options.materializationFailure === 'stale-before-send') supersedeCandidate();
+      opts?.beforeSend?.();
+      guard(id);
+      materialized(id);
       await git(root, [
         'clone',
         '--no-local',
@@ -412,8 +460,21 @@ async function fixture(
       await expect(
         readFile(path.join(candidate, '.git/objects/info/alternates')),
       ).rejects.toMatchObject({ code: 'ENOENT' });
+      if (options.materializationFailure === 'stale-after-response') supersedeCandidate();
       return { stdout: '', stderr: '', exitCode: 0 };
-    }
+    }),
+  };
+  const sandbox = new SandboxContainerManager(provider as SandboxApiClient, logger);
+  cm.spawnRetainedSandbox = vi.fn(async (cfg, custody) => {
+    expect(cfg.volumes?.map((v) => v.container)).toEqual(['/mnt/saved-checkout.git']);
+    uploadedStore = cfg.volumes?.[0]?.host;
+    expect(uploadedStore).not.toBe(bare);
+    return sandbox.spawnRetainedSandbox(cfg, custody);
+  });
+  cm.execRetainedSandbox = sandbox.execRetainedSandbox.bind(sandbox);
+  const defaultExec = present(vi.mocked(cm.execInContainer).getMockImplementation());
+  vi.mocked(cm.execInContainer).mockImplementation(async (id, argv, opts) => {
+    guard(id);
     if (argv[2]?.includes('autopod-validation-source-v1')) {
       const index = argv.indexOf('/usr/bin/git');
       const stdout = await git(candidate, argv.slice(index + 3));
@@ -533,6 +594,8 @@ async function fixture(
     head,
     cm,
     provider,
+    redirect,
+    materialized,
     refusalWrite,
     effectIds,
     inspect,
@@ -738,6 +801,67 @@ describe('saved-host first checks: authenticated entry and normal queue', () => 
         reopened.close();
       }
     }
+    expect(counts(f)).toEqual({ admissions: 0, dispatches: 0, publications: 0 });
+  });
+
+  it.each([
+    'upload',
+    'extraction',
+    'materialization',
+  ] as const)('holds on a redirect at %s without another send or deletion', async (redirectAt) => {
+    const f = await fixture({ realQueue: true, redirectAt });
+    const req = await f.request();
+    await f.post(req);
+    await f.queue.drain();
+    expect((await f.post(req)).json()).toMatchObject({
+      state: 'held',
+      outcome: { code: 'AZURE_SANDBOX_REDIRECT_REFUSED' },
+    });
+    expect(f.pod()).toMatchObject({ status: 'failed', containerId: replacement });
+    expect(f.redirect).toHaveBeenCalledTimes(1);
+    expect(f.redirect.mock.calls[0]?.[0]).toContain(`/sandboxes/${replacement}/`);
+    expect(f.provider.exec).toHaveBeenCalledTimes(
+      redirectAt === 'upload' ? 0 : redirectAt === 'extraction' ? 1 : 2,
+    );
+    expect(f.materialized).not.toHaveBeenCalled();
+    await f.manager.processPod(f.podId);
+    expect(f.redirect).toHaveBeenCalledTimes(1);
+    expect(f.provider.destroy).not.toHaveBeenCalled();
+    expect(f.cm.kill).not.toHaveBeenCalled();
+    expect(f.ctx.enqueuedSessions).toEqual([f.podId]);
+    expect(counts(f)).toEqual({ admissions: 0, dispatches: 0, publications: 0 });
+  });
+
+  it.each([
+    'stale-before-send',
+    'stale-after-response',
+    'missing-exit',
+  ] as const)('holds materialization on %s and never enters running/checks', async (materializationFailure) => {
+    const f = await fixture({ realQueue: true, materializationFailure });
+    const req = await f.request();
+    await f.post(req);
+    await f.queue.drain();
+    const missing = materializationFailure === 'missing-exit';
+    expect((await f.post(req)).json()).toMatchObject({
+      state: 'held',
+      outcome: { code: missing ? 'EXEC_EXIT_UNVERIFIED' : 'SAVED_HOST_CANDIDATE_STALE' },
+    });
+    expect(f.pod()).toMatchObject({
+      status: missing ? 'failed' : 'provisioning',
+      lifecycleGeneration: 2,
+      containerId: replacement,
+      runningAt: null,
+      ...(missing ? {} : { worktreePath: '/different-owner' }),
+    });
+    expect(f.provider.exec).toHaveBeenCalledTimes(2);
+    expect(f.materialized).toHaveBeenCalledTimes(
+      materializationFailure === 'stale-after-response' ? 1 : 0,
+    );
+    await f.manager.processPod(f.podId);
+    expect(f.provider.exec).toHaveBeenCalledTimes(2);
+    expect(f.provider.destroy).not.toHaveBeenCalled();
+    expect(f.cm.kill).not.toHaveBeenCalled();
+    expect(f.ctx.enqueuedSessions).toEqual([f.podId]);
     expect(counts(f)).toEqual({ admissions: 0, dispatches: 0, publications: 0 });
   });
 

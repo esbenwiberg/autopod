@@ -471,7 +471,12 @@ export function createSavedHostChecks(deps: {
           if (!repo.get(id)?.savedHost?.outcome)
             atomic(() => {
               const pod = pods.getOrThrow(podId);
-              if (pod.lifecycleGeneration === record.activated?.generation) {
+              // A stale candidate invocation may record its own hold, not
+              // park a lifecycle that no longer belongs to that invocation.
+              if (
+                pod.lifecycleGeneration === record.activated?.generation &&
+                !(error instanceof AutopodError && error.code === 'SAVED_HOST_CANDIDATE_STALE')
+              ) {
                 if (pod.status === 'validating') deps.transition(pod, 'review_required');
                 else if (['queued', 'provisioning', 'running'].includes(pod.status))
                   deps.transition(pod, 'failed');

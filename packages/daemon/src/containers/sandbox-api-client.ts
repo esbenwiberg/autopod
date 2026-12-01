@@ -59,6 +59,8 @@ export interface SandboxExecOptions {
   beforeSend?: () => void;
   /** Cleanup must not spend the normal data-plane rejection/backoff budget. */
   singleAttempt?: boolean;
+  /** Refuse all provider redirects for this exact-resource invocation. */
+  rejectRedirect?: boolean;
   /** Opt-in bounded, one-send execution; unsupported clients must not receive it. */
   maxOutputBytes?: number;
   onProcessCreated?: (identity: NativeGoalProcessIdentity) => void;
@@ -103,6 +105,7 @@ export interface SandboxFileInfo {
 export interface SandboxFileWriteOptions {
   timeoutMs?: number;
   singleAttempt?: boolean;
+  rejectRedirect?: boolean;
   beforeSend?: () => void;
 }
 

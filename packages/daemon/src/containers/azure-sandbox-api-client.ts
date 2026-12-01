@@ -602,6 +602,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
           json: body,
           timeoutMs: bounded ? undefined : options?.timeoutMs,
           singleAttempt: bounded || options?.singleAttempt,
+          rejectRedirect: options?.rejectRedirect,
           ...(bounded
             ? {
                 signal: AbortSignal.timeout(boundedTimeout),
@@ -1398,6 +1399,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       okStatuses: [200, 201, 204],
       timeoutMs: options?.timeoutMs,
       singleAttempt: options?.singleAttempt,
+      rejectRedirect: options?.rejectRedirect,
       beforeSend: options?.beforeSend,
     });
   }
@@ -2279,6 +2281,17 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       }
 
       options.onResponse?.(response);
+      if (
+        options.rejectRedirect &&
+        (response.redirected || (response.status >= 300 && response.status < 400))
+      ) {
+        void response.body?.cancel().catch(() => {});
+        throw new AutopodError(
+          'Sandbox transport redirect refused',
+          'AZURE_SANDBOX_REDIRECT_REFUSED',
+          409,
+        );
+      }
 
       // Do not read or log an error body, inspect clones, follow redirects, or
       // back off/retry a bounded collection. Its caller owns reconciliation.
