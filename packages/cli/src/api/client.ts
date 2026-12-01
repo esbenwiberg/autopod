@@ -679,6 +679,29 @@ export class AutopodClient {
   ): Promise<import('@autopod/shared').ValidationExecutionRecoveryState> {
     return this.request('POST', `/pods/${id}/validation-execution-recovery`, input);
   }
+  async inspectSavedHostChecks(id: string, sequence: number): Promise<unknown> {
+    return this.request(
+      'GET',
+      `/pods/${encodeURIComponent(id)}/saved-host-checks?sequence=${sequence}`,
+    );
+  }
+  async observeSavedHostChecks(id: string, requestId: string): Promise<unknown> {
+    return this.request(
+      'GET',
+      `/pods/${encodeURIComponent(id)}/saved-host-checks/${encodeURIComponent(requestId)}`,
+    );
+  }
+  async selectSavedHostChecks(
+    id: string,
+    input: import('@autopod/shared').SavedHostChecksRequest,
+  ): Promise<unknown> {
+    return this.request(
+      'POST',
+      `/pods/${encodeURIComponent(id)}/saved-host-checks`,
+      { ...input },
+      false,
+    );
+  }
   async getCheckpointRecoveries(id: string): Promise<unknown> {
     return this.request('GET', `/pods/${id}/checkpoint-recovery`);
   }

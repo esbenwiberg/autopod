@@ -277,8 +277,20 @@ export function createTaskRetryLedger(
       task.backoffsMs ??
       (stage === 'worker' && task.admissionCount > 0 ? [] : backoffs.slice(legacyUsed));
     const prior = latest(member.taskId);
+    const checkpoints = createRetainedCheckpointRepository(db);
     const repair =
-      stage === 'validation' ? createRetainedCheckpointRepository(db).latest(podId) : null;
+      stage === 'validation' || stage === 'sandbox_startup' ? checkpoints.latest(podId) : null;
+    if (repair?.savedHost) {
+      checkpoints.assertAvailable(podId);
+      if (
+        !repair.checking ||
+        repair.activated?.generation !== generation ||
+        (stage === 'validation' && task.admissionCount !== 0)
+      )
+        throw new TaskRetryBlockedError(
+          'The selected saved-host source authorizes one owned first checks admission only',
+        );
+    }
     const repairSelection =
       repair?.binding.approvalRewrite && repair.activated?.generation === generation
         ? repair

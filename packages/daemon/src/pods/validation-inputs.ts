@@ -114,7 +114,7 @@ export function createValidationInputs(deps: ValidationInputsDependencies): {
     const retained = podRepo.retainedCheckpoints?.latest(podId);
     const diffSinceCommit =
       retained?.binding.continuation && retained.activated?.generation === pod.lifecycleGeneration
-        ? retained.prepared?.baseCommitSha
+        ? (retained.binding.savedHostChecks?.capture.base ?? retained.prepared?.baseCommitSha)
         : (pod.startCommitSha ?? undefined);
     const validationDefaultBranch = pod.baseBranch ?? profile.defaultBranch ?? 'main';
     const validationExecEnv = {
@@ -134,6 +134,7 @@ export function createValidationInputs(deps: ValidationInputsDependencies): {
       isolatedReviewDiffLimit(pod.launchConfigDigest),
       diffSinceCommit,
       { warn: (details, message) => logger.warn({ podId, ...details }, message) },
+      Boolean(retained?.binding.savedHostChecks),
     );
     assertProtectedOperationalPathsInScope(pod, changedPathsAgainstBase);
 
@@ -223,7 +224,8 @@ export function createValidationInputs(deps: ValidationInputsDependencies): {
       startCommitSha: diffSinceCommit,
       overrides: currentOverrides.length > 0 ? currentOverrides : undefined,
       hasWebUi: profile.hasWebUi ?? true,
-      advisoryBrowserQaEnabled: pod.options.advisoryBrowserQaEnabled ?? false,
+      advisoryBrowserQaEnabled:
+        !retained?.savedHost && (pod.options.advisoryBrowserQaEnabled ?? false),
       reviewerApiKey: pod.launchConfigDigest ? undefined : process.env.ANTHROPIC_API_KEY,
       extraExecEnv: validationExecEnv,
       // Bound execution settings project literals only; legacy buildEnv has no

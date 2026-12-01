@@ -90,6 +90,7 @@ export function createProvisioningContainer(
       input;
     const { emitStatus, stagedReferenceArchivePaths } = input.run;
     const { allocation } = input;
+    const savedHost = podRepo.retainedCheckpoints?.latest(podId)?.savedHost;
     const resourceIdentity =
       pod.executionTarget === 'local'
         ? (podRepo.retainedCheckpoints?.providerIdentity?.(podId, pod.lifecycleGeneration) ?? podId)
@@ -442,7 +443,7 @@ export function createProvisioningContainer(
     // so session state survives container respawns (sleep/wake, crash recovery).
     // Wired for Claude and Codex; Copilot still respawns fresh.
     let claudeStateDir: string | null = null;
-    if (pod.runtime === 'claude') {
+    if (!savedHost && pod.runtime === 'claude') {
       try {
         claudeStateDir = await ensureClaudeStateDir(
           podRepo.retainedCoding?.sessionNamespace(podId) ?? podId,
@@ -456,7 +457,7 @@ export function createProvisioningContainer(
     }
 
     let codexStateDir: string | null = null;
-    if (pod.runtime === 'codex') {
+    if (!savedHost && pod.runtime === 'codex') {
       try {
         codexStateDir = await ensureCodexStateDir(
           podRepo.retainedCoding?.sessionNamespace(podId) ?? podId,
@@ -520,8 +521,22 @@ export function createProvisioningContainer(
                 },
               ]
             : []),
-          ...(worktreePath ? [{ host: worktreePath, container: '/mnt/worktree' }] : []),
-          ...(bareRepoPath ? [{ host: bareRepoPath, container: bareRepoPath }] : []),
+          ...(savedHost
+            ? [
+                {
+                  host:
+                    savedHost.prepared?.bare ??
+                    (() => {
+                      throw new Error('Saved-host bundle store unavailable');
+                    })(),
+                  container: '/mnt/saved-checkout.git',
+                  readOnly: true,
+                },
+              ]
+            : [
+                ...(worktreePath ? [{ host: worktreePath, container: '/mnt/worktree' }] : []),
+                ...(bareRepoPath ? [{ host: bareRepoPath, container: bareRepoPath }] : []),
+              ]),
           ...(specContextHostPath
             ? [
                 {
@@ -558,6 +573,16 @@ export function createProvisioningContainer(
           : resolveContainerNanoCpus(process.env.CONTAINER_CPUS),
         onProgress: emitStatus,
       });
+      if (savedHost) {
+        const original = podRepo.retainedCheckpoints?.latest(podId)?.containerId;
+        if (!original || original === containerId)
+          throw new AutopodError(
+            'Fresh Sandbox creator did not return a distinct resource.',
+            'SAVED_HOST_CHECKS_ONLY',
+            409,
+          );
+        podRepo.update(podId, { containerId });
+      }
       const coding = podRepo.retainedCoding?.latest(podId);
       if (recoveryFork) {
         podRepo.recoveryForks!.append(recoveryFork.id, 'candidate', {
@@ -616,7 +641,11 @@ export function createProvisioningContainer(
     // Restricted-mode pods run HAProxy as their egress allowlist; start
     // the denial receiver so blocked SNIs surface as pod events. Best
     // effort — failure here doesn't gate the pod.
-    if (profile.networkPolicy?.enabled && profile.networkPolicy.mode === 'restricted') {
+    if (
+      !savedHost &&
+      profile.networkPolicy?.enabled &&
+      profile.networkPolicy.mode === 'restricted'
+    ) {
       await startHaproxyDenyReceiver(pod, containerId);
     }
     return {

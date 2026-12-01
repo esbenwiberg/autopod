@@ -623,7 +623,8 @@ export function createProvisioningWorkspace(
       podRepo.update(podId, { profileSnapshot: profileStore.get(pod.profileName) });
     if (launchConfig) {
       const credentials = executionCredentialsFor(launchConfig);
-      if (credentials) profile = { ...profile, ...(await credentials.agent(launchConfig)) };
+      if (credentials && !checkpoint?.savedHost)
+        profile = { ...profile, ...(await credentials.agent(launchConfig)) };
     }
     if (!pod.networkPolicyResolved) {
       const resolvedNetworkPolicy = profile.networkPolicy?.enabled

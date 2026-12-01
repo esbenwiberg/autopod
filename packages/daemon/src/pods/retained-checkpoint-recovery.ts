@@ -52,6 +52,7 @@ import {
   type PreparedCheckpoint,
 } from './retained-checkpoint-repository.js';
 import type { CodingBinding } from './retained-coding-repository.js';
+import { createSavedHostChecks } from './saved-host-checks.js';
 import { isReviewInfrastructureOnlyFailure } from './validation-infrastructure.js';
 import {
   assertValidationExecutionSettled,
@@ -103,6 +104,7 @@ export function createRetainedCheckpointRecovery(deps: {
   qualifyCoding?: Parameters<typeof createRepairContinuation>[0]['qualify'];
   beforeCodingActivation?(pod: Pod): void;
   isCodingWorkerActive?(podId: string, runId: string): boolean;
+  savedHostChecksRolloutQualified?(): boolean;
 }) {
   const repo =
     deps.podRepo.retainedCheckpoints ?? checkpointError('Checkpoint recovery ledger unavailable');
@@ -283,6 +285,7 @@ export function createRetainedCheckpointRecovery(deps: {
     addReview = false,
     infrastructure?: NonNullable<CheckpointRecoveryBinding['continuation']>['infrastructure'],
     guidanceRecord?: CheckpointRecoveryRecord,
+    savedHost = false,
   ) {
     deps.podRepo.retainedFinalizations?.assertAvailable(pod.id);
     const memory = isMemoryFailure(pod) ? memoryPredecessor(pod, infrastructure) : null;
@@ -404,7 +407,9 @@ export function createRetainedCheckpointRecovery(deps: {
       !pod.containerId ||
       !pod.worktreePath ||
       pod.worktreeCompromised ||
-      (!pod.lastValidationResult && (!continuation || !repo.selectionEvidence(pod))) ||
+      (!savedHost &&
+        !pod.lastValidationResult &&
+        (!continuation || !repo.selectionEvidence(pod))) ||
       pod.pendingEscalation ||
       deps.podRepo.hasUnansweredDecision?.(pod.id) ||
       isPodValidationDisabled(pod) ||
@@ -2061,6 +2066,7 @@ export function createRetainedCheckpointRecovery(deps: {
     const existing = executions.get(podId);
     if (existing) return existing;
     const record = repo.latest(podId);
+    if (record?.savedHost) return savedHostChecks.process(record, run);
     if (!record || record.checked) return run();
     const pod = deps.podRepo.getOrThrow(podId);
     if (
@@ -2304,6 +2310,7 @@ export function createRetainedCheckpointRecovery(deps: {
   }
   async function verifySource(podId: string) {
     const record = repo.latest(podId);
+    if (record?.savedHost) return savedHostChecks.verify(podId, true);
     if (!record?.activated || !record.prepared || record.checked) return;
     repo.assertAvailable(podId);
     if (!deps.worktreeManager.inspectSourceAdoption)
@@ -2443,8 +2450,31 @@ export function createRetainedCheckpointRecovery(deps: {
           deps.qualifyCoding ?? (() => checkpointError('Actual-resource qualifier unavailable')),
       })
     : undefined;
+  const savedHostChecks = createSavedHostChecks({
+    pods: deps.podRepo,
+    repo,
+    root: deps.root,
+    worktreeManager: deps.worktreeManager,
+    rolloutQualified: deps.savedHostChecksRolloutQualified,
+    sandbox: () => deps.getContainerManager('sandbox'),
+    readLaunch: deps.readLaunch,
+    executionForPod: deps.executionForPod,
+    configuration,
+    assertFence: (pod) => {
+      policy(pod, true, undefined, true, undefined, undefined, true);
+      repo.assertAvailable(pod.id);
+      deps.podRepo.savedWorkDrafts?.assertAvailable(pod.id);
+      deps.podRepo.stalledRecoveries?.assertAvailable(pod.id);
+      deps.podRepo.sandboxWakeups?.recovery.assertAvailable(pod.id);
+      deps.podRepo.validationExecutions?.assertResourceUnshared(pod.id, pod.containerId ?? '');
+    },
+    transition: deps.transition,
+    enqueue: deps.enqueue,
+    emit: deps.emit,
+  });
   return {
     repair,
+    savedHostChecks,
     isActive: (podId: string) =>
       executions.has(podId) ||
       [...pending.keys(), ...reconciliations.keys()].some((id) => repo.get(id)?.podId === podId),
@@ -2464,7 +2494,8 @@ export function createRetainedCheckpointRecovery(deps: {
     reconcileOutcome,
     inspect,
     selection: (podId: string) => repo.selectionEvidence(deps.podRepo.getOrThrow(podId)),
-    list: (podId: string) => repo.list(podId),
+    // Saved-host outcome is visible only through the authorized exact-request read.
+    list: (podId: string) => repo.list(podId).filter((record) => !record.savedHost),
     wait: (id: string) => pending.get(id) ?? Promise.resolve(),
   };
 }

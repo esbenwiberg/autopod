@@ -11,6 +11,8 @@ export function retainUnresolvedReconciliation(
   trigger: 'restart' | 'wake' = 'restart',
 ): boolean {
   try {
+    // A restart is not a new provisioning/validation grant for this exact mode.
+    if (podRepo.retainedCheckpoints?.latest(podId)?.savedHost) return true;
     podRepo.retainedFinalizations?.assertAvailable(podId);
     const pod = podRepo.getOrThrow(podId);
     const rewrite = podRepo.approvalRewrites?.latest(pod);

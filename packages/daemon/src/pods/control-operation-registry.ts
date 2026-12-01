@@ -43,6 +43,9 @@ export function createControlOperationRegistry(
           key === 'prepareRewriteRepair' ||
           key === 'checkRewriteRepair' ||
           key === 'continueRetained' ||
+          // Exact replay/observation must work while their own durable claim is held.
+          key === 'selectSavedHostChecks' ||
+          key === 'observeSavedHostChecks' ||
           key === 'authorizeRepairContinuation' ||
           key === 'previewRepairContinuation' ||
           key === 'recoverInfrastructure' ||

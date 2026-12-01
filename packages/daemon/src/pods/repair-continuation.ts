@@ -641,7 +641,8 @@ export function createRepairContinuation(deps: Dependencies) {
       custodyId: root.id,
       originalGeneration: root.generation,
       candidateGeneration: pod.lifecycleGeneration,
-      originalResultHash: root.binding.resultHash,
+      originalResultHash:
+        root.binding.resultHash ?? checkpointError('Original repair result evidence unavailable'),
       reportSetHash: record.binding.reportSetHash,
       requirementsHash: record.binding.requirementsHash,
       originalLaunchDigest: record.binding.parentDigest,

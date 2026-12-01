@@ -7,7 +7,7 @@ import { requiresValidationSettlement } from './validation-recovery-policy.js';
 
 interface ValidationInfrastructureDependencies {
   logger: Pick<Logger, 'info' | 'warn'>;
-  podRepo: Pick<PodRepository, 'update'>;
+  podRepo: Pick<PodRepository, 'update' | 'atomically' | 'retainedCheckpoints'>;
   containerManagerFactory: { get(target: Pod['executionTarget']): ContainerManager };
   transition(pod: Pod, to: 'review_required', extraUpdates?: Partial<PodUpdates>): Pod;
   stopSandboxPreviewProxy(podId: string): Promise<void>;
@@ -86,8 +86,13 @@ export function createValidationInfrastructure(deps: ValidationInfrastructureDep
   async function parkOnRetryAdmission(pod: Pod, error: TaskRetryBlockedError): Promise<void> {
     if (pod.status !== 'validating') return;
     emitActivityStatus(pod.id, error.message);
-    transition(pod, 'review_required', { failureReason: error.message });
-    podRepo.update(pod.id, { validationAttempts: Math.max(0, pod.validationAttempts - 1) });
+    const park = () => {
+      transition(pod, 'review_required', { failureReason: error.message });
+      podRepo.update(pod.id, { validationAttempts: Math.max(0, pod.validationAttempts - 1) });
+      podRepo.retainedCheckpoints?.savedHost.recordRefusal(pod, error.code);
+    };
+    if (podRepo.atomically) podRepo.atomically(park);
+    else park();
     if (pod.containerId) {
       try {
         await stopSandboxPreviewProxy(pod.id);

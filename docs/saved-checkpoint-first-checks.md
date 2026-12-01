@@ -1,9 +1,8 @@
 # Saved checkpoint evidence for future first-checks recovery
 
-The daemon can record **prospective checkpoint provenance**, not select an old
-worktree, admit validation, or publish work. There is no new HTTP or CLI control.
-The ordinary checkpoint, continuation, retry, cleanup and delivery policies do
-not read this evidence and are unchanged.
+Migration 291 records **prospective checkpoint provenance**. It does not
+select an old worktree, admit validation, or publish work. A separate
+checks-only candidate uses migration 292; it is **inactive in production**.
 
 ## Evidence produced
 
@@ -44,7 +43,7 @@ files, or touch the sandbox. It rejects a different ref, tree/base or existing
 preparation root rather than substituting source. It is not itself an admission
 or an authenticated selection endpoint.
 
-## What the scoped follow-up must do
+## Checks-only contract
 
 1. Inspect a settled, original held task and its exact recorded capture. Do not
    read from the original Sandbox. Check durable worker settlement and current
@@ -70,3 +69,24 @@ or an authenticated selection endpoint.
    replay-after-restart, missing settlement, dirty/moved source and all legacy
    refusal cases. `saved-checkpoint-capture.integration.test.ts` validates producer
    persistence and isolated materialization only; it is not that Fact.
+
+## Activation hold
+
+The authenticated owner entrypoints are `GET /pods/:id/saved-host-checks?sequence=N`,
+`POST /pods/:id/saved-host-checks`, and exact observation by request ID.
+`ap saved-host-checks <id>` uses those endpoints. An unqualified daemon returns
+`SAVED_HOST_CHECKS_ROLLOUT_HELD` without creating a claim or contacting a
+provider. The opt-in is injected only by local tests; there is no production
+flag. Restart on the current reader retains in-flight checks and does not
+probe, wake, or replay the fresh allocation.
+
+**Required before enabling:** enforce a minimum runnable daemon version on
+the database/daemon startup and rollback path, including every supported
+startup lane that could read the same database, or independently verify
+that the minimum supported rollback release already ships the startup and
+reaper custody guards. Test downgrade, including an in-flight candidate
+with a persisted allocation and one whose spawn reply was lost. An older
+`reconcileSandboxSessions` can probe or wake a candidate in provisioning,
+running, awaiting-input or paused before consulting the retained custody
+ledger. A schema version or ordinary recovery's permanent blocked event is
+not that guard. No deployment tooling or activation is included here.

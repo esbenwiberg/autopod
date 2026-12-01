@@ -332,7 +332,11 @@ export interface WorktreeManager {
    * Return the net changed paths against the current base branch.
    * This is strict because safety gates must not treat an unresolved base as an empty change set.
    */
-  getChangedPathsAgainstBase?(worktreePath: string, baseBranch: string): Promise<string[]>;
+  getChangedPathsAgainstBase?(
+    worktreePath: string,
+    baseBranch: string,
+    exactBase?: string,
+  ): Promise<string[]>;
   mergeBranch(config: MergeBranchConfig): Promise<BranchPublicationReceipt> | Promise<void>;
   /** Net unified diff against sinceCommit when supplied, otherwise the branch merge-base.
    * Empty is verified empty; unresolved refs and inspection errors throw.

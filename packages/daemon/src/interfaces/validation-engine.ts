@@ -23,6 +23,8 @@ export interface ValidationEngineConfig {
   assertTestMemoryOwnership?: () => void;
   /** Verify the validation invocation still owns its Docker test and cleanup. */
   assertDockerTestCurrent?: () => void;
+  /** Daemon-owned fresh saved-host checks. Verify exact source instead of resetting it. */
+  verifyFreshSavedSource?: () => Promise<void>;
   /** Trusted artifact recovery source. No Git reset, baseline or diff-cache reuse. */
   artifactSource?: { sha256: string; assertCurrent?(): void; verify(): Promise<void> };
   /** Trusted per-invocation preflight and ownership fence for actual container reviewer launches. */

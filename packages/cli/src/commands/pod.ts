@@ -45,6 +45,7 @@ import { registerRepairContinuationCommand } from './repair-continuation.js';
 import { registerRetainedContinuationCommand } from './retained-continuation.js';
 import { registerRetainedFinalizationCommand } from './retained-finalization.js';
 import { registerReviewerRunsCommand } from './reviewer-runs.js';
+import { registerSavedHostChecksCommand } from './saved-host-checks.js';
 import { registerSourceRecoveryCommand } from './source-recovery.js';
 
 const podColumns: ColumnDef<Pod>[] = [
@@ -195,6 +196,7 @@ export function registerPodCommands(program: Command, getClient: () => AutopodCl
   registerReviewerRunsCommand(program, getClient);
   registerSourceRecoveryCommand(program, getClient);
   registerRetainedContinuationCommand(program, getClient);
+  registerSavedHostChecksCommand(program, getClient);
   registerRepairContinuationCommand(program, getClient);
   registerInfrastructureRecoveryCommand(program, getClient);
   registerArtifactChecksRecoveryCommand(program, getClient);

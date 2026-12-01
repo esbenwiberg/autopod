@@ -667,13 +667,14 @@ export interface TestContext {
 }
 
 export function createTestContext(opts?: {
+  db?: Database.Database;
   validationResultFactory?: (config: { podId: string; attempt: number }) => ValidationResult;
   runtime?: Runtime;
   maxValidationAttempts?: number;
   /** Explicit fake-infrastructure premise: each mocked rework produces changed source. */
   simulatedReworkChangesSource?: boolean;
 }): TestContext {
-  const db = createTestDb();
+  const db = opts?.db ?? createTestDb();
   insertTestProfile(db, { maxValidationAttempts: opts?.maxValidationAttempts });
 
   const podRepo = createPodRepository(db);

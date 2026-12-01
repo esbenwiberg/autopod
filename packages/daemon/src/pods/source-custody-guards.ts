@@ -183,6 +183,11 @@ function assertSourceDeliveryEligibility(
   if (currentGeneration !== undefined && readCodexFinalProofHold(db, podId, currentGeneration))
     codexFinalProofHeld();
   const recovery = createRetainedCheckpointRepository(db).latest(podId);
+  if (recovery?.savedHost)
+    sourceAdoptionError(
+      'Saved-host checks never authorize approval or delivery.',
+      'SAVED_HOST_CHECKS_ONLY',
+    );
   if (recovery?.binding.continuation) {
     const current = db
       .prepare(
