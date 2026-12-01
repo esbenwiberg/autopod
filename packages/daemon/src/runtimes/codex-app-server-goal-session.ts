@@ -31,6 +31,7 @@ export class CodexAppServerGoalSession implements NativeGoalSession {
     private readonly client: Pick<CodexAppServerClient, 'request' | 'notify' | 'events' | 'close'>,
     private readonly config: CodexGoalThreadConfig,
     private readonly readRollout?: (path: string) => Promise<string>,
+    private readonly authenticate?: () => Promise<void>,
   ) {}
 
   /** Binds stored Goal state without loading a thread or permitting continuation. */
@@ -52,6 +53,7 @@ export class CodexAppServerGoalSession implements NativeGoalSession {
       capabilities: { experimentalApi: true, requestAttestation: false },
     });
     await this.client.notify('initialized');
+    await this.authenticate?.();
     if (sessionId) {
       // Native resume restores active Goals and may start an idle turn immediately.
       // Read and pause the unloaded persisted Goal before loading the thread. These

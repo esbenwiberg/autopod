@@ -1,10 +1,11 @@
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { CodexAppServerClient } from './codex-app-server-client.js';
 import { CodexAppServerGoalSession } from './codex-app-server-goal-session.js';
+import { loginGoalQualification } from './native-goal-qualification-auth.js';
 
 /** Real CLI persistence/protocol proof with a paused Goal: no credentials or inference. */
 it.skipIf(!process.env.AUTOPOD_CODEX_GOAL_FIXTURE_CLI)(
@@ -15,12 +16,22 @@ it.skipIf(!process.env.AUTOPOD_CODEX_GOAL_FIXTURE_CLI)(
     const root = mkdtempSync(join(tmpdir(), 'autopod-goal-protocol-'));
     const clients: CodexAppServerClient[] = [];
     const open = () => {
-      const child = spawn(cli, ['-c', `sqlite_home="${root}/state"`, 'app-server'], {
-        cwd: root,
-        env: { PATH: process.env.PATH, HOME: root, CODEX_HOME: root },
-        stdio: ['pipe', 'pipe', 'pipe'],
-        detached: true,
-      });
+      const child = spawn(
+        cli,
+        [
+          '-c',
+          `sqlite_home="${root}/state"`,
+          '-c',
+          'cli_auth_credentials_store="ephemeral"',
+          'app-server',
+        ],
+        {
+          cwd: root,
+          env: { PATH: process.env.PATH, HOME: root, CODEX_HOME: root },
+          stdio: ['pipe', 'pipe', 'pipe'],
+          detached: true,
+        },
+      );
       const exitCode = new Promise<number>((resolve, reject) => {
         child.once('error', reject);
         child.once('exit', (code, signal) => {
@@ -50,6 +61,20 @@ it.skipIf(!process.env.AUTOPOD_CODEX_GOAL_FIXTURE_CLI)(
         capabilities: { experimentalApi: true },
       });
       await first.notify('initialized');
+      // Deliberately fake unsigned token; the app server only parses claims on login.
+      const payload = Buffer.from(
+        JSON.stringify({
+          exp: Math.floor(Date.now() / 1000) + 600,
+          email: 'offline-fixture@example.invalid',
+          'https://api.openai.com/auth': { chatgpt_account_id: 'offline-fixture' },
+        }),
+      ).toString('base64url');
+      await loginGoalQualification(first, {
+        type: 'chatgptAuthTokens',
+        accessToken: `eyJhbGciOiJub25lIn0.${payload}.fixture`,
+        chatgptAccountId: 'offline-fixture',
+      });
+      expect(existsSync(join(root, 'auth.json'))).toBe(false);
       const started = (await first.request('thread/start', {
         cwd: root,
         model: 'gpt-6.1-sol',
