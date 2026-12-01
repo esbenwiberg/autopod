@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { AutopodError, type OperatorTarget, type Pod } from '@autopod/shared';
+import { readinessForOperator } from './rework-readiness.js';
 
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
@@ -35,6 +36,7 @@ export function operatorTarget(pod: Pod): OperatorTarget {
     infrastructureFailure: pod.infrastructureFailure,
     options: pod.options,
   };
+  const readiness = readinessForOperator(pod);
   return {
     version: 1,
     podId: pod.id,
@@ -54,12 +56,7 @@ export function operatorTarget(pod: Pod): OperatorTarget {
           taskReview: pod.lastValidationResult.taskReview,
         }
       : null,
-    readiness: pod.readinessReview
-      ? {
-          status: pod.readinessReview.status,
-          summary: pod.readinessReview.summary,
-        }
-      : null,
+    readiness: readiness ? { status: readiness.status, summary: readiness.summary } : null,
     prUrl: pod.prUrl,
   };
 }
