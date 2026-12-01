@@ -108,6 +108,34 @@ describe('healthRoutes', () => {
       expect(body.uptime_seconds).toBeGreaterThanOrEqual(0);
     });
 
+    it('reports process memory and how the previous daemon process ended', async () => {
+      const processHealth = {
+        rssBytes: 512,
+        hostMemoryBytes: 4096,
+        previousRun: {
+          ended: 'unexpected' as const,
+          startedAt: '2026-12-01T10:58:00.000Z',
+          lastSeenAt: '2026-12-01T11:28:40.000Z',
+          rssBytes: 3900,
+          hostMemoryBytes: 4096,
+        },
+      };
+      const reporting = Fastify();
+      healthRoutes(reporting, { processHealth: () => processHealth });
+      await reporting.ready();
+      try {
+        const full = await reporting.inject({ method: 'GET', url: '/health?detail=full' });
+        expect(full.json().process).toEqual(processHealth);
+        // The unauthenticated summary stays minimal.
+        const basic = await reporting.inject({ method: 'GET', url: '/health' });
+        expect(basic.json()).not.toHaveProperty('process');
+      } finally {
+        await reporting.close();
+      }
+      const withoutRecord = await appWithDeps.inject({ method: 'GET', url: '/health?detail=full' });
+      expect(withoutRecord.json()).not.toHaveProperty('process');
+    });
+
     it('returns docker diagnostics', async () => {
       const res = await appWithDeps.inject({ method: 'GET', url: '/health?detail=full' });
       const body = res.json();

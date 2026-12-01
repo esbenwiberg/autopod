@@ -29,7 +29,17 @@ export interface ReconcilerDependencies {
   suspendSandbox: (podId: string) => Promise<void>;
   enqueueSession: (podId: string) => void;
   reconcileInfrastructureBlocker?(podId: string): Promise<void>;
+  /**
+   * Why the daemon restarted, when the previous process ended without a stop
+   * request. Appended to the reasons operators read, so a crash or a host
+   * out-of-memory kill is not mistaken for a deploy.
+   */
+  restartCause?: string;
   logger: Logger;
+}
+
+function withRestartCause(reason: string, deps: Pick<ReconcilerDependencies, 'restartCause'>) {
+  return deps.restartCause ? `${reason} ${deps.restartCause}` : reason;
 }
 
 const MAX_RESTART_RECOVERIES = 3;
@@ -85,9 +95,12 @@ export async function reconcileSandboxSessions(deps: ReconcilerDependencies): Pr
         logger.info({ err, podId: pod.id }, 'Fleet disposition retained during sandbox recovery');
         continue;
       }
-      const reason = `Sandbox workspace preservation failed after daemon restart; the sandbox was retained for operator recovery: ${
-        err instanceof Error ? err.message : String(err)
-      }`;
+      const reason = withRestartCause(
+        `Sandbox workspace preservation failed after daemon restart; the sandbox was retained for operator recovery: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+        deps,
+      );
       logger.error({ err, podId: pod.id }, 'Failed to preserve sandbox pod during reconciliation');
       parkSession(pod, 'failed', reason, podRepo, eventBus);
     }
@@ -147,8 +160,10 @@ async function reconcileSession(pod: Pod, deps: ReconcilerDependencies): Promise
       assertCurrent();
       await deps.suspendSandbox(pod.id);
       assertCurrent();
-      const reason =
-        'Sandbox workspace and session were preserved after daemon restart. The sandbox is suspended and will resume in place when work continues.';
+      const reason = withRestartCause(
+        'Sandbox workspace and session were preserved after daemon restart. The sandbox is suspended and will resume in place when work continues.',
+        deps,
+      );
       logger.warn({ podId: pod.id, containerId }, reason);
       parkSession(pod, 'paused', reason, podRepo, eventBus);
       break;
@@ -158,8 +173,10 @@ async function reconcileSession(pod: Pod, deps: ReconcilerDependencies): Promise
       // An indeterminate status can be a transient data-plane failure. Keep the
       // sandbox and workspace intact so an operator or a later restart can
       // recover it; only a confirmed stopped state may drive terminal cleanup.
-      const reason =
-        'Sandbox status is unavailable after daemon restart; retaining the sandbox and parking the pod for recovery.';
+      const reason = withRestartCause(
+        'Sandbox status is unavailable after daemon restart; retaining the sandbox and parking the pod for recovery.',
+        deps,
+      );
       logger.warn({ podId: pod.id, containerId }, reason);
       parkSession(pod, 'paused', reason, podRepo, eventBus);
       break;
@@ -192,8 +209,10 @@ async function recoverInterruptedProvisioning(
   const hold = (reason: string) => {
     assertCurrent();
     const message = `Sandbox provisioning held after daemon restart: ${reason} No automatic retry or sandbox reuse was attempted. Inspect ap retry-state ${pod.id} --stage sandbox_startup --json and reconcile any original sandbox before trying again.`;
-    if (pod.lastRecoveryTrigger === 'restart' && pod.failureReason === message) return;
-    parkSession(pod, 'failed', message, podRepo, eventBus);
+    // A held pod is inspected again on every later start. It keeps the reason and
+    // the restart cause recorded when it was first held.
+    if (pod.lastRecoveryTrigger === 'restart' && pod.failureReason?.startsWith(message)) return;
+    parkSession(pod, 'failed', withRestartCause(message, deps), podRepo, eventBus);
     logger.warn({ podId: pod.id, containerId: pod.containerId }, message);
   };
   if (pod.containerId) {

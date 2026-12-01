@@ -44,6 +44,25 @@ export interface DockerNetworkCapacity {
   };
   reclaimableHeadroom: number | null;
 }
+/** How the daemon process before the current one ended, when a record of it exists. */
+export interface DaemonPreviousRunHealth {
+  /**
+   * `stopped`: a stop was requested (signal or API). `unexpected`: none was
+   * recorded, so it crashed or was killed, for example by the host running out of memory.
+   */
+  ended: 'stopped' | 'unexpected';
+  startedAt: string;
+  /** Last time that process recorded itself alive. */
+  lastSeenAt: string;
+  /** Resident memory of that process at `lastSeenAt`. */
+  rssBytes: number;
+  hostMemoryBytes: number;
+}
+export interface DaemonProcessHealth {
+  rssBytes: number;
+  hostMemoryBytes: number;
+  previousRun: DaemonPreviousRunHealth | null;
+}
 export interface DaemonHealthSummary {
   status: string;
   version: string;
@@ -57,6 +76,8 @@ export interface DaemonHealthSummary {
     containers_running?: number;
     networks?: DockerNetworkCapacity | { error: string };
   };
+  /** Present only for `/health?detail=full` on daemons that report it. */
+  process?: DaemonProcessHealth;
 }
 
 export type RetainedNetworkSource = 'retained_checkpoint' | 'artifact_checks';

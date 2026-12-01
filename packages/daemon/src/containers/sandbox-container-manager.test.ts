@@ -40,6 +40,7 @@ import type {
 import {
   SandboxContainerManager,
   sandboxEgressRefreshPayload,
+  sandboxVolumeUploadOptions,
 } from './sandbox-container-manager.js';
 
 const archiveRace = vi.hoisted(() => ({ path: null as string | null, failuresRemaining: 0 }));
@@ -712,6 +713,178 @@ describe('SandboxContainerManager', () => {
       } finally {
         rmSync(hostDir, { recursive: true, force: true });
       }
+    });
+
+    it('uploads a volume archive from temporary disk and removes it afterwards', async () => {
+      const hostDir = mkdtempSync(join(tmpdir(), 'sandbox-spooled-upload-'));
+      const spool = mkdtempSync(join(tmpdir(), 'sandbox-spool-'));
+      try {
+        const expected = randomBytes(4096);
+        writeFileSync(join(hostDir, 'payload.bin'), expected);
+        const spooledDuringUpload: number[] = [];
+        class ObservingClient extends FakeSandboxApiClient {
+          override async writeFile(sandboxId: string, path: string, content: Buffer) {
+            spooledDuringUpload.push(readdirSync(spool).length);
+            await super.writeFile(sandboxId, path, content);
+          }
+        }
+        const client = new ObservingClient();
+        const id = await new SandboxContainerManager(client, logger, {
+          volumeUploadChunkBytes: 512,
+          volumeArchiveDirectory: spool,
+        }).spawn({ ...baseConfig, volumes: [{ host: hostDir, container: '/mnt/worktree' }] });
+
+        expect(client.sandboxes.get(id)?.files.get('/mnt/worktree/payload.bin')).toEqual(expected);
+        // Every chunk is read from the one archive on disk; none exceeds the chunk size.
+        expect(spooledDuringUpload.length).toBeGreaterThan(1);
+        expect(new Set(spooledDuringUpload)).toEqual(new Set([1]));
+        expect(Math.max(...client.writeFileCalls.map((call) => call.size))).toBeLessThanOrEqual(
+          512,
+        );
+        expect(readdirSync(spool)).toEqual([]);
+      } finally {
+        rmSync(hostDir, { recursive: true, force: true });
+        rmSync(spool, { recursive: true, force: true });
+      }
+    });
+
+    it('refuses a volume beyond the archive limit before uploading any of it', async () => {
+      const hostDir = mkdtempSync(join(tmpdir(), 'sandbox-oversized-upload-'));
+      const spool = mkdtempSync(join(tmpdir(), 'sandbox-spool-'));
+      try {
+        for (let index = 0; index < 8; index++)
+          writeFileSync(join(hostDir, `pack-${index}.bin`), randomBytes(64 * 1024));
+        const client = new FakeSandboxApiClient();
+
+        await expect(
+          new SandboxContainerManager(client, logger, {
+            volumeArchiveMaxBytes: 100 * 1024,
+            volumeArchiveDirectory: spool,
+          }).spawn({ ...baseConfig, volumes: [{ host: hostDir, container: '/bare.git' }] }),
+        ).rejects.toMatchObject({
+          code: 'SANDBOX_VOLUME_TOO_LARGE',
+          message: expect.stringContaining('/bare.git exceeds the 102400-byte archive limit'),
+        });
+
+        expect(client.writeFileCalls).toEqual([]);
+        expect(client.sandboxes.size).toBe(0);
+        expect(readdirSync(spool)).toEqual([]);
+      } finally {
+        rmSync(hostDir, { recursive: true, force: true });
+        rmSync(spool, { recursive: true, force: true });
+      }
+    });
+
+    it('removes the temporary archive when the upload fails', async () => {
+      const hostDir = mkdtempSync(join(tmpdir(), 'sandbox-upload-fail-'));
+      const spool = mkdtempSync(join(tmpdir(), 'sandbox-spool-'));
+      try {
+        writeFileSync(join(hostDir, 'README.md'), 'hello');
+        class FailingWriteClient extends FakeSandboxApiClient {
+          override async writeFile(): Promise<void> {
+            throw new Error('write failed');
+          }
+        }
+        await expect(
+          new SandboxContainerManager(new FailingWriteClient(), logger, {
+            volumeArchiveDirectory: spool,
+          }).spawn({ ...baseConfig, volumes: [{ host: hostDir, container: '/mnt/worktree' }] }),
+        ).rejects.toThrow('write failed');
+        expect(readdirSync(spool)).toEqual([]);
+      } finally {
+        rmSync(hostDir, { recursive: true, force: true });
+        rmSync(spool, { recursive: true, force: true });
+      }
+    });
+
+    it('builds and uploads only the configured number of volume archives at once', async () => {
+      const hostDir = mkdtempSync(join(tmpdir(), 'sandbox-concurrent-upload-'));
+      const spool = mkdtempSync(join(tmpdir(), 'sandbox-spool-'));
+      try {
+        writeFileSync(join(hostDir, 'README.md'), 'hello');
+        let uploading = 0;
+        let mostUploading = 0;
+        let mostSpooled = 0;
+        class SlowClient extends FakeSandboxApiClient {
+          override async writeFile(sandboxId: string, path: string, content: Buffer) {
+            mostUploading = Math.max(mostUploading, ++uploading);
+            mostSpooled = Math.max(mostSpooled, readdirSync(spool).length);
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            uploading--;
+            await super.writeFile(sandboxId, path, content);
+          }
+        }
+        const client = new SlowClient();
+        const manager = new SandboxContainerManager(client, logger, {
+          volumeUploadConcurrency: 2,
+          volumeArchiveDirectory: spool,
+        });
+
+        const ids = await Promise.all(
+          Array.from({ length: 5 }, () =>
+            manager.spawn({
+              ...baseConfig,
+              volumes: [{ host: hostDir, container: '/mnt/worktree' }],
+            }),
+          ),
+        );
+
+        expect(mostUploading).toBe(2);
+        expect(mostSpooled).toBe(2);
+        for (const id of ids)
+          expect(client.sandboxes.get(id)?.files.get('/mnt/worktree/README.md')?.toString()).toBe(
+            'hello',
+          );
+        expect(readdirSync(spool)).toEqual([]);
+      } finally {
+        rmSync(hostDir, { recursive: true, force: true });
+        rmSync(spool, { recursive: true, force: true });
+      }
+    });
+
+    it('releases an upload slot when an earlier upload fails', async () => {
+      const hostDir = mkdtempSync(join(tmpdir(), 'sandbox-slot-release-'));
+      try {
+        writeFileSync(join(hostDir, 'README.md'), 'hello');
+        let failures = 1;
+        class FailingOnceClient extends FakeSandboxApiClient {
+          override async writeFile(sandboxId: string, path: string, content: Buffer) {
+            if (failures-- > 0) throw new Error('write failed');
+            await super.writeFile(sandboxId, path, content);
+          }
+        }
+        const client = new FailingOnceClient();
+        const manager = new SandboxContainerManager(client, logger, {
+          volumeUploadConcurrency: 1,
+        });
+        const config = { ...baseConfig, volumes: [{ host: hostDir, container: '/mnt/worktree' }] };
+
+        const [failed, queued] = await Promise.allSettled([
+          manager.spawn(config),
+          manager.spawn(config),
+        ]);
+
+        expect(failed).toMatchObject({ status: 'rejected' });
+        expect(queued).toMatchObject({ status: 'fulfilled' });
+      } finally {
+        rmSync(hostDir, { recursive: true, force: true });
+      }
+    });
+
+    it('reads volume upload limits from the environment and ignores invalid values', () => {
+      expect(
+        sandboxVolumeUploadOptions({
+          SANDBOX_VOLUME_UPLOAD_CONCURRENCY: '3',
+          SANDBOX_VOLUME_MAX_ARCHIVE_BYTES: '1048576',
+        }),
+      ).toEqual({ volumeUploadConcurrency: 3, volumeArchiveMaxBytes: 1048576 });
+      expect(
+        sandboxVolumeUploadOptions({
+          SANDBOX_VOLUME_UPLOAD_CONCURRENCY: '0',
+          SANDBOX_VOLUME_MAX_ARCHIVE_BYTES: 'unlimited',
+        }),
+      ).toEqual({});
+      expect(sandboxVolumeUploadOptions({ SANDBOX_VOLUME_UPLOAD_CONCURRENCY: ' ' })).toEqual({});
     });
 
     it('creates sandbox parent directories before uploading nested volume paths', async () => {

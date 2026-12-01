@@ -507,6 +507,7 @@ The sandbox data plane then proves the image can be pulled by creating the disk 
 Sandboxes do not support Docker bind mounts. Autopod uses a snapshot model:
 
 - Sync-in: each configured host volume is packed as one gzip-compressed tar archive, uploaded in bounded chunks (one file API request for archives up to 64 MiB), and extracted inside the sandbox. This avoids the Sandboxes data-plane 600 requests/minute limit that a file-by-file worktree upload can exhaust. For pod worktrees, `/mnt/worktree` is staging only; provisioning copies it into writable `/workspace`, matching Docker's existing overlayfs workspace flow.
+  The archive is written to a temporary file on the daemon host and read back one chunk at a time, so daemon memory does not grow with the size of a volume. At most `SANDBOX_VOLUME_UPLOAD_CONCURRENCY` archives (default 2) are built and uploaded at once; later uploads wait their turn. An archive larger than `SANDBOX_VOLUME_MAX_ARCHIVE_BYTES` (default 4 GiB compressed) fails that pod with `SANDBOX_VOLUME_TOO_LARGE` before anything is uploaded. Worst-case temporary disk use is the concurrency multiplied by the limit. The bare repository is one of the uploaded volumes, so an oversized archive usually means its object store needs Git maintenance.
 - Runtime: the sandbox mutates `/workspace`, not the uploaded staging tree.
 - Sync-back: `extractDirectoryFromContainer` lists runtime sandbox files recursively through the file API, reads file contents, writes into a staging directory, then mirrors staging back to the host while honoring excludes such as `node_modules` and `.autopod-*` staging directories.
 
@@ -609,6 +610,16 @@ unstarted admission can only be requeued if the existing retry ledger permits it
 This does not reconstruct a missing sandbox ID. A matching `podId` label tells the orphan
 reaper to retain possible evidence; it does not prove exact allocation ownership or authorize
 reuse or deletion.
+
+The daemon keeps a small run record next to its database (`<DB_PATH>.daemon-run.json`): start
+time, a memory sample every 15 seconds and whether a stop was requested. When the previous
+process ended without a stop request (a crash, a kill or a host out-of-memory kill), the next
+start logs a warning and adds one sentence to the reasons of the sandbox pods it holds or
+parks, including the last recorded memory use. `ap health` and `/health?detail=full`
+(`process.previousRun`) show the same. A restart that follows a requested stop, such as a
+deploy, adds nothing. The record states what the process last wrote about itself. It is not a
+substitute for the host journal when the exact cause matters. Local Docker pod reconciliation
+does not carry this sentence.
 
 ## Cleanup and Reaping
 
