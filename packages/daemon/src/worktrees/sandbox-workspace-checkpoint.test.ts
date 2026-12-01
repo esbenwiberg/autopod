@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import {
   lstat,
   mkdir,
@@ -766,6 +768,154 @@ describe('checkpointSandboxWorkspace', () => {
       error: { code: 'LINEAGE_CONFLICT' },
     });
     await expect(readFile(path.join(host, 'tracked.txt'), 'utf8')).resolves.toBe('host change\n');
+  });
+
+  async function sourceWithHistory() {
+    const seed = path.join(tmpRoot, 'seed');
+    const host = path.join(tmpRoot, 'host');
+    const sandbox = path.join(tmpRoot, 'sandbox');
+    await git(tmpRoot, ['init', '--initial-branch=main', seed]);
+    for (let index = 0; index < 12; index++) {
+      // Incompressible content: a complete-history bundle is clearly larger than one edit.
+      await writeFile(path.join(seed, `history-${index}.txt`), randomBytes(4096).toString('hex'));
+      await git(seed, ['add', '.']);
+      await git(seed, ['commit', '-m', `history ${index}`]);
+    }
+    await git(tmpRoot, ['clone', '--no-hardlinks', seed, host]);
+    await git(tmpRoot, ['clone', '--no-hardlinks', seed, sandbox]);
+    const completeBundle = path.join(tmpRoot, 'complete.bundle');
+    await git(sandbox, ['bundle', 'create', completeBundle, 'HEAD']);
+    const containerManager = createSandboxContainerManager(sandbox);
+    const transferred: number[] = [];
+    const read = vi.mocked(containerManager.readFileBinary).getMockImplementation();
+    if (!read) throw new Error('Missing sandbox bundle reader');
+    vi.mocked(containerManager.readFileBinary).mockImplementation(async (...args) => {
+      const bytes = await read(...args);
+      transferred.push(bytes.byteLength);
+      return bytes;
+    });
+    return {
+      host,
+      sandbox,
+      transferred,
+      containerManager,
+      completeBundleBytes: (await readFile(completeBundle)).byteLength,
+      args: {
+        assertCurrent: () => {},
+        containerManager,
+        containerId: 'sandbox-1',
+        podId: path.basename(tmpRoot),
+        worktreePath: host,
+      },
+    };
+  }
+
+  /** Stored objects beyond the distinct reachable ones: copies an import added. */
+  async function duplicateObjects(repo: string): Promise<number> {
+    const counts = (await execFileAsync('git', ['count-objects', '-v'], { cwd: repo })).stdout;
+    const stored =
+      Number(/^count: (\d+)$/m.exec(counts)?.[1]) + Number(/^in-pack: (\d+)$/m.exec(counts)?.[1]);
+    const reachable = (
+      await execFileAsync('git', ['rev-list', '--all', '--objects'], { cwd: repo })
+    ).stdout
+      .trim()
+      .split('\n').length;
+    return stored - reachable;
+  }
+
+  it('imports only new objects when a repository with history is checkpointed repeatedly', async () => {
+    const f = await sourceWithHistory();
+    const history = (
+      await execFileAsync('git', ['rev-list', '--all', '--objects'], { cwd: f.host })
+    ).stdout
+      .trim()
+      .split('\n').length;
+
+    // Unchanged work, an uncommitted edit, then a commit followed by another edit.
+    const unchanged = await checkpointSandboxWorkspace({ ...f.args, sequence: 1 });
+    expect(unchanged.error).toBeUndefined();
+    expect(unchanged).toMatchObject({ hostImported: true, lineageVerified: true });
+    await writeFile(path.join(f.sandbox, 'history-0.txt'), 'first edit\n');
+    const dirty = await checkpointSandboxWorkspace({ ...f.args, sequence: 2 });
+    expect(dirty).toMatchObject({ promoted: true, materialized: true });
+    await git(f.sandbox, ['commit', '-am', 'agent commit']);
+    await writeFile(path.join(f.sandbox, 'new.txt'), 'second edit\n');
+    const committed = await checkpointSandboxWorkspace({ ...f.args, sequence: 3 });
+    expect(committed).toMatchObject({ promoted: true, materialized: true });
+
+    await expect(readFile(path.join(f.host, 'history-0.txt'), 'utf8')).resolves.toBe(
+      'first edit\n',
+    );
+    await expect(readFile(path.join(f.host, 'new.txt'), 'utf8')).resolves.toBe('second edit\n');
+    expect(f.transferred).toHaveLength(3);
+    for (const bytes of f.transferred) expect(bytes).toBeLessThan(f.completeBundleBytes / 4);
+    // Complete-history bundles would store the whole history again on every import.
+    expect(await duplicateObjects(f.host)).toBeLessThan(history / 2);
+  });
+
+  it('transfers complete history when the sandbox does not know the host HEAD', async () => {
+    const f = await sourceWithHistory();
+    await writeFile(path.join(f.host, 'host-only.txt'), 'host commit\n');
+    await git(f.host, ['add', '.']);
+    await git(f.host, ['commit', '-m', 'host-only commit']);
+    await writeFile(path.join(f.sandbox, 'history-0.txt'), 'sandbox edit\n');
+
+    const result = await checkpointSandboxWorkspace({ ...f.args, sequence: 1 });
+
+    // Saved source still reaches the host quarantine; promotion keeps its own barrier.
+    expect(result).toMatchObject({
+      bundleVerified: true,
+      hostImported: true,
+      promoted: false,
+      error: { code: 'LINEAGE_CONFLICT' },
+    });
+    expect(f.transferred).toHaveLength(1);
+    expect(f.transferred[0]).toBeGreaterThanOrEqual(f.completeBundleBytes);
+  });
+
+  it('captures complete history again when an incremental bundle cannot be imported', async () => {
+    const f = await sourceWithHistory();
+    await writeFile(path.join(f.sandbox, 'history-0.txt'), 'sandbox edit\n');
+    const read = vi.mocked(f.containerManager.readFileBinary).getMockImplementation();
+    if (!read) throw new Error('Missing sandbox bundle reader');
+    vi.mocked(f.containerManager.readFileBinary).mockImplementationOnce(async (...args) => {
+      await read(...args);
+      return Buffer.from('not a bundle');
+    });
+
+    const result = await checkpointSandboxWorkspace({ ...f.args, sequence: 1 });
+
+    expect(result.error).toBeUndefined();
+    expect(result).toMatchObject({ promoted: true, materialized: true });
+    await expect(readFile(path.join(f.host, 'history-0.txt'), 'utf8')).resolves.toBe(
+      'sandbox edit\n',
+    );
+    // One rejected incremental transfer, then the complete history.
+    expect(f.transferred).toHaveLength(2);
+    expect(f.transferred[1]).toBeGreaterThanOrEqual(f.completeBundleBytes);
+  });
+
+  it('does not capture again when ownership is lost during an incremental import', async () => {
+    const f = await sourceWithHistory();
+    await writeFile(path.join(f.sandbox, 'history-0.txt'), 'sandbox edit\n');
+    // The quarantine ref appears when the host import completes.
+    const imported = path.join(f.host, '.git/refs/autopod-quarantine', path.basename(tmpRoot), '1');
+
+    const result = await checkpointSandboxWorkspace({
+      ...f.args,
+      sequence: 1,
+      assertCurrent: () => {
+        if (existsSync(imported)) throw new Error('Validation dispatch now unresolved');
+      },
+    });
+
+    expect(existsSync(imported)).toBe(true);
+    expect(result).toMatchObject({ promoted: false, materialized: false });
+    expect(result.error?.message).toContain('Validation dispatch now unresolved');
+    expect(f.transferred).toHaveLength(1);
+    await expect(readFile(path.join(f.host, 'history-0.txt'), 'utf8')).resolves.not.toBe(
+      'sandbox edit\n',
+    );
   });
 });
 

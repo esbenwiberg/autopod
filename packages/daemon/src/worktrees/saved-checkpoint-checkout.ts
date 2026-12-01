@@ -5,6 +5,7 @@ import { lstat, mkdir, realpath, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { AutopodError } from '@autopod/shared';
+import { IGNORED_GRAFT_FILE_ENV } from './graft-file-isolation.js';
 import { inspectAdoptionGit, safeAdoptionGit } from './source-adoption-git.js';
 
 export interface SavedCheckpointObjects {
@@ -38,7 +39,7 @@ function gitAt(cwd: string, assertCurrent: () => void, timeout = 120_000) {
         GIT_ALLOW_PROTOCOL: 'file',
         GIT_CONFIG_NOSYSTEM: '1',
         GIT_CONFIG_GLOBAL: '/dev/null',
-        GIT_GRAFT_FILE: '/dev/null',
+        ...IGNORED_GRAFT_FILE_ENV,
         GIT_OPTIONAL_LOCKS: '0',
         GIT_NO_LAZY_FETCH: '1',
         GIT_TERMINAL_PROMPT: '0',
