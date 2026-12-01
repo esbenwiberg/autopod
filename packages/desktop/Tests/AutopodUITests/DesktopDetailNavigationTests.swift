@@ -1,4 +1,5 @@
 import AppKit
+import AutopodClient
 import Observation
 import SwiftUI
 import Testing
@@ -50,6 +51,21 @@ import Testing
         defer { host.close() }
         let label = "Created \(createdAt.formatted(date: .abbreviated, time: .shortened))"
         try await host.wait { host.containsText(label) }
+    }
+
+    @Test(arguments: [true, false]) func completedResearchOpensResultInsteadOfPreview(redesign: Bool) async throws {
+        let inputs = DetailNavigationInputs()
+        inputs.pod.status = .complete
+        inputs.pod.completionPolicy = "accept-findings"
+        inputs.pod.hasWebUi = true
+        let json = #"{"generation":1,"cycle":0,"configDigest":"config","evidenceHash":"hash","readyAt":"now","summary":{"actualSummary":"Recorded conclusion","deviations":[]}}"#
+        inputs.pod.researchFindings = try JSONDecoder().decode(ResearchFindingsResponse.self, from: Data(json.utf8))
+        let host = LaunchComposerHost(DetailNavigationFixtureView(inputs: inputs), width: 800, redesign: redesign)
+        defer { host.close() }
+        try await host.wait { host.has("view-research-result") }
+        #expect(!host.containsText("Preview"))
+        try host.press("view-research-result")
+        try await host.wait { host.containsText("Show all files") }
     }
 
     @Test func closeKeepsSelectionAndCardReopensSamePodWithTabRetained() async throws {

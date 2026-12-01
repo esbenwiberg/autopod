@@ -46,7 +46,12 @@ public struct DesktopDesignPreview: View {
             configurationActions: configurationActions, isPresented: $showSettings,
             embedded: true, initialRoute: route))
       },
-      loadFiles: { _ in Self.fixtureFiles }, loadArtifacts: { _ in Self.fixtureFiles },
+      loadFiles: { _ in Self.fixtureFiles }, loadArtifacts: { id in
+        if id == "research-demo" {
+          return Self.decodeFixture([SessionFileEntry].self, "[{\"path\":\"findings.md\",\"size\":66,\"modified\":\(Date().timeIntervalSince1970 * 1000)}]")
+        }
+        return Self.fixtureFiles
+      },
       loadContent: { _, path in SessionFileContent(path: path, content: "# Recovery review\n\nSaved checkpoint restored before reconnecting.\n\n- No repeated side effects\n- Regression checks recorded", size: 130) },
       loadQuality: { id in Self.fixtureQuality(id) },
       loadCost: { id in PodCostBreakdownResponse(podId: id, model: "Codex", totalCostUsd: 1.84, inputTokens: 12000, outputTokens: 3400, segments: [PodCostSegment(bucket: "work", label: "Implementation", costUsd: 1.52, inputTokens: 10000, outputTokens: 2800, sourcePhases: ["worker"]), PodCostSegment(bucket: "validation", label: "Validation", costUsd: 0.32, inputTokens: 2000, outputTokens: 600, sourcePhases: ["review"])]) },
@@ -228,6 +233,9 @@ public struct DesktopDesignPreview: View {
 
   private static var fixtureActions: PodActions {
     var actions = PodActions.preview
+    actions.loadFindingsContent = { _, _, path in
+      SessionFileContent(path: path, content: "# Recovery findings\n\nRestore the saved checkpoint before reconnecting.", size: 66)
+    }
     actions.loadRetryState = { id, stage in decodeFixture(TaskRetryState.self, """
       {"taskId":"\(id)","stage":"\(stage)","admissionCount":0,"executedCount":0,"transientRetryCount":0,"interruptedCount":0,"authorizations":[],"telemetry":"unavailable"}
       """) }
@@ -267,7 +275,18 @@ public struct DesktopDesignPreview: View {
     {"podId":"\(id)","inspectionAvailability":"available","readCount":12,"editCount":3,"modifiedFileCount":3,"readEditRatio":4,"editsWithoutPriorRead":0,"userInterrupts":0,"editChurnCount":0,"tellsCount":0,"prFixAttempts":0,"validationPassed":true,"tokens":{"input":12000,"output":3400,"costUsd":1.84},"grade":"green","score":84,"model":"Codex"}
     """) }
 
+  private static var completedResearch: Pod {
+    var pod = Pod(id: "research-demo", status: .complete, branch: "research/recovery", profileName: "research",
+        task: "Investigate checkpoint recovery", model: "Codex", startedAt: Date().addingTimeInterval(-3600),
+        hasWebUi: true, briefTitle: "Investigate checkpoint recovery")
+    pod.completionPolicy = "accept-findings"
+    pod.researchFindings = decodeFixture(ResearchFindingsResponse.self,
+        #"{"generation":1,"cycle":0,"configDigest":"fixture","evidenceHash":"fixture","readyAt":"2026-10-17T10:00:00Z","summary":{"actualSummary":"Restore the saved checkpoint before reconnecting.","deviations":[]}}"#)
+    return pod
+  }
+
   static let pods: [Pod] = [
+    completedResearch,
     Pod(id: "retry-demo", status: .validated, branch: "fix/reconnect-retry", profileName: "backend",
         task: "Preserve active work when a daemon connection drops, then resume safely after reconnecting.", model: "Codex", startedAt: Date().addingTimeInterval(-1080),
         diffStats: DiffStats(added: 86, removed: 24, files: 3),

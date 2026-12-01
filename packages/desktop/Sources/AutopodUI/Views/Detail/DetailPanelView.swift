@@ -202,7 +202,7 @@ public struct DetailPanelView: View {
     private var isTerminalAvailable: Bool { pod.pod.agentMode == .interactive }
     private var activeTab: DetailTab { selectedTab == .series ? Self.defaultTab(for: pod) : selectedTab ?? Self.defaultTab(for: pod) }
     private var isEvidenceAvailable: Bool {
-        redesign || pod.hasWorktree
+        redesign || pod.completionPolicy == "accept-findings" || pod.hasWorktree
         || pod.pod.output == .artifact
         || !(pod.validationChecks?.proofOfWorkScreenshots?.isEmpty ?? true)
         || !(pod.validationChecks?.taskReviewScreenshots?.isEmpty ?? true)

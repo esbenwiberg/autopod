@@ -78,9 +78,14 @@ struct OverviewTab: View {
             VStack(alignment: .leading, spacing: 16) {
                 if pod.completionPolicy == "accept-findings" {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(pod.status == .complete ? "Accepted findings" : "Research findings").font(.headline)
+                        Text(pod.status == .complete ? "Research result" : "Research findings").font(.headline)
                         Text(pod.researchFindings?.summary.actualSummary ?? pod.taskSummary?.actualSummary ?? "Summary is not yet available.")
                             .textSelection(.enabled)
+                        if pod.status == .complete, pod.researchFindings != nil, let onOpenResearchReports {
+                            Button(action: onOpenResearchReports) {
+                                Label("View research result", systemImage: "doc.text")
+                            }.buttonStyle(.link).accessibilityIdentifier("view-research-result")
+                        }
                         if pod.status == .researchReady {
                             if let onOpenResearchReports {
                                 Button("Open reports", action: onOpenResearchReports)
@@ -91,7 +96,7 @@ struct OverviewTab: View {
                         if let accepted = pod.researchFindings?.acceptance {
                             Text("Accepted by \(accepted.actor["displayName"]?.string ?? accepted.actor["userId"]?.string ?? "human") at \(accepted.acceptedAt)").font(.caption)
                         }
-                    }
+                    }.padding(redesign ? 22 : 0)
                 }
                 if redesign { monitorCanvas } else { overviewStatusStrip; OperatorDisposalControls(pod: pod, actions: actions) }
 
@@ -211,7 +216,7 @@ struct OverviewTab: View {
 
     @ViewBuilder
     private var resourceCards: some View {
-                if !redesign && pod.hasWebUi {
+                if !redesign && showsAppPreview {
                     compactPreviewCard
                 }
 
@@ -468,7 +473,7 @@ struct OverviewTab: View {
                 metric("Process grade", quality.map { $0.score.map { "\($0)/100" } ?? $0.grade.capitalized } ?? "Not reported")
             }.padding(12)
                 .background(DesktopTheme.line.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
-            if pod.hasWebUi {
+            if showsAppPreview {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     VStack(alignment: .leading, spacing: 4) {
                         Label("Preview", systemImage: "macwindow").font(.subheadline.weight(.semibold))
@@ -699,8 +704,12 @@ struct OverviewTab: View {
 
     // MARK: - Preview polling
 
+    private var showsAppPreview: Bool {
+        pod.hasWebUi && !(pod.completionPolicy == "accept-findings" && pod.status == .complete)
+    }
+
     private var shouldPollPreview: Bool {
-        guard pod.hasWebUi, loadPreviewStatus != nil else { return false }
+        guard showsAppPreview, loadPreviewStatus != nil else { return false }
         switch pod.status {
         case .running, .validating, .validated, .awaitingInput, .paused: return true
         default: return false
