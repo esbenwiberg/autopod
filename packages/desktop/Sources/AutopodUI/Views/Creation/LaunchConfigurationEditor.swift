@@ -29,7 +29,7 @@ struct LaunchConfigurationEditor: View {
   private var backend: ConfigurationJSON? { actions.capabilities["execution"]?.array?.first { $0["target"]?.string == executionTarget } }
   private var nativeGoalAvailable: Bool {
     let main = context.details(.ai)["main"]
-    return actions.capabilities["nativeGoals"]?.array?.contains { $0["available"]?.bool == true && $0["runtime"]?.string == main?["runtime"]?.string && $0["accountId"]?.string == main?["providerAccountId"]?.string && $0["backend"]?.string == executionTarget } ?? false
+    return actions.capabilities["nativeGoals"]?.array?.contains { $0["available"]?.bool == true && $0["runtime"]?.string == main?["runtime"]?.string && $0["accountId"]?.string == main?["providerAccountId"]?.string && $0["backend"]?.string == executionTarget && ($0["scope"]?.string != "run-only" || $0["model"]?.string == main?["model"]?.string) } ?? false
   }
 
   var body: some View {

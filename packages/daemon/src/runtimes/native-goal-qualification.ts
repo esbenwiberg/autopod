@@ -28,6 +28,7 @@ const cancelObjective =
 export async function qualifyNativeGoal(input: {
   manager: ContainerManager;
   freshManager(): ContainerManager;
+  uninterrupted?: boolean;
   restart?:
     | {
         checkpoint(observation: NativeGoalObservation, identity: NativeGoalProcessIdentity): never;
@@ -207,7 +208,70 @@ export async function qualifyNativeGoal(input: {
     );
     return evidence.exitCode === 0;
   };
+  const cancel = async () => {
+    const next = await open();
+    await next.session.open(null);
+    if ((await next.session.start(cancelObjective, 3000)).state !== 'active')
+      throw new Error('QUALIFICATION_CANCEL_START_NOT_ACTIVE');
+    await next.session.clear();
+    if (await next.session.get()) throw new Error('QUALIFICATION_CLEAR_UNCONFIRMED');
+    await terminate(manager);
+    guard();
+  };
   try {
+    if (input.uninterrupted) {
+      let rootId: string | undefined;
+      const turns = new Set<string>();
+      const running = await open(async (event) => {
+        const params = event as { threadId?: unknown; turn?: { id?: unknown } } | undefined;
+        if (params?.threadId !== rootId || typeof params?.turn?.id !== 'string') return;
+        turns.add(params.turn.id);
+      });
+      rootId = await running.session.open(null);
+      if ((await running.session.start(qualificationObjective, 50_000)).state !== 'active')
+        throw new Error('QUALIFICATION_START_NOT_ACTIVE');
+      let released = false;
+      await observeUntil(running.session, async (value) => {
+        if (!released && turns.size >= 2 && (await marker(beforeFile, 'READY'))) {
+          await manager.writeFile(containerId, releaseFile, 'operator-release', { mode: 0o400 });
+          released = true;
+          input.recordProgress('uninterrupted-continuation-observed', { turns: turns.size });
+        }
+        return value.state === 'achieved';
+      });
+      if (!released || !(await marker(afterFile, 'DONE')))
+        throw new Error('QUALIFICATION_TERMINAL_OUTPUT_MISSING');
+      await terminate(manager);
+      const final = await running.session.reconcileUsage();
+      const tree = await inspectCodexGoalThreadUsage(manager, containerId, rootId);
+      if (
+        final?.state !== 'achieved' ||
+        !tree?.childThreads ||
+        !tree.childTokens ||
+        tree.rootTokens + tree.childTokens !== final.cumulativeTokens
+      )
+        throw new Error('QUALIFICATION_CHILD_USAGE_NOT_PROVEN');
+      input.recordProgress('terminal-marker-and-full-thread-usage-verified', {
+        observedTokens: final.cumulativeTokens,
+      });
+      await cancel();
+      return {
+        imageDigest: expected,
+        runtimeVersion: cliVersion,
+        model: input.model,
+        uninterruptedTurns: turns.size,
+        fullThreadTokens: final.cumulativeTokens,
+        ...tree,
+        checks: {
+          start: true,
+          continuation: true,
+          terminalEvidence: true,
+          cancellation: true,
+          fullThreadUsage: true,
+          confirmedTermination: true,
+        },
+      };
+    }
     const restarting = input.restart && 'recover' in input.restart ? input.restart : undefined;
     let threadId: string;
     if (restarting) {
@@ -310,14 +374,7 @@ export async function qualifyNativeGoal(input: {
     if (restarting && ledgerTokens !== tree.rootTokens + tree.childTokens)
       throw new Error('QUALIFICATION_LEDGER_USAGE_MISMATCH');
     input.recordProgress('terminal-marker-and-full-thread-usage-verified');
-    const cancel = await open();
-    await cancel.session.open(null);
-    if ((await cancel.session.start(cancelObjective, 3000)).state !== 'active')
-      throw new Error('QUALIFICATION_CANCEL_START_NOT_ACTIVE');
-    await cancel.session.clear();
-    if (await cancel.session.get()) throw new Error('QUALIFICATION_CLEAR_UNCONFIRMED');
-    await terminate(manager);
-    guard();
+    await cancel();
     return {
       imageDigest: expected,
       runtimeVersion: cliVersion,

@@ -20,24 +20,27 @@ import { openGoalQualificationReceipt } from './native-goal-qualification-receip
 import { openGoalQualificationState } from './native-goal-qualification-state.js';
 
 const absolutePath = z.string().refine(isAbsolute);
-const settingsSchema = z.strictObject({
-  dbPath: absolutePath,
-  secretsKeyPath: absolutePath,
-  receiptPath: absolutePath,
-  migrationsPath: absolutePath.optional(),
-  restartProof: z.boolean().default(false),
-  providerAccountId: z.string().regex(/^[a-z0-9._-]{1,80}$/),
-  image: z.string().regex(/^[a-z0-9-]+\.azurecr\.io\/autopod\/environment@sha256:[a-f0-9]{64}$/),
-  runtimeVersion: z.string().regex(/^\d+\.\d+\.\d+$/),
-  model: z.enum(['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-astra']),
-  sandbox: z.strictObject({
-    subscriptionId: z.string().uuid(),
-    resourceGroup: z.string().min(1),
-    location: z.string().min(1),
-    sandboxGroup: z.string().min(1),
-    readyDiskImageId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
-  }),
-});
+const settingsSchema = z
+  .strictObject({
+    dbPath: absolutePath,
+    secretsKeyPath: absolutePath,
+    receiptPath: absolutePath,
+    migrationsPath: absolutePath.optional(),
+    restartProof: z.boolean().default(false),
+    uninterruptedProof: z.boolean().default(false),
+    providerAccountId: z.string().regex(/^[a-z0-9._-]{1,80}$/),
+    image: z.string().regex(/^[a-z0-9-]+\.azurecr\.io\/autopod\/environment@sha256:[a-f0-9]{64}$/),
+    runtimeVersion: z.string().regex(/^\d+\.\d+\.\d+$/),
+    model: z.enum(['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-astra']),
+    sandbox: z.strictObject({
+      subscriptionId: z.string().uuid(),
+      resourceGroup: z.string().min(1),
+      location: z.string().min(1),
+      sandboxGroup: z.string().min(1),
+      readyDiskImageId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+    }),
+  })
+  .refine((value) => !(value.restartProof && value.uninterruptedProof));
 const EXECUTION_MS = 4 * 60_000;
 const CHECKPOINT_EXIT = 75;
 type Settings = z.infer<typeof settingsSchema>;
@@ -174,7 +177,11 @@ async function runStage(
                 settle: state.settle,
               },
       });
-      if (stage !== 'resume' || evidence.ledgerTokens === undefined)
+      if (
+        stage !== 'resume' ||
+        !('ledgerTokens' in evidence) ||
+        evidence.ledgerTokens === undefined
+      )
         throw new Error('QUALIFICATION_LEDGER_USAGE_MISMATCH');
       record({ stage: 'restart-proof', evidence });
     } finally {
@@ -310,6 +317,7 @@ async function main() {
       const evidence = await qualifyNativeGoal({
         manager,
         freshManager,
+        uninterrupted: config.uninterruptedProof,
         containerId: created,
         image: config.image,
         runtimeVersion: config.runtimeVersion,
@@ -323,7 +331,10 @@ async function main() {
           record({ stage: 'proof-progress', phase, ...counters });
         },
       });
-      record({ stage: 'protocol-proof', evidence });
+      record({
+        stage: config.uninterruptedProof ? 'uninterrupted-proof' : 'protocol-proof',
+        evidence,
+      });
     }
   } catch (error) {
     originalFailure = { error };

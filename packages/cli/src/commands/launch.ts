@@ -25,7 +25,7 @@ function summarize(config: EffectiveLaunchConfig): string {
     `Profile: ${profile}`,
     `AI: ${config.ai.main.runtime} / ${config.ai.main.model}`,
     `Execution: ${config.execution.target} / ${config.resolvedExecution.main.memoryGb} GB`,
-    `Intent: ${config.intent}`,
+    `Intent: ${config.intent}${config.nativeGoalRunOnly ? ' (single run; cannot resume)' : ''}`,
     `Completion: ${config.workflow.completion}`,
     `Task token limit: ${config.workflow.tokenBudget ?? 'off'}`,
     ...(config.work?.inputBundle

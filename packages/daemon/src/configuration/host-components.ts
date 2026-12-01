@@ -222,6 +222,7 @@ export function createHostConfigurationComponents(
     config: EffectiveLaunchConfig,
     route: ReturnType<typeof goalRoutes>[number],
     digest?: string,
+    scope: 'recoverable' | 'run-only' = 'recoverable',
   ) =>
     settings.nativeGoalEvidence.some(
       (record) =>
@@ -238,8 +239,12 @@ export function createHostConfigurationComponents(
             backend: config.execution.target,
             providerId: config.agentAccounts[route.providerAccountId]?.providerId ?? '',
             accountId: route.providerAccountId,
+            model: route.model,
+            environmentImageKey: config.resolvedEnvironment.imageKey,
           },
           [record],
+          false,
+          scope,
         ).available,
     );
   return createConfigurationComponents({
@@ -307,7 +312,7 @@ export function createHostConfigurationComponents(
           )
           .find((record) =>
             goalRoutes(config).every((route) =>
-              goalRouteAccepted(config, route, record.imageDigest),
+              goalRouteAccepted(config, route, record.imageDigest, 'run-only'),
             ),
           );
         let reference: string | null | undefined;
@@ -332,7 +337,16 @@ export function createHostConfigurationComponents(
             'GOAL_UNAVAILABLE',
             409,
           );
-        return reference;
+        const recoverable = goalRoutes(config).every((route) =>
+          goalRouteAccepted(config, route, digest),
+        );
+        return {
+          nativeGoalImage: reference,
+          ...(!recoverable &&
+          goalRoutes(config).every((route) => goalRouteAccepted(config, route, digest, 'run-only'))
+            ? { nativeGoalRunOnly: true as const }
+            : {}),
+        };
       },
       async assertCapabilities(config: EffectiveLaunchConfig) {
         if (config.intent === 'goal') {
@@ -347,7 +361,15 @@ export function createHostConfigurationComponents(
           const reference = config.nativeGoalImage;
           const digest = reference && nativeGoalImageDigest(reference, config.execution.target);
           for (const route of goalRoutes(config)) {
-            if ((reference && !digest) || !goalRouteAccepted(config, route, digest || undefined))
+            if (
+              (reference && !digest) ||
+              !goalRouteAccepted(
+                config,
+                route,
+                digest || undefined,
+                config.nativeGoalRunOnly && digest ? 'run-only' : 'recoverable',
+              )
+            )
               configurationError(
                 reference
                   ? `Native Goal is not qualified for the selected provider account and model on image ${digest ?? '(invalid digest)'}`

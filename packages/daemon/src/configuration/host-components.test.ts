@@ -213,6 +213,30 @@ describe('configuration host composition', () => {
           components.resolution,
         ),
       ).rejects.toMatchObject({ code: 'REVIEWER_IMAGE_UNAVAILABLE' });
+      const {
+        resume: _resume,
+        daemonRecovery: _daemonRecovery,
+        ...limited
+      } = record.checks as typeof record.checks & { resume?: true; daemonRecovery?: true };
+      settings.nativeGoalEvidence.splice(0, 1, {
+        ...record,
+        backend: 'sandbox',
+        runtime: 'codex',
+        scope: 'run-only',
+        model: 'gpt-6.1-sol',
+        environmentImageKey: frozen.resolvedEnvironment.imageKey,
+        checks: limited,
+      });
+      expect(await components.routes.capabilities()).toMatchObject({
+        nativeGoals: [{ scope: 'run-only', model: 'gpt-6.1-sol' }],
+      });
+      await expect(resolveLaunch(request, components.resolution)).resolves.toMatchObject({
+        nativeGoalImage: accepted,
+        nativeGoalRunOnly: true,
+      });
+      await expect(components.launchConfiguration.prepareEnvironment(frozen)).rejects.toMatchObject(
+        { code: 'GOAL_UNAVAILABLE' },
+      );
       recovery = false;
       expect(await components.routes.capabilities()).toMatchObject({ nativeGoals: [] });
       await expect(resolveLaunch(request, components.resolution)).rejects.toMatchObject({

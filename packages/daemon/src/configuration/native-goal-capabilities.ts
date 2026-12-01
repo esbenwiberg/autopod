@@ -29,8 +29,13 @@ export function nativeGoalCapabilities(
               backend,
               providerId: account.provider,
               accountId: account.id,
+              ...('scope' in record
+                ? { model: record.model, environmentImageKey: record.environmentImageKey }
+                : {}),
             },
             [record],
+            false,
+            'scope' in record ? 'run-only' : 'recoverable',
           ).available,
       );
       if (!accepted.length || !manager(backend).supportsExecRecovery) return [];
@@ -43,6 +48,7 @@ export function nativeGoalCapabilities(
         runtimeVersion: record.runtimeVersion,
         ...(record.environmentImageKey && { environmentImageKey: record.environmentImageKey }),
         evidenceId: record.evidenceId,
+        ...('scope' in record ? { scope: record.scope, model: record.model } : {}),
       }));
     }),
   );

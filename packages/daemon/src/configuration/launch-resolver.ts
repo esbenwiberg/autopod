@@ -62,7 +62,9 @@ export interface LaunchResolutionServices {
   executionCapabilities(
     target: EffectiveLaunchConfig['execution']['target'],
   ): Promise<ExecutionCapabilities>;
-  resolveNativeGoalImage?(config: EffectiveLaunchConfig): Promise<string>;
+  resolveNativeGoalImage?(
+    config: EffectiveLaunchConfig,
+  ): Promise<{ nativeGoalImage: string; nativeGoalRunOnly?: true }>;
   assertCapabilities(config: EffectiveLaunchConfig): Promise<void>;
   resolveCredentialReferences(
     config: EffectiveLaunchConfig,
@@ -555,7 +557,7 @@ async function resolve(
   config.revisions = [...revisions.values()].sort((a, b) => a.id.localeCompare(b.id, 'en'));
   config.credentialReferences = await services.resolveCredentialReferences(config);
   if (config.intent === 'goal' && services.resolveNativeGoalImage)
-    config.nativeGoalImage = await services.resolveNativeGoalImage(config);
+    Object.assign(config, await services.resolveNativeGoalImage(config));
   await services.assertCapabilities(config);
   services.store.assertCurrent(config.revisions);
   const { digest: _, ...body } = config;

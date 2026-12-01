@@ -239,6 +239,7 @@ public struct EffectiveLaunchPreview: Codable, Equatable, Sendable {
   public func encode(to encoder: Encoder) throws { var container = encoder.singleValueContainer(); try container.encode(fields) }
   public var digest: String { fields["digest"]?.string ?? "" }
   public var intent: String { fields["intent"]?.string ?? "task" }
+  public var nativeGoalRunOnly: Bool { fields["nativeGoalRunOnly"]?.bool == true }
   public var repositoryName: String { fields["repository"]?["config"]?["remote"]?.string ?? "Empty workspace" }
   public var mainModel: String { fields["ai"]?["main"]?["model"]?.string ?? "" }
   public var executionTarget: String { fields["resolvedExecution"]?["target"]?.string ?? "" }

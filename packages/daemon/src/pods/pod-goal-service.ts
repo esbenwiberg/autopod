@@ -263,8 +263,12 @@ export function createPodGoalService(options: PodGoalServiceOptions) {
           backend: pod.executionTarget,
           providerId: pod.providerIdSnapshot ?? '',
           accountId: pod.providerAccountIdSnapshot ?? '',
+          model: pod.model,
+          environmentImageKey: config.resolvedEnvironment?.imageKey,
         },
         options.evidence,
+        false,
+        config.nativeGoalRunOnly && config.nativeGoalImage ? 'run-only' : 'recoverable',
       );
       if (
         !capability.available ||
@@ -304,6 +308,12 @@ export function createPodGoalService(options: PodGoalServiceOptions) {
       if (recovering.has(pod.id))
         configurationError('Native Goal recovery is active', 'GOAL_ALREADY_RUNNING', 409);
       const goal = repository.get(pod.id);
+      if (config.nativeGoalRunOnly && goal?.fence)
+        configurationError(
+          'A run-only Native Goal cannot start a second attempt',
+          'GOAL_RESUME_UNAVAILABLE',
+          409,
+        );
       if (!goal || goal.objective !== config.task)
         configurationError(
           'Native Goal does not match the frozen launch',
