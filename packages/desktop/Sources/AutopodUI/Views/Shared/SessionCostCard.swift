@@ -10,6 +10,10 @@ public struct SessionCostCard: View {
         self.showResources = showResources || breakdown.resourceCost != nil
     }
 
+    var hasPhaseCostConflict: Bool {
+        breakdown.costEvidence?.diagnostics.contains { $0.code == "PHASE_COST_CONFLICT" } == true
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
@@ -49,6 +53,12 @@ public struct SessionCostCard: View {
                     .padding(.vertical, 9)
                     .help("Azure sandbox running vCPU and GiB at public active retail rates through the last observation. Excludes storage, transfer, grants, discounts and linked repairs. Partial estimates omit missing coverage; this is not an invoice. Cutoff: \(breakdown.resourceCost?.observationCutoff ?? "unavailable")")
                 }
+            }
+
+            if hasPhaseCostConflict {
+                Text("Saved phase amounts don't reconcile with the agent total. Unattributed spend is already included in the total.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             HStack(spacing: 14) {
