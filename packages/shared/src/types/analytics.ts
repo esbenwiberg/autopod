@@ -55,12 +55,23 @@ export interface QualityAnalyticsResponse {
 
 export interface CostAnalyticsResponse {
   costEvidence?: CostEvidence;
+  /** Azure active-compute estimates for sandbox pods completed in the selected window. */
+  sandboxCompute?: {
+    estimateUsd: number | null;
+    eligiblePodCount: number;
+    /** Includes partial estimates. */
+    usablePodCount: number;
+    partialPodCount: number;
+    unavailablePodCount: number;
+    /** Latest observation timestamp across eligible pods, including unusable observations. */
+    observationCutoff: string | null;
+  };
   telemetry?: {
     completeness: 'recorded' | 'partial';
     infrastructureCost: 'unavailable';
     diagnostics: Array<{ podId: string; field: string; code: 'invalid_json' | 'invalid_shape' }>;
   };
-  /** Total effective cost over the trailing window. */
+  /** Total effective model cost over the trailing window. */
   total: number;
   /** Length always equals `days` from the query. */
   sparkline: Array<{ day: string; costUsd: number }>;
