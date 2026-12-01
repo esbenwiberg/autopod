@@ -25,6 +25,11 @@ public enum CardDensity: String, CaseIterable {
 /// Two-state pod card: compact for fleet scanning, detailed for at-a-glance actions.
 /// Mix of A (status dots, shadows) and B (accent stripe, density).
 public struct SessionCardFinal: View {
+    var detailMenu: DetailPanelView?
+    var copyPasteboard: NSPasteboard { suppliedPasteboard ?? .general }
+    var suppliedPasteboard: NSPasteboard?
+    @Environment(\.daemonBaseURL) private var daemonURL
+    @State private var copied = false
     public let pod: Pod
     public var actions: PodActions
     public var density: CardDensity
@@ -105,7 +110,7 @@ public struct SessionCardFinal: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            OperatorDisposalControls(pod: pod, actions: actions).padding(10)
+            if !redesign { OperatorDisposalControls(pod: pod, actions: actions).padding(10) }
             if pod.fleetArchivedAt != nil {
                 Label("Archived · resources retained", systemImage: "archivebox")
                     .font(.caption).foregroundStyle(.secondary).padding(10)
@@ -231,6 +236,16 @@ public struct SessionCardFinal: View {
                     Label("Launch series from here", systemImage: "rectangle.3.group.fill")
                 }
             }
+            if redesign {
+                if let repository = repositories[pod.id] {
+                    Button("Filter by "+repository.name, systemImage: "folder") { filterRepository?(repository.id) }
+                        .accessibilityIdentifier("pod-repository-link-\(pod.id)")
+                }
+                if let url = pod.prUrl {
+                    Link("Open PR #\(url.lastPathComponent)", destination: url)
+                        .accessibilityIdentifier("pod-pr-link-\(pod.id)")
+                }
+            }
             Divider()
             if pod.fleetArchivedAt != nil {
                 Button("Restore to fleet", systemImage: "arrow.uturn.backward") {
@@ -278,41 +293,27 @@ public struct SessionCardFinal: View {
     private var redesignedCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 6) {
-                Circle().fill(DesktopTheme.statusColor(pod.status)).frame(width: 5, height: 5)
-                Text(pod.status.label.capitalized).font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(DesktopTheme.statusColor(pod.status))
-                    .lineLimit(1).layoutPriority(1)
+                HStack(spacing: 5) {
+                    Circle().frame(width: 5, height: 5)
+                    Text(pod.status.label.capitalized).font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(DesktopTheme.statusColor(pod.status))
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(DesktopTheme.statusColor(pod.status).opacity(0.14), in: Capsule())
                 Spacer(minLength: 0)
-                modeBadge
-                Text(pod.id).font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
-                Menu { cardMenuActions } label: { Image(systemName: "ellipsis") }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Pod actions")
+                let host = FleetExecutionHost(target: pod.executionTarget, daemon: daemonURL)
+                Image(systemName: host.symbol).foregroundStyle(.secondary)
+                    .accessibilityLabel(host.rawValue).help(host.rawValue)
+                (detailMenu ?? DetailPanelView(pod: pod, events: [], actions: actions, onSelectPod: selectPod)).actionsOnly()
             }
             Button { selectPod?(pod.id) } label: {
                 Text(pod.desktopTitle).font(.system(size: 14, weight: .semibold))
                     .lineLimit(density == .compact ? 1 : 2, reservesSpace: true)
                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(DesktopCardLinkStyle()).help(pod.desktopTitle)
-            if let repository = repositories[pod.id] {
-                Button { filterRepository?(repository.id) } label: {
-                    Label(repository.name, systemImage: "folder").font(.system(size: 11, weight: .medium))
-                        .lineLimit(1).truncationMode(.tail).foregroundStyle(DesktopTheme.accent)
-                }.buttonStyle(DesktopCardLinkStyle())
-                    .help("\(repository.label)\n" + (repository.isSnapshot ? "Filter by captured repository" : "Filter by current profile repository; original snapshot unavailable"))
-                    .accessibilityLabel("Filter by repository \(repository.label)")
-                    .accessibilityIdentifier("pod-repository-link-\(pod.id)")
-            } else {
-                Label(pod.desktopRepositoryPlaceholder, systemImage: "folder").font(.caption2).foregroundStyle(.secondary)
-            }
-            if let url = pod.prUrl {
-                Link(destination: url) {
-                    Label("PR #\(url.lastPathComponent)", systemImage: "arrow.up.right.square")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(DesktopTheme.accent)
-                }
-                .buttonStyle(DesktopCardLinkStyle())
-                .help("Open pull request: \(url.absoluteString)")
-                .accessibilityIdentifier("pod-pr-link-\(pod.id)")
+            if let receipt = pod.operatorDisposal {
+                Text("\(receipt.intent.capitalized) · \(receipt.state)").font(.caption).foregroundStyle(.secondary)
+                    .help("See History/Recovery for request details")
             }
             if let pendingControl { PendingControlNotice(kind: pendingControl, podId: pod.id) }
             if pod.queueLength > 0 {
@@ -331,19 +332,42 @@ public struct SessionCardFinal: View {
                 Text("Closed as failed").font(.caption2).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
-            VStack(spacing: 6) {
-                PodLifecycleRail(pod: pod)
+            VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("Autopod · \(pod.desktopLifecycleLabel)")
-                        .lineLimit(1)
-                    Spacer(minLength: 2)
-                    Text(pod.desktopMilestoneToken ?? "No report").fontDesign(.monospaced)
-                        .help(pod.phase?.description ?? "The agent has not reported a milestone")
-                }.font(.system(size: 10)).foregroundStyle(.secondary)
-            }
+                    Text("MILESTONE").tracking(0.7)
+                    Spacer()
+                    Text(pod.desktopMilestoneToken.map { String($0.dropFirst()) } ?? "Not reported").monospacedDigit()
+                }.font(.caption2).foregroundStyle(.secondary)
+                if let phase = pod.phase, pod.desktopMilestoneToken != nil {
+                    if phase.total <= 12 {
+                        HStack(spacing: 4) {
+                            ForEach(0..<phase.total, id: \.self) { i in
+                                Capsule().fill(i + 1 == phase.current ? DesktopTheme.statusColor(pod.status) : i < phase.current ? DesktopTheme.accent : DesktopTheme.line).frame(height: 4)
+                            }
+                        }.accessibilityHidden(true)
+                    } else { ProgressView(value: Double(phase.current), total: Double(phase.total)) }
+                }
+                if let note = pod.desktopMilestoneNote {
+                    Text(note).font(.caption).lineLimit(2).help(note)
+                }
+            }.padding(9).background(DesktopTheme.canvas, in: RoundedRectangle(cornerRadius: 7))
             HStack(spacing: 4) {
-                Text(pod.desktopCardMetadata).lineLimit(1).truncationMode(.tail)
-                    .help(pod.desktopCardMetadata)
+                Button {
+                    copyPasteboard.clearContents()
+                    copied = copyPasteboard.setString(pod.id, forType: .string)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(pod.id).fontDesign(.monospaced).lineLimit(1).truncationMode(.middle)
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    }
+                }.buttonStyle(.plain).help(copied ? "Copied" : "Copy pod name")
+                    .accessibilityLabel("Copy \(pod.id)")
+                    .accessibilityIdentifier("fleet-copy-\(pod.id)")
+                    .task(id: copied) {
+                        guard copied else { return }
+                        try? await Task.sleep(for: .seconds(2))
+                        if !Task.isCancelled { copied = false }
+                    }
                 Spacer(minLength: 4)
                 TimelineView(.periodic(from: .now, by: 60)) { context in
                     Text(pod.desktopActiveDuration(at: context.date)).fixedSize()

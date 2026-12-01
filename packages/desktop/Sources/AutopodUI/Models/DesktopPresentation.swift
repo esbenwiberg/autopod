@@ -68,7 +68,42 @@ enum DesktopLifecycleStage: String, CaseIterable, Sendable {
     case merging = "Merging", complete = "Complete"
 }
 
+/// A local target runs on the daemon's Docker host, not necessarily this Mac.
+enum FleetExecutionHost: String {
+    case sandbox = "Azure sandbox", vm = "VM Docker", local = "Local Docker"
+    case docker = "Docker · host unknown", unknown = "Execution host unknown"
+
+    init(target: String?, daemon: URL?) {
+        switch target {
+        case "sandbox": self = .sandbox
+        case "local":
+            switch daemon?.host?.lowercased() {
+            case "localhost", "127.0.0.1", "::1", "[::1]": self = .local
+            case "autopod-daemon-ewi.swedencentral.cloudapp.azure.com": self = .vm
+            default: self = .docker
+            }
+        default: self = .unknown
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .sandbox: "cloud"
+        case .vm: "server.rack"
+        case .local: "laptopcomputer"
+        case .docker: "shippingbox"
+        case .unknown: "questionmark.circle"
+        }
+    }
+}
+
 extension Pod {
+    var desktopMilestoneNote: String? {
+        [status == .failed ? errorSummary : nil, latestActivity, phase?.description]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+    }
+
     var desktopCardMetadata: String {
         let name = profileName.trimmingCharacters(in: .whitespacesAndNewlines)
         let opaque = UUID(uuidString: name) != nil

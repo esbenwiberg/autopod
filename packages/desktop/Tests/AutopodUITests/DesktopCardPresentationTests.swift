@@ -39,6 +39,29 @@ private func cardPod(status: PodStatus = .mergePending) -> Pod {
     #expect(pod.desktopCardMetadata == "claude-opus-5-5")
 }
 
+@Test func fleetHostUsesDaemonPlacementForDockerOnly() {
+    let vm = URL(string: "https://autopod-daemon-ewi.swedencentral.cloudapp.azure.com")
+    let local = URL(string: "http://127.0.0.1:3100")
+    #expect(FleetExecutionHost(target: "sandbox", daemon: local) == .sandbox)
+    #expect(FleetExecutionHost(target: "local", daemon: vm) == .vm)
+    #expect(FleetExecutionHost(target: "local", daemon: local) == .local)
+    #expect(FleetExecutionHost(target: "local", daemon: nil) == .docker)
+    #expect(FleetExecutionHost(target: nil, daemon: vm) == .unknown)
+}
+
+@Test func milestoneCardPrefersFailureReasonOnlyForFailedPod() {
+    var pod = cardPod(status: .failed)
+    pod.errorSummary = "Build failed"
+    pod.latestActivity = "Compiling"
+    pod.phase = PhaseProgress(current: 2, total: 4, description: "Implementation")
+    #expect(pod.desktopMilestoneNote == "Build failed")
+    pod.status = .running
+    #expect(pod.desktopMilestoneNote == "Compiling")
+    pod.status = .complete
+    pod.latestActivity = "  "
+    #expect(pod.desktopMilestoneNote == "Implementation")
+}
+
 @Test func activeCardTimeFreezesWhileWaitingAndAfterCompletion() {
     var pod = cardPod()
     for status in [PodStatus.paused, .awaitingInput, .mergePending, .complete, .failed, .killed] {
@@ -113,9 +136,28 @@ private func cardPod(status: PodStatus = .mergePending) -> Pod {
     }
 }
 
+@MainActor @Test func milestoneFooterCopiesExactPodWithoutOpeningDetail() async throws {
+    let pod = cardPod(status: .failed)
+    let clipboard = NSPasteboard.withUniqueName()
+    defer { clipboard.releaseGlobally() }
+    var card = SessionCardFinal(pod: pod)
+    card.suppliedPasteboard = clipboard
+    var selected: String?
+    let host = LaunchComposerHost(card.environment(\.desktopPodSelection, { selected = $0 }), width: 250)
+    defer { host.close() }
+    try await host.wait { host.has("fleet-actions-\(pod.id)") && host.enabled("fleet-copy-\(pod.id)") }
+    #expect(!host.has("pod-control-kill-\(pod.id)") && !host.has("pod-control-delete-\(pod.id)"))
+    try host.press("fleet-copy-\(pod.id)")
+    try await host.wait { clipboard.string(forType: .string) == pod.id }
+    #expect(selected == nil)
+}
+
 @MainActor @Test func desktopCardRendersAtNarrowAndWideSizes() throws {
     NSApplication.shared.finishLaunching()
-    let pod = cardPod()
+    var pod = cardPod(status: .failed)
+    pod.phase = PhaseProgress(current: 2, total: 4, description: "Implementing")
+    pod.errorSummary = "Validation stopped at build"
+    pod.executionTarget = "sandbox"
     let repository = try #require(DesktopRepository.resolve(pod, profiles: []))
     for dark in [false, true] {
         for width in [250.0, 420.0] {

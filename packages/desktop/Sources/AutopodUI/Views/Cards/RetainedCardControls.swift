@@ -27,7 +27,7 @@ struct RetainedCardControls: View {
         .help("End execution without reclaiming storage.")
         .accessibilityIdentifier("pod-control-stop-retain-\(pod.id)")
     }
-    Button("Delete & free resources…") { route = .freeStorage }
+    Button("Review retained storage…") { route = .freeStorage }
       .help("Inspect retained Docker and host targets. Opening this does not delete anything.")
       .accessibilityIdentifier("pod-control-cleanup-retained-\(pod.id)")
   }
