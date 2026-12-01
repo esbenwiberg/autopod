@@ -122,6 +122,9 @@ export function resolveLaunchExecutionSettings(
     lintCommand: setup?.lintCommand ?? null,
     lintTimeout: setup?.lintTimeout ?? null,
     sastCommand: setup?.sastCommand ?? null,
+    ...(setup?.dependencyAudit && {
+      dependencyAudit: { tool: 'npm', failOn: setup.dependencyAudit.failOn ?? 'never' },
+    }),
     sastTimeout: setup?.sastTimeout ?? null,
     mergePollIntervalSec: flow.mergePollIntervalSec,
     preflightConflictPolicy: flow.preflightConflictPolicy,

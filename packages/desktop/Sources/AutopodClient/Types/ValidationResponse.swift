@@ -1,5 +1,25 @@
 import Foundation
 
+// Decode only the audit setting and its provenance from the frozen launch.
+struct FrozenDependencyAuditConfiguration: Decodable {
+  struct Repository: Decodable {
+    struct Setup: Decodable {
+      struct Audit: Decodable { let tool: String }
+      let dependencyAudit: Audit?
+    }
+    let setup: Setup
+  }
+  struct Origin: Decodable { let source: String }
+  let repository: Repository?
+  let provenance: [String: Origin]?
+
+  var enabled: Bool? {
+    guard let setup = repository?.setup else { return nil }
+    if let audit = setup.dependencyAudit { return audit.tool == "npm" ? true : nil }
+    return provenance?["repository.setup.dependencyAudit"]?.source == "default" ? false : nil
+  }
+}
+
 public struct ValidationPhaseEstimateResponse: Codable, Sendable {
   public let durationMs: Int
   public let sampleCount: Int
@@ -123,6 +143,7 @@ public struct ValidationResponse: Codable, Sendable {
   public let test: TestResultResponse?
   public let lint: LintResultResponse?
   public let sast: SastResultResponse?
+  public let dependencyAudit: DependencyAuditResponse?
   public let factValidation: FactValidationResponse?
   public let taskReview: TaskReviewResponse?
   public let advisoryBrowserQa: AdvisoryBrowserQaResponse?
@@ -134,6 +155,22 @@ public struct ValidationResponse: Codable, Sendable {
   public let infrastructureFailure: ValidationInfrastructureFailureResponse?
   public let overall: String  // "pass" | "fail"
   public let duration: Int
+}
+
+public struct DependencyAuditResponse: Codable, Sendable {
+  public let status: String
+  public let failOn: String
+  public let thresholdFailed: Bool
+  public let highestSeverity: String?
+  public let totalFindings: Int
+  public let findings: [DependencyAuditFindingResponse]
+}
+
+public struct DependencyAuditFindingResponse: Codable, Sendable {
+  public let package: String
+  public let severity: String
+  public let advisories: [String]
+  public let fix: String
 }
 
 public struct StoredValidationResponse: Codable, Sendable, Identifiable {

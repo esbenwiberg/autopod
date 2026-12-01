@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import { AutopodError, parseSpecContract } from '@autopod/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ExecInterruptedError } from '../containers/exec-exit-evidence.js';
-import type { ContainerManager, ExecOptions } from '../interfaces/container-manager.js';
+import type { ContainerManager, ExecOptions, ExecResult } from '../interfaces/container-manager.js';
 import type {
   ValidationEngineConfig,
   ValidationPhaseCallbacks,
@@ -119,6 +119,248 @@ function getAdvisoryBrowserQaRunner(engine: ReturnType<typeof createLocalValidat
   }
   return runner;
 }
+
+describe('dependency-audit-acceptance', () => {
+  const command = 'npm audit --json --audit-level=low';
+  const pass = { stdout: '', stderr: '', exitCode: 0 };
+  const high = {
+    name: '@example/direct',
+    severity: 'high',
+    via: [
+      {
+        source: 123,
+        url: 'https://github.com/advisories/GHSA-abcd-efgh-ijkl',
+        title: 'fixture-secret-payload',
+      },
+    ],
+    fixAvailable: false,
+  };
+  const low = {
+    name: 'transitive',
+    severity: 'low',
+    via: ['@example/direct'],
+    fixAvailable: { name: 'transitive', version: '2.0.0', isSemVerMajor: true },
+  };
+  function report(entries: Array<{ name: string; severity: string; via: unknown[] }>): ExecResult {
+    const counts = Object.fromEntries(
+      ['info', 'low', 'moderate', 'high', 'critical'].map((severity) => [
+        severity,
+        entries.filter((entry) => entry.severity === severity).length,
+      ]),
+    );
+    return {
+      stdout: JSON.stringify({
+        auditReportVersion: 2,
+        vulnerabilities: Object.fromEntries(entries.map((entry) => [entry.name, entry])),
+        metadata: { vulnerabilities: { ...counts, total: entries.length } },
+      }),
+      stderr: '',
+      exitCode: entries.length > 0 ? 1 : 0,
+    };
+  }
+  function fixture(runAudit: () => ExecResult, sastExit = 0) {
+    const execInContainer = vi.fn(async (_id: string, argv: string[], _options?: ExecOptions) => {
+      if (argv.at(-1) === command) return runAudit();
+      if (argv.at(-1) === 'secret-scan') return { ...pass, exitCode: sastExit };
+      return pass;
+    });
+    const reviewerExecutor = vi.fn(async () => ({
+      stdout: JSON.stringify({ status: 'pass', reasoning: 'Fixture review complete', issues: [] }),
+    }));
+    const config: ValidationEngineConfig = {
+      podId: 'audit-fixture',
+      containerId: 'container-fixture',
+      previewUrl: '',
+      startCommand: '',
+      buildCommand: '',
+      buildWorkDir: 'app',
+      healthPath: '/',
+      healthTimeout: 1,
+      smokePages: [],
+      hasWebUi: false,
+      attempt: 1,
+      task: 'Validate audit fixture',
+      diff: 'diff --git a/proof.txt b/proof.txt\n@@ -0,0 +1 @@\n+proof\n',
+      validationSetupCommand: 'prepare-lockfile',
+      sastCommand: 'secret-scan',
+      extraExecEnv: { npm_config_registry: 'https://registry.fixture.test/' },
+      dependencyAudit: { tool: 'npm' },
+      contract: {
+        contractVersion: 1,
+        title: 'Audit fixture',
+        dependsOn: [],
+        scenarios: [],
+        humanReview: [],
+        requiredFacts: [
+          {
+            id: 'proof',
+            proves: [],
+            kind: 'custom-command',
+            artifact: { path: 'proof.txt', change: 'touch' },
+            command: 'check-proof',
+          },
+        ],
+      },
+      reviewerExecutor,
+      reviewerModel: 'claude-sonnet-4-6',
+    };
+    const engine = createLocalValidationEngine({ execInContainer } as unknown as ContainerManager);
+    return { engine, execInContainer, config, reviewerExecutor };
+  }
+
+  it('runs the fixed command after setup and records clean evidence on each attempt', async () => {
+    const audit = vi.fn(() => report([]));
+    const { engine, config, execInContainer, reviewerExecutor } = fixture(audit);
+    const off = await engine.validate({ ...config, dependencyAudit: undefined });
+    expect(off).not.toHaveProperty('dependencyAudit');
+    expect(audit).not.toHaveBeenCalled();
+    for (const attempt of [1, 2]) {
+      const result = await engine.validate({ ...config, attempt });
+      expect(result.dependencyAudit).toMatchObject({ status: 'clean', failOn: 'never' });
+      expect(result.overall).toBe('pass');
+      expect(result.factValidation?.status).toBe('pass');
+      expect(result.taskReview?.status).toBe('pass');
+    }
+    expect(audit).toHaveBeenCalledTimes(2);
+    expect(reviewerExecutor).toHaveBeenCalledTimes(3);
+    const calls = execInContainer.mock.calls;
+    const index = calls.findIndex(([, argv]) => argv.at(-1) === command);
+    expect(index).toBeGreaterThan(
+      calls.findIndex(([, argv]) => argv.at(-1) === 'prepare-lockfile'),
+    );
+    expect(calls[index]?.[2]).toMatchObject({
+      cwd: '/workspace/app',
+      timeout: 30_000,
+      maxOutputBytes: 2 * 1024 * 1024,
+      requireObservedExit: true,
+      env: config.extraExecEnv,
+    });
+  });
+
+  it.each([
+    'never',
+    'critical',
+    'high',
+    'moderate',
+    'low',
+  ] as const)('honors threshold %s with an exit-1 report even without a fix', async (failOn) => {
+    const { engine, config, reviewerExecutor } = fixture(() =>
+      report([
+        high,
+        low,
+        {
+          name: 'unknown-fix',
+          severity: 'moderate',
+          via: [{ source: 789 }],
+        },
+      ]),
+    );
+    const result = await engine.validate({ ...config, dependencyAudit: { tool: 'npm', failOn } });
+    const blocked = failOn !== 'never' && failOn !== 'critical';
+    expect(result.dependencyAudit).toMatchObject({
+      status: 'findings',
+      highestSeverity: 'high',
+      thresholdFailed: blocked,
+      totalFindings: 3,
+      findings: [
+        {
+          package: high.name,
+          severity: 'high',
+          advisories: ['GHSA-abcd-efgh-ijkl'],
+          fix: 'none_reported',
+        },
+        { package: 'unknown-fix', severity: 'moderate', advisories: ['npm:789'], fix: 'unknown' },
+        { package: low.name, severity: 'low', advisories: [], fix: 'available' },
+      ],
+    });
+    expect(JSON.stringify(result)).not.toContain('fixture-secret-payload');
+    expect(result.overall).toBe(blocked ? 'fail' : 'pass');
+    expect(result.factValidation?.status).toBe(blocked ? 'skip' : 'pass');
+    expect(reviewerExecutor).toHaveBeenCalledTimes(blocked ? 0 : 1);
+  });
+
+  it('evaluates a finding beyond the display limit', async () => {
+    const packages = Array.from({ length: 60 }, (_, index) => ({ ...low, name: `low-${index}` }));
+    const { engine, config } = fixture(() =>
+      report([...packages, { ...high, severity: 'critical' }]),
+    );
+    const result = await engine.validate({
+      ...config,
+      dependencyAudit: { tool: 'npm', failOn: 'critical' },
+    });
+    expect(result.dependencyAudit).toMatchObject({ totalFindings: 61, thresholdFailed: true });
+    expect(result.dependencyAudit?.findings).toHaveLength(50);
+  });
+
+  it.each([
+    [
+      'registry error',
+      () => ({
+        ...pass,
+        exitCode: 1,
+        stdout: '{"error":{"code":"E401","detail":"fixture-secret-payload"}}',
+      }),
+    ],
+    ['missing lockfile', () => ({ ...pass, exitCode: 1, stdout: '{"error":{"code":"ENOLOCK"}}' })],
+    ['missing npm', () => ({ ...pass, exitCode: 127 })],
+    ['malformed report', () => ({ ...pass, stdout: '{"auditReportVersion":2' })],
+    ['unknown report version', () => ({ ...pass, stdout: '{"auditReportVersion":3}' })],
+    [
+      'settled timeout',
+      () => {
+        throw new ExecInterruptedError({
+          cause: 'timeout',
+          cleanup: 'confirmed',
+          observedExitCode: 143,
+        });
+      },
+    ],
+  ] as const)('records %s as incomplete while running Facts and Review', async (_label, run) => {
+    const { engine, config, reviewerExecutor } = fixture(run);
+    const result = await engine.validate({
+      ...config,
+      dependencyAudit: { tool: 'npm', failOn: 'low' },
+    });
+    expect(result.dependencyAudit).toMatchObject({ status: 'incomplete', thresholdFailed: false });
+    expect(JSON.stringify(result)).not.toContain('fixture-secret-payload');
+    expect(result.factValidation?.status).toBe('pass');
+    expect(reviewerExecutor).toHaveBeenCalledOnce();
+    expect(result.overall).toBe('pass');
+  });
+
+  it('keeps SAST failure and unverified audit execution blocking', async () => {
+    const sast = fixture(() => report([]), 1);
+    const sastResult = await sast.engine.validate(sast.config);
+    expect(sastResult).toMatchObject({
+      overall: 'fail',
+      sast: { status: 'fail' },
+      factValidation: { status: 'skip' },
+    });
+    expect(sast.reviewerExecutor).not.toHaveBeenCalled();
+
+    const unknown = fixture(() => {
+      throw new ExecInterruptedError();
+    });
+    const result = await unknown.engine.validate(unknown.config);
+    expect(result).toMatchObject({
+      overall: 'fail',
+      factValidation: { status: 'skip' },
+      infrastructureFailure: { phase: 'dependency-audit', code: 'EXEC_EXIT_UNVERIFIED' },
+    });
+    expect(unknown.reviewerExecutor).not.toHaveBeenCalled();
+  });
+
+  it('does not continue after cancellation during a settled audit', async () => {
+    const controller = new AbortController();
+    const { engine, config, reviewerExecutor } = fixture(() => {
+      controller.abort();
+      return report([]);
+    });
+    const result = await engine.validate(config, undefined, controller.signal);
+    expect(result.overall).toBe('fail');
+    expect(reviewerExecutor).not.toHaveBeenCalled();
+  });
+});
 
 describe('artifactChangeSatisfied', () => {
   const diff = `diff --git a/Client/src/Foo.ts b/Client/src/Foo.ts

@@ -111,6 +111,11 @@ export function createValidationProgress(deps: ValidationProgressDependencies): 
           eventBus.emit({ ...base, lintResult: phaseResult as LintResult });
         } else if (phase === 'sast') {
           eventBus.emit({ ...base, sastResult: phaseResult as SastResult });
+        } else if (phase === 'dependency-audit') {
+          eventBus.emit({
+            ...base,
+            dependencyAuditResult: phaseResult as ValidationResult['dependencyAudit'],
+          });
         } else if (phase === 'health') {
           eventBus.emit({ ...base, healthResult: phaseResult as HealthResult });
         } else if (phase === 'pages') {

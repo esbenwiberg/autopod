@@ -1652,6 +1652,40 @@
       "options": {}
     },
     {
+      "id": "repository.setup.dependencyAudit.tool",
+      "title": "Dependency audit tool",
+      "summary": "Check npm dependencies during normal pod validation.",
+      "whenToUse": "Enable this for a project that has an npm lockfile in its validation working directory.",
+      "behavior": "Runs npm audit after setup using the pod's registry and network settings. Keep source and secret checks such as Gitleaks in the SAST command.",
+      "defaultBehavior": "Off when the dependencyAudit setting is omitted.",
+      "impact": "The selected tool is frozen at launch. Results appear in Validation and Readiness Security.",
+      "example": "{ \"dependencyAudit\": { \"tool\": \"npm\" } }",
+      "paths": ["setups[].dependencyAudit.tool"],
+      "areas": ["repository.sections.validation"],
+      "options": {
+        "npm": "Run npm audit against the current lockfile."
+      }
+    },
+    {
+      "id": "repository.setup.dependencyAudit.failOn",
+      "title": "Fail validation at",
+      "summary": "Choose the minimum confirmed npm finding severity that fails validation.",
+      "whenToUse": "Choose a threshold when dependency findings should be a required validation gate.",
+      "behavior": "Any confirmed finding at or above the threshold fails validation, regardless of fix availability. High or critical findings and incomplete reports require human review for approval.",
+      "defaultBehavior": "Never when failOn is omitted.",
+      "impact": "The selected threshold is frozen at launch.",
+      "example": "{ \"dependencyAudit\": { \"tool\": \"npm\", \"failOn\": \"high\" } }",
+      "paths": ["setups[].dependencyAudit.failOn"],
+      "areas": ["repository.sections.validation"],
+      "options": {
+        "never": "Keep all confirmed findings advisory.",
+        "critical": "Fail on critical findings.",
+        "high": "Fail on high and critical findings.",
+        "moderate": "Fail on moderate, high and critical findings.",
+        "low": "Fail on low, moderate, high and critical findings."
+      }
+    },
+    {
       "id": "repository.setup.buildCommand",
       "title": "Build command",
       "summary": "Compile or build the selected project.",

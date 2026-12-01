@@ -69,6 +69,7 @@ export interface PodExecutionSettings {
   lintCommand?: string | null;
   lintTimeout?: number | null;
   sastCommand?: string | null;
+  dependencyAudit?: import('@autopod/shared').RepositorySetup['dependencyAudit'];
   sastTimeout?: number | null;
   mergePollIntervalSec?: number | null;
   preflightConflictPolicy?: 'warn' | 'block' | null;

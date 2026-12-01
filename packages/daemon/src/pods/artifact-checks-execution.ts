@@ -44,6 +44,8 @@ export function createArtifactChecksExecution(deps: {
   return async (input) => {
     const { pod, launch, assertCurrent, record } = input;
     const profile = deps.executionForPod(pod);
+    if (profile.dependencyAudit)
+      artifactChecksError('Configured dependency audit requires normal pod validation');
     await deps.assertCapabilities(launch);
     assertCurrent();
     const image = await deps.prepareEnvironment(launch);

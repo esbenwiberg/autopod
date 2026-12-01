@@ -42,6 +42,7 @@ export async function captureValidationRetryIdentity(
       test: config.testCommand,
       lint: config.lintCommand,
       sast: config.sastCommand,
+      dependencyAudit: config.dependencyAudit,
       workDir: config.buildWorkDir,
       ...(config.browserFactExecution ? { browserFactExecution: config.browserFactExecution } : {}),
       timeouts: [config.buildTimeout, config.testTimeout, config.lintTimeout, config.sastTimeout],
