@@ -90,15 +90,22 @@ describe('GET /scheduled-jobs/analytics', () => {
       `).run();
       db.prepare("INSERT INTO task_history_deletions VALUES ('failed', ?)").run(date(1));
       db.prepare("DELETE FROM pods WHERE id = 'failed'").run();
-      db.prepare(`
+      const launch = db.prepare(`
         INSERT INTO pod_launch_snapshots (pod_id, digest, payload, request_digest, created_at)
-        VALUES ('linked', 'digest', ?, 'request', ?)
-      `).run(
+        VALUES (?, 'digest', ?, 'request', ?)
+      `);
+      launch.run(
+        'linked',
         JSON.stringify({
           origin: { kind: 'schedule', jobId: 'due', runKey: 'same-occurrence' },
           task: 'private launch payload',
         }),
         date(2),
+      );
+      launch.run(
+        'old',
+        JSON.stringify({ origin: { kind: 'schedule', jobId: 'due', runKey: 'old-pod' } }),
+        date(8),
       );
       const report = db.prepare(`
         INSERT INTO scheduled_scan_reports
@@ -107,6 +114,7 @@ describe('GET /scheduled-jobs/analytics', () => {
       `);
       report.run('linked-report', 'same-occurrence', 'complete', date(2));
       report.run('report-only', 'another-occurrence', 'incomplete', date(1));
+      report.run('report-with-old-pod', 'old-pod', 'incomplete', date(1));
       report.run('old-report', 'old-occurrence', 'complete', date(8));
       const decision = db.prepare(`
         INSERT INTO scheduled_scan_triage
@@ -145,7 +153,7 @@ describe('GET /scheduled-jobs/analytics', () => {
           ],
           scanReports: [
             { status: 'complete', count: 1 },
-            { status: 'incomplete', count: 1 },
+            { status: 'incomplete', count: 2 },
           ],
           linkedReports: 1,
           reviewDecisions: [

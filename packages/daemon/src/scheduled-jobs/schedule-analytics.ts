@@ -46,6 +46,7 @@ export function readScheduleAnalytics(db: Database.Database, days: number, now =
     WHERE json_extract(s.payload, '$.origin.kind') = 'schedule'
       AND json_extract(s.payload, '$.derivation.kind') IS NULL
       AND NOT EXISTS (SELECT 1 FROM scheduled_scan_repairs repair WHERE repair.pod_id = p.id)
+      AND p.created_at >= @since AND p.created_at <= @asOf
       AND r.created_at >= @since AND r.created_at <= @asOf
   `)
     .get(window) as { count: number };
