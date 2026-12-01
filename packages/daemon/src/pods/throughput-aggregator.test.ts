@@ -90,6 +90,229 @@ describe('computeThroughputAnalytics', () => {
     db.close();
   });
 
+  it('reports observed delivery waits and deduplicates retained task recovery evidence', () => {
+    const origin = Date.now() - 3_600_000 * 3;
+    const at = (minute: number) => new Date(origin + minute * 60_000).toISOString();
+    const member = (id: string, root: string, created: number, status = 'complete') => {
+      insertPod(db, { id, createdAt: at(created), completedAt: at(60), status });
+      if (id === root) {
+        db.prepare('INSERT INTO logical_tasks VALUES (?, ?, ?)').run(root, id, at(created));
+      }
+      db.prepare('INSERT INTO task_executions VALUES (?, ?, ?, ?, ?)').run(
+        id,
+        `exec-${id}`,
+        root,
+        id === root ? null : root,
+        at(created),
+      );
+    };
+    const history = (podId: string, initial: string, changes: Array<[number, string]>) => {
+      let previous = initial;
+      for (const [minute, status] of changes) {
+        insertStatusEvent(db, podId, status, at(minute), previous);
+        previous = status;
+      }
+    };
+    const run = (id: string, podId: string, from: number, to: number, category: string | null) => {
+      db.prepare(`INSERT INTO task_agent_runs
+        (id, pod_id, generation, cycle, binding, started_at, ended_at, outcome, failure_category)
+        VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)`).run(
+        id,
+        podId,
+        from,
+        JSON.stringify({ version: 2, resource: { executionTarget: 'local', containerId: podId } }),
+        at(from),
+        at(to),
+        category ? 'failed' : 'completed',
+        category,
+      );
+    };
+    const retryValidation = (id: string, root: string) => {
+      const attempt = db.prepare(`INSERT INTO task_retry_attempts
+        (id, task_id, pod_id, execution_id, generation, stage, identity, binding_hash,
+          retry_kind, previous_failure_id, admitted_at, not_before, started_at, ended_at, outcome)
+        VALUES (?, ?, ?, ?, 1, 'validation', '{}', 'binding', ?, ?, ?, ?, ?, ?, ?)`);
+      attempt.run(
+        `${id}-failure`,
+        root,
+        id,
+        `exec-${id}`,
+        null,
+        null,
+        at(20),
+        at(20),
+        at(20),
+        at(22),
+        'transient',
+      );
+      attempt.run(
+        `${id}-pass`,
+        root,
+        id,
+        `exec-${id}`,
+        'transient',
+        `${id}-failure`,
+        at(28),
+        at(28),
+        at(28),
+        at(30),
+        'pass',
+      );
+    };
+
+    member('root', 'root', 0);
+    member('repair', 'root', 3);
+    db.prepare("UPDATE pods SET launch_config_digest = 'fix-digest' WHERE id = 'repair'").run();
+    db.prepare(`INSERT INTO task_history_pod_launch_snapshots
+      VALUES ('repair', 'fix-digest', ?, NULL, 'request-digest', ?)`).run(
+      JSON.stringify({ derivation: { kind: 'fix', podId: 'root' } }),
+      at(3),
+    );
+    db.prepare("UPDATE pods SET readiness_review = ? WHERE id = 'root'").run(
+      JSON.stringify({ approval: { approvedAt: at(40), actor: { type: 'human' } } }),
+    );
+    history('root', '', [
+      [0, 'queued'],
+      [5, 'provisioning'],
+      [10, 'running'],
+      [15, 'awaiting_input'],
+      [20, 'validating'],
+      [30, 'validated'],
+      [40, 'approved'],
+      [45, 'merge_pending'],
+      [55, 'merging'],
+      [60, 'complete'],
+    ]);
+    history('repair', '', [
+      [3, 'queued'],
+      [7, 'running'],
+      [25, 'validating'],
+      [35, 'running'],
+      [60, 'complete'],
+    ]);
+    run('root-coding', 'root', 10, 14, null);
+    run('root-stop', 'root', 14, 15, 'token_budget');
+    run('repair-stop', 'repair', 16, 17, 'token_budget');
+    retryValidation('root', 'root');
+    db.exec(`
+      INSERT INTO task_history_deletions VALUES ('repair', datetime('now'));
+      INSERT INTO task_history_pods SELECT * FROM pods WHERE id = 'repair';
+      INSERT INTO task_history_task_executions SELECT * FROM task_executions WHERE pod_id = 'repair';
+      INSERT INTO task_history_task_agent_runs SELECT * FROM task_agent_runs WHERE pod_id = 'repair';
+      INSERT INTO task_history_events SELECT * FROM events WHERE pod_id = 'repair';
+      DELETE FROM pods WHERE id = 'repair';
+    `);
+
+    member('fresh', 'fresh', 0);
+    member('fresh-child', 'fresh', 24, 'failed');
+    retryValidation('fresh', 'fresh');
+    run('fresh-initial', 'fresh', 10, 15, null);
+    run('fresh-rerun', 'fresh-child', 24, 26, null);
+    // Generic linkage and a mutable failure label cannot establish either fact.
+    db.prepare(
+      "UPDATE pods SET failure_reason = 'Token budget exceeded (100)' WHERE id = 'fresh-child'",
+    ).run();
+    history('fresh', '', [
+      [0, 'running'],
+      [60, 'complete'],
+    ]);
+    history('fresh-child', '', [
+      [24, 'running'],
+      [60, 'failed'],
+    ]);
+
+    member('missing', 'missing', 0, 'failed');
+    history('missing', '', [
+      [1, 'queued'],
+      [2, 'provisioning'],
+    ]);
+    insertPod(db, { id: 'legacy', createdAt: at(0), completedAt: at(60) });
+    insertPod(db, { id: 'outside', createdAt: daysAgo(40), completedAt: daysAgo(35) });
+
+    // The overlap from 30 to 35 is unattributed, while same-kind overlaps
+    // across root and repair are covered once.
+    expect(computeThroughputAnalytics(db, 30).deliveryRecovery).toEqual({
+      taskCount: 3,
+      unlinkedPods: 1,
+      tasksWithCodingEvidence: 2,
+      recoveredWithoutCoding: 1,
+      verifiedBudgetStops: 1,
+      linkedPrRepairs: 1,
+      waits: [
+        { kind: 'human', measuredSeconds: 600, measuredTasks: 1, incompleteTasks: 1 },
+        { kind: 'queueProvisioning', measuredSeconds: 660, measuredTasks: 2, incompleteTasks: 1 },
+        { kind: 'validation', measuredSeconds: 600, measuredTasks: 1, incompleteTasks: 1 },
+        { kind: 'pullRequest', measuredSeconds: 600, measuredTasks: 1, incompleteTasks: 0 },
+      ],
+    });
+  });
+
+  it('distinguishes a measured zero from missing or wholly conflicting time', () => {
+    const at = minutesAgo(5);
+    for (const podId of ['root', 'child']) insertPod(db, { id: podId, createdAt: at });
+    db.prepare('INSERT INTO logical_tasks VALUES (?, ?, ?)').run('task', 'root', at);
+    db.prepare('INSERT INTO task_executions VALUES (?, ?, ?, ?, ?)').run(
+      'root',
+      'exec-root',
+      'task',
+      null,
+      at,
+    );
+    db.prepare('INSERT INTO task_executions VALUES (?, ?, ?, ?, ?)').run(
+      'child',
+      'exec-child',
+      'task',
+      'root',
+      at,
+    );
+    insertStatusEvent(db, 'root', 'queued', at);
+    insertStatusEvent(db, 'root', 'awaiting_input', at, 'queued');
+    insertStatusEvent(db, 'root', 'complete', minutesAgo(4), 'awaiting_input');
+    insertStatusEvent(db, 'child', 'validating', at, 'running');
+    insertStatusEvent(db, 'child', 'complete', minutesAgo(4), 'validating');
+
+    expect(computeThroughputAnalytics(db, 30).deliveryRecovery?.waits).toEqual([
+      { kind: 'human', measuredSeconds: null, measuredTasks: 0, incompleteTasks: 1 },
+      { kind: 'queueProvisioning', measuredSeconds: 0, measuredTasks: 1, incompleteTasks: 0 },
+      { kind: 'validation', measuredSeconds: null, measuredTasks: 0, incompleteTasks: 1 },
+      { kind: 'pullRequest', measuredSeconds: null, measuredTasks: 0, incompleteTasks: 0 },
+    ]);
+  });
+
+  it('requires a new confirmed merge attempt for delivery-only recovery', () => {
+    const origin = Date.now() - 3_600_000;
+    const at = (minute: number) => new Date(origin + minute * 60_000).toISOString();
+    const podId = insertPod(db, { createdAt: at(0), completedAt: at(55) });
+    db.prepare('INSERT INTO logical_tasks VALUES (?, ?, ?)').run('task', podId, at(0));
+    db.prepare('INSERT INTO task_executions VALUES (?, ?, ?, ?, ?)').run(
+      podId,
+      'execution',
+      'task',
+      null,
+      at(0),
+    );
+    db.prepare(`INSERT INTO task_agent_runs VALUES
+      ('coding', ?, 1, 1, '{}', ?, ?, 'completed', NULL)`).run(podId, at(1), at(4));
+    db.prepare(`INSERT INTO source_publication_intents VALUES
+      ('publish', 'source', ?, 'task', 1, '{}', ?)`).run(podId, at(5));
+    db.prepare("INSERT INTO source_publication_receipts VALUES ('publish', '{}', ?)").run(at(6));
+    db.prepare(`INSERT INTO merge_intents
+      (id, identity, publication_id, pod_id, task_id, generation, pr_identity, request, created_at)
+      VALUES ('merge', 'merge-key', 'publish', ?, 'task', 1, 'pr', '{}', ?)`).run(podId, at(7));
+    const attempt = db.prepare(
+      'INSERT INTO merge_attempts (id, intent_id, admitted_at) VALUES (?, ?, ?)',
+    );
+    attempt.run('original', 'merge', at(8));
+    db.prepare(`INSERT INTO merge_operator_recoveries VALUES
+      ('original', 'merge', 'human', 'retry exact source', '{}', ?)`).run(at(40));
+
+    expect(computeThroughputAnalytics(db, 30).deliveryRecovery?.recoveredWithoutCoding).toBe(0);
+    attempt.run('retry', 'merge', at(45));
+    db.prepare(`INSERT INTO merge_observations (attempt_id, intent_id, disposition, evidence, result, observed_at)
+      VALUES ('retry', 'merge', 'merged', 'merge_response', '{}', ?)`).run(at(50));
+    expect(computeThroughputAnalytics(db, 30).deliveryRecovery?.recoveredWithoutCoding).toBe(1);
+  });
+
   // ── Empty cohort ────────────────────────────────────────────────────────────
 
   it('empty cohort returns zero-value response', () => {
