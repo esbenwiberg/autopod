@@ -29,6 +29,7 @@ export function openGoalQualificationState(input: {
   image: string;
   containerId: string;
   manager: ContainerManager;
+  onRecoveryFailure?(failure: string): void;
 }) {
   if (input.stage === 'first') closeSync(openSync(input.dbPath, 'wx', 0o600));
   const db = createDatabase(input.dbPath, input.logger, { fileMustExist: true });
@@ -145,7 +146,33 @@ export function openGoalQualificationState(input: {
           !ledger.hasActiveRun(podId)
         )
           throw new Error('QUALIFICATION_NO_INTERRUPTED_GOAL');
-        await recoverInterruptedNativeGoals(db, service.recover, input.logger);
+        await recoverInterruptedNativeGoals(
+          db,
+          async (id) => {
+            try {
+              await service.recover(id);
+            } catch (failure) {
+              // Record only known classifications; never persist backend error bodies or secrets.
+              const code =
+                typeof failure === 'object' && failure !== null && 'code' in failure
+                  ? failure.code
+                  : null;
+              const known =
+                typeof code === 'string' &&
+                /^(?:GOAL_[A-Z_]+|VALIDATION_[A-Z_]+|AZURE_[A-Z_]+|TASK_[A-Z_]+)$/.test(code);
+              input.onRecoveryFailure?.(
+                known
+                  ? (code as string)
+                  : failure instanceof Error &&
+                      failure.message === 'Sandbox Goal termination is unconfirmed'
+                    ? 'SANDBOX_SUPERVISOR_EXIT_UNCONFIRMED'
+                    : 'RECOVERY_ERROR_UNCLASSIFIED',
+              );
+              throw failure;
+            }
+          },
+          input.logger,
+        );
         const paused = requiredGoal();
         const prior = db
           .prepare('SELECT outcome, failure_category FROM task_agent_runs WHERE id=?')

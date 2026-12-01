@@ -9,7 +9,7 @@ import type { ContainerManager } from '../interfaces/container-manager.js';
 import { qualificationObjective } from './native-goal-qualification.js';
 import { openGoalQualificationState } from './native-goal-qualification-state.js';
 
-it('seals a new on-disk database without writing any external account or pod state', () => {
+it('retains the saved attempt when the backend cannot confirm the old process exited', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'autopod-goal-qualification-state-'));
   try {
     const containerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -21,7 +21,12 @@ it('seals a new on-disk database without writing any external account or pod sta
       podId: 'qualification-fixture',
       accountId: 'account-fixture',
       image: `example.azurecr.io/autopod/environment@sha256:${'a'.repeat(64)}`,
-      manager: { terminateRecordedExec: vi.fn() } as unknown as ContainerManager,
+      manager: {
+        terminateRecordedExec: vi
+          .fn()
+          .mockRejectedValue(new Error('Sandbox Goal termination is unconfirmed')),
+      } as unknown as ContainerManager,
+      onRecoveryFailure: vi.fn(),
       containerId,
     };
     const first = openGoalQualificationState({ ...config, stage: 'first' });
@@ -41,7 +46,15 @@ it('seals a new on-disk database without writing any external account or pod sta
     first.close();
     expect(() => openGoalQualificationState({ ...config, stage: 'first' })).toThrow('EEXIST');
     const second = openGoalQualificationState({ ...config, stage: 'resume' });
-    second.close();
+    try {
+      await expect(second.recover()).rejects.toThrow('QUALIFICATION_DURABLE_RECOVERY_NOT_PROVEN');
+      expect(config.manager.terminateRecordedExec).toHaveBeenCalledOnce();
+      expect(config.onRecoveryFailure).toHaveBeenCalledExactlyOnceWith(
+        'SANDBOX_SUPERVISOR_EXIT_UNCONFIRMED',
+      );
+    } finally {
+      second.close();
+    }
     expect(() =>
       openGoalQualificationState({ ...config, stage: 'resume', accountId: 'other' }),
     ).toThrow('QUALIFICATION_SCRATCH_CUSTODY_MISMATCH');

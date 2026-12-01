@@ -131,6 +131,9 @@ async function runStage(
       manager,
       containerId,
       image: config.image,
+      onRecoveryFailure(failure) {
+        record({ stage: 'recovery-blocked', phase: failure });
+      },
     });
     try {
       const evidence = await qualifyNativeGoal({
