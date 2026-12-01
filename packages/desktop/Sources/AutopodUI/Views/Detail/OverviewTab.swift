@@ -41,7 +41,10 @@ struct OverviewTab: View {
 
     var outputFiles: [DiffApiFile] = []
     var onOpenOutputFile: (String) -> Void = { _ in }
-    var onOpenProof: () -> Void = {}
+    var onOpenProof: (EvidenceSection) -> Void = { _ in }
+    var loadOutputArtifacts: ((String) async throws -> [SessionFileEntry])?
+    @State private var artifactList: (podID: String, files: [SessionFileEntry])?
+    private var outputArtifacts: [SessionFileEntry] { artifactList?.podID == pod.id ? artifactList?.files ?? [] : [] }
 
     @State private var selectedPanel = OverviewPanel.summary
     @State private var overviewSheet: OverviewPanel?
@@ -122,6 +125,12 @@ struct OverviewTab: View {
         }
         .sheet(item: $reading) { item in
             monitorSheet(item.title) { Text(verbatim: item.text).textSelection(.enabled) }
+        }
+        .task(id: validationHistoryKey) {
+            guard redesign, let loadOutputArtifacts else { return }
+            let id = pod.id
+            guard let files = try? await loadOutputArtifacts(id), !Task.isCancelled else { return }
+            artifactList = (id, Array(files.sorted { $0.modified > $1.modified }.prefix(2)))
         }
         .task(id: validationHistoryKey) {
             guard redesign, let loadValidationHistory else { return }
@@ -414,12 +423,19 @@ struct OverviewTab: View {
                             if hasValidationDetail {
                                 monitorPanel(.validation, wide: true)
                             }
-                            if !outputFiles.isEmpty || proofShot != nil {
+                            // Optional output uses only leftover space, never the main layout's fit budget.
+                            GeometryReader { _ in
                                 ViewThatFits(in: .vertical) {
+                                    VStack(spacing: 0) {
+                                        outputShelf
+                                        if events.count >= 2 {
+                                            OverviewEventTimeline(events: events, open: onOpenLogs).overviewInsetBox()
+                                        }
+                                    }.fixedSize(horizontal: false, vertical: true)
                                     outputShelf.fixedSize(horizontal: false, vertical: true)
                                     Color.clear.frame(height: 0)
                                 }
-                            }
+                            }.frame(minHeight: 0, idealHeight: 0)
                     }
                     .frame(maxHeight: .infinity, alignment: .top)
                     monitorCompact(panels, wide: true)
@@ -752,8 +768,18 @@ struct OverviewTab: View {
             }
             if let shot = proofShot {
                 VStack(alignment: .leading, spacing: 8) {
-                    Button("Captured evidence", action: onOpenProof).buttonStyle(.link)
-                    ScreenshotThumbnail(ref: shot, allRefs: [shot], onOpen: { _ in onOpenProof() }, maxHeight: 84)
+                    Button("Captured evidence") { onOpenProof(.screenshots) }.buttonStyle(.link)
+                    ScreenshotThumbnail(ref: shot, allRefs: [shot], onOpen: { _ in onOpenProof(.screenshots) }, maxHeight: 84)
+                }.overviewInsetBox()
+            } else if !outputArtifacts.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Evidence files").font(.system(size: 16, weight: .semibold))
+                    ForEach(outputArtifacts) { file in
+                        Button { onOpenProof(.artifacts) } label: {
+                            Label(file.path, systemImage: "doc.text").font(.system(size: 12, design: .monospaced))
+                                .lineLimit(1).truncationMode(.middle)
+                        }.buttonStyle(.link).help("View artifacts · \(file.path)")
+                    }
                 }.overviewInsetBox()
             }
         }

@@ -414,7 +414,8 @@ public struct DetailPanelView: View {
                     loadValidationHistory: loadValidationHistory,
                     outputFiles: diffResponse?.files ?? [],
                     onOpenOutputFile: { requestedDiffPath = $0; selectedTab = .diff },
-                    onOpenProof: { requestedEvidenceSection = .screenshots; selectedTab = .evidence }
+                    onOpenProof: { requestedEvidenceSection = $0; selectedTab = .evidence },
+                    loadOutputArtifacts: loadArtifacts
                 )
                 case .logs:       LogStreamView(
                     events: events,

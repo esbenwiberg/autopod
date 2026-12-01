@@ -76,6 +76,41 @@ struct OverviewCheck {
     }
 }
 
+/// Equal-width bins count observed events, not inferred time spent working.
+struct OverviewEventTimeline: View {
+    let events: [AgentEvent]
+    let open: () -> Void
+
+    var body: some View {
+        if let start = events.map(\.timestamp).min(), let end = events.map(\.timestamp).max(), end > start {
+            let span = end.timeIntervalSince(start)
+            let bins = events.reduce(into: Array(repeating: 0, count: 36)) { counts, event in
+                let index = min(35, Int(event.timestamp.timeIntervalSince(start) / span * 36))
+                counts[index] += 1
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Activity timeline").font(.system(size: 16, weight: .semibold))
+                    Spacer()
+                    Button("Open logs", action: open).buttonStyle(.link)
+                }
+                HStack(alignment: .bottom, spacing: 3) {
+                    ForEach(bins.indices, id: \.self) { i in
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(bins[i] == 0 ? DesktopTheme.line : DesktopTheme.accent)
+                            .frame(height: bins[i] == 0 ? 2 : 5 + 13 * CGFloat(bins[i]) / CGFloat(bins.max() ?? 1))
+                    }
+                }.accessibilityHidden(true)
+                HStack {
+                    Text(start.formatted(date: .omitted, time: .standard))
+                    Spacer(); Text("\(events.count) recorded events"); Spacer()
+                    Text(end.formatted(date: .omitted, time: .standard))
+                }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
 struct OverviewReading: Identifiable {
     let id = UUID()
     let title: String
