@@ -283,7 +283,7 @@ export function createMockContainerManager(): ContainerManager {
         const git = command.indexOf('/usr/bin/git');
         const args = command.slice(git + 3);
         const stdout = args.includes('symbolic-ref')
-          ? `${command[3]?.slice('AUTOPOD_EXPECTED_BRANCH='.length)}\n`
+          ? `refs/heads/${command[3]?.slice('AUTOPOD_EXPECTED_BRANCH='.length)}\n`
           : args.includes('rev-parse')
             ? `${(args.includes('HEAD^{tree}') ? 'b' : 'a').repeat(40)}\n`
             : '';

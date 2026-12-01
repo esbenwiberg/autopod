@@ -139,7 +139,7 @@ describe('LocalWorktreeManager', () => {
       setupExecFileMock({
         '--git-common-dir': { stdout: '/tmp/test-cache/repo.git' },
         'remote get-url origin': { stdout: config.repository },
-        'symbolic-ref --short HEAD': { stdout: config.branch },
+        'symbolic-ref HEAD': { stdout: `refs/heads/${config.branch}` },
         'rev-parse HEAD^{tree}': { stdout: 'd'.repeat(40) },
         'rev-parse HEAD': { stdout: config.oldHead },
         'rev-parse refs/autopod/source-adoption/source-owner/target': { stdout: 'c'.repeat(40) },
