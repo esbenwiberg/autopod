@@ -24,7 +24,7 @@ export const qualificationObjective = `Before writing the READY marker, spawn on
 const continuationObjective =
   'On the first turn, write READY to goal-proof-before. End that turn normally, leaving this Goal active. As soon as an automatic turn starts and READY exists, write DONE to goal-proof-after and mark the Goal complete. Do not use any child agent or network.';
 const childObjective =
-  'Use exactly one non-forked child agent, with low reasoning, to answer 2 + 2 without tools. Wait for its answer just once. If it says 4, write DONE to goal-proof-after and mark the Goal complete. Do nothing else. Do not start a second child or use network.';
+  'Use exactly one non-forked child agent, with low reasoning, to answer 2 + 2 without tools. Wait for its answer just once. If it says 4, finish. Do not start a second child or use network.';
 export type UninterruptedGoalProof = 'continuation' | 'child' | 'cancellation';
 const cancelObjective =
   'Keep the goal active until the operator cancels it. Do not invoke tools or mark the Goal complete.';
@@ -259,17 +259,28 @@ export async function qualifyNativeGoal(input: {
       const objective = scenario === 'continuation' ? continuationObjective : childObjective;
       if ((await running.session.start(objective, 50_000)).state !== 'active')
         throw new Error('QUALIFICATION_START_NOT_ACTIVE');
-      await observeUntil(running.session, (value) => value.state === 'achieved');
+      const threadId = rootId;
+      await observeUntil(running.session, async (value) => {
+        if (scenario === 'continuation') return value.state === 'achieved';
+        // Stop as soon as there is actual child usage. The child test does not
+        // need the root to finish the objective or consume another model turn.
+        if (!value.cumulativeTokens) return false;
+        const live = await inspectCodexGoalThreadUsage(manager, containerId, threadId);
+        return !!live?.childThreads && live.childTokens > 0;
+      });
       if (
-        !(await marker(afterFile, 'DONE')) ||
-        (scenario === 'continuation' && (turns.size < 2 || !(await marker(beforeFile, 'READY'))))
+        scenario === 'continuation' &&
+        (!(await marker(afterFile, 'DONE')) ||
+          turns.size < 2 ||
+          !(await marker(beforeFile, 'READY')))
       )
         throw new Error('QUALIFICATION_TERMINAL_OUTPUT_MISSING');
       await terminate(manager);
       const final = await running.session.reconcileUsage();
       const tree = await inspectCodexGoalThreadUsage(manager, containerId, rootId);
       if (
-        final?.state !== 'achieved' ||
+        !final ||
+        (scenario === 'continuation' && final.state !== 'achieved') ||
         !tree ||
         !tree.rootTokens ||
         tree.rootTokens + tree.childTokens !== final.cumulativeTokens
@@ -277,9 +288,14 @@ export async function qualifyNativeGoal(input: {
         throw new Error('QUALIFICATION_FULL_THREAD_USAGE_NOT_PROVEN');
       if (scenario === 'child' && (!tree.childThreads || !tree.childTokens))
         throw new Error('QUALIFICATION_CHILD_USAGE_NOT_PROVEN');
-      input.recordProgress('terminal-marker-and-full-thread-usage-verified', {
-        observedTokens: final.cumulativeTokens,
-      });
+      input.recordProgress(
+        scenario === 'child'
+          ? 'child-usage-verified-after-exit'
+          : 'terminal-marker-and-full-thread-usage-verified',
+        {
+          observedTokens: final.cumulativeTokens,
+        },
+      );
       return {
         imageDigest: expected,
         runtimeVersion: cliVersion,
@@ -290,8 +306,9 @@ export async function qualifyNativeGoal(input: {
         ...tree,
         checks: {
           start: true,
-          ...(scenario === 'continuation' ? { continuation: true } : { childUsage: true }),
-          terminalEvidence: true,
+          ...(scenario === 'continuation'
+            ? { continuation: true, terminalEvidence: true }
+            : { childUsage: true }),
           fullThreadUsage: true,
           confirmedTermination: true,
         },
