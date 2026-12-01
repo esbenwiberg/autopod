@@ -396,8 +396,7 @@ struct OverviewTab: View {
             let panels = OverviewPanel.available(hasValidation: hasValidationDetail)
             if wide {
                 ViewThatFits(in: .vertical) {
-                    OverviewFooterLayout {
-                        VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 0) {
                             monitorSummary(wide: true)
                             HStack(alignment: .top, spacing: 0) {
                                 monitorDetails
@@ -410,9 +409,9 @@ struct OverviewTab: View {
                             if hasValidationDetail {
                                 monitorPanel(.validation, wide: true)
                             }
-                        }
-                        monitorFooter
+                            monitorFooter
                     }
+                    .frame(maxHeight: .infinity, alignment: .top)
                     monitorCompact(panels, wide: true)
                 }
             } else {
@@ -625,7 +624,7 @@ struct OverviewTab: View {
     }
 
     private var validationOverview: OverviewValidationSummary {
-        OverviewValidationSummary(pod: pod, hasCompletedHistory: lastCompleted != nil)
+        OverviewValidationSummary(pod: pod, lastCompleted: lastCompleted)
     }
 
     private var hasValidationDetail: Bool { validationOverview.hasCompletedResult }
@@ -721,7 +720,6 @@ struct OverviewTab: View {
 
     private var monitorFooter: some View {
         VStack(spacing: 0) {
-            monitorRule
             HStack(spacing: 14) {
                 Text("Commits").font(.system(size: 15, weight: .semibold))
                 HStack(spacing: 4) {

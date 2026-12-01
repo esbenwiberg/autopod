@@ -198,13 +198,14 @@ import Testing
     @Test func absentActivePhaseNeverTurnsAnOldResultIntoCurrentWork() throws {
         let fixture = try OverviewFixture(milestones: false, validation: true)
         fixture.pod.validationProgress = .initial(attempt: 3)
-        let idle = OverviewValidationSummary(pod: fixture.pod, hasCompletedHistory: true)
-        #expect(idle.hasCompletedResult && idle.caption == "Validation")
+        let idle = OverviewValidationSummary(pod: fixture.pod, lastCompleted: fixture.history.first)
+        #expect(idle.hasCompletedResult && idle.caption == "Last validation")
+        #expect(idle.message == "Attempt 1 · Failed")
         fixture.pod.status = .validating
-        let running = OverviewValidationSummary(pod: fixture.pod, hasCompletedHistory: true)
+        let running = OverviewValidationSummary(pod: fixture.pod, lastCompleted: fixture.history.first)
         #expect(running.message == "Validation is running. No active phase reported.")
         fixture.pod.validationChecks = nil
-        let first = OverviewValidationSummary(pod: fixture.pod, hasCompletedHistory: false)
+        let first = OverviewValidationSummary(pod: fixture.pod, lastCompleted: nil)
         #expect(!first.hasCompletedResult && first.caption == "Being checked")
     }
 }
