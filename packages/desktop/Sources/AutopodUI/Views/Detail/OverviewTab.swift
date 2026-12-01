@@ -399,7 +399,6 @@ struct OverviewTab: View {
                     OverviewFooterLayout {
                         VStack(alignment: .leading, spacing: 0) {
                             monitorSummary(wide: true)
-                            monitorRule
                             HStack(alignment: .top, spacing: 0) {
                                 monitorDetails
                                     .overviewInsetBox()
@@ -409,7 +408,6 @@ struct OverviewTab: View {
                             }
                             .padding(.vertical, 4)
                             if hasValidationDetail {
-                                monitorRule
                                 monitorPanel(.validation, wide: true)
                             }
                         }
