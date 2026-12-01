@@ -63,8 +63,10 @@ public struct DetailPanelView: View {
     @State private var hoveringActions = false
     private var presentsOnlyActions = false
     private var needsActionDetails: Bool { presentsOnlyActions && hydratedIDs?.contains(pod.id) == false }
-    func actionsOnly() -> Self {
+    private var extraFleetActions: AnyView?
+    func actionsOnly(extra: AnyView? = nil) -> Self {
         var presenter = self
+        presenter.extraFleetActions = extra
         presenter.presentsOnlyActions = true
         return presenter
     }
@@ -601,7 +603,10 @@ public struct DetailPanelView: View {
             if needsActionDetails {
                 Button("Load pod actions…") { Task { await loadFleetActionDetail?(pod.id) } }
                 Button("Open pod details") { onSelectPod?(pod.id) }
-            } else { headerActions }
+            } else {
+                headerActions
+                extraFleetActions
+            }
         } label: { Image(systemName: "ellipsis").frame(width: 24, height: 22) }
             .onHover { hoveringActions = $0 }
             .task(id: hoveringActions && needsActionDetails) {
