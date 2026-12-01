@@ -553,6 +553,17 @@ describe('AutopodClient', () => {
     });
   });
 
+  it('returns build logs from a daemon that exposes the route', async () => {
+    mockFetch.mockResolvedValueOnce(
+      new Response('build output\n', { headers: { 'content-type': 'text/plain' } }),
+    );
+    await expect(client.getSessionLogs('abc', true)).resolves.toBe('build output\n');
+    expect(mockFetch).toHaveBeenCalledWith(
+      'http://localhost:3100/pods/abc/logs?build=true',
+      expect.objectContaining({ method: 'GET' }),
+    );
+  });
+
   describe('error mapping', () => {
     it('maps 401 to AuthError', async () => {
       mockFetch.mockResolvedValue(errorResponse(401, { message: 'unauthorized' }));
@@ -562,6 +573,30 @@ describe('AutopodClient', () => {
     it('maps 404 on pods to PodNotFoundError', async () => {
       mockFetch.mockResolvedValueOnce(errorResponse(404, { message: 'not found' }));
       await expect(client.getSession('abc')).rejects.toThrow(PodNotFoundError);
+    });
+
+    it('reports an unavailable build-log route without claiming the pod is missing', async () => {
+      mockFetch.mockResolvedValueOnce(
+        errorResponse(404, {
+          message: 'Route GET:/pods/abc/logs?build=true not found',
+          error: 'Not Found',
+        }),
+      );
+      await expect(client.getSessionLogs('abc', true)).rejects.toMatchObject({
+        code: 'BUILD_LOGS_UNAVAILABLE',
+        statusCode: 404,
+        message:
+          'Build logs are unavailable. Inspect recorded outcomes with `ap status <id>` or `ap logs <id>`.',
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { error: 'POD_NOT_FOUND' },
+      { code: 'POD_NOT_FOUND' },
+    ])('preserves an explicit missing-pod error from a build-log route (%j)', async (body) => {
+      mockFetch.mockResolvedValueOnce(errorResponse(404, body));
+      await expect(client.getSessionLogs('abc', true)).rejects.toThrow(PodNotFoundError);
     });
 
     it('maps 404 on profiles to ProfileNotFoundError', async () => {

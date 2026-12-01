@@ -156,7 +156,7 @@ ap ls --since 2026-01-01T00:00:00Z          # Pods created since an ISO timestam
 ap ls --json                                # JSON output (for scripting)
 ap status <id>                              # Full pod details
 ap logs <id>                                # Stream agent activity
-ap logs <id> --build                        # Build/validation logs
+ap logs <id> --build                        # Build logs if exposed by the daemon
 
 # Interact
 ap tell <id> "<message>"                    # Send message (also resumes paused pods)
