@@ -5,6 +5,20 @@ import Testing
 @testable import AutopodUI
 
 @Suite(.serialized) struct AnalyticsLoadingTests {
+    @Test func outcomeQualityHighlightsConfirmedCatchesAndLabelsUnsupportedEvidence() throws {
+        let legacy = #"{"firstPassRate":0.75,"firstPassRateSparkline":[],"firstPassRateDelta":{"value":0,"direction":"flat"},"funnel":{"bands":[],"drops":[]},"stageFailures":[],"profileHeatmap":[],"summary":{"topFailureStage":"","avgReworkCount":0,"totalPodsInWindow":8}}"#
+        let baseline = try JSONDecoder().decode(ReliabilityAnalyticsResponse.self, from: Data(legacy.utf8))
+        #expect(baseline.outcomeQualityCardValue == "75%")
+        #expect(baseline.qualityImpactHeadline == nil)
+
+        let addition = #""qualityImpact":{"from":"2026-04-01","through":"2026-05-01","totalTasks":8,"caughtBeforePr":3,"recoveredBeforePr":2,"firstPassTasks":3,"stillBlocked":1,"unknown":2,"postPrFirstFailures":null}"#
+        let payload = "{" + addition + "," + String(legacy.dropFirst())
+        let response = try JSONDecoder().decode(ReliabilityAnalyticsResponse.self, from: Data(payload.utf8))
+        #expect(response.outcomeQualityCardValue == "3")
+        #expect(response.outcomeQualityCardSubline == "Tasks with blocking failures caught before PR")
+        #expect(response.qualityImpact?.postPrFirstFailuresLabel == "Unsupported")
+    }
+
     @Test func processHealthCardWithOlderDaemonShowsScoreRowsAndUnknownEligibility() throws {
         let payload = Data(#"{"summary":{"algorithmVersion":3,"totalPodsScored":6,"unavailableRows":242,"legacyRowsExcluded":0,"avgScore":88,"redCount":0,"yellowCount":0,"greenCount":6,"deltaVsPrior":{"value":0,"direction":"flat"}},"sparkline":[],"distribution":[],"reasons":{"lowReadEditRatio":0,"editsWithoutPriorRead":0,"userInterrupts":0,"validationFailed":0,"prFixAttempts":0,"editChurn":0,"tells":0},"scores":[]}"#.utf8)
         let response = try JSONDecoder().decode(QualityAnalyticsResponse.self, from: payload)
