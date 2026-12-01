@@ -264,6 +264,10 @@ public struct AppRootView: View {
         guard let api = connectionManager.api else { throw URLError(.notConnectedToInternet) }
         return try await api.getMemoryAnalytics(days: days)
       },
+      loadScheduleAnalytics: { [connectionManager] days in
+        guard let api = connectionManager.api else { throw URLError(.notConnectedToInternet) }
+        return try await api.getScheduleAnalytics(days: days)
+      },
       verifyAuditChain: { [connectionManager] in
         guard let api = connectionManager.api else { throw URLError(.notConnectedToInternet) }
         return try await api.verifyAuditChain()

@@ -19,6 +19,7 @@ public struct AnalyticsRightPaneView: View {
     public let loadEscalations: ((Int) async throws -> EscalationsAnalyticsResponse)?
     public let loadModels: ((Int) async throws -> ModelsAnalyticsResponse)?
     public let loadMemory: ((Int) async throws -> MemoryAnalyticsResponse)?
+    public let loadSchedules: ((Int) async throws -> ScheduleAnalyticsResponse)?
     public let verifyAuditChain: (() async throws -> AuditChainVerifyResponse)?
     public let onSelectPod: ((String) -> Void)?
     /// Quality-specific pod selection callback. When provided, used instead of
@@ -42,6 +43,7 @@ public struct AnalyticsRightPaneView: View {
         loadEscalations: ((Int) async throws -> EscalationsAnalyticsResponse)? = nil,
         loadModels: ((Int) async throws -> ModelsAnalyticsResponse)? = nil,
         loadMemory: ((Int) async throws -> MemoryAnalyticsResponse)? = nil,
+        loadSchedules: ((Int) async throws -> ScheduleAnalyticsResponse)? = nil,
         verifyAuditChain: (() async throws -> AuditChainVerifyResponse)? = nil,
         onSelectPod: ((String) -> Void)? = nil,
         onQualitySelectPod: ((String) -> Void)? = nil,
@@ -60,6 +62,7 @@ public struct AnalyticsRightPaneView: View {
         self.loadEscalations = loadEscalations
         self.loadModels = loadModels
         self.loadMemory = loadMemory
+        self.loadSchedules = loadSchedules
         self.verifyAuditChain = verifyAuditChain
         self.onSelectPod = onSelectPod
         self.onQualitySelectPod = onQualitySelectPod
@@ -111,6 +114,8 @@ public struct AnalyticsRightPaneView: View {
             ModelsDrillView(load: loadModels)
         case .memory:
             MemoryAnalyticsDrillView(load: loadMemory)
+        case .schedules:
+            ScheduleAnalyticsDrillView(load: loadSchedules)
         case .none:
             VStack(spacing: 8) {
                 Spacer()
@@ -136,6 +141,7 @@ public struct AnalyticsRightPaneView: View {
         case .escalations: "escalations"
         case .models: "models"
         case .memory: "memory"
+        case .schedules: "schedules"
         case .none: "empty"
         }
     }
