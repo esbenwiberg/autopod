@@ -249,6 +249,30 @@ export interface TimeInStatusBox {
   sampleCount: number;
 }
 
+export type DeliveryWaitKind = 'human' | 'queueProvisioning' | 'validation' | 'pullRequest';
+
+export interface DeliveryWaitEvidence {
+  kind: DeliveryWaitKind;
+  /** Observed task-seconds within the window, with overlapping task intervals counted once. */
+  measuredSeconds: number | null;
+  measuredTasks: number;
+  /** Tasks with incomplete or conflicting boundaries for this category. May include measured tasks. */
+  incompleteTasks: number;
+}
+
+export interface DeliveryRecoveryAnalytics {
+  /** Logical tasks with at least one retained terminal pod in the window. */
+  taskCount: number;
+  /** Terminal pods excluded because their task identity is unavailable. */
+  unlinkedPods: number;
+  waits: DeliveryWaitEvidence[];
+  tasksWithCodingEvidence: number;
+  /** Positive ledger evidence only. A task may qualify for multiple counts. */
+  recoveredWithoutCoding: number;
+  verifiedBudgetStops: number;
+  linkedPrRepairs: number;
+}
+
 export interface ThroughputAnalyticsResponse {
   /** High-level totals over the trailing window. Cohort = terminal:
    *  output_mode != 'workspace' AND status IN ('complete','killed','failed')
@@ -276,6 +300,9 @@ export interface ThroughputAnalyticsResponse {
   /** Box-plot stats per load-bearing state. Always 4 entries in order
    *  [queued, running, validating, awaiting_input]. */
   timeInStatus: TimeInStatusBox[];
+
+  /** Optional for compatibility with older daemons. */
+  deliveryRecovery?: DeliveryRecoveryAnalytics;
 }
 
 export interface AuditChainVerifyResponse {

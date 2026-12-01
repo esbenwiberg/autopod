@@ -26,6 +26,7 @@ import type {
  *   interval intersects [window_start, window_end].
  */
 import type Database from 'better-sqlite3';
+import { computeDeliveryRecovery } from './delivery-recovery-analytics.js';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -323,5 +324,6 @@ export function computeThroughputAnalytics(
     cohortTruncated,
     queueDepth,
     timeInStatus,
+    deliveryRecovery: computeDeliveryRecovery(db, days),
   };
 }
