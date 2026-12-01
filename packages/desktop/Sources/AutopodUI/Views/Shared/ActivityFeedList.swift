@@ -53,17 +53,23 @@ public struct ActivityFeedList: View {
                             Button {
                                 expandedEventId = expandedEventId == event.id ? nil : event.id
                             } label: {
-                                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                                    Text(event.timeString).font(.system(size: 12, design: .monospaced))
+                                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                                    Text(event.timeString).font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(.secondary).fixedSize()
+                                    Image(systemName: event.displayIcon)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(event.displayColor)
+                                        .frame(width: 14)
+                                        .help(event.type.label)
+                                        .accessibilityLabel(event.type.label)
                                     VStack(alignment: .leading, spacing: 5) {
-                                        Text(event.summary).font(.system(size: 14))
+                                        Text(event.summary).font(.system(size: 12, design: .monospaced))
                                             .lineLimit(expandedEventId == event.id ? nil : 3)
                                         if expandedEventId == event.id, let detail = event.detail {
                                             Text(detail).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
                                         }
                                     }.frame(maxWidth: .infinity, alignment: .leading)
-                                }.padding(.vertical, 10).contentShape(Rectangle())
+                                }.padding(.vertical, 7).contentShape(Rectangle())
                             }.buttonStyle(.plain)
                         }
                     }

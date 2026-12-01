@@ -463,7 +463,9 @@ struct OverviewTab: View {
                 GridRow {
                     Text("Deviations").foregroundStyle(.secondary)
                     if let count = pod.taskSummary?.deviationCount, count > 0 {
-                        Button("\(count) · View", action: onOpenDeviations).buttonStyle(.link)
+                        Button("View \(count)", action: onOpenDeviations)
+                            .buttonStyle(.bordered).controlSize(.small)
+                            .accessibilityLabel("View \(count) deviations")
                     } else { Text(pod.taskSummary == nil ? "Not reported" : "0") }
                 }
             }.font(.system(size: 13))
@@ -474,16 +476,45 @@ struct OverviewTab: View {
             }.padding(12)
                 .background(DesktopTheme.line.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
             if showsAppPreview {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label("Preview", systemImage: "macwindow").font(.subheadline.weight(.semibold))
-                        Text(previewDetail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                        if let restarts = poller.status?.restartCount, restarts > 0 { Text("\(restarts) restarts").font(.caption) }
+                Button {
+                    Task { await actions.openLiveApp(pod.id) }
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "macwindow").font(.title3)
+                            .foregroundStyle(DesktopTheme.accent).frame(width: 32, height: 32)
+                            .background(DesktopTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(poller.status?.running == true ? "Open preview" : "Start preview").font(.headline)
+                            Text(previewDetail).font(.caption).foregroundStyle(.secondary)
+                            if let restarts = poller.status?.restartCount, restarts > 0 { Text("\(restarts) restarts").font(.caption) }
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "arrow.up.right").foregroundStyle(DesktopTheme.accent)
+                    }.padding(12).contentShape(Rectangle())
+                }.buttonStyle(OverviewCardStyle())
+            }
+            if let review = pod.readinessReview {
+                let findings = review.findings.filter { $0.severity != .info }
+                if !findings.isEmpty {
+                    VStack(alignment: .leading, spacing: 9) {
+                        HStack {
+                            Text("Readiness findings").font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Button("Review", action: onOpenReadiness).buttonStyle(.bordered).controlSize(.small)
+                                .accessibilityLabel("Review readiness findings")
+                        }
+                        ForEach(findings.sorted { $0.severity == .error && $1.severity != .error }.prefix(2)) { finding in
+                            Label {
+                                Text(finding.title)
+                            } icon: {
+                                Image(systemName: finding.area == .network ? "network" : "exclamationmark.triangle")
+                                    .foregroundStyle(finding.severity.color)
+                            }.font(.callout)
+                        }
+                        if findings.count > 2 {
+                            Text("+\(findings.count - 2) more").font(.caption).foregroundStyle(.secondary)
+                        }
                     }
-                    Spacer(minLength: 0)
-                    Button(poller.status?.running == true ? "Open preview ↗" : "Start preview…") {
-                        Task { await actions.openLiveApp(pod.id) }
-                    }.buttonStyle(.bordered).controlSize(.small)
                 }
             }
         }.padding(.horizontal, 24).padding(.vertical, 22).frame(maxWidth: .infinity, alignment: .leading)
@@ -1638,6 +1669,16 @@ struct OverviewTab: View {
         guard let decision = pod.escalationId, replySnapshot.canSubmit else { return }
         if let selectedAnswer { actions.decisionReply.edit(pod.id, decision, selectedAnswer) }
         _ = actions.decisionReply.submit(pod.id, decision)
+    }
+}
+
+private struct OverviewCardStyle: ButtonStyle {
+    @State private var hovering = false
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(DesktopTheme.accent.opacity(configuration.isPressed ? 0.18 : hovering ? 0.12 : 0.05), in: RoundedRectangle(cornerRadius: 8))
+            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(DesktopTheme.accent.opacity(hovering ? 0.65 : 0.28)) }
+            .onHover { hovering = $0 }
     }
 }
 

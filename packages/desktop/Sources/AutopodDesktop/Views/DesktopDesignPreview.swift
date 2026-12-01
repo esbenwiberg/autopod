@@ -14,7 +14,7 @@ public struct DesktopDesignPreview: View {
   @State private var fixtureReplyID = UUID()
   @State private var recoveryFixtures = DesktopRecoveryFixtures()
   @State private var namedRunnerFixtures = NamedRunnerFixtures.sample()
-  @State private var selectedID: String? = ProcessInfo.processInfo.arguments.contains("--recovery-preview") ? "cleanup-demo" : "retry-demo"
+  @State private var selectedID: String? = ProcessInfo.processInfo.arguments.contains("--recovery-preview") ? "cleanup-demo" : (ProcessInfo.processInfo.arguments.contains("--runbook-preview") ? "docs-demo" : "retry-demo")
   @State private var showRunbook = false
   @State private var showSettings = false
   @State private var configurationDocuments = DesktopConfigurationFixtures.documents
@@ -322,6 +322,15 @@ public struct DesktopDesignPreview: View {
     AgentEvent(id: 5, timestamp: Date().addingTimeInterval(-30), type: .status, summary: "Validation completed; human review required.")
   ]
 
+  private static let runbookReadiness: ReadinessReview = {
+    let source = ReadinessSourceRef(kind: .evidence, label: "Network evidence", anchor: "network")
+    let detail = "The link checker could not reach guides.example.test. The guide was checked against a saved copy."
+    return ReadinessReview(status: .needsReview, summary: detail, computedAt: runbookEnd,
+      areas: [ReadinessAreaReview(area: .network, status: .needsReview, title: "Network", summary: detail, sourceRefs: [source])],
+      findings: [ReadinessFinding(id: "network-denied-egress", area: .network, severity: .warning,
+        title: "Outbound request blocked", detail: detail, sourceRefs: [source])])
+  }()
+
   private static let fixtureReadiness = ReadinessReview(status: .risky, summary: "Review checkpoint compatibility before approval.", computedAt: Date(), areas: ReadinessArea.allCases.map { area in
     ReadinessAreaReview(area: area, status: area == .validation ? .risky : .ready, title: area.label, summary: area == .validation ? "Confirm compatibility with older saved checkpoints." : "Recorded sources support this area.", sourceRefs: [ReadinessSourceRef(kind: .validation, label: "Validation")])
   }, findings: [ReadinessFinding(id: "checkpoint-compatibility", area: .validation, severity: .warning, title: "Older checkpoint compatibility", detail: "Inspect the fallback path and recorded recovery checks before approving.", sourceRefs: [ReadinessSourceRef(kind: .diff, label: "Changed files")])])
@@ -389,7 +398,7 @@ public struct DesktopDesignPreview: View {
         taskSummary: TaskSummary(actualSummary: "Published a three-step recovery guide with an explicit stop condition for missing checkpoints.", deviations: [
           DeviationItem(step: runbookSteps[1], planned: "Document the normal reconnect sequence.", actual: "Added a stop condition for a missing checkpoint.", reason: "Retrying without saved files could repeat completed work."),
           DeviationItem(step: runbookSteps[2], planned: "Verify by restarting the hosted daemon.", actual: "Walked the guide against a saved recovery fixture.", reason: "A hosted restart would interrupt active pods.")
-        ]), profileSnapshot: MockProfiles.webapp, briefTitle: "Document hosted daemon recovery"),
+        ]), profileSnapshot: MockProfiles.webapp, briefTitle: "Document hosted daemon recovery", readinessReview: runbookReadiness),
     Pod(id: "queued-demo", status: .queued, branch: "audit/schedule-catchup", profileName: "backend", model: "Codex", startedAt: Date().addingTimeInterval(-120),
         profileSnapshot: MockProfiles.backend, briefTitle: "Review schedule catch-up rules"),
     Pod(id: "setup-demo", status: .provisioning, branch: "audit/job-recovery", profileName: "backend", model: "Claude", startedAt: Date().addingTimeInterval(-60),
