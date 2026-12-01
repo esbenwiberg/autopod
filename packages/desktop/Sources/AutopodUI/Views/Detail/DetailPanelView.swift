@@ -58,7 +58,11 @@ public struct DetailPanelView: View {
     }
 
     // The fleet mounts only the action presenter, never the detail tabs or terminal.
+    @Environment(\.fleetActionDetailIDs) private var hydratedIDs
+    @Environment(\.loadFleetActionDetail) private var loadFleetActionDetail
+    @State private var hoveringActions = false
     private var presentsOnlyActions = false
+    private var needsActionDetails: Bool { presentsOnlyActions && hydratedIDs?.contains(pod.id) == false }
     func actionsOnly() -> Self {
         var presenter = self
         presenter.presentsOnlyActions = true
@@ -593,7 +597,18 @@ public struct DetailPanelView: View {
     }
 
     private var actionMenu: some View {
-        Menu { headerActions } label: { Image(systemName: "ellipsis").frame(width: 24, height: 22) }
+        Menu {
+            if needsActionDetails {
+                Button("Load pod actions…") { Task { await loadFleetActionDetail?(pod.id) } }
+                Button("Open pod details") { onSelectPod?(pod.id) }
+            } else { headerActions }
+        } label: { Image(systemName: "ellipsis").frame(width: 24, height: 22) }
+            .onHover { hoveringActions = $0 }
+            .task(id: hoveringActions && needsActionDetails) {
+                guard hoveringActions && needsActionDetails else { return }
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                await loadFleetActionDetail?(pod.id)
+            }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .help("Pod actions").accessibilityLabel("Pod actions")
             .accessibilityIdentifier(presentsOnlyActions ? "fleet-actions-\(pod.id)" : "detail-pod-actions")

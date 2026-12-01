@@ -21,6 +21,9 @@ extension EnvironmentValues {
     @Entry var desktopOpenProviderAccounts: (() -> Void)? = nil
     @Entry public var desktopOpenConfiguration: ((ConfigurationKind) -> Void)? = nil
     @Entry var desktopSeriesOpenPod: ((String, DetailTab) -> Void)? = nil
+    // Nil for offline fixtures, which already hold full pod records.
+    @Entry public var fleetActionDetailIDs: Set<String>? = nil
+    @Entry public var loadFleetActionDetail: ((String) async -> Void)? = nil
     @Entry public var desktopRedesign = false
     @Entry var desktopRepositories: [String: DesktopRepository] = [:]
     @Entry var desktopPodSelection: ((String) -> Void)? = nil

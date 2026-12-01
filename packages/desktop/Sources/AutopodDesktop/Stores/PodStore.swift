@@ -73,7 +73,7 @@ public final class PodStore {
   var retainedSource: Source? { source }
   let decisionReplies = DecisionReplyStore()
   private var configurationEpoch: UInt64 = 0
-  private var hydratedPodIds = Set<String>()
+  private(set) var hydratedPodIds = Set<String>()
   private var hydratingPodIds = Set<String>()
   private var statusRevisions: [String: Int] = [:]
   // Retained across removal so an in-flight detail cannot attach to a reinserted pod.
