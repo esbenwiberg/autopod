@@ -537,7 +537,8 @@ public struct ValidationTab: View {
 
   private var displayedPhases: [ValidationPhase] {
     var phases: [ValidationPhase] = [.setup, .lint, .sast, .build, .test, .health, .pages, .facts, .review]
-    if displayedDependencyAudit != nil || progress?.dependencyAudit.status == .running {
+    if dependencyAuditPresentation != nil
+        || (selectedHistory == nil && progress?.dependencyAudit.status == .running) {
       phases.insert(.dependencyAudit, at: 3)
     }
     if pod.pod.advisoryBrowserQaEnabled == true || displayedAdvisoryQa != nil {
@@ -546,19 +547,20 @@ public struct ValidationTab: View {
     return phases
   }
 
-  private var displayedDependencyAudit: DependencyAuditResponse? {
-    if let selectedHistory { return selectedHistory.result.dependencyAudit }
-    if pod.status == .validating { return progress?.dependencyAuditResult }
-    return checks?.dependencyAudit ?? progress?.dependencyAuditResult
-  }
-
   private var dependencyAuditPresentation: DependencyAuditPresentation? {
-    displayedDependencyAudit.map {
-      DependencyAuditPresentation(
-        result: $0,
-        executionFailed: dependencyAuditExecutionFailure != nil
-          || (progress?.dependencyAudit.status == .failed && !$0.thresholdFailed)
-      )
+    if selectedHistory == nil && (pod.status == .validating || checks?.dependencyAudit == nil) {
+      guard let progress, let result = progress.dependencyAuditResult else { return nil }
+      let executionFailed = progress.dependencyAudit.status == .failed && !result.thresholdFailed
+      return DependencyAuditPresentation(result: result, executionFailed: executionFailed)
+    }
+    let report: DependencyAuditResponse?
+    if let selectedHistory {
+      report = selectedHistory.result.dependencyAudit
+    } else {
+      report = checks?.dependencyAudit
+    }
+    return report.map {
+      DependencyAuditPresentation(result: $0, executionFailed: dependencyAuditExecutionFailure != nil)
     }
   }
 
@@ -625,7 +627,8 @@ public struct ValidationTab: View {
   /// Per-phase status, derived from either live progress or the final checks result.
   private func phaseStatus(_ phase: ValidationPhase) -> PhaseStatus {
     if phase == .dependencyAudit {
-      return dependencyAuditPresentation?.status ?? progress?.dependencyAudit.status ?? .notStarted
+      let liveStatus = selectedHistory == nil ? progress?.dependencyAudit.status : nil
+      return dependencyAuditPresentation?.status ?? liveStatus ?? .notStarted
     }
     if displayedChecks?.infrastructureFailure?.phase == phase.rawValue { return .failed }
     if let p = progress { return p.state(for: phase).status }
@@ -1510,7 +1513,8 @@ public struct ValidationTab: View {
 
   @ViewBuilder
   private var dependencyAuditDetail: some View {
-    if let result = displayedDependencyAudit, let presentation = dependencyAuditPresentation {
+    if let presentation = dependencyAuditPresentation {
+      let result = presentation.result
       VStack(alignment: .leading, spacing: 10) {
         Label(presentation.label, systemImage: presentation.warning ? "exclamationmark.circle.fill" : presentation.status.icon)
           .foregroundStyle(presentation.warning ? Color.orange : presentation.status.color)
