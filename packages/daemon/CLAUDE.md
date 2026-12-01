@@ -388,6 +388,12 @@ Current preview caveats:
   spawn, pod provisioning copies `/mnt/worktree` staging into writable `/workspace`, and sync-back
   extracts `/workspace` through `extractDirectoryFromContainer`. Host edits after spawn are not
   live-mounted into the sandbox.
+- Volume archives (the worktree and the whole bare repository) are spooled to a host temporary
+  file and uploaded chunk by chunk, with bounded concurrency and a size limit
+  (`SANDBOX_VOLUME_UPLOAD_CONCURRENCY`, `SANDBOX_VOLUME_MAX_ARCHIVE_BYTES`). Never buffer a
+  volume archive in memory: the bare repository can be gigabytes and several pods provision at
+  once. Sandbox checkpoints import incremental bundles for the same reason; a complete-history
+  bundle is stored as a duplicate pack on every checkpoint.
 - `AUTOPOD_CONTAINER_HOST` must be reachable from Azure sandboxes for MCP. Do not rely on
   `host.docker.internal` outside Docker; use a Tailscale/private/public route and make sure
   restricted network policy allowlists the derived MCP host.
@@ -627,6 +633,12 @@ Each runtime has a `.test.ts` with fixture payloads. When a vendor changes their
 add a fixture here before touching the parser.
 
 ## Common Gotchas
+
+- **Unexpected restarts** — `util/daemon-run-record.ts` writes `<DB_PATH>.daemon-run.json`
+  (memory sample every 15 s, stop request on shutdown). After a crash or kill the next start
+  logs it, reports it in `/health?detail=full` (`process.previousRun`) and appends it to sandbox
+  restart-recovery reasons. Do not make those reason strings depend on it for matching: the
+  provisioning hold compares by prefix so a held pod keeps its first recorded cause.
 
 - **Commit polling** runs in a background `setInterval` every 60 s while a pod is `running`.
   It never throws — failures are logged and swallowed. Stop it in the pod's cleanup path.

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { BackupHealth, DockerNetworkCapacity } from '@autopod/shared';
+import type { BackupHealth, DaemonProcessHealth, DockerNetworkCapacity } from '@autopod/shared';
 import type Database from 'better-sqlite3';
 import type Dockerode from 'dockerode';
 import type { FastifyInstance } from 'fastify';
@@ -49,6 +49,8 @@ export interface HealthDeps {
   modelManager?: ModelManager;
   securityMlEnabled?: boolean;
   backupManager?: DbBackupManager;
+  /** Current process memory and how the previous daemon process ended. */
+  processHealth?: () => DaemonProcessHealth;
 }
 
 export function healthRoutes(app: FastifyInstance, deps: HealthDeps = {}): void {
@@ -163,6 +165,7 @@ export function healthRoutes(app: FastifyInstance, deps: HealthDeps = {}): void 
       version: VERSION,
       release: daemonRelease,
       uptime_seconds: Math.floor(process.uptime()),
+      ...(deps.processHealth ? { process: deps.processHealth() } : {}),
       docker: {
         connected: dockerConnected,
         containers_running: containersRunning,

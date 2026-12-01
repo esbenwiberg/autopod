@@ -28,18 +28,42 @@ enum QualityBand: String, CaseIterable {
 
 // MARK: - QualityDrillView
 
-/// Right-pane drill for Process Health — band chips, days picker, histogram,
-/// reason tiles, and a filterable sortable scores table.
+extension QualityAnalyticsResponse {
+    var processHealthCardValue: String {
+        guard let counts = coverage?.counts else {
+            return "\(summary.totalPodsScored) scored rows"
+        }
+        return "\(counts.scored) / \(counts.eligible)"
+    }
+
+    var processHealthCardSubline: String {
+        coverage == nil
+            ? "Eligible pod count unavailable"
+            : "Comparable v\(summary.algorithmVersion ?? 3) scores / eligible pods"
+    }
+}
+
+extension ProcessHealthCoverageCounts {
+    var interruptionSummary: String {
+        let signal = blockingInterruptions
+        let unknown = eligible - signal.known
+        return "\(signal.affected) of \(signal.known) known pods · \(unknown) unknown · \(eligible) eligible"
+    }
+}
+
+/// Right-pane drill for coverage and comparable persisted scores.
 struct QualityDrillView: View {
     /// Called with the current `days` value when the view loads or days changes.
     let load: (Int) async throws -> QualityAnalyticsResponse
     let onSelectPod: ((String) -> Void)?
 
-    @State private var response: QualityAnalyticsResponse?
+    @State private var loadedResponse: QualityAnalyticsResponse?
+    @State private var loadedDays: Int?
     @State private var selectedBand: QualityBand = .all
     @Environment(\.desktopAnalyticsWindow) private var workspaceDays
     @State private var localDays: Int = 30
     private var days: Int { workspaceDays ?? localDays }
+    private var response: QualityAnalyticsResponse? { loadedDays == days ? loadedResponse : nil }
     @State private var isLoading = false
     @State private var loadError: String?
     @State private var sortOrder: [KeyPathComparator<PodQualityScore>] = [
@@ -72,18 +96,21 @@ struct QualityDrillView: View {
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 40)
                 } else if let r = response {
+                    coverageSection(r).desktopAnalyticsPanel()
                     if r.summary.totalPodsScored == 0 {
-                        Text("No comparable process-health v\(r.summary.algorithmVersion ?? 3) scores in the last \(days) days (\(r.summary.legacyRowsExcluded ?? 0) legacy excluded, \(r.summary.unavailableRows ?? 0) unavailable).")
+                        Text("No comparable v\(r.summary.algorithmVersion ?? 3) rows in the score comparison.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.top, 40)
                     } else {
-                    DesktopAnalyticsColumns {
-                        histogramSection(r).desktopAnalyticsPanel()
-                        reasonTilesSection.desktopAnalyticsPanel()
-                        scoresTableSection.desktopAnalyticsPanel()
-                    }
+                        Text("Score comparison · \(r.summary.totalPodsScored) comparable persisted rows")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        bandChips
+                        DesktopAnalyticsColumns {
+                            histogramSection(r).desktopAnalyticsPanel()
+                            reasonTilesSection.desktopAnalyticsPanel()
+                            scoresTableSection.desktopAnalyticsPanel()
+                        }
                     }
                 }
             }
@@ -105,16 +132,61 @@ struct QualityDrillView: View {
                 Spacer()
                 if isLoading { ProgressView().controlSize(.small) }
             }
-            HStack(spacing: 8) {
-                bandChips
-                Spacer()
-                if workspaceDays == nil { daysPicker }
+            if workspaceDays == nil { daysPicker }
+        }
+    }
+
+    private func coverageSection(_ r: QualityAnalyticsResponse) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Score Coverage").font(.subheadline.weight(.semibold))
+            if let coverage = r.coverage {
+                let counts = coverage.counts
+                Text("\(counts.scored) of \(counts.eligible) eligible pods scored with v\(r.summary.algorithmVersion ?? 3)")
+                    .font(.title3.weight(.semibold))
+                Text("\(days) days · \(String(coverage.from.prefix(10))) to \(String(coverage.through.prefix(10))) UTC")
+                    .help("\(coverage.from) to \(coverage.through)")
+                Text("Includes retained complete and killed pods by completion time. Excludes workspaces and all other statuses, including failed and rejected.")
+                Text(scoreRowBreakdown(counts))
+                Text("Blocking human interruptions · \(counts.interruptionSummary)")
+                    .help("Pods with a blocking request in the retained escalation ledger, independent of their score.")
+
+                ForEach(coverage.byRuntime, id: \.runtime) { row in
+                    Divider()
+                    Text("\(row.runtime) · \(row.counts.scored) / \(row.counts.eligible) scored")
+                        .font(.caption.weight(.semibold))
+                    Text(scoreRowBreakdown(row.counts))
+                    ForEach(row.counts.unavailableReasons, id: \.reason) { reason in
+                        Text("\(unavailableReasonLabel(reason.reason)) · \(reason.count)")
+                            .padding(.leading, 12)
+                    }
+                    Text("Blocking human interruptions · \(row.counts.interruptionSummary)")
+                }
+                Text("Score comparisons use live score rows. Coverage also counts scores preserved during cleanup.")
+            } else {
+                Text("Trailing \(days) days · eligible pod count unavailable")
+                Text("\(r.summary.totalPodsScored) comparable score rows · \(r.summary.legacyRowsExcluded.map(String.init) ?? "—") legacy · \(r.summary.unavailableRows.map(String.init) ?? "—") unavailable")
+                Text("Missing score rows, runtime reasons and interruption coverage are unavailable from this daemon.")
             }
-            if let summary = response?.summary {
-                Text("Process v\(summary.algorithmVersion ?? 3) · \(summary.totalPodsScored) comparable · \(summary.legacyRowsExcluded ?? 0) legacy excluded · \(summary.unavailableRows ?? 0) unavailable")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
+            Text("Read/edit ordering and churn are unknown when workspace snapshots leave edit timing and counts unresolved.")
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func scoreRowBreakdown(_ counts: ProcessHealthCoverageCounts) -> String {
+        "\(counts.unavailable) unavailable · \(counts.legacy) legacy · \(counts.unrecorded) missing score rows"
+    }
+
+    private func unavailableReasonLabel(_ reason: String) -> String {
+        switch reason {
+        case "unresolved_write": "Unresolved write or workspace snapshot"
+        case "ambiguous_inspection": "Ambiguous inspection"
+        case "no_activity": "No qualifying activity"
+        case "mixed_pi_runtime": "Mixed Pi and non-Pi runtime evidence"
+        case "historical_pi": "Historical Pi evidence"
+        case "unknown": "Reason unrecorded"
+        default: reason
         }
     }
 
@@ -213,7 +285,7 @@ struct QualityDrillView: View {
                 prFixAttempts: 0, editChurn: 0, tells: 0))
             : reasonCounts(for: filtered)
         return VStack(alignment: .leading, spacing: 8) {
-            Text("Process Signals")
+            Text("Signals Among Comparable Score Rows")
                 .font(.subheadline.weight(.semibold))
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 10)], spacing: 10) {
                 reasonTile(label: "Low read/edit", count: reasons.lowReadEditRatio, total: total)
@@ -314,12 +386,17 @@ struct QualityDrillView: View {
     // MARK: - Fetch
 
     private func fetchData() async {
+        let requestedDays = days
         isLoading = true
-        defer { isLoading = false }
+        loadError = nil
+        defer { if !Task.isCancelled { isLoading = false } }
         do {
-            response = try await load(days)
-            loadError = nil
+            let result = try await load(requestedDays)
+            try Task.checkCancellation()
+            loadedResponse = result
+            loadedDays = requestedDays
         } catch {
+            guard !Task.isCancelled else { return }
             loadError = error.localizedDescription
         }
     }

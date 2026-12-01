@@ -25,6 +25,17 @@ static func makeFullFixtureJSON() -> String {
       "firstPassRate": 0.75,
       "firstPassRateSparkline": \(makeSparklineJSON(days: 30)),
       "firstPassRateDelta": { "value": 5.0, "direction": "up" },
+      "qualityImpact": {
+        "from": "2026-04-01T00:00:00.000Z",
+        "through": "2026-05-01T00:00:00.000Z",
+        "totalTasks": 85,
+        "caughtBeforePr": 15,
+        "recoveredBeforePr": 10,
+        "firstPassTasks": 62,
+        "stillBlocked": 3,
+        "unknown": 10,
+        "postPrFirstFailures": null
+      },
       "funnel": {
         "bands": [
           { "band": "queued",       "count": 100 },
@@ -98,11 +109,13 @@ static func makeDistributionJSON() -> String {
 }
 
 static func makeFullFixtureJSON(days: Int) -> String {
+    let through = Date()
+    let from = through.addingTimeInterval(-Double(days) * 86_400)
     let scoreA = """
     {
       "podId": "retry-demoabbccdd",
       "score": 85,
-      "algorithmVersion": 2, "inspectionAvailability": "available",
+      "algorithmVersion": 3, "inspectionAvailability": "available",
       "readCount": 15, "editCount": 8, "readEditRatio": 1.875,
       "editsWithoutPriorRead": 0, "userInterrupts": 0, "editChurnCount": 1,
       "tellsCount": 0, "prFixAttempts": 0, "validationPassed": true,
@@ -116,7 +129,7 @@ static func makeFullFixtureJSON(days: Int) -> String {
     {
       "podId": "pod-11223344",
       "score": 42,
-      "algorithmVersion": 2, "inspectionAvailability": "available",
+      "algorithmVersion": 3, "inspectionAvailability": "available",
       "readCount": 2, "editCount": 9, "readEditRatio": 0.222,
       "editsWithoutPriorRead": 3, "userInterrupts": 2, "editChurnCount": 4,
       "tellsCount": 1, "prFixAttempts": 1, "validationPassed": false,
@@ -128,6 +141,18 @@ static func makeFullFixtureJSON(days: Int) -> String {
     """
     return """
     {
+      "coverage": {
+        "from": "\(from.ISO8601Format())", "through": "\(through.ISO8601Format())",
+        "eligible": 65, "scored": 45, "legacy": 12, "unrecorded": 4, "unavailable": 4,
+        "unavailableReasons": [{"reason":"unresolved_write","count":4}],
+        "blockingInterruptions": {"known":62,"affected":9},
+        "byRuntime": [
+          {"runtime":"claude","eligible":48,"scored":45,"legacy":1,"unrecorded":2,"unavailable":0,
+           "unavailableReasons":[],"blockingInterruptions":{"known":47,"affected":6}},
+          {"runtime":"codex","eligible":17,"scored":0,"legacy":11,"unrecorded":2,"unavailable":4,
+           "unavailableReasons":[{"reason":"unresolved_write","count":4}],"blockingInterruptions":{"known":15,"affected":3}}
+        ]
+      },
       "summary": {
         "algorithmVersion": 3,
         "totalPodsScored": 45,
@@ -302,7 +327,17 @@ static func makeFullThroughputFixtureJSON() -> String {
         {"hour": "2026-05-09T14:00:00Z", "max": 3.0, "mean": 1.5},
         {"hour": "2026-05-09T15:00:00Z", "max": 2.0, "mean": 0.8}
       ],
-      "timeInStatus": \(_fullTimeInStatusJSON())
+      "timeInStatus": \(_fullTimeInStatusJSON()),
+      "deliveryRecovery": {
+        "taskCount": 1, "unlinkedPods": 1, "tasksWithCodingEvidence": 1,
+        "recoveredWithoutCoding": 1, "verifiedBudgetStops": 0, "linkedPrRepairs": 1,
+        "waits": [
+          {"kind": "human", "measuredSeconds": 960, "measuredTasks": 1, "incompleteTasks": 1},
+          {"kind": "queueProvisioning", "measuredSeconds": 640, "measuredTasks": 1, "incompleteTasks": 0},
+          {"kind": "validation", "measuredSeconds": 1200, "measuredTasks": 1, "incompleteTasks": 0},
+          {"kind": "pullRequest", "measuredSeconds": null, "measuredTasks": 0, "incompleteTasks": 1}
+        ]
+      }
     }
     """
 }
@@ -584,8 +619,24 @@ static func makeFullModelsFixtureJSON() -> String {
   static func throughput(_ days: Int) throws -> ThroughputAnalyticsResponse { try decode(ThroughputAnalyticsResponse.self, Throughput.makeFullThroughputFixtureJSON(), days: days) }
   static func escalations(_ days: Int) throws -> EscalationsAnalyticsResponse { try decode(EscalationsAnalyticsResponse.self, Escalations.makeFullEscalationsFixtureJSON(), days: days) }
   static func models(_ days: Int) throws -> ModelsAnalyticsResponse { try decode(ModelsAnalyticsResponse.self, Models.makeFullModelsFixtureJSON(), days: days) }
-  static func cost(_ days: Int) throws -> CostAnalyticsResponse { try decode(CostAnalyticsResponse.self, #"{"total":42.75,"sparkline":[{"day":"2026-10-17","costUsd":4.2},{"day":"2026-10-18","costUsd":3.9}],"deltaVsPrior":{"value":-5.25,"direction":"down"},"byPhase":[{"phase":"agent_initial","costUsd":20},{"phase":"agent_rework_1","costUsd":8.5},{"phase":"review","costUsd":9.25},{"phase":"plan_eval","costUsd":3}],"byProfileModel":[{"profile":"backend","model":"Model A","costUsd":30,"podCount":5},{"profile":"webapp","model":"Model B","costUsd":12.75,"podCount":2}],"top10":[{"podId":"cleanup-demo","profile":"backend","model":"Model A","finalStatus":"failed","costUsd":2.16,"completedAt":"2026-10-18T10:00:00Z"},{"podId":"retry-demo","profile":"backend","model":"Model A","finalStatus":"validated","costUsd":1.84,"completedAt":"2026-10-18T10:00:00Z"},{"podId":"archived-fixture","profile":"backend","model":"Model B","finalStatus":"complete","costUsd":1.2,"completedAt":"2026-10-17T10:00:00Z","historyArchived":true}],"waste":{"total":3.5,"podCount":2},"telemetry":{"completeness":"partial","infrastructureCost":"unavailable","diagnostics":[{"podId":"archived-fixture","field":"phaseCost","code":"unavailable"}]},"costEvidence":{"basis":"stored","billingVerified":false,"knownEstimatedCostUsd":2.4,"unavailablePhaseCount":2,"conflictingPodCount":0,"diagnostics":[],"omittedDiagnosticCount":0}}"#, days: days) }
+  static func cost(_ days: Int) throws -> CostAnalyticsResponse { try decode(CostAnalyticsResponse.self, #"{"total":42.75,"sandboxCompute":{"estimateUsd":0.031425,"eligiblePodCount":4,"usablePodCount":3,"partialPodCount":3,"unavailablePodCount":1,"observationCutoff":"2026-10-18T10:00:00.000Z"},"sparkline":[{"day":"2026-10-17","costUsd":4.2},{"day":"2026-10-18","costUsd":3.9}],"deltaVsPrior":{"value":-5.25,"direction":"down"},"byPhase":[{"phase":"agent_initial","costUsd":20},{"phase":"agent_rework_1","costUsd":8.5},{"phase":"review","costUsd":9.25},{"phase":"plan_eval","costUsd":3}],"byProfileModel":[{"profile":"backend","model":"Model A","costUsd":30,"podCount":5},{"profile":"webapp","model":"Model B","costUsd":12.75,"podCount":2}],"top10":[{"podId":"cleanup-demo","profile":"backend","model":"Model A","finalStatus":"failed","costUsd":2.16,"completedAt":"2026-10-18T10:00:00Z"},{"podId":"retry-demo","profile":"backend","model":"Model A","finalStatus":"validated","costUsd":1.84,"completedAt":"2026-10-18T10:00:00Z"},{"podId":"archived-fixture","profile":"backend","model":"Model B","finalStatus":"complete","costUsd":1.2,"completedAt":"2026-10-17T10:00:00Z","historyArchived":true}],"waste":{"total":3.5,"podCount":2},"telemetry":{"completeness":"partial","infrastructureCost":"unavailable","diagnostics":[{"podId":"archived-fixture","field":"phaseCost","code":"unavailable"}]},"costEvidence":{"basis":"stored","billingVerified":false,"knownEstimatedCostUsd":2.4,"unavailablePhaseCount":2,"conflictingPodCount":0,"diagnostics":[],"omittedDiagnosticCount":0}}"#, days: days) }
   static func memory(_ days: Int) throws -> MemoryAnalyticsResponse { try decode(MemoryAnalyticsResponse.self, #"{"days":30,"summary":{"selectedCount":62,"injectedCount":48,"readCount":39,"searchedCount":25,"appliedCount":31,"notApplicableCount":4,"harmfulStaleCount":1,"notReportedCount":9,"candidateCount":8,"approvedCandidateCount":5},"impact":{"cohortSize":18,"comparisonCohortSize":22,"qualityDelta":3.1,"validationFailureDelta":-0.1,"fixAttemptDelta":-0.2,"escalationDelta":-0.1,"costDeltaUsd":-0.42},"topMemories":[{"memoryId":"fixture-memory","path":"global/checkpoints.md","impactSummary":"Checkpoint guidance was reported as applied.","selectedCount":18,"injectedCount":15,"appliedCount":12,"harmfulStaleCount":0}]}"#, days: days) }
+  static func schedules(_ days: Int) throws -> ScheduleAnalyticsResponse {
+    let end = Date(timeIntervalSince1970: 1_792_320_000)
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions.insert(.withFractionalSeconds)
+    let through = formatter.string(from: end)
+    let since = formatter.string(from: end.addingTimeInterval(-Double(days) * 86_400))
+    return try decode(ScheduleAnalyticsResponse.self, """
+      {"days":\(days),"historyComplete":false,
+       "snapshot":{"asOf":"\(through)","enabled":5,"overdue":1,"catchupPending":2},
+       "recent":{"since":"\(since)","through":"\(through)","linkedReports":1,
+         "podRuns":[{"status":"complete","count":4},{"status":"failed","count":1}],
+         "scanReports":[{"status":"complete","count":2},{"status":"incomplete","count":1}],
+         "reviewDecisions":[{"status":"select_repair","count":1}],
+         "repairDispatches":[{"status":"running","count":1}]}}
+      """, days: days)
+  }
   static func verify() throws -> AuditChainVerifyResponse {
     try decode(AuditChainVerifyResponse.self, #"{"valid":true,"totalPods":10,"totalEntries":500,"firstMismatch":null,"ranAt":"2026-10-18T10:00:00Z"}"#, days: 30)
   }

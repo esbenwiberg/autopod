@@ -37,6 +37,7 @@ import Testing
 
     let response = try JSONDecoder().decode(CostAnalyticsResponse.self, from: json)
 
+    #expect(response.sandboxCompute == nil)
     #expect(response.total == 42.75)
     #expect(response.sparkline.count == 30)
     #expect(response.sparkline[0].day.count == 10)  // "YYYY-MM-DD"
@@ -56,6 +57,37 @@ import Testing
     #expect(response.top10[0].costUsd == 8.40)
     #expect(response.waste.total == 3.50)
     #expect(response.waste.podCount == 2)
+}
+
+@Test func costAnalyticsDecodesObservedSandboxComputeAlongsideModelSpend() throws {
+    let json = """
+    {
+      "total": 42.75,
+      "sparkline": [],
+      "deltaVsPrior": { "value": 5.25, "direction": "up" },
+      "byPhase": [],
+      "byProfileModel": [],
+      "top10": [],
+      "waste": { "total": 0, "podCount": 0 },
+      "sandboxCompute": {
+        "estimateUsd": 0.000456789,
+        "eligiblePodCount": 3,
+        "usablePodCount": 2,
+        "partialPodCount": 2,
+        "unavailablePodCount": 1,
+        "observationCutoff": "2026-11-21T12:00:00.000Z"
+      }
+    }
+    """
+    let response = try JSONDecoder().decode(CostAnalyticsResponse.self, from: Data(json.utf8))
+    let compute = try #require(response.sandboxCompute)
+    #expect(response.total == 42.75)
+    #expect(compute.estimateUsd == 0.000456789)
+    #expect(compute.eligiblePodCount == 3)
+    #expect(compute.usablePodCount == 2)
+    #expect(compute.partialPodCount == 2)
+    #expect(compute.unavailablePodCount == 1)
+    #expect(compute.observationCutoff == "2026-11-21T12:00:00.000Z")
 }
 
 @Test func profileModelCellDecodesNullModel() throws {

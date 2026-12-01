@@ -1,6 +1,8 @@
 import { savedLaunchSelectionSchema, scheduledScanPolicyInputSchema } from '@autopod/shared';
+import type Database from 'better-sqlite3';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { readScheduleAnalytics } from '../../scheduled-jobs/schedule-analytics.js';
 import type { ScheduledJobManager } from '../../scheduled-jobs/scheduled-job-manager.js';
 import type {} from '../types.js';
 
@@ -61,7 +63,18 @@ const updateTemplateSchema = z.object({
 export function scheduledJobRoutes(
   app: FastifyInstance,
   scheduledJobManager: ScheduledJobManager,
+  db?: Database.Database,
 ): void {
+  if (db) {
+    app.get('/scheduled-jobs/analytics', async (request) => {
+      const { days } = z
+        .object({ days: z.coerce.number().int().min(1).max(90).default(30) })
+        .strict()
+        .parse(request.query);
+      return readScheduleAnalytics(db, days);
+    });
+  }
+
   // POST /scheduled-job-templates — create a reusable scheduled job prompt
   app.post('/scheduled-job-templates', async (request, reply) => {
     const body = createTemplateSchema.parse(request.body);

@@ -12,6 +12,7 @@ import Testing
     #expect(response.firstPassRateSparkline.count == 30)
     #expect(response.firstPassRateDelta.direction == .up)
     #expect(abs(response.firstPassRateDelta.value - 5.0) < 0.001)
+    #expect(response.qualityImpact == nil)
 
     // Funnel bands
     #expect(response.funnel.bands.count == 8)
@@ -44,6 +45,33 @@ import Testing
     #expect(response.summary.topFailureStage == .test)
     #expect(abs(response.summary.avgReworkCount - 0.25) < 0.001)
     #expect(response.summary.totalPodsInWindow == 100)
+}
+
+@Test func reliabilityAnalyticsDecodesQualityImpactWithUnsupportedPostPRMetric() throws {
+    let impact = """
+    {
+      "from": "2026-04-01T00:00:00.000Z",
+      "through": "2026-05-01T00:00:00.000Z",
+      "totalTasks": 8, "caughtBeforePr": 3, "recoveredBeforePr": 2,
+      "firstPassTasks": 3, "stillBlocked": 1, "unknown": 2,
+      "postPrFirstFailures": null
+    }
+    """
+    let payload = makeFullFixtureJSON().replacingOccurrences(
+        of: #""firstPassRate": 0.75"#, with: "\"qualityImpact\": \(impact), \"firstPassRate\": 0.75"
+    )
+    let response = try JSONDecoder().decode(ReliabilityAnalyticsResponse.self, from: Data(payload.utf8))
+    let decoded = try #require(response.qualityImpact)
+    #expect(decoded.from == "2026-04-01T00:00:00.000Z")
+    #expect(decoded.through == "2026-05-01T00:00:00.000Z")
+    #expect(decoded.totalTasks == 8)
+    #expect(decoded.caughtBeforePr == 3)
+    #expect(decoded.recoveredBeforePr == 2)
+    #expect(decoded.firstPassTasks == 3)
+    #expect(decoded.stillBlocked == 1)
+    #expect(decoded.unknown == 2)
+    #expect(decoded.postPrFirstFailures == nil)
+    #expect(response.firstPassRate == 0.75)
 }
 
 // MARK: - topFailureStage: empty string → nil

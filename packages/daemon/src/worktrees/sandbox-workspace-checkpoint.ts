@@ -8,6 +8,7 @@ import { AutopodError } from '@autopod/shared';
 import { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
 import type { ContainerManager } from '../interfaces/container-manager.js';
 import type { WorkspaceFingerprint } from '../pods/workspace-checkpoint-controller.js';
+import { IGNORED_GRAFT_FILE_ENV } from './graft-file-isolation.js';
 import { inspectAdoptionGit, safeAdoptionGit } from './source-adoption-git.js';
 
 const execFileAsync = promisify(execFile);
@@ -30,7 +31,7 @@ function hostGit(cwd: string, timeout = 15_000) {
         GIT_TERMINAL_PROMPT: '0',
         GIT_OPTIONAL_LOCKS: '0',
         GIT_NO_LAZY_FETCH: '1',
-        GIT_GRAFT_FILE: '/dev/null',
+        ...IGNORED_GRAFT_FILE_ENV,
       },
       timeout,
       maxBuffer: 4 * 1024 * 1024,
@@ -318,8 +319,32 @@ export interface SandboxWorkspaceCheckpointArgs {
   unpublishedSourceBase?: string;
 }
 
+/** An incremental bundle could not be imported; the caller repeats the capture with full history. */
+class IncrementalCheckpointImportError extends Error {}
+
 export async function checkpointSandboxWorkspace(
   args: SandboxWorkspaceCheckpointArgs,
+): Promise<WorkspaceCheckpointResult> {
+  args.assertCurrent();
+  // The host already stores everything reachable from its own worktree HEAD.
+  // A bundle of the complete history is imported as a complete duplicate pack,
+  // so each checkpoint would grow the shared store by the size of the repository.
+  const hostHead = await hostGit(args.worktreePath)(['rev-parse', '--verify', 'HEAD^{commit}'])
+    .then((result) => result.stdout.trim())
+    .catch(() => '');
+  if (/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(hostHead)) {
+    try {
+      return await captureSandboxCheckpoint(args, hostHead);
+    } catch (err) {
+      if (!(err instanceof IncrementalCheckpointImportError)) throw err;
+    }
+  }
+  return captureSandboxCheckpoint(args);
+}
+
+async function captureSandboxCheckpoint(
+  args: SandboxWorkspaceCheckpointArgs,
+  hostHead?: string,
 ): Promise<WorkspaceCheckpointResult> {
   const { containerManager: cm, containerId, podId, worktreePath, sequence, assertCurrent } = args;
   const owned = async <T>(operation: () => Promise<T>): Promise<T> => {
@@ -362,7 +387,18 @@ export async function checkpointSandboxWorkspace(
                 "snapshot=$(printf 'autopod sandbox checkpoint\\n' | GIT_AUTHOR_NAME=Autopod GIT_AUTHOR_EMAIL=autopod@localhost GIT_COMMITTER_NAME=Autopod GIT_COMMITTER_EMAIL=autopod@localhost git commit-tree $snapshot_tree -p $head); fi",
               `git update-ref ${checkpointRef} "$snapshot"`,
               // Bundles must advertise a named ref; a raw commit ID produces an empty bundle.
-              `git bundle create ${remoteBundle} ${checkpointRef}`,
+              // Leave out history the host already has, when this sandbox knows that
+              // commit. A snapshot the host already contains carries only itself.
+              // Any refusal falls back to the complete history.
+              'exclude=""',
+              ...(hostHead
+                ? [
+                    `if git cat-file -e ${hostHead}^{commit} 2>/dev/null; then ` +
+                      `if git merge-base --is-ancestor "$snapshot" ${hostHead} 2>/dev/null; then ` +
+                      `exclude=$(git rev-parse "$snapshot^@" | sed "s/^/^/"); else exclude=^${hostHead}; fi; fi`,
+                  ]
+                : []),
+              `git bundle create ${remoteBundle} ${checkpointRef} $exclude || git bundle create ${remoteBundle} ${checkpointRef}`,
               `printf '%s\\n%s\\n%s\\n%s\\n' "$head" "$tree" "$snapshot" "$snapshot_tree" > ${remoteMeta}`,
             ].join('; '),
           ],
@@ -425,11 +461,20 @@ export async function checkpointSandboxWorkspace(
       ).stdout.trim();
       const bare = path.resolve(worktreePath, common);
       const git = hostGit(bare);
-      await owned(() => git(['bundle', 'verify', bundlePath]));
       const importedRef = `refs/autopod-quarantine/${token}/${sequence}`;
-      await owned(() =>
-        hostGit(bare, 120_000)(['fetch', bundlePath, `${checkpointRef}:${importedRef}`]),
-      );
+      try {
+        await owned(() => git(['bundle', 'verify', bundlePath]));
+        await owned(() =>
+          hostGit(bare, 120_000)(['fetch', bundlePath, `${checkpointRef}:${importedRef}`]),
+        );
+      } catch (err) {
+        if (!hostHead) throw err;
+        // Lost ownership is not an import failure and must not start another capture.
+        assertCurrent();
+        throw new IncrementalCheckpointImportError(
+          err instanceof Error ? err.message : String(err),
+        );
+      }
       const importedHead = (
         await owned(() => git(['rev-parse', `${importedRef}^{commit}`]))
       ).stdout.trim();
@@ -619,6 +664,7 @@ export async function checkpointSandboxWorkspace(
       await rm(temp, { recursive: true, force: true });
     }
   } catch (err) {
+    if (err instanceof IncrementalCheckpointImportError) throw err;
     if (err instanceof AutopodError) {
       if (err.code === 'STALE_VALIDATION_EXECUTION') throw err;
       if (

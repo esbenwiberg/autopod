@@ -47,7 +47,7 @@ struct DesktopInsightsHeader<Actions: View>: View {
 }
 
 extension AnalyticsCardKind {
-    static let desktopCases: [Self] = [.cost, .reliability, .throughput, .quality, .safety, .escalations, .models, .memory, .status]
+    static let desktopCases: [Self] = [.cost, .reliability, .throughput, .quality, .safety, .escalations, .models, .memory, .schedules, .status]
     var desktopLabel: String {
         switch self {
         case .cost: "Cost"
@@ -59,6 +59,7 @@ extension AnalyticsCardKind {
         case .escalations: "Escalations"
         case .models: "Models"
         case .memory: "Memory loop"
+        case .schedules: "Schedules"
         }
     }
     var desktopContext: String {
@@ -72,6 +73,7 @@ extension AnalyticsCardKind {
         case .escalations: "Terminal-pod rates and resolved human-response times use distinct cohorts."
         case .models: "Recorded terminal cohorts are observational; differences do not establish model superiority."
         case .memory: "Reported memory usage and observed repeated-pain comparisons."
+        case .schedules: "Recorded automation outcomes and current schedule health."
         }
     }
 }

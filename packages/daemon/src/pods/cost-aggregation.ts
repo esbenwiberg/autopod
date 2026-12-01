@@ -58,6 +58,7 @@ export function aggregateCost(
   const priorStartMs = windowStartMs - days * 86_400_000;
 
   const windowStartIso = new Date(windowStartMs).toISOString();
+  const windowEndIso = now.toISOString();
   const priorStartIso = new Date(priorStartMs).toISOString();
 
   // Production uses a date-filtered scalar projection; compatibility for injected repositories.
@@ -91,8 +92,37 @@ export function aggregateCost(
   // Cache cost per pod so top10 sort doesn't re-invoke effectiveCostUsd.
   const costById = new Map<string, number>();
   const evidence = emptyCostEvidence();
+  const sandboxCompute: NonNullable<CostAnalyticsResponse['sandboxCompute']> = {
+    estimateUsd: null,
+    eligiblePodCount: 0,
+    usablePodCount: 0,
+    partialPodCount: 0,
+    unavailablePodCount: 0,
+    observationCutoff: null,
+  };
 
   for (const pod of currentPods) {
+    // Completion selects the pod; its retained observations can span the window boundary.
+    const compute =
+      pod.completedAt <= windowEndIso ? deps.podRepo.getResourceCost?.(pod.id) : undefined;
+    if (compute) {
+      sandboxCompute.eligiblePodCount += 1;
+      if (compute.estimateUsd === null) {
+        sandboxCompute.unavailablePodCount += 1;
+      } else {
+        sandboxCompute.usablePodCount += 1;
+        if (compute.state === 'partial') sandboxCompute.partialPodCount += 1;
+        sandboxCompute.estimateUsd = (sandboxCompute.estimateUsd ?? 0) + compute.estimateUsd;
+      }
+      if (
+        compute.observationCutoff !== null &&
+        (sandboxCompute.observationCutoff === null ||
+          compute.observationCutoff > sandboxCompute.observationCutoff)
+      ) {
+        sandboxCompute.observationCutoff = compute.observationCutoff;
+      }
+    }
+
     const reconciled = reconcilePodCosts(pod, deps.podRepo.getProviderUsage?.(pod.id));
     for (const phase of reconciled.phases) {
       phaseMap.set(phase.phase, (phaseMap.get(phase.phase) ?? 0) + (phase.attributedCostUsd ?? 0));
@@ -164,6 +194,7 @@ export function aggregateCost(
 
   return {
     costEvidence: evidence,
+    ...(deps.podRepo.getResourceCost ? { sandboxCompute } : {}),
     telemetry: {
       completeness:
         evidence.unavailablePhaseCount === 0 &&

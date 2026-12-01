@@ -147,6 +147,7 @@ import {
   resolveSystemDecisionExecutionTarget,
   SystemDecisionRunner,
 } from './system-sandbox/index.js';
+import { startDaemonRunRecord } from './util/daemon-run-record.js';
 import { capLargeStrings } from './util/log-sanitizer.js';
 import { createHostBrowserRunner } from './validation/host-browser-runner.js';
 import { createLocalValidationEngine } from './validation/local-validation-engine.js';
@@ -291,6 +292,8 @@ const managedCliConfig = parseManagedCliConfig(
 
 const db = createDatabase(DB_PATH, logger);
 const lifetimeOwner = claimDaemonLifetime(db);
+// The lifetime claim makes this process the only writer of the run record.
+const daemonRun = startDaemonRunRecord({ file: `${DB_PATH}.daemon-run.json`, logger });
 
 // Migrations
 const migrationsDir =
@@ -664,7 +667,9 @@ let sandboxContainerManager:
   | import('./containers/sandbox-container-manager.js').SandboxContainerManager
   | undefined;
 if (SANDBOX_SUBSCRIPTION_ID && SANDBOX_RESOURCE_GROUP) {
-  const { SandboxContainerManager } = await import('./containers/sandbox-container-manager.js');
+  const { SandboxContainerManager, sandboxVolumeUploadOptions } = await import(
+    './containers/sandbox-container-manager.js'
+  );
   sandboxContainerManager = SandboxContainerManager.withAzureClient(
     {
       subscriptionId: SANDBOX_SUBSCRIPTION_ID,
@@ -680,7 +685,11 @@ if (SANDBOX_SUBSCRIPTION_ID && SANDBOX_RESOURCE_GROUP) {
       tier: SANDBOX_TIER,
     },
     logger,
-    { managedDatabase: db, wakeupJournal: podRepo.sandboxWakeups },
+    {
+      managedDatabase: db,
+      wakeupJournal: podRepo.sandboxWakeups,
+      ...sandboxVolumeUploadOptions(process.env),
+    },
   );
   logger.info(
     {
@@ -1601,6 +1610,7 @@ const app = await createServer({
   modelManager,
   securityMlEnabled,
   backupManager,
+  processHealth: daemonRun.health,
 });
 
 const sandboxTerminalReaper =
@@ -1755,6 +1765,7 @@ if (!candidate && sandboxContainerManager) {
     suspendSandbox: (id) => podManager.suspendSandboxForRecovery(id),
     reconcileInfrastructureBlocker: (id) => podManager.reconcileInfrastructureBlocker(id),
     enqueueSession: (id) => podQueue.enqueue(id),
+    restartCause: daemonRun.unexpectedRestart ?? undefined,
     logger,
   }).catch((err) => {
     logger.error({ err }, 'Sandbox pod reconciliation failed');
@@ -1842,6 +1853,8 @@ const stopSleepDetector = candidate ? undefined : startSleepDetector(eventBus, l
 // Graceful shutdown
 async function shutdown(signal: string) {
   logger.info({ signal }, 'Shutting down...');
+  // Recorded first: a process killed while draining was still stopped on purpose.
+  daemonRun.markStopRequested();
 
   // Stop accepting new requests
   await app.close();

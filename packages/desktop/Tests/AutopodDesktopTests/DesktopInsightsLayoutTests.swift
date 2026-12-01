@@ -9,12 +9,24 @@ import Testing
     for days in [7, 14, 30, 60, 90] {
         #expect(try DesktopAnalyticsFixtures.cost(days).total > 0)
         #expect(try DesktopAnalyticsFixtures.reliability(days).summary.totalPodsInWindow > 0)
-        #expect(try DesktopAnalyticsFixtures.quality(days).summary.totalPodsScored > 0)
+        let processHealth = try DesktopAnalyticsFixtures.quality(days)
+        #expect(processHealth.processHealthCardValue == "45 / 65")
+        #expect(processHealth.coverage?.byRuntime.last?.counts.unavailableReasons.first?.reason == "unresolved_write")
+        #expect(processHealth.coverage?.counts.interruptionSummary == "9 of 62 known pods · 3 unknown · 65 eligible")
         #expect(try DesktopAnalyticsFixtures.safety(days).summary.totalEvents > 0)
         #expect(try DesktopAnalyticsFixtures.throughput(days).summary.podsPerDay > 0)
         #expect(try DesktopAnalyticsFixtures.escalations(days).summary.cohortSize > 0)
         #expect(try DesktopAnalyticsFixtures.models(days).byModel.count >= 2)
         #expect(try DesktopAnalyticsFixtures.memory(days).days == days)
+        let schedules = try DesktopAnalyticsFixtures.schedules(days)
+        let presentation = ScheduleAnalyticsPresentation(response: schedules)
+        #expect(presentation.windowTitle == "Recorded outcomes · Last \(days) days")
+        #expect(presentation.historyNote?.contains("incomplete") == true)
+        #expect(presentation.overlapNote?.contains("matching pod run record: 1") == true)
+        #expect(schedules.snapshot.catchupPending == 2)
+        #expect(schedules.recent.scanReports.first?.status == "complete")
+        #expect(schedules.recent.reviewDecisions.map(\.status) == ["select_repair"])
+        #expect(ScheduleAnalyticsPresentation.label("select_repair") == "Selected for repair")
     }
 }
 
@@ -56,6 +68,7 @@ import Testing
                 loadQuality: DesktopAnalyticsFixtures.quality, loadSafety: DesktopAnalyticsFixtures.safety,
                 loadThroughput: DesktopAnalyticsFixtures.throughput, loadEscalations: DesktopAnalyticsFixtures.escalations,
                 loadModels: DesktopAnalyticsFixtures.models, loadMemory: DesktopAnalyticsFixtures.memory,
+                loadSchedules: DesktopAnalyticsFixtures.schedules,
                 verifyAuditChain: DesktopAnalyticsFixtures.verify))
         })
 }
@@ -77,10 +90,11 @@ import Testing
             loadThroughput: { days in observed.append(days); return try DesktopAnalyticsFixtures.throughput(days) },
             loadEscalations: { days in observed.append(days); return try DesktopAnalyticsFixtures.escalations(days) },
             loadModels: { days in observed.append(days); return try DesktopAnalyticsFixtures.models(days) },
-            loadMemory: { days in observed.append(days); return try DesktopAnalyticsFixtures.memory(days) })
+            loadMemory: { days in observed.append(days); return try DesktopAnalyticsFixtures.memory(days) },
+            loadSchedules: { days in observed.append(days); return try DesktopAnalyticsFixtures.schedules(days) })
             .environment(\.desktopAnalyticsWindow, 90), width: 900, path: nil)
     }
-    #expect(observed == Array(repeating: 90, count: 8))
+    #expect(observed == Array(repeating: 90, count: 9))
 }
 
 @MainActor private func overview(failing: Bool = false) -> some View {

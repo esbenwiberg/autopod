@@ -50,6 +50,7 @@ import {
   stripModeOnlyChanges,
   truncateDiffAtFileBoundary,
 } from './diff-utils.js';
+import { GRAFT_ADVICE_CONFIG_KEY, GRAFT_ADVICE_CONFIG_VALUE } from './graft-file-isolation.js';
 import { assertMergeRepository } from './merge-source-identity.js';
 import { prepareRetainedCheckpointWorkspace } from './retained-checkpoint-workspace.js';
 import {
@@ -185,6 +186,14 @@ function git(
     const slot = Number(env.GIT_CONFIG_COUNT);
     env[`GIT_CONFIG_KEY_${slot}`] = 'gc.worktreePruneExpire';
     env[`GIT_CONFIG_VALUE_${slot}`] = 'never';
+    env.GIT_CONFIG_COUNT = String(slot + 1);
+  }
+  // Ignoring grafts makes Git print an advice that a background gc keeps in
+  // gc.log, which then blocks automatic gc. See graft-file-isolation.ts.
+  if (env.GIT_GRAFT_FILE) {
+    const slot = Number(env.GIT_CONFIG_COUNT);
+    env[`GIT_CONFIG_KEY_${slot}`] = GRAFT_ADVICE_CONFIG_KEY;
+    env[`GIT_CONFIG_VALUE_${slot}`] = GRAFT_ADVICE_CONFIG_VALUE;
     env.GIT_CONFIG_COUNT = String(slot + 1);
   }
   return execFileAsync('git', args, {

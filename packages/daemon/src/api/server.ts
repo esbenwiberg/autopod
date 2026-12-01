@@ -73,7 +73,7 @@ import {
 import { diffRoutes } from './routes/diff.js';
 import { fileRecoveryRoutes } from './routes/file-recovery.js';
 import { filesRoutes } from './routes/files.js';
-import { healthRoutes } from './routes/health.js';
+import { type HealthDeps, healthRoutes } from './routes/health.js';
 import { historyRoutes } from './routes/history.js';
 import { inputBundleRoutes } from './routes/input-bundles.js';
 import { issueWatcherRoutes } from './routes/issue-watcher.js';
@@ -165,6 +165,7 @@ export interface ServerDependencies {
   modelManager?: import('../security/model-manager.js').ModelManager;
   securityMlEnabled?: boolean;
   backupManager?: DbBackupManager;
+  processHealth?: HealthDeps['processHealth'];
 }
 
 export async function createServer(deps: ServerDependencies): Promise<FastifyInstance> {
@@ -253,6 +254,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     modelManager: deps.modelManager,
     securityMlEnabled: deps.securityMlEnabled,
     backupManager: deps.backupManager,
+    processHealth: deps.processHealth,
   });
   cliAuthBrokerRoutes(app);
   podRoutes(
@@ -335,7 +337,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   // Scheduled jobs routes
   if (deps.scanOperatorService) scanReportRoutes(app, deps.scanOperatorService);
   if (deps.scheduledJobManager) {
-    scheduledJobRoutes(app, deps.scheduledJobManager);
+    scheduledJobRoutes(app, deps.scheduledJobManager, deps.db);
   }
 
   // Memory store routes

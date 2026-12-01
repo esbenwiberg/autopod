@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import {
   chmodSync,
   cpSync,
+  createWriteStream,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -11,9 +12,11 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { type FileHandle, open, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
-import { Readable, Writable } from 'node:stream';
+import { Readable, Transform, Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import {
   type ArtifactOutput,
@@ -99,6 +102,56 @@ export interface SandboxContainerManagerOptions {
   defaultTier?: SandboxDefaultTier;
   /** Test seam for exercising multi-part archive uploads. */
   volumeUploadChunkBytes?: number;
+  /** Volume archives built and uploaded at the same time (default 2). */
+  volumeUploadConcurrency?: number;
+  /** Largest compressed volume archive accepted for upload (default 4 GiB). */
+  volumeArchiveMaxBytes?: number;
+  /** Directory for temporary volume archives (default: the OS temporary directory). */
+  volumeArchiveDirectory?: string;
+}
+
+const SANDBOX_VOLUME_UPLOAD_CONCURRENCY = 2;
+const SANDBOX_VOLUME_ARCHIVE_MAX_BYTES = 4 * 1024 ** 3;
+
+/**
+ * Operator overrides for volume uploads. Unset or invalid values keep the defaults.
+ * Archives are stored on disk while they upload, so the worst case is
+ * concurrency × limit of temporary disk space.
+ */
+export function sandboxVolumeUploadOptions(
+  env: Record<string, string | undefined>,
+): Pick<SandboxContainerManagerOptions, 'volumeUploadConcurrency' | 'volumeArchiveMaxBytes'> {
+  const positive = (value: string | undefined) => {
+    const parsed = Number(value);
+    return value?.trim() && Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+  };
+  const concurrency = positive(env.SANDBOX_VOLUME_UPLOAD_CONCURRENCY);
+  const maxBytes = positive(env.SANDBOX_VOLUME_MAX_ARCHIVE_BYTES);
+  return {
+    ...(concurrency ? { volumeUploadConcurrency: concurrency } : {}),
+    ...(maxBytes ? { volumeArchiveMaxBytes: maxBytes } : {}),
+  };
+}
+
+/** Runs at most `limit` tasks at once; later callers wait in arrival order. */
+class ConcurrencyLimit {
+  private active = 0;
+  private readonly waiting: Array<() => void> = [];
+
+  constructor(private readonly limit: number) {}
+
+  async run<T>(task: () => Promise<T>): Promise<T> {
+    // A released slot is handed directly to the next waiter, so `active` stays unchanged.
+    if (this.active >= this.limit) await new Promise<void>((resolve) => this.waiting.push(resolve));
+    else this.active++;
+    try {
+      return await task();
+    } finally {
+      const next = this.waiting.shift();
+      if (next) next();
+      else this.active--;
+    }
+  }
 }
 
 const SANDBOX_VOLUME_EXTRACT_TIMEOUT_MS = 5 * 60 * 1000;
@@ -172,6 +225,9 @@ export class SandboxContainerManager implements ContainerManager {
   private readonly logger: Logger;
   private readonly defaultTier: SandboxResourceTier;
   private readonly volumeUploadChunkBytes: number;
+  private readonly volumeUploads: ConcurrencyLimit;
+  private readonly volumeArchiveMaxBytes: number;
+  private readonly volumeArchiveDirectory: string;
   private readonly egressPolicies = new Map<string, ReturnType<typeof egressPolicyForMode>>();
   private readonly managedDatabase?: Database.Database;
   private stopComputeSampler?: () => void;
@@ -193,6 +249,14 @@ export class SandboxContainerManager implements ContainerManager {
       1,
       options.volumeUploadChunkBytes ?? SANDBOX_VOLUME_UPLOAD_CHUNK_BYTES,
     );
+    this.volumeUploads = new ConcurrencyLimit(
+      Math.max(1, options.volumeUploadConcurrency ?? SANDBOX_VOLUME_UPLOAD_CONCURRENCY),
+    );
+    this.volumeArchiveMaxBytes = Math.max(
+      1,
+      options.volumeArchiveMaxBytes ?? SANDBOX_VOLUME_ARCHIVE_MAX_BYTES,
+    );
+    this.volumeArchiveDirectory = options.volumeArchiveDirectory ?? tmpdir();
   }
 
   get executionResourceScope(): string | undefined {
@@ -1218,33 +1282,55 @@ for root in sys.argv[1:]:
       throw new Error('Retained Sandbox upload store changed');
     if (stat.isDirectory()) {
       const startedAt = Date.now();
-      const archive = await this.createVolumeArchive(hostPath, workspaceExclusions);
       const safeSandboxId = sandboxId.replace(/[^A-Za-z0-9_-]/g, '-');
       const archivePath = `/tmp/.autopod-volume-${safeSandboxId}-${volumeIndex}.tar.gz`;
       const archiveParts: string[] = [];
+      let archiveBytes = 0;
+      let entries = 0;
 
-      for (
-        let offset = 0, part = 0;
-        offset < archive.content.byteLength;
-        offset += this.volumeUploadChunkBytes, part++
-      ) {
-        const end = Math.min(offset + this.volumeUploadChunkBytes, archive.content.byteLength);
-        const partPath =
-          archive.content.byteLength <= this.volumeUploadChunkBytes
-            ? archivePath
-            : `${archivePath}.part-${part.toString().padStart(4, '0')}`;
-        const content = archive.content.subarray(offset, end);
-        if (assertCurrent)
-          await retainedMutation(assertCurrent, () =>
-            this.client.writeFile(sandboxId, partPath, content, {
-              beforeSend: assertCurrent,
-              singleAttempt: true,
-              rejectRedirect: true,
-            }),
-          );
-        else await this.client.writeFile(sandboxId, partPath, content);
-        archiveParts.push(partPath);
-      }
+      // A volume can be a multi-gigabyte repository store. The archive lives on
+      // disk and uploads one chunk at a time, and only a few are in flight, so
+      // neither daemon memory nor temporary disk grows with the number of pods.
+      await this.volumeUploads.run(async () => {
+        const archive = await this.createVolumeArchive(
+          hostPath,
+          containerPath,
+          workspaceExclusions,
+        );
+        try {
+          archiveBytes = archive.bytes;
+          entries = archive.entries;
+          const file = await open(archive.path, 'r');
+          try {
+            for (
+              let offset = 0, part = 0;
+              offset < archive.bytes;
+              offset += this.volumeUploadChunkBytes, part++
+            ) {
+              const end = Math.min(offset + this.volumeUploadChunkBytes, archive.bytes);
+              const partPath =
+                archive.bytes <= this.volumeUploadChunkBytes
+                  ? archivePath
+                  : `${archivePath}.part-${part.toString().padStart(4, '0')}`;
+              const content = await readArchiveChunk(file, offset, end - offset);
+              if (assertCurrent)
+                await retainedMutation(assertCurrent, () =>
+                  this.client.writeFile(sandboxId, partPath, content, {
+                    beforeSend: assertCurrent,
+                    singleAttempt: true,
+                    rejectRedirect: true,
+                  }),
+                );
+              else await this.client.writeFile(sandboxId, partPath, content);
+              archiveParts.push(partPath);
+            }
+          } finally {
+            await file.close();
+          }
+        } finally {
+          archive.dispose();
+        }
+      });
 
       const command = [
         'sh',
@@ -1281,8 +1367,8 @@ for root in sys.argv[1:]:
           sandboxId,
           hostPath,
           containerPath,
-          entries: archive.entries,
-          archiveBytes: archive.content.byteLength,
+          entries,
+          archiveBytes,
           uploadRequests: archiveParts.length,
           durationMs: Date.now() - startedAt,
         },
@@ -1302,11 +1388,16 @@ for root in sys.argv[1:]:
 
   private async createVolumeArchive(
     hostPath: string,
+    containerPath: string,
     workspaceExclusions: boolean,
   ): Promise<SandboxVolumeArchive> {
     for (let attempt = 1; ; attempt++) {
       try {
-        return await createSandboxVolumeArchive(hostPath, workspaceExclusions);
+        return await createSandboxVolumeArchive(hostPath, workspaceExclusions, {
+          directory: this.volumeArchiveDirectory,
+          maxBytes: this.volumeArchiveMaxBytes,
+          containerPath,
+        });
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
         if (
@@ -1355,30 +1446,74 @@ for root in sys.argv[1:]:
 }
 
 interface SandboxVolumeArchive {
-  content: Buffer;
+  /** Temporary host file holding the gzip-compressed tar archive. */
+  path: string;
+  bytes: number;
   entries: number;
+  /** Remove the temporary archive. */
+  dispose(): void;
 }
 
 type TarHeaders = Parameters<TarPack['entry']>[0];
 
+async function readArchiveChunk(file: FileHandle, offset: number, length: number): Promise<Buffer> {
+  const content = Buffer.allocUnsafe(length);
+  for (let filled = 0; filled < length; ) {
+    const { bytesRead } = await file.read(content, filled, length - filled, offset + filled);
+    if (bytesRead === 0) throw new Error('Sandbox volume archive ended before its recorded size');
+    filled += bytesRead;
+  }
+  return content;
+}
+
 async function createSandboxVolumeArchive(
   rootPath: string,
   workspaceExclusions: boolean,
+  options: { directory: string; maxBytes: number; containerPath: string },
 ): Promise<SandboxVolumeArchive> {
+  const directory = mkdtempSync(join(options.directory, 'autopod-sandbox-volume-'));
+  const archivePath = join(directory, 'volume.tar.gz');
   const pack = tarPack();
-  const gzip = createGzip({ level: 1 });
-  const chunks: Buffer[] = [];
+  let bytes = 0;
   let entries = 0;
+  let storeFailure: unknown;
 
-  const compressed = new Promise<Buffer>((resolve, reject) => {
-    pack.on('error', reject);
-    gzip.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
-    gzip.on('end', () => resolve(Buffer.concat(chunks)));
-    gzip.on('error', reject);
+  const limit = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      bytes += chunk.byteLength;
+      if (bytes > options.maxBytes) {
+        callback(
+          new AutopodError(
+            `Sandbox volume ${options.containerPath} exceeds the ${options.maxBytes}-byte archive limit. A repository store this large usually needs Git maintenance; set SANDBOX_VOLUME_MAX_ARCHIVE_BYTES to raise the limit for a genuinely large repository.`,
+            'SANDBOX_VOLUME_TOO_LARGE',
+            413,
+          ),
+        );
+        return;
+      }
+      callback(null, chunk);
+    },
   });
-  pack.pipe(gzip);
+  // Written to disk as it is produced: the archive never resides in daemon memory.
+  const stored = pipeline(
+    pack,
+    createGzip({ level: 1 }),
+    limit,
+    createWriteStream(archivePath, { mode: 0o600 }),
+  );
+  // Settles as soon as the archive cannot be stored, including while traversal
+  // still waits for a tar entry that will no longer be flushed.
+  const storeFailed = stored.then(
+    () => new Promise<never>(() => {}),
+    (err: unknown) => {
+      storeFailure = err ?? new Error('Sandbox volume archive could not be stored');
+      throw storeFailure;
+    },
+  );
+  storeFailed.catch(() => {});
 
   async function addPath(hostPath: string, archivePath: string): Promise<void> {
+    if (storeFailure) throw storeFailure;
     const stat = lstatSync(hostPath);
     const common: TarHeaders = {
       name: archivePath,
@@ -1418,17 +1553,29 @@ async function createSandboxVolumeArchive(
     }
   }
 
-  try {
+  const traversed = (async () => {
     for (const entry of readdirSync(rootPath).sort()) {
       if (workspaceExclusions && shouldSkipUploadedVolumeEntry(rootPath, entry)) continue;
       await addPath(join(rootPath, entry), entry);
     }
+  })();
+
+  try {
+    await Promise.race([traversed, storeFailed]);
     pack.finalize();
-    return { content: await compressed, entries };
+    await stored;
+    return {
+      path: archivePath,
+      bytes,
+      entries,
+      dispose: () => rmSync(directory, { recursive: true, force: true }),
+    };
   } catch (err) {
     pack.destroy(err instanceof Error ? err : new Error(String(err)));
-    gzip.destroy();
-    await compressed.catch(() => {});
+    await stored.catch(() => {});
+    // A traversal still unwinding after a storage failure has nothing left to report.
+    traversed.catch(() => {});
+    rmSync(directory, { recursive: true, force: true });
     throw err;
   }
 }
@@ -1439,8 +1586,14 @@ function addTarEntry(pack: TarPack, headers: TarHeaders, content?: Buffer): Prom
       if (err) reject(err);
       else resolve();
     };
-    if (content === undefined) pack.entry(headers, callback);
-    else pack.entry(headers, content, callback);
+    const entry =
+      content === undefined
+        ? pack.entry(headers, callback)
+        : pack.entry(headers, content, callback);
+    // The callback reports the failure. An archive aborted while this entry is
+    // still being flushed also destroys the entry stream, and its 'error' event
+    // would otherwise be an uncaught exception.
+    entry.on('error', () => {});
   });
 }
 

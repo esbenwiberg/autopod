@@ -1,6 +1,25 @@
 import type { CostEvidence, PodQualityScore } from './pod.js';
 
+export interface ProcessHealthCoverageCounts {
+  eligible: number;
+  scored: number;
+  legacy: number;
+  unrecorded: number;
+  unavailable: number;
+  unavailableReasons: Array<{ reason: string; count: number }>;
+  /** Pod-level presence of a blocking request in the retained escalation ledger. */
+  blockingInterruptions: { known: number; affected: number };
+}
+
+export interface ProcessHealthCoverage extends ProcessHealthCoverageCounts {
+  from: string;
+  through: string;
+  byRuntime: Array<ProcessHealthCoverageCounts & { runtime: string }>;
+}
+
 export interface QualityAnalyticsResponse {
+  /** Retained complete/killed non-workspace pods, by pod completion time. */
+  coverage?: ProcessHealthCoverage;
   /** High-level totals over the trailing window. */
   summary: {
     /** Active process-health algorithm; analytics never mix versions. */
@@ -36,12 +55,23 @@ export interface QualityAnalyticsResponse {
 
 export interface CostAnalyticsResponse {
   costEvidence?: CostEvidence;
+  /** Azure active-compute estimates for sandbox pods completed in the selected window. */
+  sandboxCompute?: {
+    estimateUsd: number | null;
+    eligiblePodCount: number;
+    /** Includes partial estimates. */
+    usablePodCount: number;
+    partialPodCount: number;
+    unavailablePodCount: number;
+    /** Latest observation timestamp across eligible pods, including unusable observations. */
+    observationCutoff: string | null;
+  };
   telemetry?: {
     completeness: 'recorded' | 'partial';
     infrastructureCost: 'unavailable';
     diagnostics: Array<{ podId: string; field: string; code: 'invalid_json' | 'invalid_shape' }>;
   };
-  /** Total effective cost over the trailing window. */
+  /** Total effective model cost over the trailing window. */
   total: number;
   /** Length always equals `days` from the query. */
   sparkline: Array<{ day: string; costUsd: number }>;
@@ -219,6 +249,30 @@ export interface TimeInStatusBox {
   sampleCount: number;
 }
 
+export type DeliveryWaitKind = 'human' | 'queueProvisioning' | 'validation' | 'pullRequest';
+
+export interface DeliveryWaitEvidence {
+  kind: DeliveryWaitKind;
+  /** Observed task-seconds within the window, with overlapping task intervals counted once. */
+  measuredSeconds: number | null;
+  measuredTasks: number;
+  /** Tasks with incomplete or conflicting boundaries for this category. May include measured tasks. */
+  incompleteTasks: number;
+}
+
+export interface DeliveryRecoveryAnalytics {
+  /** Logical tasks with at least one retained terminal pod in the window. */
+  taskCount: number;
+  /** Terminal pods excluded because their task identity is unavailable. */
+  unlinkedPods: number;
+  waits: DeliveryWaitEvidence[];
+  tasksWithCodingEvidence: number;
+  /** Positive ledger evidence only. A task may qualify for multiple counts. */
+  recoveredWithoutCoding: number;
+  verifiedBudgetStops: number;
+  linkedPrRepairs: number;
+}
+
 export interface ThroughputAnalyticsResponse {
   /** High-level totals over the trailing window. Cohort = terminal:
    *  output_mode != 'workspace' AND status IN ('complete','killed','failed')
@@ -246,6 +300,9 @@ export interface ThroughputAnalyticsResponse {
   /** Box-plot stats per load-bearing state. Always 4 entries in order
    *  [queued, running, validating, awaiting_input]. */
   timeInStatus: TimeInStatusBox[];
+
+  /** Optional for compatibility with older daemons. */
+  deliveryRecovery?: DeliveryRecoveryAnalytics;
 }
 
 export interface AuditChainVerifyResponse {

@@ -5,6 +5,7 @@ import { aggregateCost, parseDays } from './cost-aggregation.js';
 import { computePodCostBreakdown } from './pod-cost-breakdown.js';
 import type { PodRepository } from './pod-repository.js';
 import { createPodRepository } from './pod-repository.js';
+import { createSandboxComputeCost } from './sandbox-compute-cost.js';
 
 // ---------------------------------------------------------------------------
 // Helper to insert a minimal terminal pod directly via SQL
@@ -22,6 +23,7 @@ interface InsertPodOptions {
   phaseTokenUsage?: Record<string, unknown> | null;
   outputMode?: string;
   agentMode?: string;
+  executionTarget?: 'local' | 'sandbox';
 }
 
 let podCounter = 0;
@@ -35,7 +37,7 @@ function insertPod(db: Database.Database, opts: InsertPodOptions = {}): string {
       output_mode, agent_mode, output_target, validate, promotable,
       cost_usd, input_tokens, output_tokens, completed_at, phase_token_usage
     ) VALUES (
-      @id, @profileName, 'test task', @status, @model, 'claude', 'local', 'branch-1',
+      @id, @profileName, 'test task', @status, @model, 'claude', @executionTarget, 'branch-1',
       'user-1', 3, 0,
       @outputMode, @agentMode, 'pr', 1, 0,
       @costUsd, @inputTokens, @outputTokens, @completedAt, @phaseTokenUsage
@@ -47,6 +49,7 @@ function insertPod(db: Database.Database, opts: InsertPodOptions = {}): string {
     model: opts.model ?? 'claude-opus-4-7',
     outputMode: opts.outputMode ?? 'pr',
     agentMode: opts.agentMode ?? 'auto',
+    executionTarget: opts.executionTarget ?? 'local',
     costUsd: opts.costUsd ?? 0,
     inputTokens: opts.inputTokens ?? 0,
     outputTokens: opts.outputTokens ?? 0,
@@ -87,6 +90,90 @@ describe('aggregateCost', () => {
 
   afterEach(() => {
     db.close();
+  });
+
+  it('rolls up durable sandbox evidence once per pod in the selected completion cohort', () => {
+    const store = createSandboxComputeCost(db);
+    const sandbox = (options: InsertPodOptions = {}) =>
+      insertPod(db, {
+        executionTarget: 'sandbox',
+        completedAt: msToIso(NOW_MS - 1000),
+        ...options,
+      });
+    const observe = (
+      podId: string,
+      resourceKey: string,
+      at: number,
+      state: 'running' | 'terminal' | 'unknown',
+    ) =>
+      store.observe({
+        resourceKey,
+        sandboxId: resourceKey,
+        podId,
+        region: 'swedencentral',
+        at,
+        state,
+        cpu: 1,
+        gib: 2,
+      });
+    const allocation = (podId: string, key: string, at: number, elapsedMs: number) => {
+      observe(podId, key, at, 'running');
+      observe(podId, key, at + elapsedMs, 'terminal');
+    };
+
+    const archived = sandbox({ costUsd: 4, completedAt: WINDOW_START_ISO });
+    allocation(archived, 'first', WINDOW_START_MS - 20_000, 10_000);
+    allocation(archived, 'second', NOW_MS - 16_000, 12_000);
+    const partial = sandbox({ costUsd: 2, status: 'failed' });
+    allocation(partial, 'third', NOW_MS - 16_000, 8_000);
+    const unusable = sandbox();
+    observe(unusable, 'unknown', NOW_MS - 500, 'unknown');
+    sandbox();
+    const docker = insertPod(db, { costUsd: 1, completedAt: msToIso(NOW_MS - 1000) });
+    allocation(docker, 'local-excluded', NOW_MS - 10_000, 2000);
+    const prior = sandbox({ costUsd: 3, completedAt: msToIso(WINDOW_START_MS - 1) });
+    allocation(prior, 'prior', NOW_MS - 10_000, 2000);
+    const future = sandbox({ completedAt: msToIso(NOW_MS + 1) });
+    allocation(future, 'future', NOW_MS - 1000, 1000);
+    const running = sandbox({ status: 'running' });
+    allocation(running, 'running', NOW_MS - 10_000, 2000);
+    const interactive = sandbox({ agentMode: 'interactive' });
+    allocation(interactive, 'interactive', NOW_MS - 10_000, 2000);
+
+    const expected = (store.get(archived).estimateUsd ?? 0) + (store.get(partial).estimateUsd ?? 0);
+    const live = aggregateCost({ podRepo, now: nowFn }, { days: 30 });
+    podRepo.delete(archived);
+    const result = aggregateCost({ podRepo, now: nowFn }, { days: 30 });
+
+    expect(result.sandboxCompute).toEqual(live.sandboxCompute);
+    expect(result.sandboxCompute).toEqual({
+      estimateUsd: expected,
+      eligiblePodCount: 4,
+      usablePodCount: 2,
+      partialPodCount: 2,
+      unavailablePodCount: 2,
+      observationCutoff: msToIso(NOW_MS - 500),
+    });
+    expect(expected).toBeCloseTo(0.00045, 12);
+    expect(result.total).toBe(7);
+    expect(result.deltaVsPrior).toEqual({ value: 4, direction: 'up' });
+    expect(result.sparkline.reduce((sum, point) => sum + point.costUsd, 0)).toBe(7);
+    expect(result.byPhase).toEqual(live.byPhase);
+    expect(result.byPhase.reduce((sum, phase) => sum + phase.costUsd, 0)).toBe(7);
+    expect(result.waste).toEqual({ total: 2, podCount: 1 });
+    expect(result.top10[0]).toMatchObject({ podId: archived, historyArchived: true, costUsd: 4 });
+  });
+
+  it('reports an unavailable amount when no eligible sandbox has usable evidence', () => {
+    insertPod(db, { executionTarget: 'sandbox', completedAt: WINDOW_START_ISO });
+    expect(aggregateCost({ podRepo, now: nowFn }, { days: 30 }).sandboxCompute).toEqual({
+      estimateUsd: null,
+      eligiblePodCount: 1,
+      usablePodCount: 0,
+      partialPodCount: 0,
+      unavailablePodCount: 1,
+      observationCutoff: null,
+    });
   });
 
   // ──────────────────────────────────────────────────────────────────────────

@@ -3,7 +3,7 @@ import SwiftUI
 
 // MARK: - CostDrillView
 
-/// Right-pane drill for the Cost card — fetches cost analytics and renders four sections.
+/// Right-pane drill for the Cost card.
 struct CostDrillView: View {
     let loadCost: ((Int) async throws -> CostAnalyticsResponse)?
     let onSelectPod: ((String) -> Void)?
@@ -14,6 +14,7 @@ struct CostDrillView: View {
     @State private var costData: CostAnalyticsResponse?
     @State private var costLoadError: String?
     @State private var isLoadingCost = false
+    @State private var retryCount = 0
 
     var body: some View {
         ScrollView {
@@ -35,7 +36,7 @@ struct CostDrillView: View {
                             .font(.caption)
                             .foregroundStyle(.red)
                         Spacer()
-                        Button("Retry") { Task { await fetchCost() } }
+                        Button("Retry") { retryCount += 1 }
                             .font(.caption)
                             .disabled(isLoadingCost)
                     }
@@ -45,7 +46,9 @@ struct CostDrillView: View {
                 }
 
                 if let data = costData {
-                    Text("Cost telemetry: \(data.telemetry?.completeness ?? "unavailable"). Infrastructure cost: \(data.telemetry?.infrastructureCost ?? "unavailable").")
+                    CostCohortSummaryView(total: data.total, compute: data.sandboxCompute)
+                        .desktopAnalyticsPanel()
+                    Text("Model cost telemetry: \(data.telemetry?.completeness ?? "unavailable").")
                         .font(.caption).foregroundStyle(.secondary)
                     if let diagnostics = data.telemetry?.diagnostics, !diagnostics.isEmpty {
                         Text("Unreadable cost records: " + diagnostics.map { "\($0.podId): \($0.field)" }.joined(separator: ", "))
@@ -69,16 +72,20 @@ struct CostDrillView: View {
             .padding(24)
         }
         .background(DesktopAnalyticsBackground())
-        .task(id: days) { await fetchCost() }
+        .task(id: [days, retryCount]) { await fetchCost() }
     }
 
     private func fetchCost() async {
-        guard let loadCost, !isLoadingCost else { return }
+        guard let loadCost, !Task.isCancelled else { return }
+        costData = nil
+        costLoadError = nil
         isLoadingCost = true
         do {
-            costData = try await loadCost(days)
-            costLoadError = nil
+            let result = try await loadCost(days)
+            guard !Task.isCancelled else { return }
+            costData = result
         } catch {
+            guard !Task.isCancelled else { return }
             costLoadError = error.localizedDescription
         }
         isLoadingCost = false
@@ -109,6 +116,52 @@ struct CostDrillView: View {
                 .frame(width: geo.size.width * fraction, height: height)
         }
         .frame(height: height)
+    }
+}
+
+struct CostCohortSummaryView: View {
+    let total: Double
+    let compute: SandboxComputeAnalytics?
+
+    var computeAmount: String {
+        guard let estimate = compute?.estimateUsd else { return "Unavailable" }
+        if estimate > 0 && estimate < 0.000001 { return "<$0.000001" }
+        return estimate.formatted(.currency(code: "USD").precision(.fractionLength(2...6)))
+    }
+
+    var coverage: String {
+        guard let compute else { return "Coverage unavailable" }
+        return "\(compute.usablePodCount) of \(compute.eligiblePodCount) sandbox pods with usable estimates"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Pods completed in the selected window")
+                .font(.subheadline.weight(.semibold))
+            HStack(alignment: .top, spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Model spend").font(.caption)
+                    Text(total.formatted(.currency(code: "USD"))).monospacedDigit()
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Azure sandbox active compute").font(.caption)
+                    Text(computeAmount).monospacedDigit()
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(coverage)
+                if let compute {
+                    Text("\(compute.partialPodCount) partial estimates · \(compute.unavailablePodCount) unavailable")
+                    Text("Latest sandbox observation: \(compute.observationCutoff ?? "Unavailable")")
+                }
+                Text("Compute estimates use observed active compute at public retail rates. Billing is unverified.")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+        }
     }
 }
 

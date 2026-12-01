@@ -10,6 +10,19 @@ public struct ReliabilityAnalyticsResponse: Decodable, Equatable, Sendable {
     public let stageFailures: [StageFailureRow]
     public let profileHeatmap: [ProfileHeatmapRow]
     public let summary: ReliabilitySummary
+    public let qualityImpact: QualityImpact?
+}
+
+public struct QualityImpact: Decodable, Equatable, Sendable {
+    public let from: String
+    public let through: String
+    public let totalTasks: Int
+    public let caughtBeforePr: Int
+    public let recoveredBeforePr: Int
+    public let firstPassTasks: Int
+    public let stillBlocked: Int
+    public let unknown: Int
+    public let postPrFirstFailures: Int?
 }
 
 // MARK: - Sparkline

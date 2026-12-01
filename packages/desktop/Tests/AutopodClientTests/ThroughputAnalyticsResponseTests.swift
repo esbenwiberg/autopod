@@ -42,6 +42,16 @@ import Testing
     #expect(abs(response.timeInStatus[0].p75 - 240.0) < 0.001)
     #expect(abs(response.timeInStatus[0].p90 - 360.0) < 0.001)
     #expect(abs(response.timeInStatus[0].max - 600.0) < 0.001)
+    let evidence = try #require(response.deliveryRecovery)
+    #expect(evidence.taskCount == 2)
+    #expect(evidence.unlinkedPods == 1)
+    #expect(evidence.tasksWithCodingEvidence == 2)
+    #expect(evidence.recoveredWithoutCoding == 1)
+    #expect(evidence.verifiedBudgetStops == 0)
+    #expect(evidence.linkedPrRepairs == 1)
+    #expect(evidence.waits.map(\.measuredSeconds) == [0, nil])
+    #expect(evidence.waits.map(\.measuredTasks) == [1, 0])
+    #expect(evidence.waits.map(\.incompleteTasks) == [0, 1])
 }
 
 // MARK: - Minimal payload (empty cohort, all-zero queueDepth, all-zero timeInStatus)
@@ -58,6 +68,7 @@ import Testing
     #expect(response.queueDepth.allSatisfy { $0.max == 0 && $0.mean == 0 })
     #expect(response.timeInStatus.count == 4)
     #expect(response.timeInStatus.allSatisfy { $0.sampleCount == 0 && $0.p50 == 0 })
+    #expect(response.deliveryRecovery == nil)
 }
 
 // MARK: - Truncated cohort (cohortTruncated == true, cohort of length 5 000)
@@ -192,7 +203,15 @@ private func makeFullThroughputFixtureJSON() -> String {
         {"hour": "2026-05-09T14:00:00Z", "max": 3.0, "mean": 1.5},
         {"hour": "2026-05-09T15:00:00Z", "max": 2.0, "mean": 0.8}
       ],
-      "timeInStatus": \(_fullTimeInStatusJSON())
+      "timeInStatus": \(_fullTimeInStatusJSON()),
+      "deliveryRecovery": {
+        "taskCount": 2, "unlinkedPods": 1, "tasksWithCodingEvidence": 2,
+        "recoveredWithoutCoding": 1, "verifiedBudgetStops": 0, "linkedPrRepairs": 1,
+        "waits": [
+          {"kind": "queueProvisioning", "measuredSeconds": 0, "measuredTasks": 1, "incompleteTasks": 0},
+          {"kind": "pullRequest", "measuredSeconds": null, "measuredTasks": 0, "incompleteTasks": 1}
+        ]
+      }
     }
     """
 }
