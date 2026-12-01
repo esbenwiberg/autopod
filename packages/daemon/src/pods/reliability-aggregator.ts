@@ -4,6 +4,7 @@
  * returns a ReliabilityAnalyticsResponse. No side effects, no mutations.
  */
 import type Database from 'better-sqlite3';
+import { computeQualityImpact, type QualityImpact } from './quality-impact.js';
 import { isExecutedFirstPass, validationCoverage } from './validation-coverage.js';
 
 // ── Types (local — not exported through @autopod/shared) ──────────────────────
@@ -31,6 +32,7 @@ export type ValidationStage =
   | 'taskReview';
 
 export interface ReliabilityAnalyticsResponse {
+  qualityImpact: QualityImpact;
   /** Complete, no-rework pods whose first recorded validation executed and passed, divided by all terminal non-workspace pods in the window. */
   firstPassRate: number;
   /** One entry per day in window. Length == days. */
@@ -171,8 +173,9 @@ function roundRate(n: number): number {
 
 // ── Empty-cohort fast path ────────────────────────────────────────────────────
 
-function emptyResponse(days: number): ReliabilityAnalyticsResponse {
+function emptyResponse(days: number, qualityImpact: QualityImpact): ReliabilityAnalyticsResponse {
   return {
+    qualityImpact,
     firstPassRate: 0,
     firstPassRateSparkline: sparklineDays(days).map((day) => ({ day, rate: 0 })),
     firstPassRateDelta: { value: 0, direction: 'flat' },
@@ -197,6 +200,7 @@ export function computeReliabilityAnalytics(
   db: Database.Database,
   days: number,
 ): ReliabilityAnalyticsResponse {
+  const qualityImpact = computeQualityImpact(db, days);
   // Terminal cohort: worker pods that reached a final status within the trailing window.
   const cohort = db
     .prepare(
@@ -213,7 +217,7 @@ export function computeReliabilityAnalytics(
     .all({ days }) as CohortRow[];
 
   const totalPodsInWindow = cohort.length;
-  if (totalPodsInWindow === 0) return emptyResponse(days);
+  if (totalPodsInWindow === 0) return emptyResponse(days, qualityImpact);
 
   // Earliest durable sequence, never a later successful retry or a waived latest result.
   const firstPassCount = cohort.filter(
@@ -429,6 +433,7 @@ export function computeReliabilityAnalytics(
   const avgReworkCount = cohort.reduce((s, p) => s + p.reworkCount, 0) / totalPodsInWindow;
 
   return {
+    qualityImpact,
     firstPassRate,
     firstPassRateSparkline,
     firstPassRateDelta: { value: deltaValue, direction: deltaDirection },

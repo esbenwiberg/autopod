@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDb, insertTestProfile } from '../test-utils/mock-helpers.js';
 import { computeReliabilityAnalytics } from './reliability-aggregator.js';
+import { createTaskHistoryArchive } from './task-history-archive.js';
 
 function need<T>(v: T | null | undefined, label = 'value'): T {
   if (v === null || v === undefined) throw new Error(`expected ${label} to be defined`);
@@ -103,6 +104,82 @@ function makeValidationResult(overrides: Record<string, unknown> = {}): Record<s
   };
 }
 
+function minutesAgo(minutes: number): string {
+  return new Date(Date.now() - minutes * 60_000).toISOString();
+}
+
+function qualityPod(
+  db: Database.Database,
+  options: InsertPodOpts & { parent?: string; age?: number } = {},
+): string {
+  const pod = insertPod(db, options);
+  const task = options.parent ?? pod;
+  const created = minutesAgo(options.age ?? 120);
+  if (!options.parent)
+    db.prepare('INSERT INTO logical_tasks VALUES (?, ?, ?)').run(task, pod, created);
+  db.prepare('INSERT INTO task_executions VALUES (?, ?, ?, ?, ?)').run(
+    pod,
+    pod,
+    task,
+    options.parent ?? null,
+    created,
+  );
+  db.prepare('UPDATE pods SET profile_snapshot = ? WHERE id = ?').run(
+    JSON.stringify({ testCommand: 'npm test' }),
+    pod,
+  );
+  return pod;
+}
+
+function qualityValidation(
+  db: Database.Database,
+  pod: string,
+  age: number,
+  result: Record<string, unknown>,
+  attempt = 0,
+) {
+  const timestamp = minutesAgo(age);
+  insertValidation(db, pod, makeValidationResult({ ...result, timestamp }), attempt);
+  db.prepare('UPDATE validations SET created_at = ? WHERE pod_id = ? AND attempt = ?').run(
+    timestamp,
+    pod,
+    attempt,
+  );
+}
+
+function qualityDelivery(
+  db: Database.Database,
+  task: string,
+  pod = task,
+  evidence: 'create_response' | 'provider_lookup' | null = 'create_response',
+  age = 30,
+) {
+  const id = `${pod}-delivery-${age}`;
+  db.prepare('INSERT INTO delivery_intents VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)').run(
+    id,
+    id,
+    pod,
+    task,
+    'org/repo',
+    id,
+    'main',
+    evidence ? 'delivered' : 'uncertain',
+    minutesAgo(age),
+    minutesAgo(age - 3),
+  );
+  if (evidence) {
+    db.prepare('INSERT INTO delivery_receipts VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      id,
+      id,
+      `https://github.com/org/repo/pull/${id}`,
+      evidence,
+      'open',
+      '{}',
+      minutesAgo(age - 3),
+    );
+  }
+}
+
 // ── Fixtures ──────────────────────────────────────────────────────────────────
 
 const ALL_BANDS = [
@@ -146,6 +223,140 @@ describe('computeReliabilityAnalytics', () => {
 
   afterEach(() => {
     db.close();
+  });
+
+  it('counts retained failures and passing linked repairs once within the PR task creation cohort', () => {
+    const root = qualityPod(db, { status: 'failed' });
+    const repair = qualityPod(db, { parent: root, age: 65 });
+    const failedTest = { overall: 'fail', test: { status: 'fail' } };
+    qualityValidation(db, root, 90, failedTest);
+    qualityValidation(db, root, 80, failedTest, 1);
+    qualityValidation(db, repair, 60, failedTest);
+    qualityValidation(db, repair, 50, { test: { status: 'pass' } }, 1);
+    qualityDelivery(db, root, repair);
+    db.transaction(() => {
+      createTaskHistoryArchive(db)(root);
+      db.prepare('DELETE FROM pods WHERE id = ?').run(root);
+    })();
+
+    const first = qualityPod(db);
+    qualityValidation(db, first, 80, {});
+    qualityDelivery(db, first);
+    const blocked = qualityPod(db, { status: 'review_required' });
+    qualityValidation(db, blocked, 80, failedTest);
+    const draftUrl = 'https://github.com/org/repo/pull/42';
+    db.prepare('UPDATE pods SET pr_url = ? WHERE id = ?').run(draftUrl, blocked);
+    db.prepare('INSERT INTO saved_work_draft_pr_operations VALUES (?, ?, ?, ?, ?)').run(
+      blocked,
+      blocked,
+      'request',
+      'actor',
+      JSON.stringify({ state: 'published', receipt: { url: draftUrl } }),
+    );
+
+    const lookedUp = qualityPod(db);
+    qualityValidation(db, lookedUp, 80, failedTest);
+    qualityDelivery(db, lookedUp, lookedUp, 'provider_lookup');
+    const old = qualityPod(db, { age: 31 * 24 * 60 });
+    qualityPod(db, { parent: old }); // A new execution does not move the root into the window.
+    qualityPod(db, { age: -60 });
+    const nonPr = qualityPod(db);
+    db.prepare("UPDATE pods SET output_target = 'branch' WHERE id = ?").run(nonPr);
+
+    const result = computeReliabilityAnalytics(db, 30);
+    expect(result.qualityImpact).toMatchObject({
+      totalTasks: 4,
+      caughtBeforePr: 1,
+      recoveredBeforePr: 1,
+      firstPassTasks: 1,
+      stillBlocked: 1,
+      unknown: 1,
+      postPrFirstFailures: null,
+    });
+    expect(Date.parse(result.qualityImpact.through) - Date.parse(result.qualityImpact.from)).toBe(
+      30 * 86_400_000,
+    );
+    expect(result.firstPassRate).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['skipped', { test: { status: 'skip' } }],
+    ['reused', { test: { status: 'pass', reusedEvidence: {} } }],
+    ['advisory', { advisoryBrowserQa: { status: 'pass' } }],
+    [
+      'waived fact',
+      {
+        test: { status: 'pass' },
+        factValidation: { status: 'pass', results: [{ factId: 'required', status: 'waived' }] },
+      },
+    ],
+    [
+      'overridden review',
+      {
+        test: { status: 'pass' },
+        taskReview: { status: 'pass', reasoning: '[OVERRIDES APPLIED] dismissed' },
+      },
+    ],
+  ])('does not use a %s pass to recover from a blocking failure', (_, pass) => {
+    const task = qualityPod(db);
+    qualityValidation(db, task, 80, { overall: 'fail', test: { status: 'fail' } });
+    qualityValidation(db, task, 60, pass, 1);
+    qualityDelivery(db, task);
+    expect(computeReliabilityAnalytics(db, 30).qualityImpact).toMatchObject({
+      caughtBeforePr: 1,
+      recoveredBeforePr: 0,
+      firstPassTasks: 0,
+      unknown: 1,
+    });
+  });
+
+  it.each([
+    { test: { status: 'skip' } },
+    { test: { status: 'fail', reusedEvidence: {} } },
+    { advisoryBrowserQa: { status: 'fail' } },
+    { infrastructureFailure: { code: 'EXEC_UNSETTLED' }, test: { status: 'fail' } },
+    { factValidation: { status: 'pending_human', results: [{ status: 'pending_human' }] } },
+  ])('does not treat an unsettled or unexecuted result as a catch (%j)', (result) => {
+    const task = qualityPod(db);
+    qualityValidation(db, task, 80, { ...result, overall: 'fail' });
+    qualityDelivery(db, task);
+    expect(computeReliabilityAnalytics(db, 30).qualityImpact).toMatchObject({
+      caughtBeforePr: 0,
+      stillBlocked: 0,
+      unknown: 1,
+      postPrFirstFailures: null,
+    });
+  });
+
+  it('uses the earliest create bound across executions and keeps post-PR local failures separate', () => {
+    const root = qualityPod(db);
+    const repair = qualityPod(db, { parent: root, age: 55 });
+    qualityDelivery(db, root, root, 'create_response', 60);
+    qualityDelivery(db, root, repair, 'create_response', 30);
+    // This failure falls between reservation and receipt for the first PR.
+    qualityValidation(db, root, 59, { overall: 'fail', test: { status: 'fail' } });
+    qualityValidation(db, repair, 54, { overall: 'fail', test: { status: 'fail' } });
+    qualityValidation(db, repair, 45, { test: { status: 'pass' } }, 1);
+    expect(computeReliabilityAnalytics(db, 30).qualityImpact).toMatchObject({
+      totalTasks: 1,
+      caughtBeforePr: 0,
+      recoveredBeforePr: 0,
+      unknown: 1,
+      postPrFirstFailures: null,
+    });
+  });
+
+  it('fails closed for an unresolved intent even with a later create receipt', () => {
+    const task = qualityPod(db);
+    qualityValidation(db, task, 80, { overall: 'fail', test: { status: 'fail' } });
+    qualityDelivery(db, task, task, null, 60);
+    qualityDelivery(db, task);
+    expect(computeReliabilityAnalytics(db, 30).qualityImpact).toMatchObject({
+      caughtBeforePr: 0,
+      recoveredBeforePr: 0,
+      stillBlocked: 0,
+      unknown: 1,
+    });
   });
 
   it('does not rewrite an earlier failure when a later validation passes', () => {
