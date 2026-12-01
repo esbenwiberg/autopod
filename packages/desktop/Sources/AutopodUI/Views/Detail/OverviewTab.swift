@@ -3,6 +3,17 @@ import AutopodClient
 import MarkdownUI
 import SwiftUI
 
+private extension View {
+    /// Keep a visible gutter outside each section as well as space inside its border.
+    func overviewInsetBox() -> some View {
+        self.padding(.horizontal, 14).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(DesktopTheme.canvas.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(DesktopTheme.line) }
+            .padding(.horizontal, 12).padding(.vertical, 5)
+    }
+}
+
 /// Overview tab — pod metadata, escalation, plan progress, activity feed.
 struct OverviewTab: View {
     @Environment(\.desktopRedesign) private var redesign
@@ -391,17 +402,12 @@ struct OverviewTab: View {
                             monitorRule
                             HStack(alignment: .top, spacing: 0) {
                                 monitorDetails
-                                    .padding(.horizontal, 30)
-                                    .padding(.vertical, 14)
+                                    .overviewInsetBox()
                                     .frame(width: pane.size.width * 0.46, alignment: .leading)
                                 monitorActivity(expanded: false)
-                                    .padding(.horizontal, 30)
-                                    .padding(.vertical, 14)
+                                    .overviewInsetBox()
                             }
-                            .overlay(alignment: .leading) {
-                                DesktopTheme.line.frame(width: 1).offset(x: pane.size.width * 0.46)
-                                    .allowsHitTesting(false)
-                            }
+                            .padding(.vertical, 4)
                             if hasValidationDetail {
                                 monitorRule
                                 monitorPanel(.validation, wide: true)
@@ -681,8 +687,7 @@ struct OverviewTab: View {
                         if wide { DesktopTheme.line.frame(width: 1) }
                     }
             }
-        }.padding(.horizontal, wide ? 30 : 16).padding(.vertical, 14)
-            .background(DesktopTheme.canvas.opacity(0.4))
+        }.overviewInsetBox()
     }
 
     private var recordedChecks: [OverviewCheck] {
@@ -729,7 +734,7 @@ struct OverviewTab: View {
                 Spacer(minLength: 8)
                 if hasMonitorActions { monitorActionsButton }
                 monitorCaption(commitCaption)
-            }.padding(.horizontal, 30).frame(minHeight: 50)
+            }.overviewInsetBox()
         }
     }
 
