@@ -19,8 +19,12 @@ tree and base ancestry using only the local Git store. Captures without all this
 evidence remain ordinary checkpoint projections. Interval capture and startup
 reconciliation never mint these receipts.
 
-The new verified projection and receipt commit in one SQLite transaction. The
-receipt is append-only, independent of legacy projection updates, and protected
+The new verified projection and receipt commit in one SQLite transaction. If a
+supplemental insert is specifically refused, and rollback and current authority
+can be proved, the normal verified projection may be inserted alone. The daemon
+records a bounded diagnostic and does not issue a receipt. Projection, identity,
+conflict, and ambiguous transaction failures still propagate. The receipt is
+append-only, independent of legacy projection updates, and protected
 against replacement as well as update/delete; a replay reads the existing
 exact key and never reinserts. The migration does not backfill, and a crash
 that leaves only Git objects is not a recorded capture. An older daemon can

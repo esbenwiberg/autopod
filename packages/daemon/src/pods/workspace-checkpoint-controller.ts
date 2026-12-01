@@ -29,6 +29,7 @@ export interface CheckpointTelemetry {
   chunks?: number;
   semaphoreWaitMs: number;
   azureRequestId?: string;
+  savedCapture?: 'receipt-write-rejected';
 }
 
 export interface CheckpointRecord {
@@ -45,7 +46,12 @@ export interface CheckpointRecord {
 
 export interface CheckpointRecordStore {
   list?(podId: string): Promise<CheckpointRecord[]>;
-  save(record: CheckpointRecord, captured?: CapturedSavedCheckpoint): Promise<void>;
+  /** Only positive fallback emits a diagnostic; existing stores return void. */
+  save(
+    record: CheckpointRecord,
+    captured?: CapturedSavedCheckpoint,
+    onReceiptWriteRejected?: () => void,
+  ): Promise<void>;
   latest(podId: string): Promise<CheckpointRecord | null>;
   latestVerified(podId: string): Promise<CheckpointRecord | null>;
   incomplete(): Promise<CheckpointRecord[]>;
@@ -380,11 +386,18 @@ export class WorkspaceCheckpointController {
         verifiedAt: verified ? new Date(this.now()).toISOString() : null,
         error: result.error,
       };
-      if (captured) await this.deps.records.save(record, captured);
-      else await this.deps.records.save(record);
+      let savedCapture: CheckpointTelemetry['savedCapture'];
+      if (captured) {
+        await this.deps.records.save(record, captured, () => {
+          savedCapture = 'receipt-write-rejected';
+        });
+      } else {
+        await this.deps.records.save(record);
+      }
       this.deps.emit?.({
         podId,
         phase: result.error?.phase ?? 'complete',
+        ...(savedCapture ? { savedCapture } : {}),
         reason,
         durationMs: this.now() - started,
         attempts,

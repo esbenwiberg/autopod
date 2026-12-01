@@ -22,8 +22,11 @@ import {
   insertTestProfile,
   logger,
 } from '../test-utils/mock-helpers.js';
+import { LocalWorktreeManager } from '../worktrees/local-worktree-manager.js';
 import { checkpointSandboxWorkspace } from '../worktrees/sandbox-workspace-checkpoint.js';
 import { prepareSavedCheckpointCheckout } from '../worktrees/saved-checkpoint-checkout.js';
+import { createCompletionDecision } from './completion-decision.js';
+import { createCompletionSource } from './completion-source.js';
 import { createPodRepository } from './pod-repository.js';
 import { captureSandboxCheckpointAuthority } from './sandbox-checkpoint-policy.js';
 import {
@@ -31,7 +34,10 @@ import {
   readSavedCheckpointCapture,
 } from './saved-checkpoint-capture.js';
 import { captureValidationMutationGuard } from './validation-recovery-policy.js';
-import { WorkspaceCheckpointController } from './workspace-checkpoint-controller.js';
+import {
+  type CheckpointTelemetry,
+  WorkspaceCheckpointController,
+} from './workspace-checkpoint-controller.js';
 import { createWorkspaceCheckpointRepository } from './workspace-checkpoint-repository.js';
 
 const exec = promisify(execFile);
@@ -204,16 +210,21 @@ async function fixture(options: { legacy?: boolean; dirty?: boolean } = {}) {
   );
   const records = createWorkspaceCheckpointRepository(db);
   const observed = { head, tree, dirty: options.dirty ?? false };
-  const controller = (options?: { driftAfterCheckpoint?(): void; driftAtSave?(): void }) =>
+  const controller = (options?: {
+    driftAfterCheckpoint?(): void;
+    driftAtSave?(): void;
+    emit?: (event: CheckpointTelemetry) => void;
+  }) =>
     new WorkspaceCheckpointController({
+      emit: options?.emit,
       captureAuthority: () =>
         captureSandboxCheckpointAuthority(pod(), captureValidationMutationGuard(pods, pod())),
       captureSavedCheckpoint: capture,
       records: {
         ...records,
-        async save(record, captured) {
+        async save(record, captured, onReceiptWriteRejected) {
           if (captured) options?.driftAtSave?.();
-          await records.save(record, captured);
+          await records.save(record, captured, onReceiptWriteRejected);
         },
       },
       observe: async () => observed,
@@ -235,6 +246,7 @@ async function fixture(options: { legacy?: boolean; dirty?: boolean } = {}) {
     db,
     open,
     completion,
+    pods,
     pod,
     root,
     host,
@@ -393,20 +405,120 @@ describe('prospective saved checkpoint capture (not checks admission)', () => {
     expect(readSavedCheckpointCapture(f.db, podId, 1)).toEqual(original);
   });
 
-  it('rolls back the newly inserted projection on a receipt write failure', async () => {
+  it('rejects a receipt-only conflict without inserting or replacing either row', async () => {
+    const f = await fixture();
+    await f.controller().request(podId, 'completion');
+    const original = present(readSavedCheckpointCapture(f.db, podId, 1));
+    const projection = present(await f.records.latestVerified(podId));
+    const captured = present(await present(f.capture(podId, () => {}))(projection.result));
+    // Simulate an older projection writer removing only its independently mutable row.
+    f.db.prepare('DELETE FROM workspace_checkpoints WHERE pod_id=? AND sequence=?').run(podId, 1);
+    const fallback = vi.fn();
+    await expect(f.records.save(projection, captured, fallback)).rejects.toThrow('already exists');
+    expect(fallback).not.toHaveBeenCalled();
+    expect(await f.records.latest(podId)).toBeNull();
+    expect(readSavedCheckpointCapture(f.db, podId, 1)).toEqual(original);
+  });
+
+  it('keeps ordinary completion running if only the receipt insert is rejected, with no receipt after reopen', async () => {
     const f = await fixture();
     f.db.exec(`CREATE TEMP TRIGGER simulate_capture_failure BEFORE INSERT ON saved_checkpoint_captures
       BEGIN SELECT RAISE(ABORT,'capture write failed'); END;`);
-    await expect(f.controller().request(podId, 'completion')).rejects.toThrow(
-      'capture write failed',
+    const emit = vi.fn<(event: CheckpointTelemetry) => void>();
+    const controller = f.controller({ emit });
+    const unexpected = () => {
+      throw new Error('Unexpected non-checkpoint completion path');
+    };
+    const completionSource = createCompletionSource({
+      podRepo: f.pods,
+      logger,
+      worktreeManager: new LocalWorktreeManager({ logger, cacheDir: f.root, worktreeDir: f.root }),
+      checkpointSandboxWorkspaceForPod: async () =>
+        present((await controller.request(podId, 'completion')).result),
+      syncSandboxSeriesHandover: async () => {},
+      getContainerManager: unexpected,
+      syncWorkspaceBack: unexpected,
+      tryRecoverAfterWorkspaceSyncFailure: unexpected,
+      recoverWorktreeFromContainer: unexpected,
+      parkOnWorktreeSyncFailure: unexpected,
+      handleDeletionGuardError: unexpected,
+      transition: unexpected,
+      executionForPod: unexpected,
+      emitActivityStatus: () => {},
+    });
+    const completion = await completionSource.prepareSourceForCompletion(f.pod());
+    expect(completion).toMatchObject({
+      sandboxCanonicalOutcome: 'changed',
+      sandboxHostProof: { head: f.head, tree: f.tree },
+    });
+    expect(emit).toHaveBeenCalledWith(
+      expect.objectContaining({ podId, phase: 'complete', savedCapture: 'receipt-write-rejected' }),
     );
+    expect(JSON.stringify(emit.mock.calls)).not.toContain('capture write failed');
+    const triggerValidation = vi.fn(async (_id: string) => {});
+    const decisions = createCompletionDecision({
+      podRepo: f.pods,
+      logger,
+      executionForPod: () =>
+        ({ defaultBranch: 'main' }) as ReturnType<
+          Parameters<typeof createCompletionDecision>[0]['executionForPod']
+        >,
+      isPodValidationDisabled: () => false,
+      getPodValidationSuite: () => 'full',
+      reworkInProgressPrefix: 'fixture',
+      cleanupContainer: unexpected,
+      transition: unexpected,
+      emitPodCompletedEvent: unexpected,
+      maybeTriggerDependents: unexpected,
+      emitActivityStatus: () => {},
+    });
+    await decisions.applyCompletionDecision(f.pod(), present(completion), triggerValidation);
+    expect(triggerValidation).toHaveBeenCalledExactlyOnceWith(podId);
+    expect(vi.mocked(f.cm.execInContainer)).toHaveBeenCalledTimes(1);
     f.db.close();
     const db = f.open();
-    expect(count(db, 'workspace_checkpoints')).toEqual({ n: 0 });
+    expect(count(db, 'workspace_checkpoints')).toEqual({ n: 1 });
+    const records = createWorkspaceCheckpointRepository(db);
+    const projection = present(await records.latestVerified(podId));
+    expect(projection).toMatchObject({ sequence: 1, result: { snapshotCommit: f.head } });
     expect(readSavedCheckpointCapture(db, podId, 1)).toBeNull();
-    expect(await git(f.store, 'rev-parse', `refs/autopod-quarantine/${podId}/1-committed`)).toBe(
-      f.head,
+    const witness = createSavedCheckpointCaptureWitness(
+      db,
+      (id) => createPodRepository(db).getOrThrow(id),
+      () => 'sandbox-fixture-scope',
     );
+    const captured = present(await present(witness(podId, () => {}))(projection.result));
+    await expect(records.save(projection, captured)).rejects.toThrow('UNIQUE constraint');
+    expect(readSavedCheckpointCapture(db, podId, 1)).toBeNull();
+  });
+
+  it('propagates ordinary projection failure, without trying a fallback', async () => {
+    const f = await fixture();
+    const projectionRejected = vi.fn(() => 'rejected');
+    f.db.function('note_projection_rejection', projectionRejected);
+    f.db.exec(`CREATE TEMP TRIGGER simulate_projection_failure BEFORE INSERT ON workspace_checkpoints
+      BEGIN SELECT note_projection_rejection(); SELECT RAISE(ABORT,'projection write failed'); END;`);
+    await expect(f.controller().request(podId, 'completion')).rejects.toThrow(
+      'projection write failed',
+    );
+    expect(projectionRejected).toHaveBeenCalledTimes(1);
+    expect(count(f.db, 'workspace_checkpoints')).toEqual({ n: 0 });
+    expect(readSavedCheckpointCapture(f.db, podId, 1)).toBeNull();
+  });
+
+  it('rechecks authority after a receipt rejection instead of saving a stale projection', async () => {
+    const f = await fixture();
+    f.db.function('drift_capture_scope', () => {
+      f.moveScope();
+      return 1;
+    });
+    f.db.exec(`CREATE TEMP TRIGGER simulate_capture_drift BEFORE INSERT ON saved_checkpoint_captures
+      BEGIN SELECT drift_capture_scope(); SELECT RAISE(ABORT,'capture write failed'); END;`);
+    await expect(f.controller().request(podId, 'completion')).rejects.toMatchObject({
+      code: 'STALE_CHECKPOINT_SOURCE',
+    });
+    expect(count(f.db, 'workspace_checkpoints')).toEqual({ n: 0 });
+    expect(readSavedCheckpointCapture(f.db, podId, 1)).toBeNull();
   });
 
   it('cannot attach a capture to a different completion cycle while the transport was in flight', async () => {
