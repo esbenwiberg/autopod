@@ -892,6 +892,7 @@ export function createPodManager(deps: PodManagerDependencies): PodManager {
     transition,
     stopSandboxPreviewProxy,
     emitActivityStatus,
+    savedHostChecksRolloutQualified: deps.savedHostChecksRolloutQualified,
   });
 
   const { advisoryPublicationOwnership, runAdvisoryAfterValidation } = createAdvisoryValidation({

@@ -23,6 +23,15 @@ export interface DirectoryExtractionOptions {
   assertCurrent?: () => void;
 }
 
+/** Bound to one permanently held checks-only create intent. */
+export interface RetainedSandboxCreate {
+  requestHash: string;
+  assertCurrent(): void;
+  /** Durably bind the positive provider ID before any polling or upload. */
+  acceptCreated(containerId: string): void;
+  assertCandidate(containerId: string): void;
+}
+
 export interface ContainerSpawnConfig {
   allocation?: AllocationScope;
   image: string;
@@ -241,6 +250,10 @@ export interface ContainerManager {
    */
   supportsStreamingExec?: boolean;
   spawn(config: ContainerSpawnConfig): Promise<string>; // returns containerId
+  spawnRetainedSandbox?(
+    config: ContainerSpawnConfig,
+    custody: RetainedSandboxCreate,
+  ): Promise<string>;
   kill(containerId: string): Promise<void>;
   /** Re-apply firewall rules to a running container (live policy update). Idempotent — flushes and re-applies. */
   refreshFirewall(containerId: string, script: string): Promise<void>;

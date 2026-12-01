@@ -292,7 +292,9 @@ export function createTaskRetryLedger(
         );
     }
     const repairSelection =
-      repair?.binding.approvalRewrite && repair.activated?.generation === generation
+      stage === 'validation' &&
+      repair?.binding.approvalRewrite &&
+      repair.activated?.generation === generation
         ? repair
         : null;
     if (

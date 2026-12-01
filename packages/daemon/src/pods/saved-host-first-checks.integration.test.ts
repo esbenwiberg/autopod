@@ -14,6 +14,8 @@ import { resolveLaunchAgentRoute } from '../configuration/agent-route-resolution
 import { admitLaunch } from '../configuration/launch-admission.js';
 import { resolveLaunchExecutionSettings } from '../configuration/launch-execution-settings.js';
 import { createLaunchSnapshotRepository } from '../configuration/launch-snapshot.js';
+import type { SandboxApiClient } from '../containers/sandbox-api-client.js';
+import { SandboxContainerManager } from '../containers/sandbox-container-manager.js';
 import { createDatabase } from '../db/connection.js';
 import { createProviderAccountStore } from '../provider-accounts/provider-account-store.js';
 import {
@@ -31,8 +33,12 @@ import { createPodQueue } from './pod-queue.js';
 import { createPodRepository } from './pod-repository.js';
 import { reconcileSandboxSessions } from './reconciler.js';
 import { captureSandboxCheckpointAuthority } from './sandbox-checkpoint-policy.js';
+import { SandboxOrphanReaper } from './sandbox-orphan-reaper.js';
 import { createSavedCheckpointCaptureWitness } from './saved-checkpoint-capture.js';
-import { assertSourceDeliveryAllowed } from './source-custody-guards.js';
+import {
+  assertSourceDeliveryAllowed,
+  assertSourceResourceReleasable,
+} from './source-custody-guards.js';
 import { captureValidationMutationGuard } from './validation-recovery-policy.js';
 import { WorkspaceCheckpointController } from './workspace-checkpoint-controller.js';
 import { createWorkspaceCheckpointRepository } from './workspace-checkpoint-repository.js';
@@ -104,6 +110,8 @@ async function fixture(
     retryableFailure?: boolean;
     productionGate?: boolean;
     realQueue?: boolean;
+    rejectRefusal?: boolean;
+    createFailure?: 'upload' | 'unknown' | 'alias';
   } = {},
 ) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'saved-host-checks-')));
@@ -324,7 +332,14 @@ async function fixture(
       await queue.drain();
     });
   }
+  const refusalWrite = vi.spyOn(
+    present(ctx.podRepo.retainedCheckpoints).savedHost,
+    'recordRefusal',
+  );
   const setupManager = createPodManager(ctx.deps);
+  if (options.rejectRefusal)
+    db.exec(`CREATE TRIGGER reject_fixture_refusal AFTER INSERT ON saved_host_check_refusals
+      BEGIN SELECT RAISE(FAIL,'fixture refuses supplemental write'); END`);
   if (options.unsettled) {
     // Setup the state with genuine refusal under prior completed worker in a
     // separate fixture; this variant exposes no settled worker evidence.
@@ -343,11 +358,40 @@ async function fixture(
   };
   const candidate = path.join(root, 'fresh-guest');
   let uploadedStore: string | undefined;
-  vi.mocked(cm.spawn).mockImplementation(async (cfg) => {
+  const provider: Pick<
+    SandboxApiClient,
+    'createRetainedSandbox' | 'destroy' | 'writeFile' | 'exec'
+  > = {
+    createRetainedSandbox: vi.fn(async (_cfg, custody) => {
+      custody.assertCurrent();
+      if (options.createFailure === 'unknown') throw new Error('fixture lost the create response');
+      const created = options.createFailure === 'alias' ? original.toUpperCase() : replacement;
+      custody.acceptCreated(created);
+      custody.assertCandidate(created);
+      return created;
+    }),
+    destroy: vi.fn(async () => {
+      throw new Error('fixture must never delete');
+    }),
+    writeFile: vi.fn(async (id, _path, _content, writeOptions) => {
+      expect(id).toBe(replacement);
+      expect(pod().containerId).toBe(id);
+      expect(writeOptions?.singleAttempt).toBe(true);
+      writeOptions?.beforeSend?.();
+      if (options.createFailure === 'upload') throw new Error('fixture files API failed');
+    }),
+    exec: vi.fn(async (id, _command, opts) => {
+      expect(pod().containerId).toBe(id);
+      opts?.beforeSend?.();
+      return { stdout: '', stderr: '', exitCode: 0 };
+    }),
+  };
+  const sandbox = new SandboxContainerManager(provider as SandboxApiClient, logger);
+  cm.spawnRetainedSandbox = vi.fn(async (cfg, custody) => {
     expect(cfg.volumes?.map((v) => v.container)).toEqual(['/mnt/saved-checkout.git']);
     uploadedStore = cfg.volumes?.[0]?.host;
     expect(uploadedStore).not.toBe(bare);
-    return replacement;
+    return sandbox.spawnRetainedSandbox(cfg, custody);
   });
   const defaultExec = present(vi.mocked(cm.execInContainer).getMockImplementation());
   vi.mocked(cm.execInContainer).mockImplementation(async (id, argv, opts) => {
@@ -488,6 +532,8 @@ async function fixture(
     base,
     head,
     cm,
+    provider,
+    refusalWrite,
     effectIds,
     inspect,
     cfg,
@@ -526,7 +572,9 @@ describe('saved-host first checks: authenticated entry and normal queue', () => 
       prUrl: null,
     });
     expect(counts(f)).toEqual({ admissions: 1, dispatches: 1, publications: 0 });
-    expect(f.cm.spawn).toHaveBeenCalledTimes(1);
+    expect(f.cm.spawn).not.toHaveBeenCalled();
+    expect(f.cm.spawnRetainedSandbox).toHaveBeenCalledTimes(1);
+    expect(f.provider.destroy).not.toHaveBeenCalled();
     expect(f.ctx.runtime.spawn).not.toHaveBeenCalled();
     expect(f.cm.writeFile).not.toHaveBeenCalled();
     expect(f.ctx.worktreeManager.pushBranch).not.toHaveBeenCalled();
@@ -610,8 +658,86 @@ describe('saved-host first checks: authenticated entry and normal queue', () => 
     ).toBe(409);
     expect(f.effectIds).toEqual([]);
     expect(f.cm.spawn).not.toHaveBeenCalled();
+    expect(f.cm.spawnRetainedSandbox).not.toHaveBeenCalled();
+    expect(f.refusalWrite).not.toHaveBeenCalled();
+    expect(f.db.prepare('SELECT count(*) FROM saved_host_check_refusals').pluck().get()).toBe(0);
     expect(f.ctx.enqueuedSessions).toEqual([]);
     expect(f.ctx.podRepo.retainedCheckpoints?.latest(f.podId)).toBeNull();
+    expect(counts(f)).toEqual({ admissions: 0, dispatches: 0, publications: 0 });
+  });
+
+  it('parks normally if a supplemental refusal INSERT was rejected and rolled back', async () => {
+    const f = await fixture({ rejectRefusal: true });
+    expect(f.pod()).toMatchObject({
+      status: 'review_required',
+      validationAttempts: 0,
+      lastValidationResult: null,
+    });
+    expect(f.db.prepare('SELECT count(*) FROM saved_host_check_refusals').pluck().get()).toBe(0);
+    expect((await f.inspectRoute()).json()).toMatchObject({
+      state: 'blocked',
+      reason: expect.stringContaining('No exact prospective'),
+    });
+    expect(counts(f)).toEqual({ admissions: 0, dispatches: 0, publications: 0 });
+  });
+
+  it.each([
+    'upload',
+    'unknown',
+    'alias',
+  ] as const)('holds after %s failure without deletion or replay', async (createFailure) => {
+    const f = await fixture({ realQueue: true, createFailure });
+    const req = await f.request();
+    expect((await f.post(req)).json()).toMatchObject({ state: 'queued' });
+    await f.queue.drain();
+    expect((await f.post(req)).json()).toMatchObject({ state: 'held' });
+    await f.manager.processPod(f.podId);
+    expect(f.ctx.enqueuedSessions).toEqual([f.podId]);
+    expect(f.provider.createRetainedSandbox).toHaveBeenCalledTimes(1);
+    expect(f.provider.destroy).not.toHaveBeenCalled();
+    expect(f.provider.exec).not.toHaveBeenCalled();
+    expect(f.effectIds).toEqual([]);
+    expect(f.pod()).toMatchObject({
+      status: 'failed',
+      containerId: createFailure === 'upload' ? replacement : null,
+    });
+    if (createFailure === 'upload') {
+      expect(f.provider.writeFile).toHaveBeenCalledTimes(1);
+      const reopened = createDatabase(f.dbPath, logger, { fileMustExist: true });
+      try {
+        expect(createPodRepository(reopened).getOrThrow(f.podId).containerId).toBe(replacement);
+        expect(() => assertSourceResourceReleasable(reopened, replacement)).toThrow(
+          'remain in custody',
+        );
+      } finally {
+        reopened.close();
+      }
+    } else expect(f.provider.writeFile).not.toHaveBeenCalled();
+    if (createFailure === 'unknown') {
+      const reopened = createDatabase(f.dbPath, logger, { fileMustExist: true });
+      try {
+        const kill = vi.fn(async () => {});
+        const sweep = new SandboxOrphanReaper({
+          podRepo: createPodRepository(reopened),
+          logger,
+          minAgeMs: 0,
+          sandboxContainerManager: {
+            kill,
+            listSandboxes: async () => [
+              {
+                id: replacement,
+                createdAt: '2020-01-01T00:00:00Z',
+                labels: { podId: f.podId, managedBy: 'autopod' },
+              },
+            ],
+          },
+        });
+        expect(await sweep.runSweep()).toMatchObject({ listed: 1, orphans: 0, deleted: 0 });
+        expect(kill).not.toHaveBeenCalled();
+      } finally {
+        reopened.close();
+      }
+    }
     expect(counts(f)).toEqual({ admissions: 0, dispatches: 0, publications: 0 });
   });
 

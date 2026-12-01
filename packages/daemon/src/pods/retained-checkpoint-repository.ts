@@ -1044,6 +1044,67 @@ export function createRetainedCheckpointRepository(db: Database.Database) {
         'INSERT INTO retained_checkpoint_recovery_events(recovery_id,kind,evidence,created_at) VALUES(?,?,?,?)',
       ).run(id, kind, JSON.stringify({ generation }), new Date().toISOString());
     },
+    savedHostCandidateCustody(id: string, resourceScope: () => string | undefined) {
+      const current = (containerId: string | null) => {
+        const record = get(id);
+        const source = record?.binding.savedHostChecks?.capture;
+        if (
+          !record?.savedHost?.prepared ||
+          !source ||
+          !record.checking ||
+          record.savedHost.outcome ||
+          !record.activated ||
+          scope(db).getStore() !== id ||
+          resourceScope() !== source.resourceScope ||
+          !db
+            .prepare(`SELECT 1 FROM pods WHERE id=? AND status='provisioning'
+              AND lifecycle_generation=? AND execution_target='sandbox' AND container_id IS ?
+              AND worktree_path=? AND launch_config_digest=?`)
+            .get(
+              record.podId,
+              record.activated.generation,
+              containerId,
+              record.savedHost.prepared.worktree,
+              source.launchDigest,
+            )
+        )
+          checkpointError('Saved-host candidate custody changed', SAVED_HOST_CHECKS_HOLD);
+        assertAvailable(record.podId);
+        return record;
+      };
+      const record = current(null);
+      return {
+        requestHash: record.requestHash,
+        assertCurrent: () => {
+          current(null);
+        },
+        acceptCreated: db.transaction((containerId: string) => {
+          const recovering = current(null);
+          if (
+            !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(containerId) ||
+            db
+              .prepare(`SELECT 1 FROM pods WHERE lower(container_id)=lower(?)
+                UNION ALL SELECT 1 FROM retained_checkpoint_recoveries WHERE lower(container_id)=lower(?) LIMIT 1`)
+              .get(containerId, containerId)
+          )
+            checkpointError(
+              'Create did not return a distinct unowned Sandbox',
+              SAVED_HOST_CHECKS_HOLD,
+            );
+          assertCheckpointResourceNotRetained(db, containerId);
+          const bound = db
+            .prepare(
+              `UPDATE pods SET container_id=?, updated_at=? WHERE id=? AND container_id IS NULL`,
+            )
+            .run(containerId, new Date().toISOString(), recovering.podId);
+          if (bound.changes !== 1)
+            checkpointError('Could not retain saved-host candidate', SAVED_HOST_CHECKS_HOLD);
+        }).immediate,
+        assertCandidate: (containerId: string) => {
+          current(containerId);
+        },
+      };
+    },
     appendSavedHost(
       id: string,
       event: 'prepared' | 'outcome',

@@ -22,6 +22,12 @@ export function savedHostError(reason: string, code = 'SAVED_HOST_CHECKS_BLOCKED
   throw new AutopodError(reason, code, 409);
 }
 
+class RefusalInsertRejected extends Error {
+  constructor(cause: unknown) {
+    super('Supplemental saved-host refusal insert rejected', { cause });
+  }
+}
+
 export function createSavedHostChecksEvidence(db: Database.Database) {
   function capture(pod: Pod, sequence: number) {
     const source = readSavedCheckpointCapture(db, pod.id, sequence);
@@ -101,7 +107,7 @@ export function createSavedHostChecksEvidence(db: Database.Database) {
     capture,
     assertOriginal,
     /** Record a typed pre-admission refusal at the actual validation boundary, never from display text. */
-    recordRefusal(pod: Pod, code: string) {
+    recordRefusal(pod: Pod, code: string): 'recorded' | 'rejected' | undefined {
       if (
         code !== 'REVIEW_SOURCE_UNAVAILABLE' ||
         pod.executionTarget !== 'sandbox' ||
@@ -112,35 +118,62 @@ export function createSavedHostChecksEvidence(db: Database.Database) {
         pod.lastValidationResult
       )
         return;
-      const task = db.prepare('SELECT task_id FROM task_executions WHERE pod_id=?').get(pod.id) as
-        | { task_id: string }
-        | undefined;
-      if (
-        !task ||
-        db
-          .prepare(`SELECT 1 FROM validation_dispatches WHERE task_id=?
-        UNION ALL SELECT 1 FROM task_retry_attempts WHERE task_id=? AND stage='validation' LIMIT 1`)
-          .get(task.task_id, task.task_id)
-      )
-        return;
+      if (db.inTransaction)
+        throw new Error('Supplemental refusal requires a settled ordinary park');
       const key = [pod.id, pod.lifecycleGeneration, pod.finalization.cycle] as const;
-      if (
-        db
-          .prepare(
-            'SELECT 1 FROM saved_host_check_refusals WHERE pod_id=? AND generation=? AND cycle=?',
-          )
-          .get(...key)
-      )
-        return;
-      db.prepare('INSERT INTO saved_host_check_refusals VALUES (?,?,?,?)').run(
-        ...key,
-        JSON.stringify({
-          code,
-          allocationId: pod.containerId,
-          launchDigest: pod.launchConfigDigest,
-          recordedAt: new Date().toISOString(),
-        }),
+      const existing = db.prepare(
+        'SELECT 1 FROM saved_host_check_refusals WHERE pod_id=? AND generation=? AND cycle=?',
       );
+      try {
+        return db
+          .transaction(() => {
+            const task = db
+              .prepare(`SELECT t.task_id FROM task_executions t JOIN pods p ON p.id=t.pod_id
+            WHERE p.id=? AND p.lifecycle_generation=? AND p.container_id=? AND p.launch_config_digest=?
+              AND p.status='review_required' AND p.validation_attempts=0 AND p.last_validation_result IS NULL`)
+              .get(pod.id, pod.lifecycleGeneration, pod.containerId, pod.launchConfigDigest) as
+              | { task_id: string }
+              | undefined;
+            if (
+              !task ||
+              existing.get(...key) ||
+              db
+                .prepare(`SELECT 1 FROM validation_dispatches WHERE task_id=?
+              UNION ALL SELECT 1 FROM task_retry_attempts WHERE task_id=? AND stage='validation' LIMIT 1`)
+                .get(task.task_id, task.task_id)
+            )
+              return;
+            const insert = db.prepare('INSERT INTO saved_host_check_refusals VALUES (?,?,?,?)');
+            try {
+              insert.run(
+                ...key,
+                JSON.stringify({
+                  code,
+                  allocationId: pod.containerId,
+                  launchDigest: pod.launchConfigDigest,
+                  recordedAt: new Date().toISOString(),
+                }),
+              );
+            } catch (error) {
+              // Never swallow schema, uniqueness, lock, I/O or transaction failures.
+              if (
+                !(
+                  error instanceof Error &&
+                  'code' in error &&
+                  error.code === 'SQLITE_CONSTRAINT_TRIGGER'
+                )
+              )
+                throw error;
+              throw new RefusalInsertRejected(error);
+            }
+            return 'recorded' as const;
+          })
+          .immediate();
+      } catch (error) {
+        if (!(error instanceof RefusalInsertRejected) || db.inTransaction || existing.get(...key))
+          throw error;
+        return 'rejected';
+      }
     },
     assertRefusal(source: SavedCheckpointCapture) {
       const row = db

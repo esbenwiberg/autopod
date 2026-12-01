@@ -16,6 +16,7 @@ import { computeNetworkPolicyAllowlist } from '../containers/docker-network-mana
 import { launchSidecarSpec } from '../containers/launch-sidecars.js';
 import { resolveSidecarSpec, sidecarPodEnv } from '../containers/sidecar-resolver.js';
 import { inputBundleVerificationCommand } from '../inputs/input-bundle-delivery.js';
+import type { ContainerSpawnConfig } from '../interfaces/container-manager.js';
 import { RUNTIME_TELEMETRY_OPT_OUT_ENV } from '../runtime-env.js';
 import { ensureClaudeStateDir } from '../runtimes/claude-state-store.js';
 import { ensureCodexStateDir } from '../runtimes/codex-state-store.js';
@@ -90,7 +91,9 @@ export function createProvisioningContainer(
       input;
     const { emitStatus, stagedReferenceArchivePaths } = input.run;
     const { allocation } = input;
-    const savedHost = podRepo.retainedCheckpoints?.latest(podId)?.savedHost;
+    const checkpointRepo = podRepo.retainedCheckpoints;
+    const checkpoint = checkpointRepo?.latest(podId);
+    const savedHost = checkpoint?.savedHost;
     const resourceIdentity =
       pod.executionTarget === 'local'
         ? (podRepo.retainedCheckpoints?.providerIdentity?.(podId, pod.lifecycleGeneration) ?? podId)
@@ -504,7 +507,7 @@ export function createProvisioningContainer(
     if (podRepo.retainedCoding?.isOwner(podId)) podRepo.retainedCoding.assertOwned(podId);
     let containerId: string;
     try {
-      containerId = await containerManager.spawn({
+      const spawnConfig: ContainerSpawnConfig = {
         image: spawnImage,
         ...(allocation ? { allocation } : {}),
         podId,
@@ -572,16 +575,22 @@ export function createProvisioningContainer(
             : Math.floor(launchConfig.resolvedExecution.main.cpus * 1e9)
           : resolveContainerNanoCpus(process.env.CONTAINER_CPUS),
         onProgress: emitStatus,
-      });
-      if (savedHost) {
-        const original = podRepo.retainedCheckpoints?.latest(podId)?.containerId;
-        if (!original || original === containerId)
+      };
+      if (savedHost && checkpoint && checkpointRepo) {
+        if (!containerManager.spawnRetainedSandbox || inputBundle)
           throw new AutopodError(
-            'Fresh Sandbox creator did not return a distinct resource.',
+            'Owned Sandbox create is unavailable',
             'SAVED_HOST_CHECKS_ONLY',
             409,
           );
-        podRepo.update(podId, { containerId });
+        const custody = checkpointRepo.savedHostCandidateCustody(
+          checkpoint.id,
+          () => containerManager.executionResourceScope,
+        );
+        containerId = await containerManager.spawnRetainedSandbox(spawnConfig, custody);
+        custody.assertCandidate(containerId);
+      } else {
+        containerId = await containerManager.spawn(spawnConfig);
       }
       const coding = podRepo.retainedCoding?.latest(podId);
       if (recoveryFork) {

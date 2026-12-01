@@ -76,9 +76,17 @@ The authenticated owner entrypoints are `GET /pods/:id/saved-host-checks?sequenc
 `POST /pods/:id/saved-host-checks`, and exact observation by request ID.
 `ap saved-host-checks <id>` uses those endpoints. An unqualified daemon returns
 `SAVED_HOST_CHECKS_ROLLOUT_HELD` without creating a claim or contacting a
-provider. The opt-in is injected only by local tests; there is no production
-flag. Restart on the current reader retains in-flight checks and does not
-probe, wake, or replay the fresh allocation.
+provider. The same qualification gates observation of new saved-host refusal
+receipts; ordinary source-refusal parking does not depend on that write. The
+opt-in is injected only by local tests; there is no production flag.
+
+The retained create path sends one Sandbox create request, binds a distinct
+returned allocation to the held generation before polling, and compares the
+provider readback to the exact create label before uploading. It does not use
+ordinary spawn's cleanup on upload failure. Failed upload retains the known
+allocation; ambiguous create retains the request and its potentially orphaned
+pod-labelled resource, without redispatch. Restart on the current reader does
+not probe, wake, or replay the fresh allocation.
 
 **Required before enabling:** enforce a minimum runnable daemon version on
 the database/daemon startup and rollback path, including every supported

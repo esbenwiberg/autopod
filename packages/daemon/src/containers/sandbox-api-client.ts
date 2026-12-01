@@ -218,6 +218,10 @@ export interface SandboxApiClient {
   findManagedSandbox?(podId: string, specDigest: string): Promise<string | null>;
   /** Provision a sandbox from an OCI image with an initial egress policy. Returns its id. */
   createSandbox(options: CreateSandboxOptions): Promise<string>;
+  createRetainedSandbox?(
+    options: CreateSandboxOptions,
+    custody: import('../interfaces/container-manager.js').RetainedSandboxCreate,
+  ): Promise<string>;
   /** Delete a sandbox. Should be idempotent — a missing sandbox is treated as already destroyed. */
   destroy(sandboxId: string): Promise<void>;
   /** Run a command to completion and return buffered output. */

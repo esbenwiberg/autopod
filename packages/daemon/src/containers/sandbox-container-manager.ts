@@ -35,6 +35,7 @@ import type {
   ExposedPort,
   ExposePortOptions,
   FileWriteOptions,
+  RetainedSandboxCreate,
   StreamingExecResult,
   TerminalSession,
   TerminalSessionOptions,
@@ -382,6 +383,49 @@ export class SandboxContainerManager implements ContainerManager {
       }
     }
     return metadata;
+  }
+
+  async spawnRetainedSandbox(
+    config: ContainerSpawnConfig,
+    custody: RetainedSandboxCreate,
+  ): Promise<string> {
+    const [volume, ...extras] = config.volumes ?? [];
+    if (
+      !this.client.createRetainedSandbox ||
+      !volume ||
+      extras.length ||
+      !volume.readOnly ||
+      volume.container !== '/mnt/saved-checkout.git' ||
+      !lstatSync(volume.host).isDirectory()
+    )
+      throw new AutopodError(
+        'Retained Sandbox creation unavailable',
+        'SAVED_HOST_CHECKS_ONLY',
+        409,
+      );
+    assertRegistryQualifiedImage(config.image);
+    const tier = resolveSandboxTier(config.memoryBytes, this.defaultTier);
+    const egressPolicy = egressPolicyForMode(config.networkPolicyMode, config.allowedHosts ?? []);
+    custody.assertCurrent();
+    const id = await this.client.createRetainedSandbox(
+      {
+        image: config.image,
+        tier,
+        egressPolicy,
+        env: config.env,
+        podId: config.podId,
+      },
+      custody,
+    );
+    const assertCandidate = () => custody.assertCandidate(id);
+    assertCandidate();
+    this.egressPolicies.set(id, egressPolicy);
+    // Never use ordinary spawn's delete-on-upload-failure block: a created
+    // resource or an uncertain create/upload stays under the saved-host hold.
+    config.onProgress?.('Uploading exact saved source to retained Sandbox…');
+    await this.uploadPath(id, volume.host, volume.container, 0, false, assertCandidate);
+    assertCandidate();
+    return id;
   }
 
   async spawn(config: ContainerSpawnConfig): Promise<string> {
@@ -1096,8 +1140,11 @@ for root in sys.argv[1:]:
     containerPath: string,
     volumeIndex: number,
     workspaceExclusions = true,
+    assertCurrent?: () => void,
   ): Promise<void> {
     const stat = lstatSync(hostPath);
+    if (assertCurrent && !stat.isDirectory())
+      throw new Error('Retained Sandbox upload store changed');
     if (stat.isDirectory()) {
       const startedAt = Date.now();
       const archive = await this.createVolumeArchive(hostPath, workspaceExclusions);
@@ -1115,7 +1162,13 @@ for root in sys.argv[1:]:
           archive.content.byteLength <= this.volumeUploadChunkBytes
             ? archivePath
             : `${archivePath}.part-${part.toString().padStart(4, '0')}`;
-        await this.client.writeFile(sandboxId, partPath, archive.content.subarray(offset, end));
+        assertCurrent?.();
+        await this.client.writeFile(
+          sandboxId,
+          partPath,
+          archive.content.subarray(offset, end),
+          ...(assertCurrent ? [{ beforeSend: assertCurrent, singleAttempt: true }] : []),
+        );
         archiveParts.push(partPath);
       }
 
@@ -1137,7 +1190,11 @@ for root in sys.argv[1:]:
           archivePath,
           ...archiveParts,
         ],
-        { user: 'root', timeoutMs: SANDBOX_VOLUME_EXTRACT_TIMEOUT_MS },
+        {
+          user: 'root',
+          timeoutMs: SANDBOX_VOLUME_EXTRACT_TIMEOUT_MS,
+          ...(assertCurrent ? { beforeSend: assertCurrent, singleAttempt: true } : {}),
+        },
       );
       if (extraction.exitCode !== 0) {
         throw new Error(
