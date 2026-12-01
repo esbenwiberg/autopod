@@ -39,6 +39,7 @@ function fixture(
   const reads: string[] = [];
   const stops: string[] = [];
   let activeExecId: string | undefined;
+  let qualificationWithdrawn = false;
   let releaseRead!: () => void;
   const delayedRead = new Promise<void>((resolve) => {
     releaseRead = resolve;
@@ -102,9 +103,11 @@ function fixture(
         };
         queueMicrotask(() => {
           if (proof === 'stale-before-send') pod.lifecycleGeneration++;
+          if (proof === 'unqualified-before-send') qualificationWithdrawn = true;
           socket.onopen?.({});
         });
-        if (proof === 'stale-before-send') socket.close = () => socket.onclose?.({ code: 1000 });
+        if (proof === 'stale-before-send' || proof === 'unqualified-before-send')
+          socket.close = () => socket.onclose?.({ code: 1000 });
         return socket;
       },
     },
@@ -124,7 +127,9 @@ function fixture(
     exitCode: command.join(' ').includes('Untrusted sandbox exec receipt') ? 1 : 0,
   }));
   const qualifiedResource = mode === 'wrong-resource' ? 'different-sandbox' : container;
-  const hasQualification = vi.fn((id: string) => id === qualifiedResource);
+  const hasQualification = vi.fn(
+    (id: string) => id === qualifiedResource && !qualificationWithdrawn,
+  );
   const manager = new SandboxContainerManager(
     mode === 'qualified' || mode === 'wrong-resource'
       ? Object.assign(client, { hasOrdinaryCodexReceiptQualification: hasQualification })
@@ -175,7 +180,8 @@ it.each([
   const f = fixture('exact', false);
   const events = await f.run(mode);
   expect(f.starts).toHaveLength(1);
-  expect(f.hasQualification).toHaveBeenCalledExactlyOnceWith(container);
+  expect(f.hasQualification.mock.calls.length).toBeGreaterThan(1);
+  expect(f.hasQualification.mock.calls.every(([id]) => id === container)).toBe(true);
   expect(f.reads).toEqual([f.starts[0]?.replace('/supervisor.py', '/state.json')]);
   expect(f.stops).toEqual([]);
   expect(f.retries.admit).not.toHaveBeenCalled();
@@ -266,6 +272,19 @@ it('does not send a delayed start after lifecycle ownership changes', async () =
   await expect(f.run('spawn')).rejects.toMatchObject({ code: 'EXEC_NOT_DISPATCHED' });
   expect(f.starts).toEqual([]);
   expect(f.reads).toEqual([]);
+  expect(f.retries.admit).not.toHaveBeenCalled();
+});
+
+it('does not send a delayed start after qualification is withdrawn', async () => {
+  const f = fixture('unqualified-before-send', true);
+  await expect(f.run('spawn')).rejects.toMatchObject({
+    code: 'EXEC_NOT_DISPATCHED',
+    cause: expect.objectContaining({ code: 'SANDBOX_CODEX_EXIT_RECEIPT_UNQUALIFIED' }),
+  });
+  expect(f.hasQualification.mock.calls.length).toBeGreaterThan(1);
+  expect(f.starts).toEqual([]);
+  expect(f.reads).toEqual([]);
+  expect(f.stops).toEqual([]);
   expect(f.retries.admit).not.toHaveBeenCalled();
 });
 
