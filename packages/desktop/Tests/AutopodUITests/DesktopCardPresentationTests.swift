@@ -152,6 +152,17 @@ private func cardPod(status: PodStatus = .mergePending) -> Pod {
     #expect(selected == nil)
 }
 
+@MainActor @Test(arguments: [true, false]) func cardWithoutProgressOmitsMilestoneChrome(hasNote: Bool) async throws {
+    var pod = cardPod(status: .killed)
+    pod.latestActivity = hasNote ? "Stopped during setup" : nil
+    let host = LaunchComposerHost(SessionCardFinal(pod: pod), width: 250)
+    defer { host.close() }
+    try await host.wait { host.has("fleet-copy-\(pod.id)") }
+    #expect(!host.containsText("MILESTONE"))
+    #expect(!host.containsText("Not reported"))
+    #expect(host.containsText("Stopped during setup") == hasNote)
+}
+
 @MainActor @Test func desktopCardRendersAtNarrowAndWideSizes() throws {
     NSApplication.shared.finishLaunching()
     var pod = cardPod(status: .failed)
