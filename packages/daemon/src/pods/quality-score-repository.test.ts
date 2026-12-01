@@ -1,13 +1,15 @@
 import type { PodQualityScore } from '@autopod/shared';
 import Database from 'better-sqlite3';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { createTestDb } from '../test-utils/mock-helpers.js';
+import { createTestDb, insertTestProfile } from '../test-utils/mock-helpers.js';
+import { createPodRepository } from './pod-repository.js';
 import { createProviderAttemptRepository } from './provider-attempt-repository.js';
 import {
   createQualityScoreRepository,
   QUALITY_SCORE_ALGORITHM_VERSION,
   type QualityScoreRepository,
 } from './quality-score-repository.js';
+import { createTaskHistoryArchive } from './task-history-archive.js';
 
 function baseScore(overrides: Partial<PodQualityScore> = {}): PodQualityScore {
   const now = new Date().toISOString();
@@ -518,6 +520,128 @@ describe('QualityScoreRepository.getQualityAnalytics', () => {
       legacyRowsExcluded: 1,
       unavailableRows: 1,
     });
+  });
+
+  it('reconciles screenshot-sized score rows against retained terminal pod and interruption evidence', () => {
+    db.pragma('foreign_keys = ON');
+    insertTestProfile(db);
+    const now = new Date(Date.now() - 60_000).toISOString();
+    const insertPod = db.prepare(`
+      INSERT INTO pods (id, profile_name, task, status, model, runtime, branch, user_id,
+                        output_mode, completed_at)
+      VALUES (?, 'test-profile', 'test task', ?, 'model', ?, 'work', 'operator', ?, ?)
+    `);
+    const addPod = (id: string, runtime = 'claude', status = 'complete', mode = 'pr', at = now) =>
+      insertPod.run(id, status, runtime, mode, at);
+    for (let i = 0; i < 6; i++) {
+      const podId = `comparable-${i}`;
+      addPod(podId);
+      repo.insert(baseScore({ podId, completedAt: now }));
+    }
+    for (let i = 0; i < 242; i++) {
+      const podId = `unavailable-${i}`;
+      const runtime = i < 240 ? 'codex' : 'pi';
+      addPod(podId, runtime);
+      repo.insert(
+        baseScore({
+          podId,
+          runtime,
+          completedAt: now,
+          score: null,
+          inspectionAvailability: 'unavailable',
+          inspectionUnavailableReason:
+            i < 240 ? 'unresolved_write' : i === 240 ? 'mixed_pi_runtime' : null,
+        }),
+      );
+    }
+    addPod('legacy');
+    repo.insert(baseScore({ podId: 'legacy', completedAt: now, algorithmVersion: 2 }));
+    addPod('missing', 'codex', 'killed');
+    addPod('failed', 'codex', 'failed');
+    addPod('rejected', 'codex', 'rejected');
+    addPod('workspace', 'codex', 'complete', 'workspace');
+    addPod('old', 'codex', 'complete', 'pr', '2000-01-01 10:00:00');
+    addPod('future', 'codex', 'complete', 'pr', '2999-01-01 10:00:00');
+    addPod('deleted-score', 'codex');
+    repo.insert(baseScore({ podId: 'deleted-score', runtime: 'codex', completedAt: now }));
+    addPod('cleanup-score', 'codex');
+    repo.insert(baseScore({ podId: 'cleanup-score', runtime: 'codex', completedAt: now }));
+    db.prepare(`
+      INSERT INTO retained_cleanup_requests (id, pod_id, task_id, request, actor, binding, created_at)
+      VALUES ('cleanup', 'cleanup-score', 'task', '{}', '{}', '{}', ?)
+    `).run(now);
+    db.prepare('INSERT INTO retained_cleanup_completions VALUES (?, ?)').run('cleanup', now);
+    const qualityScore = db
+      .prepare("SELECT * FROM pod_quality_scores WHERE pod_id = 'cleanup-score'")
+      .get();
+    db.prepare('INSERT INTO retained_cleanup_history_metrics VALUES (?, ?)').run(
+      'cleanup',
+      JSON.stringify({ qualityScore }),
+    );
+    const escalate = db.prepare(
+      'INSERT INTO escalations (id, pod_id, type, payload) VALUES (?, ?, ?, ?)',
+    );
+    escalate.run('blocking', 'unavailable-0', 'ask_human', '{}');
+    escalate.run('advisory', 'unavailable-1', 'report_blocker', '{"kind":"infrastructure"}');
+    escalate.run('unknown', 'missing', 'report_blocker', '{');
+    escalate.run('retained', 'deleted-score', 'action_approval', '{}');
+    const pods = createPodRepository(db);
+    pods.delete('deleted-score');
+    db.transaction(() => {
+      createTaskHistoryArchive(db)('cleanup-score');
+      db.prepare("DELETE FROM pods WHERE id = 'cleanup-score'").run();
+    })();
+
+    const { summary, scores, coverage } = repo.getQualityAnalytics(30);
+    expect(summary).toMatchObject({
+      totalPodsScored: 6,
+      unavailableRows: 242,
+      legacyRowsExcluded: 1,
+    });
+    expect(scores).toHaveLength(6);
+    expect(coverage).toMatchObject({
+      eligible: 252,
+      scored: 7,
+      legacy: 1,
+      unrecorded: 2,
+      unavailable: 242,
+      blockingInterruptions: { known: 251, affected: 2 },
+    });
+    expect(coverage?.byRuntime).toEqual([
+      {
+        runtime: 'claude',
+        eligible: 7,
+        scored: 6,
+        legacy: 1,
+        unrecorded: 0,
+        unavailable: 0,
+        unavailableReasons: [],
+        blockingInterruptions: { known: 7, affected: 0 },
+      },
+      {
+        runtime: 'codex',
+        eligible: 243,
+        scored: 1,
+        legacy: 0,
+        unrecorded: 2,
+        unavailable: 240,
+        unavailableReasons: [{ reason: 'unresolved_write', count: 240 }],
+        blockingInterruptions: { known: 242, affected: 2 },
+      },
+      {
+        runtime: 'pi',
+        eligible: 2,
+        scored: 0,
+        legacy: 0,
+        unrecorded: 0,
+        unavailable: 2,
+        unavailableReasons: [
+          { reason: 'mixed_pi_runtime', count: 1 },
+          { reason: 'unknown', count: 1 },
+        ],
+        blockingInterruptions: { known: 2, affected: 0 },
+      },
+    ]);
   });
 
   it('sparkline length always equals days even when no pods scored', () => {
