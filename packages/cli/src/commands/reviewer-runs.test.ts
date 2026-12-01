@@ -5,8 +5,11 @@ import { registerReviewerRunsCommand } from './reviewer-runs.js';
 
 afterEach(() => vi.restoreAllMocks());
 
-const run = {
-  id: 'review-1',
+const run: ReviewerRun = {
+  id: 'review-00000000-0000-4000-8000-000000000001',
+  podId: '12345678',
+  executionTarget: 'sandbox',
+  containerId: 'reviewer-sandbox',
   state: 'uncertain',
   cleanup: 'clean',
   runtime: 'codex',
@@ -14,17 +17,25 @@ const run = {
   inputTokens: null,
   outputTokens: null,
   usageBasis: null,
-  failureKind: 'timeout',
+  failureKind: 'exec-error',
   reconciledAt: null,
+  reconciledBy: null,
+  reconciliationNote: null,
   createdAt: 'now',
+  updatedAt: 'now',
   requiresReconciliation: true,
-} as ReviewerRun;
+};
 
 function setup() {
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   const client = {
     listReviewerRuns: vi.fn(async () => [run]),
-    reconcileReviewerRun: vi.fn(async () => ({ ...run, requiresReconciliation: false })),
+    reconcileReviewerRun: vi.fn(async () => ({
+      ...run,
+      usageBasis: 'unknown-accepted' as const,
+      reconciledAt: 'later',
+      requiresReconciliation: false,
+    })),
   };
   const program = new Command().exitOverride();
   registerReviewerRunsCommand(program, () => client as unknown as AutopodClient);
@@ -33,13 +44,100 @@ function setup() {
   return { client, log, parse };
 }
 
-it('lists runs and prints the reconcile command for a blocking run', async () => {
+it('identifies a clean but unmetered failure and explains the exact accounting action', async () => {
   const { client, log, parse } = setup();
   await parse();
   expect(client.listReviewerRuns).toHaveBeenCalledExactlyOnceWith('12345678');
-  expect(log.mock.calls.flat().join('\n')).toContain(
-    'ap reviewer-runs 12345678 --reconcile review-1',
-  );
+  expect(client.reconcileReviewerRun).not.toHaveBeenCalled();
+  const output = log.mock.calls.flat().join('\n');
+  expect(output).toContain('usage unknown');
+  expect(output).toContain('cleanup clean');
+  expect(output).toContain(`ap reviewer-runs 12345678 --reconcile ${run.id}`);
+  expect(output).toContain('omitting counts accepts unknown usage');
+});
+
+it.each([
+  { state: 'preparing', cleanup: 'pending', reason: 'still active' },
+  { state: 'running', cleanup: 'uncertain', reason: 'still active' },
+  { state: 'uncertain', cleanup: 'pending', reason: 'cleanup is still pending' },
+] as const)('tells the operator to wait on $state/$cleanup instead of reconciling', async ({
+  state,
+  cleanup,
+  reason,
+}) => {
+  const { client, log, parse } = setup();
+  client.listReviewerRuns.mockResolvedValueOnce([{ ...run, state, cleanup }]);
+  await parse();
+  const output = log.mock.calls.flat().join('\n');
+  expect(output).toContain(reason);
+  expect(output).toContain('ap reviewer-runs 12345678');
+  expect(output).not.toContain('--reconcile');
+  expect(client.reconcileReviewerRun).not.toHaveBeenCalled();
+});
+
+it('does not let a newer active row obscure an older actionable accounting hold', async () => {
+  const { client, log, parse } = setup();
+  const active: ReviewerRun = {
+    ...run,
+    id: 'review-00000000-0000-4000-8000-000000000002',
+    state: 'running',
+  };
+  client.listReviewerRuns.mockResolvedValueOnce([active, run]);
+  await parse();
+  const output = log.mock.calls.flat().join('\n');
+  expect(output).toContain(`${active.id}: reviewer is still active`);
+  expect(output).not.toContain(`--reconcile ${active.id}`);
+  expect(output).toContain(`--reconcile ${run.id}`);
+  expect(client.reconcileReviewerRun).not.toHaveBeenCalled();
+});
+
+it('guides a measured run with uncertain cleanup without asking for usage', async () => {
+  const { client, log, parse } = setup();
+  client.listReviewerRuns.mockResolvedValueOnce([
+    { ...run, state: 'completed', cleanup: 'uncertain', inputTokens: 7, outputTokens: 3 },
+  ]);
+  await parse();
+  const output = log.mock.calls.flat().join('\n');
+  expect(output).toContain('cleanup is unconfirmed');
+  expect(output).toContain(`ap reviewer-runs 12345678 --reconcile ${run.id}`);
+  expect(output).not.toContain('accepts unknown usage');
+});
+
+it('routes a reconciled failure to read-only checks-only eligibility inspection, not a retry', async () => {
+  const { client, log, parse } = setup();
+  await parse('--reconcile', run.id, '--note', 'Provider usage unavailable');
+  expect(client.reconcileReviewerRun).toHaveBeenCalledExactlyOnceWith('12345678', run.id, {
+    note: 'Provider usage unavailable',
+  });
+  const output = log.mock.calls.flat().join('\n');
+  expect(output).toContain('uncertain');
+  expect(output).toContain('usage unknown (accepted)');
+  expect(output).toContain('not a review verdict or source proof');
+  expect(output).toContain('ap retained-continuation 12345678 --json');
+  expect(output).not.toMatch(/--apply|ap (resume|rework|approve|validate)/);
+});
+
+it('does not retry or report success if reconciliation fails', async () => {
+  const { client, log, parse } = setup();
+  client.reconcileReviewerRun.mockRejectedValueOnce(new Error('Reviewer run is still active'));
+  await expect(
+    parse('--reconcile', run.id, '--note', 'Provider usage unavailable'),
+  ).rejects.toThrow('Reviewer run is still active');
+  expect(client.reconcileReviewerRun).toHaveBeenCalledOnce();
+  expect(client.listReviewerRuns).not.toHaveBeenCalled();
+  expect(log).not.toHaveBeenCalled();
+});
+
+it('preserves the machine-readable listing and reconciliation receipt', async () => {
+  const { client, log, parse } = setup();
+  const write = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  await parse('--json');
+  expect(write).toHaveBeenCalledExactlyOnceWith(`${JSON.stringify([run], null, 2)}\n`);
+  write.mockClear();
+  await parse('--reconcile', run.id, '--note', 'provider timed out', '--json');
+  const receipt = await client.reconcileReviewerRun.mock.results[0]?.value;
+  expect(write).toHaveBeenCalledExactlyOnceWith(`${JSON.stringify(receipt, null, 2)}\n`);
+  expect(log).not.toHaveBeenCalled();
 });
 
 it('accepts unknown usage by default and passes reported usage only as a pair', async () => {

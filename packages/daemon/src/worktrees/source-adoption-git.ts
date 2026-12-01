@@ -59,7 +59,8 @@ async function inspectSourceGit(
     )
   )
     sourceAdoptionError('Executable filters/sparse source need explicit materialization policy');
-  const name = (await git(['symbolic-ref', '--short', 'HEAD'])).stdout.trim();
+  // A short name is Git's display spelling and can change when a tag shares the name.
+  const ref = (await git(['symbolic-ref', 'HEAD'])).stdout.trim();
   const head = (await git(['rev-parse', 'HEAD'])).stdout.trim();
   const tree = (await git(['rev-parse', 'HEAD^{tree}'])).stdout.trim();
   if (
@@ -88,7 +89,7 @@ async function inspectSourceGit(
       'Submodule source needs explicit recursive dependency custody before adoption',
     );
   if (
-    name !== branch ||
+    ref !== `refs/heads/${branch}` ||
     (!allowDirty && dirty) ||
     !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head) ||
     !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)
@@ -97,8 +98,8 @@ async function inspectSourceGit(
       'Source branch/cleanliness unavailable; preserve and reconcile it before adoption.',
     );
   const after = (await git(['rev-parse', 'HEAD'])).stdout.trim();
-  const branchAfter = (await git(['symbolic-ref', '--short', 'HEAD'])).stdout.trim();
-  if (after !== head || branchAfter !== name)
+  const refAfter = (await git(['symbolic-ref', 'HEAD'])).stdout.trim();
+  if (after !== head || refAfter !== ref)
     sourceAdoptionError('Source identity changed during observation');
   return { head, tree, worktreeClean: dirty.length === 0, dirty };
 }

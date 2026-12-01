@@ -8,7 +8,11 @@ import {
 import { DefaultAzureCredential } from '@azure/identity';
 import type { Logger } from 'pino';
 import type { ContainerStartOptions } from '../interfaces/container-manager.js';
-import { ExecNotDispatchedError, isObservedExitCode } from './exec-exit-evidence.js';
+import {
+  ExecNotDispatchedError,
+  isObservedExitCode,
+  unverifiedExecExit,
+} from './exec-exit-evidence.js';
 import type {
   CreateSandboxOptions,
   SandboxApiClient,
@@ -37,6 +41,7 @@ import {
   sandboxGoalProcess,
   sandboxGoalRoot,
   sandboxGoalSupervisor,
+  sandboxProcessExit,
 } from './sandbox-goal-process.js';
 import { sandboxTierResources } from './sandbox-tiers.js';
 import type { SandboxWakeupJournal } from './sandbox-wakeup-journal.js';
@@ -675,33 +680,45 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     // "executable file not found in $PATH"). To run an arbitrary argv with
     // streaming output we stage the command as an executable wrapper script and
     // exec that single path instead. cwd/env fold into the script + start frame.
+    const assertObservedOwner = options?.assertObservedProcessOwner;
+    if (assertObservedOwner && !options?.onProcessCreated)
+      throw new ExecNotDispatchedError(
+        'wrapper-staging',
+        new Error('Missing process owner binding'),
+      );
     const identity = options?.onProcessCreated
       ? sandboxGoalProcess(sandboxId, randomUUID())
       : undefined;
     let scriptPath: string;
     if (identity) {
-      const root = sandboxGoalRoot(identity);
-      const prepared = await this.exec(sandboxId, ['mkdir', '-m', '0700', root], {
-        user: 'root',
-        beforeSend: options?.beforeSend,
-      });
-      if (prepared.exitCode !== 0) throw new Error('Sandbox Goal supervisor preparation failed');
-      scriptPath = `${root}/supervisor.py`;
-      await this.writeFile(
-        sandboxId,
-        scriptPath,
-        Buffer.from(
-          sandboxGoalSupervisor(identity, command, options?.cwd, options?.env, options?.stdin),
-        ),
-        { beforeSend: options?.beforeSend },
-      );
-      const staged = await this.exec(sandboxId, ['chmod', '0700', scriptPath], {
-        user: 'root',
-        beforeSend: options?.beforeSend,
-      });
-      if (staged.exitCode !== 0) throw new Error('Sandbox Goal supervisor staging failed');
-      // Persist before obtaining a socket or sending any remote start request.
-      options?.onProcessCreated?.(identity);
+      try {
+        const root = sandboxGoalRoot(identity);
+        const prepared = await this.exec(sandboxId, ['mkdir', '-m', '0700', root], {
+          user: 'root',
+          beforeSend: options?.beforeSend,
+        });
+        if (prepared.exitCode !== 0) throw new Error('Sandbox Goal supervisor preparation failed');
+        scriptPath = `${root}/supervisor.py`;
+        await this.writeFile(
+          sandboxId,
+          scriptPath,
+          Buffer.from(
+            sandboxGoalSupervisor(identity, command, options?.cwd, options?.env, options?.stdin),
+          ),
+          { beforeSend: options?.beforeSend },
+        );
+        const staged = await this.exec(sandboxId, ['chmod', '0700', scriptPath], {
+          user: 'root',
+          beforeSend: options?.beforeSend,
+        });
+        if (staged.exitCode !== 0) throw new Error('Sandbox Goal supervisor staging failed');
+        // Bind before obtaining a socket or sending any remote start request.
+        options?.onProcessCreated?.(identity);
+        assertObservedOwner?.(identity);
+      } catch (error) {
+        if (assertObservedOwner) throw new ExecNotDispatchedError('wrapper-staging', error);
+        throw error;
+      }
     } else {
       try {
         scriptPath = await this.stageExecutableWrapper(
@@ -755,6 +772,13 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       throw new ExecNotDispatchedError('socket-creation', error);
     }
     let startSent = false;
+    let observedChildExit: Promise<number | null> | undefined;
+    const observeChild = () => {
+      if (!identity || !assertObservedOwner) return Promise.resolve(null);
+      observedChildExit ??= this.observeChildExit(identity, assertObservedOwner);
+      return observedChildExit;
+    };
+    let verifiedChildExit: number | null = null;
     let cancellation: Promise<void> | null = null;
     const cancelRemote = () => {
       cancellation ??= (async () => {
@@ -764,7 +788,17 @@ export class AzureSandboxApiClient implements SandboxApiClient {
             return;
           }
           if (identity) {
-            const exitCode = await this.terminateRecordedExec(identity);
+            let exitCode: number;
+            if (assertObservedOwner) {
+              assertObservedOwner(identity);
+              verifiedChildExit ??=
+                (await observeChild().catch(() => null)) ??
+                (await this.stopObservedChild(identity, assertObservedOwner));
+              assertObservedOwner(identity);
+              exitCode = verifiedChildExit;
+            } else {
+              exitCode = await this.terminateRecordedExec(identity);
+            }
             exitReceived = true;
             queue.push({ exitCode });
             wake();
@@ -826,6 +860,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       if (closed || failure) return;
       try {
         options?.beforeSend?.();
+        if (identity) assertObservedOwner?.(identity);
       } catch (error) {
         fail(error instanceof Error ? error : new Error('Sandbox exec authority changed'));
         socket.close();
@@ -951,15 +986,25 @@ export class AzureSandboxApiClient implements SandboxApiClient {
         const chunk = queue.shift();
         if (chunk) {
           if (timeoutFailure && chunk.exitCode !== undefined) {
-            timedOutExitCode = chunk.exitCode;
+            if (!assertObservedOwner) timedOutExitCode = chunk.exitCode;
             throw timeoutFailure;
           }
           if (identity && chunk.exitCode !== undefined) {
-            const code = sandboxGoalExit(
-              identity,
-              (await this.readFile(sandboxId, identity.pidPath)).toString('utf8'),
-            );
-            if (code === null) throw new Error('Sandbox Goal termination is unconfirmed');
+            let code: number | null;
+            if (assertObservedOwner) {
+              verifiedChildExit ??= await observeChild();
+              assertObservedOwner(identity);
+              code = verifiedChildExit;
+            } else {
+              code = sandboxGoalExit(
+                identity,
+                (await this.readFile(sandboxId, identity.pidPath)).toString('utf8'),
+              );
+            }
+            if (code === null) {
+              if (assertObservedOwner) throw unverifiedExecExit();
+              throw new Error('Sandbox Goal termination is unconfirmed');
+            }
             yield { exitCode: code };
             return;
           }
@@ -989,11 +1034,25 @@ export class AzureSandboxApiClient implements SandboxApiClient {
           this.logger.warn({ err, sandboxId }, 'Failed to terminate timed-out sandbox exec');
         }
         // Keep bytes received during the termination grace period as well.
-        // An actual exit frame is evidence; cleanup's own exit code is not.
+        // In strict mode only the current-owner child receipt is exit evidence.
         let observedExitCode = timedOutExitCode;
         for (const chunk of queue.splice(0)) {
-          if (isObservedExitCode(chunk.exitCode)) observedExitCode = chunk.exitCode;
+          if (!assertObservedOwner && isObservedExitCode(chunk.exitCode))
+            observedExitCode = chunk.exitCode;
           if (chunk.stdout || chunk.stderr) yield { stdout: chunk.stdout, stderr: chunk.stderr };
+        }
+        if (
+          assertObservedOwner &&
+          identity &&
+          cleanup === 'confirmed' &&
+          verifiedChildExit !== null
+        ) {
+          try {
+            assertObservedOwner(identity);
+            observedExitCode = verifiedChildExit;
+          } catch {
+            cleanup = 'failed';
+          }
         }
         Object.assign(timeoutFailure, {
           execution: {
@@ -1006,6 +1065,22 @@ export class AzureSandboxApiClient implements SandboxApiClient {
         throw timeoutFailure;
       }
       if (!startSent || !identity || !failure || exitReceived) throw error;
+      if (assertObservedOwner) {
+        // Once send was attempted, a failed transport cannot prove dispatch or exit.
+        // Prefer the exact observed result; otherwise only a receipt after stop settles.
+        try {
+          verifiedChildExit ??= await observeChild();
+        } catch {
+          assertObservedOwner(identity);
+        }
+        if (verifiedChildExit === null) await cancelRemote();
+        assertObservedOwner(identity);
+        if (verifiedChildExit !== null) {
+          yield { exitCode: verifiedChildExit };
+          return;
+        }
+        throw error;
+      }
       if (transportFailure) {
         // This root-owned receipt names the exact exec ID. Read it before the
         // existing stop path: a lost delivery may follow an already observed exit.
@@ -1038,6 +1113,62 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       localClose = true;
       socket.close();
     }
+  }
+
+  /** Keep response bytes, auth and the entire independent observation inside a fixed budget. */
+  private observeChildExit(
+    identity: NativeGoalProcessIdentity,
+    assertOwner: (identity: NativeGoalProcessIdentity) => void,
+  ): Promise<number | null> {
+    return withSandboxProofDeadline(5_000, (signal) =>
+      this.readChildExit(identity, assertOwner, signal),
+    );
+  }
+
+  private async readChildExit(
+    identity: NativeGoalProcessIdentity,
+    assertOwner: (identity: NativeGoalProcessIdentity) => void,
+    signal: AbortSignal,
+  ): Promise<number | null> {
+    assertOwner(identity);
+    sandboxGoalRoot(identity);
+    const value = await this.requestData<unknown>(
+      'GET',
+      `${this.sandboxPath(identity.containerId)}/files`,
+      { params: { path: identity.pidPath }, signal, boundedJsonBytes: 1024, singleAttempt: true },
+    );
+    signal.throwIfAborted();
+    assertOwner(identity);
+    return sandboxProcessExit(identity, value, true);
+  }
+
+  private stopObservedChild(
+    identity: NativeGoalProcessIdentity,
+    assertOwner: (identity: NativeGoalProcessIdentity) => void,
+  ): Promise<number> {
+    return withSandboxProofDeadline(10_000, async (signal) => {
+      const root = sandboxGoalRoot(identity);
+      const assertCurrent = () => {
+        signal.throwIfAborted();
+        assertOwner(identity);
+      };
+      assertCurrent();
+      // Same private stop protocol as native Goals. Do not start a helper to turn
+      // a never-started child into a successful (numeric zero) exit receipt.
+      await this.writeFile(identity.containerId, `${root}/stop`, Buffer.from(identity.execId), {
+        beforeSend: assertCurrent,
+        timeoutMs: 5_000,
+        singleAttempt: true,
+      });
+      for (let attempt = 0; attempt < 40; attempt++) {
+        assertCurrent();
+        const code = await this.readChildExit(identity, assertOwner, signal).catch(() => null);
+        assertCurrent();
+        if (code !== null) return code;
+        await sleep(100);
+      }
+      throw unverifiedExecExit();
+    });
   }
 
   async terminateRecordedExec(identity: NativeGoalProcessIdentity): Promise<number> {
@@ -2325,6 +2456,28 @@ function boundedExecResult(raw: unknown, limit: number): SandboxExecResult {
   };
   if (Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr) > limit) throw invalid();
   return result;
+}
+
+async function withSandboxProofDeadline<T>(
+  timeoutMs: number,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      run(controller.signal),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(unverifiedExecExit());
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    controller.abort();
+  }
 }
 
 async function readBoundedExecJson(response: Response, cap: number): Promise<unknown> {

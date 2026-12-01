@@ -32,12 +32,14 @@ describe('sandbox validation source observation', () => {
     await rm(workspace, { recursive: true, force: true });
   });
 
-  function sandbox(mode?: 'truncated' | 'oversized' | 'adapter_error') {
-    // Use the real SandboxContainerManager (which rejects maxOutputBytes).
+  function sandbox(mode?: 'truncated' | 'oversized' | 'adapter_error' | 'branch_drift') {
     // Only the remote transport and /workspace mount are replaced.
+    let branchReads = 0;
     const exec = vi.fn<SandboxApiClient['exec']>(async (_id, [command, ...args]) => {
       if (!command) throw new Error('Missing probe command');
       if (mode === 'adapter_error') throw new Error('private adapter diagnostic');
+      if (mode === 'branch_drift' && args.includes('symbolic-ref') && ++branchReads === 2)
+        await git('switch', 'different');
       // A child process exit is an exec result, not a transport rejection.
       const result = await execFileAsync(
         command,
@@ -66,6 +68,38 @@ describe('sandbox validation source observation', () => {
       tree: (await git('rev-parse', 'HEAD^{tree}')).stdout.trim(),
     });
     expect(exec).toHaveBeenCalled();
+  });
+
+  it('observes clean exact source when a tag makes the short branch name ambiguous', async () => {
+    const { cm } = sandbox();
+    const head = (await git('rev-parse', 'HEAD')).stdout.trim();
+    const tree = (await git('rev-parse', 'HEAD^{tree}')).stdout.trim();
+    await git('tag', 'feature', 'HEAD');
+    expect((await git('symbolic-ref', 'HEAD')).stdout.trim()).toBe('refs/heads/feature');
+    expect((await git('symbolic-ref', '--short', 'HEAD')).stdout.trim()).toBe('heads/feature');
+    expect((await git('status', '--porcelain=v1')).stdout).toBe('');
+    await expect(inspectValidationSource(cm, pod)).resolves.toEqual({ source: { head, tree } });
+    await writeFile(join(workspace, 'tracked.txt'), 'dirty');
+    await expect(inspectValidationSource(cm, pod)).resolves.toEqual({
+      source: null,
+      refusal: 'source_policy',
+    });
+  });
+
+  it.each([
+    'before',
+    'during',
+  ] as const)('rejects a same-commit branch switch %s observation', async (when) => {
+    const { cm } = sandbox(when === 'during' ? 'branch_drift' : undefined);
+    const head = (await git('rev-parse', 'HEAD')).stdout;
+    await git('branch', 'different');
+    if (when === 'before') await git('switch', 'different');
+    await expect(inspectValidationSource(cm, pod)).resolves.toEqual({
+      source: null,
+      refusal: 'source_policy',
+    });
+    expect((await git('symbolic-ref', 'HEAD')).stdout.trim()).toBe('refs/heads/different');
+    expect((await git('rev-parse', 'HEAD')).stdout).toBe(head);
   });
 
   it.each([

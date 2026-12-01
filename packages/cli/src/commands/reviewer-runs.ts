@@ -19,10 +19,26 @@ function describe(run: ReviewerRun): string {
       : `${run.inputTokens} in / ${run.outputTokens} out`;
   const flags = [
     run.failureKind,
-    run.cleanup !== 'clean' ? `cleanup ${run.cleanup}` : null,
+    `cleanup ${run.cleanup}`,
     run.reconciledAt ? `reconciled ${run.reconciledAt}` : null,
   ].filter(Boolean);
   return `${run.requiresReconciliation ? '!' : ' '} ${run.id}  ${run.state}  ${run.runtime}/${run.model}  ${usage}  ${run.createdAt}${flags.length ? `  (${flags.join(', ')})` : ''}`;
+}
+
+function describeBlocker(run: ReviewerRun, id: string): string {
+  const inspect = `ap reviewer-runs ${id}`;
+  if (run.state === 'preparing' || run.state === 'running')
+    return `${run.id}: reviewer is still active. Wait for it to finish, then inspect ${inspect}.`;
+  if (run.cleanup === 'pending')
+    return `${run.id}: cleanup is still pending. Wait for it to finish, then inspect ${inspect}.`;
+
+  const action = `${inspect} --reconcile ${run.id} --note "<reason>"`;
+  const cleanup = run.cleanup === 'uncertain' ? 'Reviewer cleanup is unconfirmed. ' : '';
+  const usage =
+    run.state === 'uncertain' && !run.reconciledAt
+      ? '\n  If known, supply both --input-tokens and --output-tokens; omitting counts accepts unknown usage, not zero usage.'
+      : '';
+  return `${run.id}: ${cleanup}Reconcile this run with:\n  ${action}${usage}`;
 }
 
 export function registerReviewerRunsCommand(
@@ -104,8 +120,8 @@ export function registerReviewerRunsCommand(
 
   program
     .command('reviewer-runs <pod>')
-    .description('List isolated reviewer runs, or reconcile one whose usage was never measured')
-    .option('--reconcile <run-id>', 'Close an uncertain run so review can start again')
+    .description('List isolated reviewer runs, or reconcile reviewer cleanup or usage')
+    .option('--reconcile <run-id>', 'Reconcile cleanup or usage; never starts review')
     .option('--note <text>', 'Why the run is being reconciled (required with --reconcile)')
     .option('--input-tokens <n>', 'Known input tokens, if the provider reports them')
     .option('--output-tokens <n>', 'Known output tokens, if the provider reports them')
@@ -130,11 +146,11 @@ export function registerReviewerRunsCommand(
           withJsonOutput(opts, runs, (list) => {
             if (list.length === 0) return console.log('No reviewer runs.');
             for (const run of list) console.log(describe(run));
-            const blocked = list.find((run) => run.requiresReconciliation);
-            if (blocked)
-              console.log(
-                `\nReview is blocked. Reconcile with:\n  ap reviewer-runs ${id} --reconcile ${blocked.id} --note "<reason>"`,
-              );
+            const blocked = list.filter((run) => run.requiresReconciliation);
+            if (blocked.length) {
+              console.log('\nReview is blocked:');
+              for (const run of blocked) console.log(describeBlocker(run, id));
+            }
           });
           return;
         }
@@ -151,7 +167,15 @@ export function registerReviewerRunsCommand(
               }
             : {}),
         });
-        withJsonOutput(opts, updated, (run) => console.log(`Reconciled: ${describe(run)}`));
+        withJsonOutput(opts, updated, (run) => {
+          console.log(`Reviewer run: ${describe(run)}`);
+          console.log(
+            'Reconciliation applies only to reviewer cleanup or usage. It is not a review verdict or source proof and does not start checks or coding.',
+          );
+          console.log(
+            `For saved-source checks-only recovery, inspect eligibility (read-only):\n  ap retained-continuation ${id} --json`,
+          );
+        });
       },
     );
 }
