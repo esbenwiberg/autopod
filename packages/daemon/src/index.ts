@@ -18,7 +18,7 @@ import { createEntraAuthModule, defaultEntraAudiences } from './auth/entra-auth-
 import { configurationCutoverReadiness } from './configuration/cutover-readiness.js';
 import {
   createHostConfigurationComponents,
-  hostConfigurationSettingsSchema,
+  loadHostConfigurationSettings,
 } from './configuration/host-components.js';
 import { boundedDockerCall } from './containers/docker-bounds.js';
 import { DockerContainerManager } from './containers/docker-container-manager.js';
@@ -877,11 +877,7 @@ const reviewerRegistry = acr;
 let parentManaged:
   | import('./orchestration/parent-managed-launch.js').ParentManagedLaunch
   | undefined;
-const settings = hostConfigurationSettingsSchema.parse(
-  fs.existsSync(configurationHostPath)
-    ? JSON.parse(fs.readFileSync(configurationHostPath, 'utf8'))
-    : {},
-);
+const settings = loadHostConfigurationSettings(configurationHostPath);
 function getParentCandidateBinding():
   | ReturnType<NonNullable<typeof candidate>['bind']>
   | undefined {

@@ -59,6 +59,21 @@ test('publication-plan-covers-all-base-templates', async () => {
   assert.match(output, /az acr manifest show-metadata/);
 });
 
+test('candidate publication only builds and verifies the revision tag', async () => {
+  const request = {
+    registry: 'example',
+    revision: 'abc123',
+    templates: ['node22-pw'],
+    candidateOnly: true,
+    repoRoot,
+  };
+  const [entry] = createPublishPlan(request);
+  assert.deepEqual(entry.verifyTags, ['autopod-node22-pw:abc123']);
+  assert.ok(entry.buildArgs.includes('autopod-node22-pw:abc123'));
+  assert.doesNotMatch(await executePublishPlan([entry], { dryRun: true }), /latest/);
+  assert.throws(() => createPublishPlan({ ...request, revision: 'latest' }), /cannot be latest/);
+});
+
 test('publication accepts real Azure queue output without JSON', async () => {
   const [entry] = createPublishPlan({
     registry: 'example',

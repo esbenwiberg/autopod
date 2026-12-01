@@ -2941,7 +2941,7 @@ async function retryAfterMs(response: Response, attempt: number, baseMs: number)
 
 // Full 256-bit digest, losslessly encoded in 45 label-safe characters. The fixed
 // alphanumeric ends also handle base64url values beginning/ending in '-' or '_'.
-function managedDigestLabel(digest: string): string {
+export function managedDigestLabel(digest: string): string {
   if (!/^sha256:[a-f0-9]{64}$/.test(digest)) throw new Error('invalid-managed-spec-digest');
   return `s${Buffer.from(digest.slice(7), 'hex').toString('base64url')}s`;
 }

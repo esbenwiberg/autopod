@@ -62,6 +62,9 @@ export interface LaunchResolutionServices {
   executionCapabilities(
     target: EffectiveLaunchConfig['execution']['target'],
   ): Promise<ExecutionCapabilities>;
+  resolveNativeGoalImage?(
+    config: EffectiveLaunchConfig,
+  ): Promise<{ nativeGoalImage: string; nativeGoalRunOnly?: true }>;
   assertCapabilities(config: EffectiveLaunchConfig): Promise<void>;
   resolveCredentialReferences(
     config: EffectiveLaunchConfig,
@@ -196,6 +199,12 @@ async function resolveLaunchRequest(
     configurationError(
       'The frozen worker does not include every required sidecar. Select them in the worker profile before starting the workspace.',
       'FROZEN_WORKER_SIDECAR_MISSING',
+      409,
+    );
+  if (config.intent === 'goal' && services.resolveNativeGoalImage && !config.nativeGoalImage)
+    configurationError(
+      'This older Goal has no frozen image. Choose current configuration to launch a follow-up.',
+      'GOAL_UNAVAILABLE',
       409,
     );
   await services.assertCapabilities(config);
@@ -553,6 +562,8 @@ async function resolve(
   }
   config.revisions = [...revisions.values()].sort((a, b) => a.id.localeCompare(b.id, 'en'));
   config.credentialReferences = await services.resolveCredentialReferences(config);
+  if (config.intent === 'goal' && services.resolveNativeGoalImage)
+    Object.assign(config, await services.resolveNativeGoalImage(config));
   await services.assertCapabilities(config);
   services.store.assertCurrent(config.revisions);
   const { digest: _, ...body } = config;

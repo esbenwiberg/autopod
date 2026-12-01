@@ -1,14 +1,19 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { NativeGoalObservation, NativeGoalSession } from '@autopod/shared';
 import { describe, expect, it, vi } from 'vitest';
 import { sandboxCapabilities } from '../configuration/backend-capabilities.js';
 import { resolveLaunch } from '../configuration/launch-resolver.js';
 import { sandboxGoalProcess } from '../containers/sandbox-goal-process.js';
+import { createDatabase } from '../db/connection.js';
 import type { ContainerManager } from '../interfaces/container-manager.js';
 import type { inspectNativeGoal } from '../runtimes/inspect-native-goal.js';
 import { createTestConfiguration } from '../test-utils/configuration-helpers.js';
-import { createTestDb, insertTestProfile } from '../test-utils/mock-helpers.js';
+import { createTestDb, insertTestProfile, logger } from '../test-utils/mock-helpers.js';
 import { createGoalProcessRepository } from './goal-process-repository.js';
 import { createGoalRepository } from './goal-repository.js';
+import { recoverInterruptedNativeGoals } from './native-goal-startup-recovery.js';
 import { createPodGoalService } from './pod-goal-service.js';
 import { createPodRepository } from './pod-repository.js';
 
@@ -43,8 +48,11 @@ function nativeSession(): NativeGoalSession {
   };
 }
 
-async function fixture(verified = true, target: 'local' | 'sandbox' = 'local') {
-  const db = createTestDb();
+async function fixture(
+  verified = true,
+  target: 'local' | 'sandbox' = 'local',
+  db = createTestDb(),
+) {
   insertTestProfile(db);
   const { store, services } = createTestConfiguration(db);
   if (target === 'sandbox')
@@ -279,6 +287,113 @@ describe('native Goal pod lifecycle binding', () => {
       f.db.close();
     }
   });
+  it('scans a reopened SQLite file at startup and counts resumed full-thread usage once', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'autopod-goal-boot-test-'));
+    const state = join(root, 'scratch.db');
+    const seed = createTestDb();
+    try {
+      writeFileSync(state, seed.serialize(), { mode: 0o600 });
+    } finally {
+      seed.close();
+    }
+    let db = createDatabase(state, logger, { fileMustExist: true });
+    try {
+      const f = await fixture(true, 'sandbox', db);
+      const { config, fence } = f.input;
+      const podId = 'pod';
+      const containerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      f.pods.update(podId, { containerId, inputTokens: 0, outputTokens: 0, tokenBudget: 120_000 });
+      const repository = createGoalRepository(db);
+      const goal = repository.get(podId);
+      if (!goal) throw new Error('Missing fixture Goal');
+      repository.beginAttempt(podId, goal.revision, fence, 'codex');
+      repository.bindSession(podId, fence, 'native');
+      repository.observe(podId, fence, { ...observation(1), cumulativeTokens: 17_000 });
+      const identity = sandboxGoalProcess(containerId, '11111111-1111-4111-8111-111111111111');
+      const owner = {
+        podId,
+        fence,
+        containerId,
+        configurationDigest: config.digest,
+        accountId: 'account',
+      };
+      const processes = createGoalProcessRepository(db);
+      processes.record(owner, identity, 'agent');
+      processes.confirmStarted(owner, identity.execId);
+      db.close();
+
+      db = createDatabase(state, logger, { fileMustExist: true });
+      const pods = createPodRepository(db);
+      const ledger = pods.taskExecutions;
+      if (!ledger) throw new Error('Missing fixture task ledger');
+      const terminate = vi.fn(async () => 137);
+      const inspect = vi.fn<typeof inspectNativeGoal>(async (input) => {
+        expect(terminate).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ execId: identity.execId }),
+        );
+        const inspection = sandboxGoalProcess(containerId, '22222222-2222-4222-8222-222222222222');
+        input.hooks.processCreated(inspection);
+        input.hooks.processStarted(inspection);
+        input.observe({ ...observation(1, 'paused'), cumulativeTokens: 17_579 });
+      });
+      const restarted = createPodGoalService({
+        db,
+        pods,
+        evidence: [],
+        assertAllowed: async () => {},
+        assertCurrent: () => {},
+        publish: () => {},
+        recovery: {
+          readConfig: () => config,
+          manager: { terminateRecordedExec: terminate } as unknown as ContainerManager,
+          inspect,
+        },
+      });
+      await recoverInterruptedNativeGoals(db, restarted.recover, logger);
+      const paused = restarted.get(podId);
+      expect(paused).toMatchObject({
+        state: 'paused',
+        executionStopped: true,
+        observedTokens: 17_579,
+      });
+      expect(ledger.hasActiveRun(podId)).toBe(false);
+      if (!paused) throw new Error('Missing recovered Goal');
+      restarted.prepareResume(podId, paused.revision);
+      const repo = createGoalRepository(db);
+      const ready = repo.get(podId);
+      if (!ready) throw new Error('Missing resumed Goal');
+      const resumedFence = {
+        generation: fence.generation,
+        attemptId: ledger.beginRun(podId, fence.generation, 2, {
+          runtime: 'codex',
+          model: 'gpt-5.5',
+          providerAccountId: 'account',
+        }),
+      };
+      repo.beginAttempt(podId, ready.revision, resumedFence, 'codex');
+      repo.bindSession(podId, resumedFence, 'native');
+      // Cumulative counters from the Hosted 0.171.0 protocol canary; no claim that
+      // these mock transports cover the live daemon or evaluator attribution.
+      repo.observe(podId, resumedFence, { ...observation(1), cumulativeTokens: 17_579 });
+      const final = { ...observation(2, 'achieved'), cumulativeTokens: 76_565 };
+      repo.observe(podId, resumedFence, final);
+      repo.reconcileObservation(podId, resumedFence, final);
+      repo.confirmStopped(podId, resumedFence);
+      // Simulate exit after the confirmed stop, before the outer agent runner settles.
+      await recoverInterruptedNativeGoals(db, restarted.recover, logger);
+      await recoverInterruptedNativeGoals(db, restarted.recover, logger);
+      expect(inspect).toHaveBeenCalledOnce();
+      expect(ledger.hasActiveRun(podId)).toBe(false);
+      expect(ledger.snapshot(podId)).toMatchObject({
+        recordedUnclassifiedTokens: 76_565,
+        recordedTotalTokens: 76_565,
+      });
+      expect(restarted.get(podId)).toMatchObject({ state: 'achieved', executionStopped: true });
+    } finally {
+      if (db.open) db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   it('retains an interrupted inspection process and terminates it before a replacement inspector', async () => {
     const f = await interrupted();
     try {
@@ -362,6 +477,33 @@ describe('native Goal pod lifecycle binding', () => {
       await expect(f.service.run(f.input)).rejects.toMatchObject({ code: 'GOAL_UNAVAILABLE' });
       expect(f.input.session.open).not.toHaveBeenCalled();
       expect(f.service.get('pod')?.executionStopped).toBe(true);
+    } finally {
+      f.db.close();
+    }
+  });
+  it('refuses image drift even if the observed runtime image has its own acceptance record', async () => {
+    const f = await fixture(true, 'sandbox');
+    try {
+      const qualified = f.input.provenance.imageDigest;
+      await expect(
+        f.service.run({
+          ...f.input,
+          config: {
+            ...f.input.config,
+            nativeGoalImage: `registry.example/autopod/environment@sha256:${'b'.repeat(64)}`,
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'GOAL_IMAGE_MISMATCH' });
+      expect(f.input.session.open).not.toHaveBeenCalled();
+      await expect(
+        f.service.run({
+          ...f.input,
+          config: {
+            ...f.input.config,
+            nativeGoalImage: `registry.example/autopod/environment@${qualified}`,
+          },
+        }),
+      ).resolves.toMatchObject({ state: 'achieved' });
     } finally {
       f.db.close();
     }

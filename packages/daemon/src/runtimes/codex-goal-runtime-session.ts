@@ -9,6 +9,7 @@ import {
   CodexAppServerGoalSession,
   type CodexGoalThreadConfig,
 } from './codex-app-server-goal-session.js';
+import type { CodexGoalThreadUsage } from './codex-goal-thread-usage.js';
 
 /** Lazy process ownership: no app-server starts before the Goal controller admits its attempt. */
 export class CodexGoalRuntimeSession implements NativeGoalSession {
@@ -28,6 +29,7 @@ export class CodexGoalRuntimeSession implements NativeGoalSession {
       sessionOpened(id: string): void;
       stopped(): void;
       readRollout?(path: string): Promise<string>;
+      readThreadTree?(threadId: string): Promise<CodexGoalThreadUsage | null>;
     },
   ) {}
   async open(id: string | null): Promise<string> {
@@ -53,6 +55,8 @@ export class CodexGoalRuntimeSession implements NativeGoalSession {
         new CodexAppServerClient(process),
         this.options.config,
         this.options.readRollout,
+        undefined,
+        this.options.readThreadTree,
       );
       this.acquisitionUncertain = false;
     })();

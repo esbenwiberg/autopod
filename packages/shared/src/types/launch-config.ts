@@ -163,6 +163,10 @@ export interface EffectiveLaunchConfig {
       | 'recovery-fork';
   };
   intent: 'task' | 'goal';
+  /** Daemon-resolved immutable environment artifact for a new native Goal. */
+  nativeGoalImage?: string;
+  /** Limited Hosted qualification: this frozen execution may not resume. */
+  nativeGoalRunOnly?: true;
   environment: EnvironmentPreset;
   resolvedEnvironment: ResolvedEnvironment;
   ai: AiPreset;

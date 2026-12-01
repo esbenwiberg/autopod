@@ -455,6 +455,7 @@ export function createAgentProcessWorkflow(
             executionTarget: pod.executionTarget,
           },
           goals.processHooks(podId, config),
+          ...(config.nativeGoalRunOnly ? [{ singleAgent: true }] : []),
         );
         events = (async function* () {
           const owner = activeAgentRuns.get(podId);

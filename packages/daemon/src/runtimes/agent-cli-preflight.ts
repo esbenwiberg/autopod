@@ -18,6 +18,17 @@ const codexMinimum = (model: string | null | undefined) =>
     : model?.startsWith('gpt-6')
       ? minimumCodexVersionForGpt6
       : minimumCodexVersion;
+export function supportsCodexModelVersion(cliVersion: string, model: string | null | undefined) {
+  if (!/^\d+\.\d+\.\d+$/.test(cliVersion)) return false;
+  const version = cliVersion.split('.').map(Number);
+  if (!version.every(Number.isSafeInteger)) return false;
+  for (const [index, required] of codexMinimum(model).entries()) {
+    const current = version[index] ?? 0;
+    if (current !== required) return current > required;
+  }
+  return true;
+}
+
 export interface VerifiedAgentCli {
   cliPath: string | null;
   cliVersion: string;
@@ -127,18 +138,12 @@ async function probeAgentCli(
       'PREFLIGHT_RUNTIME_UNAVAILABLE',
       409,
     );
-  if (runtime === 'codex') {
-    for (const [index, required] of codexMinimum(model).entries()) {
-      const current = version[index] ?? 0;
-      if (current > required) break;
-      if (current < required)
-        throw new AutopodError(
-          `Codex CLI ${version.join('.')} is incompatible${model?.startsWith('gpt-6') ? ` with ${model}` : ''}; Autopod requires ${minimum} or newer. Rebuild the codex base/warm image.`,
-          'PREFLIGHT_RUNTIME_INCOMPATIBLE',
-          409,
-        );
-    }
-  }
+  if (runtime === 'codex' && !supportsCodexModelVersion(version.join('.'), model))
+    throw new AutopodError(
+      `Codex CLI ${version.join('.')} is incompatible${model?.startsWith('gpt-6') ? ` with ${model}` : ''}; Autopod requires ${minimum} or newer. Rebuild the codex base/warm image.`,
+      'PREFLIGHT_RUNTIME_INCOMPATIBLE',
+      409,
+    );
   const path = location.stdout.trim();
   return {
     cliVersion: version.join('.'),

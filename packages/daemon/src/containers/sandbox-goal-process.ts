@@ -111,12 +111,37 @@ export function sandboxGoalSupervisor(
   return `#!/usr/bin/python3 -I
 import base64,binascii,ctypes,fcntl,hashlib,json,os,pathlib,signal,subprocess,sys,time,threading
 spec=json.loads(base64.b64decode('${spec}'))
-if '--detach' in sys.argv:
-    subprocess.Popen([sys.executable,'-I',__file__],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
-    sys.exit(0)
 root=pathlib.Path(spec['root'])
 if os.geteuid()!=0 or root.is_symlink() or root.stat().st_uid!=0 or root.stat().st_mode & 0o077:
     raise RuntimeError('private-supervisor-required')
+if '--detach' in sys.argv:
+    subprocess.Popen([sys.executable,'-I',__file__],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+    sys.exit(0)
+# The Azure WebSocket owns this relay, not the supervisor. If the socket or
+# its host dies, cleanup can still stop the exact child and read its receipt.
+streamed=bool(spec['stdin']) and not spec.get('buffered')
+if streamed and '--stream-worker' not in sys.argv and '--cancel' not in sys.argv:
+    worker=subprocess.Popen([sys.executable,'-I',__file__,'--stream-worker'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+    positions={'stdout':0,'stderr':0}
+    def relay():
+        for name,fd in [('stdout',1),('stderr',2)]:
+            try:
+                with (root/('stream-'+name)).open('rb') as spool:
+                    spool.seek(positions[name]);data=spool.read(65536)
+            except FileNotFoundError:continue
+            while data:
+                n=os.write(fd,data);positions[name]+=n;data=data[n:]
+    try:
+        while worker.poll() is None:
+            relay();time.sleep(0.025)
+        while True:
+            before=tuple(positions.values());relay()
+            if before==tuple(positions.values()):break
+    except BrokenPipeError:
+        # Never turn relay exit into a worker termination receipt.
+        sys.exit(125)
+    code=worker.returncode
+    sys.exit(code if code>=0 else 128-code)
 if sys.platform!='linux' or not hasattr(os,'pidfd_open') or not hasattr(signal,'pidfd_send_signal'):
     raise RuntimeError('owned-process-recovery-unavailable')
 # Adopt orphaned descendants even when a tool creates its own process group/session.
@@ -190,13 +215,30 @@ def capture(name,stream):
     # Bound decoded UTF-8 too, including replacement of invalid command bytes.
     data=data.decode('utf8',errors='replace').encode('utf8')[:limit*2].decode('utf8',errors='ignore').encode('utf8')
     output[name]=base64.b64encode(data).decode('ascii')
+def spool(name,stream):
+    # Cap per-process disk usage if a tool floods stdout/stderr. Continue
+    # draining after requesting a supervised stop so the child can exit.
+    remaining=32*1024*1024
+    try:
+        with (root/('stream-'+name)).open('xb',buffering=0) as out:
+            while True:
+                chunk=os.read(stream.fileno(),65536)
+                if not chunk:break
+                if len(chunk)>remaining:stop()
+                if remaining:
+                    data=memoryview(chunk)[:remaining]
+                    remaining-=len(data)
+                    while data:data=data[out.write(data):]
+    except OSError:
+        stop()
+        raise
 try:
-    child=subprocess.Popen(spec['command'],cwd=spec.get('cwd') or '/',env=env,preexec_fn=isolate,stdin=subprocess.PIPE if spec['stdin'] else None,stdout=subprocess.PIPE if buffered else None,stderr=subprocess.PIPE if buffered else None)
+    child=subprocess.Popen(spec['command'],cwd=spec.get('cwd') or '/',env=env,preexec_fn=isolate,stdin=subprocess.PIPE if spec['stdin'] else None,stdout=subprocess.PIPE if buffered or streamed else None,stderr=subprocess.PIPE if buffered or streamed else None)
 except Exception:
     publish({'observedExit':True,'exitCode':127});raise
-if buffered:
+if buffered or streamed:
     for name,stream in [('stdout',child.stdout),('stderr',child.stderr)]:
-        reader=threading.Thread(target=capture,args=(name,stream),daemon=True);reader.start();readers.append(reader)
+        reader=threading.Thread(target=capture if buffered else spool,args=(name,stream),daemon=True);reader.start();readers.append(reader)
 deadline=time.monotonic()+max(0,buffered['deadlineMs']/1000-time.time()) if buffered else None
 timed_out=False
 pending=bytearray();input_index=1;input_open=bool(child.stdin)
