@@ -22,6 +22,7 @@ import {
   registerManagedUserComponentRoutes,
   registerManagedUserRoutes,
 } from '../managed/user-auth.js';
+import type { NamedRunnerRegistry } from '../named-runners/registry.js';
 import { type OperatorRunsConfig, registerOperatorRuns } from '../orchestration/operator-runs.js';
 import type {
   ContainerManagerFactory,
@@ -98,6 +99,10 @@ import './types.js';
 
 export interface ServerDependencies {
   authModule: AuthModule;
+  namedRunners?: {
+    registry: Pick<NamedRunnerRegistry, 'inventory'>;
+    privateListener: { start(): Promise<void>; close(): Promise<void> };
+  };
   operatorRuns?: OperatorRunsConfig;
   parentManaged?: Pick<
     import('../orchestration/parent-managed-launch.js').ParentManagedLaunch,
@@ -194,6 +199,18 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   await rateLimitPlugin(app);
   authPlugin(app, deps.authModule, deps.sessionTokenIssuer);
   requestLoggerPlugin(app);
+  const namedRunners = deps.namedRunners;
+  if (namedRunners) {
+    app.addHook('onReady', () => namedRunners.privateListener.start());
+    app.addHook('preClose', () => namedRunners.privateListener.close());
+    app.get('/named-runners', async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      if (request.user?.operatorPrincipal !== 'delegated-user' || !request.user.roles.length) {
+        return reply.code(403).send({ error: 'Request denied' });
+      }
+      return namedRunners.registry.inventory();
+    });
+  }
   const inputBundles = deps.configuration?.inputBundles;
   if (inputBundles)
     await app.register(async (scope) =>

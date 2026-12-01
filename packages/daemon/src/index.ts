@@ -51,6 +51,11 @@ import {
   composeManagedProfileSet,
   parseManagedProfileSetConfig,
 } from './managed/profile-set-config.js';
+import {
+  createNamedRunnerPrivateServer,
+  loadNamedRunnerConfig,
+} from './named-runners/private-server.js';
+import { createNamedRunnerRegistry } from './named-runners/registry.js';
 import type { NotificationConfig } from './notifications/index.js';
 import {
   createNotificationService,
@@ -457,6 +462,10 @@ function parseEnvList(value: string | undefined): string[] {
 }
 
 const authModule: AuthModule = createConfiguredAuthModule();
+const namedRunnerConfig = loadNamedRunnerConfig(
+  process.env,
+  !ALLOW_DEV_AUTH && Boolean(ENTRA_TENANT_ID && ENTRA_CLIENT_ID),
+);
 
 const worktreeManager = new LocalWorktreeManager({
   assertPathMutable: (location) => assertFinalizationPathAvailable(db, location),
@@ -1487,8 +1496,24 @@ if (operatorRuns?.slots.some((s) => s.parent)) {
   );
 }
 
+const namedRunnerRegistry = namedRunnerConfig
+  ? createNamedRunnerRegistry(db, namedRunnerConfig.approvedImage)
+  : undefined;
+const namedRunners =
+  namedRunnerConfig && namedRunnerRegistry
+    ? {
+        registry: namedRunnerRegistry,
+        privateListener: await createNamedRunnerPrivateServer(
+          namedRunnerConfig,
+          namedRunnerRegistry,
+          authModule,
+        ),
+      }
+    : undefined;
+
 // Server
 const app = await createServer({
+  namedRunners,
   parentManaged:
     parentManaged && savedPilot
       ? combineParentLanes(db, parentManaged, savedPilot.registry)
