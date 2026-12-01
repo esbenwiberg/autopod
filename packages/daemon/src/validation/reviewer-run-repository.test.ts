@@ -145,6 +145,15 @@ it('records operator-reported reviewer usage against the task', async () => {
     const after = ledger.snapshot('stuck');
     expect(after.recordedInputTokens - before.recordedInputTokens).toBe(1200);
     expect(after.recordedOutputTokens - before.recordedOutputTokens).toBe(300);
+    expect(after.agentRunCount).toBe(before.agentRunCount);
+    expect(runs.list('stuck')).toHaveLength(1);
+    expect(() =>
+      runs.reconcile('stuck', id, 'operator', 'Repeated after lost response', {
+        inputTokens: 1200,
+        outputTokens: 300,
+      }),
+    ).toThrow('does not require reconciliation');
+    expect(ledger.snapshot('stuck').recordedTotalTokens).toBe(after.recordedTotalTokens);
     expect(() =>
       runs.reconcile('stuck', id, 'operator', 'bad', { inputTokens: -1, outputTokens: 0 }),
     ).toThrow('non-negative');

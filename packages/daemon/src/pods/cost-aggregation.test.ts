@@ -640,6 +640,66 @@ describe('computePodCostBreakdown', () => {
     });
   });
 
+  describe('cost attribution reconciliation', () => {
+    const savedAgentCost = 32.3754064;
+    const workCost = 4.413504;
+    const reworkCost = 27.9619024;
+    const validationCost = 0.25;
+    const tokens = { inputTokens: 2_000_000, outputTokens: 200 };
+
+    it.each([
+      { name: 'accumulation roundoff', costUsd: 32.375406399999996, conflict: false },
+      { name: 'input token divergence', inputTokens: 2_000_001, conflict: true },
+      { name: 'output token divergence', outputTokens: 201, conflict: true },
+      { name: 'higher provider cost', costUsd: savedAgentCost + 0.000001, conflict: true },
+      { name: 'lower provider cost', costUsd: savedAgentCost - 0.000001, conflict: true },
+      { name: 'missing provider cost', costUsd: null, conflict: true },
+      { name: 'non-finite provider cost', costUsd: Number.POSITIVE_INFINITY, conflict: true },
+      { name: 'negative provider cost', costUsd: -1, conflict: true },
+    ])('$name', ({ name: _name, conflict, ...providerOverrides }) => {
+      const podId = insertPod(db, {
+        ...tokens,
+        costUsd: savedAgentCost,
+        phaseTokenUsage: {
+          agent_initial: { inputTokens: 1_000_000, outputTokens: 100, costUsd: workCost },
+          agent_rework_1: { inputTokens: 1_000_000, outputTokens: 100, costUsd: reworkCost },
+          review: { inputTokens: 10_000, outputTokens: 10, costUsd: validationCost },
+        },
+      });
+      const provider = {
+        count: 2,
+        settledCount: 2,
+        ...tokens,
+        costUsd: savedAgentCost,
+        ...providerOverrides,
+      };
+      const agentSubtotal =
+        provider.costUsd !== null && Number.isFinite(provider.costUsd) && provider.costUsd >= 0
+          ? provider.costUsd
+          : 0;
+      const result = computePodCostBreakdown(podRepo.getOrThrow(podId), provider);
+      const attribution = conflict ? 'unavailable' : 'stored';
+
+      expect(result.totalCostUsd).toBe(agentSubtotal + validationCost);
+      expect(result.segments).toMatchObject([
+        { bucket: 'work', costUsd: conflict ? 0 : workCost, storedCostUsd: workCost, attribution },
+        {
+          bucket: 'rework',
+          costUsd: conflict ? 0 : reworkCost,
+          storedCostUsd: reworkCost,
+          attribution,
+        },
+        { bucket: 'validation', costUsd: validationCost, attribution: 'stored' },
+        { bucket: 'advisory' },
+        { bucket: 'unattributed', costUsd: conflict ? agentSubtotal : 0 },
+      ]);
+      expect(result.costEvidence?.conflictingPodCount).toBe(conflict ? 1 : 0);
+      expect(
+        result.costEvidence?.diagnostics.filter(({ code }) => code === 'PHASE_COST_CONFLICT'),
+      ).toHaveLength(conflict ? 1 : 0);
+    });
+  });
+
   it('preserves raw phase costs when they exceed the stored agent amount', () => {
     const podId = insertPod(db, {
       model: 'gpt-5',

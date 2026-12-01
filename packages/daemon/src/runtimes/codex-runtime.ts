@@ -25,7 +25,11 @@ import {
   unverifiedExecExit,
 } from '../containers/exec-exit-evidence.js';
 import { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
-import type { ContainerManager, StreamingExecResult } from '../interfaces/container-manager.js';
+import type {
+  ContainerManager,
+  ExecOptions,
+  StreamingExecResult,
+} from '../interfaces/container-manager.js';
 import type { EventBus } from '../pods/event-bus.js';
 import type { PodRepository } from '../pods/pod-repository.js';
 import {
@@ -96,6 +100,7 @@ interface OutputState {
 interface SandboxRolloutRecovery {
   containerId: string;
   taskSummarySignal?: Promise<void>;
+  strictExitReceipt?: boolean;
 }
 
 interface RolloutCandidate {
@@ -150,8 +155,10 @@ export class CodexRuntime implements Runtime {
   readonly type = 'codex' as const;
 
   private handles = new Map<string, StreamingExecResult>();
+  private sandboxExecOwners = new Map<string, symbol>();
   private goalReservations = new Map<string, symbol>();
   private intentionalTerminations = new WeakSet<StreamingExecResult>();
+  private sandboxExecStops = new WeakMap<StreamingExecResult, Promise<void>>();
   private suspensionSignals = new Map<string, () => void>();
   /** Maps autopod podId → Codex session ID for in-memory resume shortcut. */
   readonly codexSessionIds = new Map<string, string>();
@@ -177,6 +184,8 @@ export class CodexRuntime implements Runtime {
     containerManager: ContainerManager,
     podRepo: PodRepository,
     eventBus?: EventBus,
+    // Internal only: no production caller requests this until guest qualification exists.
+    private readonly options: { requestSandboxExitReceipt?: boolean } = {},
   ) {
     this.logger = logger;
     this.containerManager = containerManager;
@@ -220,7 +229,11 @@ export class CodexRuntime implements Runtime {
             'GOAL_UNAVAILABLE',
             409,
           );
-        if (this.handles.has(config.podId) || this.goalReservations.has(config.podId))
+        if (
+          this.handles.has(config.podId) ||
+          this.goalReservations.has(config.podId) ||
+          this.sandboxExecOwners.has(config.podId)
+        )
           throw new AutopodError(
             'Codex already has an active process',
             'GOAL_ALREADY_RUNNING',
@@ -284,6 +297,7 @@ export class CodexRuntime implements Runtime {
   async *spawn(config: SpawnConfig): AsyncIterable<AgentEvent> {
     if (this.goalReservations.has(config.podId))
       throw new AutopodError('A native Goal owns this pod', 'GOAL_ALREADY_RUNNING', 409);
+    this.assertNoSandboxExec(config.podId);
     const recoveryOwner = structuredClone(this.podRepo.getOrThrow(config.podId));
     // A fresh spawn must not inherit the prior turn's durable rollout selector.
     // The new thread.started event will repopulate this map before live rollout
@@ -326,13 +340,17 @@ export class CodexRuntime implements Runtime {
     });
 
     const shimPath = '/run/autopod/agent-shim.sh';
+    const invocation =
+      config.executionTarget === 'sandbox' && this.options.requestSandboxExitReceipt
+        ? this.ownSandboxExec(config.podId, config.containerId, recoveryOwner)
+        : undefined;
     const summary = this.observeTaskSummary(config.podId);
     let interrupted: boolean;
     try {
       const handle = await this.containerManager.execStreaming(
         config.containerId,
         ['sh', shimPath, 'codex', ...args],
-        { cwd: config.workDir, env: config.env },
+        { cwd: config.workDir, env: config.env, ...invocation?.options },
       );
 
       this.handles.set(config.podId, handle);
@@ -343,7 +361,11 @@ export class CodexRuntime implements Runtime {
         config.containerId,
         config.model,
         config.executionTarget === 'sandbox'
-          ? { containerId: config.containerId, taskSummarySignal: summary.signal }
+          ? {
+              containerId: config.containerId,
+              taskSummarySignal: summary.signal,
+              strictExitReceipt: Boolean(invocation),
+            }
           : undefined,
         undefined,
         summary.observed,
@@ -358,6 +380,7 @@ export class CodexRuntime implements Runtime {
       throw error;
     } finally {
       summary.dispose();
+      invocation?.release();
     }
     if (interrupted) {
       yield* this.recoverInterruptedTurn(
@@ -379,6 +402,7 @@ export class CodexRuntime implements Runtime {
   ): AsyncIterable<AgentEvent> {
     if (this.goalReservations.has(podId))
       throw new AutopodError('A native Goal owns this pod', 'GOAL_ALREADY_RUNNING', 409);
+    this.assertNoSandboxExec(podId);
     // Prefer in-memory shortcut; fall back to durable DB source across daemon restarts.
     const pod = structuredClone(this.podRepo.getOrThrow(podId));
 
@@ -452,6 +476,10 @@ export class CodexRuntime implements Runtime {
     });
 
     const shimPath = '/run/autopod/agent-shim.sh';
+    const invocation =
+      pod.executionTarget === 'sandbox' && this.options.requestSandboxExitReceipt
+        ? this.ownSandboxExec(podId, containerId, pod)
+        : undefined;
     const summary = this.observeTaskSummary(podId);
     let interrupted: boolean;
     try {
@@ -462,6 +490,7 @@ export class CodexRuntime implements Runtime {
         {
           cwd: '/workspace',
           ...(env ? { env } : {}),
+          ...invocation?.options,
         },
       );
 
@@ -473,13 +502,18 @@ export class CodexRuntime implements Runtime {
         containerId,
         pod.model,
         pod.executionTarget === 'sandbox'
-          ? { containerId, taskSummarySignal: summary.signal }
+          ? {
+              containerId,
+              taskSummarySignal: summary.signal,
+              strictExitReceipt: Boolean(invocation),
+            }
           : undefined,
         rolloutTail,
         summary.observed,
       );
     } finally {
       summary.dispose();
+      invocation?.release();
     }
     if (!interrupted) return;
 
@@ -495,6 +529,64 @@ export class CodexRuntime implements Runtime {
     yield* this.recoverInterruptedTurn(podId, containerId, pod, env);
   }
 
+  private assertNoSandboxExec(podId: string) {
+    if (this.sandboxExecOwners.has(podId))
+      throw new AutopodError('An ordinary Codex exec is still owned', 'EXEC_EXIT_UNVERIFIED', 409);
+  }
+
+  private ownSandboxExec(podId: string, containerId: string, owner: Pod) {
+    this.assertNoSandboxExec(podId);
+    const token = Symbol('ordinary-sandbox-codex');
+    this.sandboxExecOwners.set(podId, token);
+    let execId: string | undefined;
+    const assertOwner = () => {
+      const current = this.podRepo.getOrThrow(podId);
+      if (
+        this.sandboxExecOwners.get(podId) !== token ||
+        this.goalReservations.has(podId) ||
+        current.executionTarget !== 'sandbox' ||
+        current.runtime !== 'codex' ||
+        current.containerId !== containerId ||
+        current.lifecycleGeneration !== owner.lifecycleGeneration ||
+        current.finalization?.cycle !== owner.finalization?.cycle ||
+        current.launchConfigDigest !== owner.launchConfigDigest ||
+        current.model !== owner.model ||
+        current.providerIdSnapshot !== owner.providerIdSnapshot ||
+        current.providerAccountIdSnapshot !== owner.providerAccountIdSnapshot
+      )
+        throw new AutopodError(
+          'Ordinary Codex exec ownership changed',
+          'EXEC_EXIT_UNVERIFIED',
+          409,
+        );
+      return current;
+    };
+    const options: ExecOptions = {
+      assertCurrent: () => {
+        const current = assertOwner();
+        if (current.status !== 'running' || current.codexSessionId !== owner.codexSessionId)
+          throw new AutopodError('Codex no longer owns launch', 'EXEC_EXIT_UNVERIFIED', 409);
+      },
+      onProcessCreated: (identity) => {
+        assertOwner();
+        if (execId || identity.containerId !== containerId || identity.backend !== 'sandbox')
+          throw new AutopodError('Invalid Codex exec binding', 'EXEC_EXIT_UNVERIFIED', 409);
+        execId = identity.execId;
+      },
+      assertObservedProcessOwner: (identity) => {
+        assertOwner();
+        if (!execId || identity.execId !== execId || identity.containerId !== containerId)
+          throw new AutopodError('Codex proof does not own this exec', 'EXEC_EXIT_UNVERIFIED', 409);
+      },
+    };
+    return {
+      options,
+      release: () => {
+        if (this.sandboxExecOwners.get(podId) === token) this.sandboxExecOwners.delete(podId);
+      },
+    };
+  }
+
   async abort(podId: string): Promise<void> {
     const handle = this.handles.get(podId);
     if (!handle) {
@@ -506,9 +598,8 @@ export class CodexRuntime implements Runtime {
       return;
     }
 
-    this.intentionalTerminations.add(handle);
-    await handle.kill();
-    this.handles.delete(podId);
+    await this.stopIntentionally(podId, handle);
+    if (this.handles.get(podId) === handle) this.handles.delete(podId);
     this.mcpServersBySession.delete(podId);
     this.reasoningEffortBySession.delete(podId);
     this.customInstructionsBySession.delete(podId);
@@ -534,7 +625,7 @@ export class CodexRuntime implements Runtime {
       });
       return;
     }
-    this.intentionalTerminations.add(handle);
+    const stopped = this.stopIntentionally(podId, handle);
     this.suspensionSignals.get(podId)?.();
 
     this.logger.info({
@@ -543,9 +634,16 @@ export class CodexRuntime implements Runtime {
       msg: 'Suspending codex pod',
     });
 
-    await handle.kill();
-    this.handles.delete(podId);
+    await stopped;
+    if (this.handles.get(podId) === handle) this.handles.delete(podId);
     // NOTE: codexSessionIds is NOT deleted — session survives suspend for resume
+  }
+
+  private stopIntentionally(podId: string, handle: StreamingExecResult): Promise<void> {
+    this.intentionalTerminations.add(handle);
+    const stopped = this.sandboxExecStops.get(handle) ?? handle.kill();
+    if (this.sandboxExecOwners.has(podId)) this.sandboxExecStops.set(handle, stopped);
+    return stopped;
   }
 
   setCodexResumeConfig(
@@ -652,6 +750,24 @@ export class CodexRuntime implements Runtime {
           if ((event as CodexUsageConflictEvent).codexUsageConflict) {
             yield await stopUsageConflict(event as CodexUsageConflictEvent);
             return false;
+          }
+          if (recovery?.strictExitReceipt) {
+            // Consumers stop on a fatal event. An abort frame is not process-exit proof.
+            const code = await settledOrNull(handle.exitCode).catch(() => null);
+            if (
+              !isObservedExitCode(code) &&
+              (await settlePromiseWithin(handle.kill(), stalledExecKillTimeoutMs())).status !==
+                'fulfilled'
+            ) {
+              yield {
+                type: 'error',
+                timestamp: event.timestamp,
+                message: 'Codex failed with unverified execution termination',
+                fatal: true,
+                executionTermination: 'unverified',
+              };
+              return false;
+            }
           }
         }
         if (event.type === 'status' && event.sessionId) {
@@ -1290,6 +1406,19 @@ export class CodexRuntime implements Runtime {
     outputState: OutputState,
   ): Promise<AgentEvent | null> {
     if (this.intentionalTerminations.delete(handle)) {
+      // A receipt probe may outlive stdout; keep ownership until an intentional stop settles.
+      const stopped = this.sandboxExecStops.get(handle);
+      if (
+        stopped &&
+        (await settlePromiseWithin(stopped, stalledExecKillTimeoutMs())).status !== 'fulfilled'
+      )
+        return {
+          type: 'error',
+          timestamp: new Date().toISOString(),
+          message: 'Codex execution termination is unverified after intentional stop',
+          fatal: true,
+          executionTermination: 'unverified',
+        };
       this.logger.info(
         { component: 'codex-runtime', podId },
         'Suppressing terminal exit classification after intentional suspension',

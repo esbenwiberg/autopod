@@ -1,6 +1,8 @@
 import type { CostEvidence, Pod } from '@autopod/shared';
 import type { ProviderUsageProjection } from './provider-usage-projection.js';
 
+const COST_TOLERANCE_USD = 1e-9;
+
 export interface CostPhase {
   phase: string;
   scope: 'agent' | 'harness';
@@ -84,8 +86,11 @@ export function reconcilePodCosts(
     agentPhases.length > 0 &&
     (provider.inputTokens !== pod.inputTokens ||
       provider.outputTokens !== pod.outputTokens ||
-      provider.costUsd !== pod.costUsd);
-  const conflict = !!stalePhaseBasis || !Number.isFinite(phaseSum) || phaseSum > agent + 1e-9;
+      !finiteAmount(provider.costUsd) ||
+      !finiteAmount(pod.costUsd) ||
+      Math.abs(provider.costUsd - pod.costUsd) > COST_TOLERANCE_USD);
+  const conflict =
+    !!stalePhaseBasis || !Number.isFinite(phaseSum) || phaseSum > agent + COST_TOLERANCE_USD;
   if (conflict) {
     diagnose(
       'PHASE_COST_CONFLICT',
@@ -97,7 +102,7 @@ export function reconcilePodCosts(
   }
   const attributed = agentPhases.reduce((sum, p) => sum + (p.attributedCostUsd ?? 0), 0);
   const gap = agent - attributed;
-  if (gap > 1e-9)
+  if (gap > COST_TOLERANCE_USD)
     phases.push({
       phase: 'agent_legacy',
       scope: 'agent',
