@@ -33,14 +33,7 @@ struct ReliabilityDrillView: View {
                 }
 
                 if let d = data {
-                    DesktopAnalyticsColumns {
-                        QualityImpactSectionView(impact: d.qualityImpact).desktopAnalyticsPanel()
-                        ReliabilityFunnelSectionView(funnel: d.funnel, onSelectPod: onSelectPod).desktopAnalyticsPanel()
-                        ReliabilityStageFailureSectionView(stageFailures: d.stageFailures).desktopAnalyticsPanel()
-                        ReliabilityProfileHeatmapSectionView(profileHeatmap: d.profileHeatmap).desktopAnalyticsPanel()
-                        ReliabilitySummaryCalloutView(data: d)
-                            .desktopAnalyticsPanel()
-                    }
+                    ReliabilityDetailContent(data: d, onSelectPod: onSelectPod)
                 } else if isLoading {
                     ProgressView("Loading outcome quality…")
                 } else if loadError == nil {
@@ -76,6 +69,33 @@ struct ReliabilityDrillView: View {
     }
 }
 
+struct ReliabilityDetailContent: View {
+    let data: ReliabilityAnalyticsResponse
+    let onSelectPod: ((String) -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            QualityImpactSectionView(impact: data.qualityImpact)
+            if data.stageFailures.count >= data.funnel.bands.count / 2 {
+                DesktopAnalyticsColumns { lifecycleSections }
+            } else {
+                // A short stage chart should not leave half a funnel-height row empty.
+                lifecycleSections
+            }
+            ReliabilityProfileHeatmapSectionView(profileHeatmap: data.profileHeatmap)
+                .desktopAnalyticsPanel()
+            ReliabilitySummaryCalloutView(data: data)
+        }
+    }
+
+    @ViewBuilder private var lifecycleSections: some View {
+        ReliabilityFunnelSectionView(funnel: data.funnel, onSelectPod: onSelectPod)
+            .desktopAnalyticsPanel()
+        ReliabilityStageFailureSectionView(stageFailures: data.stageFailures)
+            .desktopAnalyticsPanel()
+    }
+}
+
 extension ReliabilityAnalyticsResponse {
     var qualityImpactHeadline: String? {
         guard let qualityImpact, qualityImpact.caughtBeforePr > 0 else { return nil }
@@ -99,43 +119,46 @@ extension QualityImpact {
     }
 }
 
-private struct QualityImpactSectionView: View {
+struct QualityImpactSectionView: View {
     let impact: QualityImpact?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Quality impact").font(.headline)
-            if let impact {
+        if let impact {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Quality impact").font(.headline)
                 Text("\(impact.totalTasks) distinct PR-output tasks created in the window, including linked executions")
                     .font(.caption).foregroundStyle(.secondary)
                     .help("From \(impact.from) through \(impact.through) (UTC)")
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 165), alignment: .topLeading)], alignment: .leading, spacing: 10) {
+                    if impact.totalTasks > 0 {
+                        metric("Blocking failures caught before PR", impact.caughtBeforePr.formatted())
+                        metric("Fixed and passing before PR", impact.recoveredBeforePr.formatted())
+                        metric("First-pass tasks delivered to PR", impact.firstPassTasks.formatted())
+                        metric("Still blocked before ordinary PR", impact.stillBlocked.formatted())
+                        metric("Unknown timing or outcome", impact.unknown.formatted())
+                    }
+                    metric("First failures after PR", impact.postPrFirstFailuresLabel)
+                }
                 if impact.totalTasks > 0 {
-                    metric("Blocking failures caught before PR", impact.caughtBeforePr.formatted())
-                    metric("Fixed and passing before PR", impact.recoveredBeforePr.formatted())
-                    metric("First-pass tasks delivered to PR", impact.firstPassTasks.formatted())
-                    metric("Still blocked before ordinary PR", impact.stillBlocked.formatted())
-                    metric("Unknown timing or outcome", impact.unknown.formatted())
                     Text("The catch count includes tasks still blocked before publication.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Divider()
-                metric("First failures after PR", impact.postPrFirstFailuresLabel)
                 if impact.postPrFirstFailures == nil {
                     Text("Retained CI and PR review evidence does not establish when the first failure occurred.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-            } else {
-                Text("Quality impact is unavailable from this daemon.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            }.desktopAnalyticsPanel()
+        } else {
+            Text("Quality impact is unavailable from this daemon.")
+                .font(.callout).foregroundStyle(.secondary)
         }
     }
 
     private func metric(_ title: String, _ value: String) -> some View {
-        LabeledContent(title) {
-            Text(value).monospacedDigit()
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value).font(.headline).monospacedDigit()
+            Text(title).font(.caption).foregroundStyle(.secondary)
         }
-        .font(.callout)
     }
 }
 
@@ -186,16 +209,9 @@ private struct ReliabilityFunnelSectionView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                GeometryReader { geo in
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(funnel.bands, id: \.band) { bandCount in
-                            bandRow(bandCount, maxCount: maxCount, drops: dropsMap[bandCount.band] ?? [], availableWidth: geo.size.width)
-                        }
-                    }
+                ForEach(funnel.bands, id: \.band) { band in
+                    bandRow(band, maxCount: maxCount, drops: dropsMap[band.band] ?? [])
                 }
-                .frame(height: CGFloat(funnel.bands.count) * 52)
-
-                // Drop disclosures rendered outside GeometryReader for natural height
                 ForEach(funnel.drops) { drop in
                     dropDisclosure(drop)
                 }
@@ -203,30 +219,23 @@ private struct ReliabilityFunnelSectionView: View {
         }
     }
 
-    private func bandRow(_ bc: BandCount, maxCount: Int, drops: [DropEntry], availableWidth: CGFloat) -> some View {
-        let fraction = maxCount > 0 ? CGFloat(bc.count) / CGFloat(maxCount) : 0
-        let bandWidth = max((availableWidth - (funnel.drops.isEmpty ? 0 : 140)) * fraction, 40)
-
-        return VStack(alignment: .leading, spacing: 2) {
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 6)
+    private func bandRow(_ band: BandCount, maxCount: Int, drops: [DropEntry]) -> some View {
+        let fraction = CGFloat(band.count) / CGFloat(max(maxCount, 1))
+        return HStack(spacing: 4) {
+            Text("\(band.band.rawValue) (\(band.count))")
+                .font(.system(.caption, design: .monospaced).weight(.medium))
+                .padding(.horizontal, 8)
+            Spacer(minLength: 0)
+            ForEach(drops) { drop in dropArrow(drop) }
+        }
+        .frame(height: 27)
+        .background {
+            GeometryReader { geo in
+                RoundedRectangle(cornerRadius: 5)
                     .fill(Color.accentColor.opacity(0.18))
-                    .frame(width: bandWidth, height: 36)
-                Text("\(bc.band.rawValue) (\(bc.count))")
-                    .font(.system(.caption, design: .monospaced).weight(.medium))
-                    .padding(.horizontal, 8)
-                    .lineLimit(1)
-
-                // Drop arrows at the right edge of band
-                HStack(spacing: 4) {
-                    Spacer().frame(width: bandWidth)
-                    ForEach(drops) { drop in
-                        dropArrow(drop)
-                    }
-                }
+                    .frame(width: geo.size.width * fraction)
             }
         }
-        .frame(height: 44)
     }
 
     private func dropArrow(_ drop: DropEntry) -> some View {
@@ -381,16 +390,17 @@ private struct ReliabilityProfileHeatmapSectionView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
+                ViewThatFits(in: .horizontal) {
                     heatmapGrid
+                    ScrollView(.horizontal) { heatmapGrid }
                 }
             }
         }
     }
 
     private var heatmapGrid: some View {
-        let columns: [GridItem] = [GridItem(.fixed(140))] + stages.map { _ in
-            GridItem(.fixed(72), spacing: 4)
+        let columns: [GridItem] = [GridItem(.fixed(140), spacing: 4)] + stages.map { _ in
+            GridItem(.flexible(minimum: 64), spacing: 4)
         }
         return LazyVGrid(columns: columns, spacing: 4) {
             // Header row
@@ -404,7 +414,6 @@ private struct ReliabilityProfileHeatmapSectionView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .rotationEffect(.degrees(-30))
                     .frame(maxWidth: .infinity, alignment: .center)
             }
 
@@ -420,6 +429,7 @@ private struct ReliabilityProfileHeatmapSectionView: View {
                 }
             }
         }
+        .frame(minWidth: 140 + CGFloat(stages.count) * 68)
     }
 
     private func heatmapCell(row: ProfileHeatmapRow, stage: ValidationStage) -> some View {
