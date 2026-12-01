@@ -31,6 +31,8 @@ const cohort = `
 interface LifecycleEvent {
   taskId: string;
   podId: string;
+  type: 'pod.created' | 'pod.status_changed' | null;
+  currentStatus: string;
   previous: string | null;
   status: string | null;
   at: string | null;
@@ -56,23 +58,36 @@ function timestamp(value: unknown): number {
   return Date.parse(value.includes(' ') ? `${value.replace(' ', 'T')}Z` : value);
 }
 
+function markHistoryIncomplete(task: TaskWaits) {
+  for (const kind of waitKinds) task.incomplete.add(kind);
+}
+
 function collectWaits(events: LifecycleEvent[], task: TaskWaits, start: number, end: number) {
   const first = events[0];
-  if (typeof first?.status !== 'string' || !first.status) {
-    for (const kind of waitKinds) task.incomplete.add(kind);
+  const last = events.at(-1);
+  if (
+    typeof first?.status !== 'string' ||
+    !first.status ||
+    (first.type !== 'pod.created' && !(timestamp(first.at) <= start)) ||
+    last?.status !== first.currentStatus
+  ) {
+    markHistoryIncomplete(task);
   }
-  // If the initial entry is absent, its first exit cannot prove the start.
-  const initialKind = waitByStatus.get(first?.previous ?? '');
-  if (initialKind && !(timestamp(first?.at) < start)) task.incomplete.add(initialKind);
 
   for (const [index, event] of events.entries()) {
     const next = events[index + 1];
     const kind = waitByStatus.get(event.status ?? '');
-    const nextPreviousKind = waitByStatus.get(next?.previous ?? '');
     const from = timestamp(event.at);
     const to = timestamp(next?.at);
     if (from > end || (from < start && to <= start && from <= to)) continue;
-    if (nextPreviousKind && next?.previous !== event.status) task.incomplete.add(nextPreviousKind);
+    if (
+      next &&
+      (next.previous !== event.status ||
+        !Number.isFinite(from) ||
+        !Number.isFinite(to) ||
+        to < from)
+    )
+      markHistoryIncomplete(task);
     if (!kind) continue;
 
     if (
@@ -150,7 +165,7 @@ export function computeDeliveryRecovery(
   const window = { start: new Date(start).toISOString(), end: new Date(end).toISOString() };
   const events = db
     .prepare(`${cohort}
-    SELECT m.task_id AS taskId, m.id AS podId,
+    SELECT m.task_id AS taskId, m.id AS podId, e.type, m.status AS currentStatus,
       CASE WHEN e.type = 'pod.status_changed' AND json_valid(e.payload)
         THEN json_extract(e.payload, '$.previousStatus') END AS previous,
       CASE WHEN json_valid(e.payload) THEN

@@ -60,6 +60,15 @@ function insertStatusEvent(
   });
 }
 
+function insertCreationEvent(db: Database.Database, podId: string, status: string, at: string) {
+  db.prepare(`INSERT INTO events (pod_id, type, payload, created_at)
+    VALUES (?, 'pod.created', ?, ?)`).run(
+    podId,
+    JSON.stringify({ pod: { id: podId, status }, timestamp: at }),
+    at,
+  );
+}
+
 /** days ago as ISO string */
 function daysAgo(n: number): string {
   return new Date(Date.now() - n * 86_400_000).toISOString();
@@ -106,7 +115,13 @@ describe('computeThroughputAnalytics', () => {
         at(created),
       );
     };
-    const history = (podId: string, initial: string, changes: Array<[number, string]>) => {
+    const history = (
+      podId: string,
+      created: [number, string],
+      changes: Array<[number, string]>,
+    ) => {
+      const [minuteCreated, initial] = created;
+      insertCreationEvent(db, podId, initial, at(minuteCreated));
       let previous = initial;
       for (const [minute, status] of changes) {
         insertStatusEvent(db, podId, status, at(minute), previous);
@@ -171,25 +186,31 @@ describe('computeThroughputAnalytics', () => {
     db.prepare("UPDATE pods SET readiness_review = ? WHERE id = 'root'").run(
       JSON.stringify({ approval: { approvedAt: at(40), actor: { type: 'human' } } }),
     );
-    history('root', '', [
+    history(
+      'root',
       [0, 'queued'],
-      [5, 'provisioning'],
-      [10, 'running'],
-      [15, 'awaiting_input'],
-      [20, 'validating'],
-      [30, 'validated'],
-      [40, 'approved'],
-      [45, 'merge_pending'],
-      [55, 'merging'],
-      [60, 'complete'],
-    ]);
-    history('repair', '', [
+      [
+        [5, 'provisioning'],
+        [10, 'running'],
+        [15, 'awaiting_input'],
+        [20, 'validating'],
+        [30, 'validated'],
+        [40, 'approved'],
+        [45, 'merge_pending'],
+        [55, 'merging'],
+        [60, 'complete'],
+      ],
+    );
+    history(
+      'repair',
       [3, 'queued'],
-      [7, 'running'],
-      [25, 'validating'],
-      [35, 'running'],
-      [60, 'complete'],
-    ]);
+      [
+        [7, 'running'],
+        [25, 'validating'],
+        [35, 'running'],
+        [60, 'complete'],
+      ],
+    );
     run('root-coding', 'root', 10, 14, null);
     run('root-stop', 'root', 14, 15, 'token_budget');
     run('repair-stop', 'repair', 16, 17, 'token_budget');
@@ -212,20 +233,11 @@ describe('computeThroughputAnalytics', () => {
     db.prepare(
       "UPDATE pods SET failure_reason = 'Token budget exceeded (100)' WHERE id = 'fresh-child'",
     ).run();
-    history('fresh', '', [
-      [0, 'running'],
-      [60, 'complete'],
-    ]);
-    history('fresh-child', '', [
-      [24, 'running'],
-      [60, 'failed'],
-    ]);
+    history('fresh', [0, 'running'], [[60, 'complete']]);
+    history('fresh-child', [24, 'running'], [[60, 'failed']]);
 
     member('missing', 'missing', 0, 'failed');
-    history('missing', '', [
-      [1, 'queued'],
-      [2, 'provisioning'],
-    ]);
+    history('missing', [1, 'queued'], [[2, 'provisioning']]);
     insertPod(db, { id: 'legacy', createdAt: at(0), completedAt: at(60) });
     insertPod(db, { id: 'outside', createdAt: daysAgo(40), completedAt: daysAgo(35) });
 
@@ -239,10 +251,10 @@ describe('computeThroughputAnalytics', () => {
       verifiedBudgetStops: 1,
       linkedPrRepairs: 1,
       waits: [
-        { kind: 'human', measuredSeconds: 600, measuredTasks: 1, incompleteTasks: 1 },
+        { kind: 'human', measuredSeconds: 600, measuredTasks: 1, incompleteTasks: 2 },
         { kind: 'queueProvisioning', measuredSeconds: 660, measuredTasks: 2, incompleteTasks: 1 },
-        { kind: 'validation', measuredSeconds: 600, measuredTasks: 1, incompleteTasks: 1 },
-        { kind: 'pullRequest', measuredSeconds: 600, measuredTasks: 1, incompleteTasks: 0 },
+        { kind: 'validation', measuredSeconds: 600, measuredTasks: 1, incompleteTasks: 2 },
+        { kind: 'pullRequest', measuredSeconds: 600, measuredTasks: 1, incompleteTasks: 1 },
       ],
     });
   });
@@ -265,10 +277,10 @@ describe('computeThroughputAnalytics', () => {
       'root',
       at,
     );
-    insertStatusEvent(db, 'root', 'queued', at);
+    insertCreationEvent(db, 'root', 'queued', at);
     insertStatusEvent(db, 'root', 'awaiting_input', at, 'queued');
     insertStatusEvent(db, 'root', 'complete', minutesAgo(4), 'awaiting_input');
-    insertStatusEvent(db, 'child', 'validating', at, 'running');
+    insertCreationEvent(db, 'child', 'validating', at);
     insertStatusEvent(db, 'child', 'complete', minutesAgo(4), 'validating');
 
     expect(computeThroughputAnalytics(db, 30).deliveryRecovery?.waits).toEqual([
@@ -277,6 +289,34 @@ describe('computeThroughputAnalytics', () => {
       { kind: 'validation', measuredSeconds: null, measuredTasks: 0, incompleteTasks: 1 },
       { kind: 'pullRequest', measuredSeconds: null, measuredTasks: 0, incompleteTasks: 0 },
     ]);
+  });
+
+  it('marks earlier waits unknown when retained history starts with a late transition', () => {
+    const podId = insertPod(db, { createdAt: minutesAgo(15), completedAt: minutesAgo(5) });
+    db.prepare('INSERT INTO logical_tasks VALUES (?, ?, ?)').run('task', podId, minutesAgo(15));
+    db.prepare('INSERT INTO task_executions VALUES (?, ?, ?, ?, ?)').run(
+      podId,
+      'execution',
+      'task',
+      null,
+      minutesAgo(15),
+    );
+    insertStatusEvent(db, podId, 'complete', minutesAgo(5), 'running');
+
+    const waits = computeThroughputAnalytics(db, 30).deliveryRecovery?.waits;
+    expect(waits).toHaveLength(4);
+    expect(waits).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: 'queueProvisioning',
+          measuredSeconds: null,
+          incompleteTasks: 1,
+        }),
+      ]),
+    );
+    expect(waits?.every((wait) => wait.measuredTasks === 0 && wait.incompleteTasks === 1)).toBe(
+      true,
+    );
   });
 
   it('requires a new confirmed merge attempt for delivery-only recovery', () => {
