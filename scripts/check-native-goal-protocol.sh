@@ -24,3 +24,6 @@ while IFS= read -r pin; do
   AUTOPOD_CODEX_GOAL_FIXTURE_CLI="$cli" npx pnpm --filter @autopod/daemon exec vitest run \
     src/runtimes/codex-goal-protocol.native.test.ts
 done < <(printf '%s\n' "$pins" | sort -u)
+
+npx pnpm --filter @autopod/daemon exec vitest run \
+  src/containers/sandbox-goal-stream-detach.test.ts

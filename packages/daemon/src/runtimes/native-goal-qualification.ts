@@ -45,7 +45,10 @@ export async function qualifyNativeGoal(input: {
   auth: ReturnType<typeof readGoalQualificationAuth>;
   deadline: number;
   recordProcess(identity: NativeGoalProcessIdentity): void;
-  recordProgress(phase: string, counters?: { observedTokens?: number; turns?: number }): void;
+  recordProgress(
+    phase: string,
+    counters?: { observedTokens?: number; turns?: number; goalState?: string },
+  ): void;
 }) {
   const { manager, containerId, deadline } = input;
   const guard = () => {
@@ -168,7 +171,13 @@ export async function qualifyNativeGoal(input: {
               throw new Error('QUALIFICATION_BUDGET_STOP');
             }
             if (await done(value)) return value;
-            if (!['active', 'paused'].includes(value.state)) break;
+            if (!['active', 'paused'].includes(value.state)) {
+              input.recordProgress('unexpected-native-state', {
+                goalState: value.state,
+                observedTokens: value.cumulativeTokens,
+              });
+              break;
+            }
           }
           throw new Error('QUALIFICATION_EXPECTED_OBSERVATION_MISSING');
         })(),
