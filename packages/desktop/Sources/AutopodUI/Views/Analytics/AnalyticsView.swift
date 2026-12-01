@@ -98,10 +98,6 @@ public struct AnalyticsView: View {
         reliabilityData.flatMap { $0.summary.totalPodsInWindow > 0 ? $0 : nil }
     }
 
-    private var reliabilityCardValue: String {
-        reliabilityDataIfPopulated.map { String(format: "%.0f%%", $0.firstPassRate * 100) } ?? "—"
-    }
-
     private var dominantStatusValue: String {
         guard let top = statusCounts.max(by: { $0.count < $1.count }) else { return "—" }
         return "\(top.count) \(top.status.label)"
@@ -305,15 +301,18 @@ public struct AnalyticsView: View {
                     }
                     AnalyticsCard(
                         title: "Outcome Quality",
-                        value: reliabilityCardValue,
-                        sparkline: reliabilityDataIfPopulated.map { $0.firstPassRateSparkline.map(\.rate) },
-                        delta: reliabilityDataIfPopulated.map {
-                            AnalyticsCardDelta(
+                        value: reliabilityData?.outcomeQualityCardValue ?? "—",
+                        sparkline: reliabilityDataIfPopulated.flatMap {
+                            $0.qualityImpactHeadline == nil ? $0.firstPassRateSparkline.map(\.rate) : nil
+                        },
+                        delta: reliabilityDataIfPopulated.flatMap {
+                            guard $0.qualityImpactHeadline == nil else { return nil }
+                            return AnalyticsCardDelta(
                                 value: String(format: "%+.1fpp", $0.firstPassRateDelta.value),
                                 direction: AnalyticsCardDelta.Direction($0.firstPassRateDelta.direction)
                             )
                         },
-                        subline: reliabilityDataIfPopulated == nil ? nil : "first validation passed; no rework",
+                        subline: reliabilityData?.outcomeQualityCardSubline,
                         isLoading: loadReliability != nil && completedWindows[.reliability] != days,
                         isSelected: selectedCard == .reliability,
                         onClick: { selectedCard = selectedCard == .reliability ? nil : .reliability }

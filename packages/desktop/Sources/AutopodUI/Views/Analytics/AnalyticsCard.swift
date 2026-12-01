@@ -207,7 +207,7 @@ public struct AnalyticsCard: View {
 /// Path-based mini line chart — purely decorative, no axes or labels.
 /// (Charts is not in Package.swift; uses same GeometryReader + Path pattern
 /// as SparklineView in AnalyticsView.swift. Add Charts dep to switch.)
-private struct CardSparklineView: View {
+struct CardSparklineView: View {
     @Environment(\.desktopRedesign) private var redesign
     let values: [Double]
 
