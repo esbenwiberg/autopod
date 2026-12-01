@@ -1607,7 +1607,9 @@ public struct MainView: View {
             isSelected: selectedSessionId == pod.id, onSpawnFollowUp: { spawnFollowUpInitiator = $0 },
             onLaunchSeriesFromPod: { seriesFromPod = $0 }, qualityScore: qualityScores[pod.id])
         card.detailMenu = menu
-        return card
+        // The card now owns the recovery sheet. Discard its presentation state
+        // if a different recovery connection supplies a pod with the same ID.
+        return card.id(pod.usesDedicatedDockerControls ? RecoveryHubModel.scope(card.actions) + ":" + pod.id : pod.id)
     }
 
     private func legacyCardGrid(fleet: DesktopFleetPresentation) -> some View {

@@ -237,6 +237,8 @@ export type {
   PerModelAggregate,
   PerProfileEscalation,
   PerRuntimeAggregate,
+  ProcessHealthCoverage,
+  ProcessHealthCoverageCounts,
   QualityAnalyticsResponse,
   QueueDepthBucket,
   SafetyAnalyticsResponse,

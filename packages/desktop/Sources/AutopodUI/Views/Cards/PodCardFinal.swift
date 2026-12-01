@@ -114,15 +114,22 @@ public struct SessionCardFinal: View {
             if pod.fleetArchivedAt != nil {
                 Label("Archived · resources retained", systemImage: "archivebox")
                     .font(.caption).foregroundStyle(.secondary).padding(10)
+                    .allowsHitTesting(!redesign)
                     .help("Visibility only: execution may still be active and resources may incur costs.")
             }
             if redesign { redesignedCard } else { legacyCard }
-            if pod.usesDedicatedDockerControls {
+            if !redesign && pod.usesDedicatedDockerControls {
                 RetainedCardControls(pod: pod, actions: actions, disabled: pendingControl != nil)
                     .id(RecoveryHubModel.scope(actions) + ":" + pod.id)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: density == .detailed ? .infinity : nil, alignment: .top)
+        .background {
+            if redesign {
+                Button { selectPod?(pod.id) } label: { Color.clear.contentShape(Rectangle()) }
+                    .buttonStyle(.plain).accessibilityLabel("Open \(pod.desktopTitle)").help(pod.desktopTitle)
+            }
+        }
         .background(
             RoundedRectangle(cornerRadius: 10)
                 .fill(redesign ? DesktopTheme.surface : Color(nsColor: .controlBackgroundColor))
@@ -300,37 +307,42 @@ public struct SessionCardFinal: View {
                 .foregroundStyle(DesktopTheme.statusColor(pod.status))
                 .padding(.horizontal, 8).padding(.vertical, 3)
                 .background(DesktopTheme.statusColor(pod.status).opacity(0.14), in: Capsule())
+                .allowsHitTesting(false)
                 Spacer(minLength: 0)
                 let host = FleetExecutionHost(target: pod.executionTarget, daemon: daemonURL)
-                Image(systemName: host.symbol).foregroundStyle(.secondary)
-                    .accessibilityLabel(host.rawValue).help(host.rawValue)
-                (detailMenu ?? DetailPanelView(pod: pod, events: [], actions: actions, onSelectPod: selectPod)).actionsOnly()
-            }
-            Button { selectPod?(pod.id) } label: {
-                Text(pod.desktopTitle).font(.system(size: 14, weight: .semibold))
-                    .lineLimit(density == .compact ? 1 : 2, reservesSpace: true)
-                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }.buttonStyle(DesktopCardLinkStyle()).help(pod.desktopTitle)
-            if let receipt = pod.operatorDisposal {
-                Text("\(receipt.intent.capitalized) · \(receipt.state)").font(.caption).foregroundStyle(.secondary)
-                    .help("See History/Recovery for request details")
-            }
-            if let pendingControl { PendingControlNotice(kind: pendingControl, podId: pod.id) }
-            if pod.queueLength > 0 {
-                QueueChip(count: pod.queueLength) { showQueuePopover.toggle() }
+                Button { selectPod?(pod.id) } label: { Image(systemName: host.symbol).foregroundStyle(.secondary) }
+                    .buttonStyle(.plain).accessibilityLabel("Open pod · \(host.rawValue)").help(host.rawValue)
+                (detailMenu ?? DetailPanelView(pod: pod, events: [], actions: actions, onSelectPod: selectPod))
+                    .actionsOnly(extra: AnyView(fleetSupplementalActions))
                     .popover(isPresented: $showQueuePopover) { FixQueuePopover(messages: pod.recentQueueMessages) }
+                    .sheet(item: $retainedRoute) { destination in
+                        RecoveryHubSheet(pod: pod, actions: actions, model: RecoveryHubModel(podId: pod.id, actions: actions), initialRoute: destination)
+                    }
             }
-            if let fixLifecycle = pod.prFixLifecycleLabel {
-                Text(fixLifecycle).font(.caption2).foregroundStyle(.secondary).lineLimit(1).help(fixLifecycle)
-            }
-            if pod.status == .researchReady, let openFindings {
-                Button("Review findings", systemImage: "doc.text") { openFindings(pod.id) }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .accessibilityIdentifier("review-findings-\(pod.id)")
-            } else if pod.isClosedFailure {
-                Text("Closed as failed").font(.caption2).foregroundStyle(.secondary)
-            }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(pod.desktopTitle).font(.system(size: 14, weight: .semibold))
+                    .lineLimit(density == .compact ? 1 : 2)
+                if let repository = repositories[pod.id] {
+                    Label(repository.name, systemImage: "folder")
+                        .font(.caption.weight(.medium)).foregroundStyle(DesktopTheme.accent)
+                        .lineLimit(1).help(repository.label)
+                        .accessibilityIdentifier("fleet-repo-\(pod.id)")
+                } else {
+                    Text(pod.desktopRepositoryPlaceholder).font(.caption).foregroundStyle(.secondary)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            .allowsHitTesting(false)
+            Group {
+                if let receipt = pod.operatorDisposal {
+                    Text("\(receipt.intent.capitalized) · \(receipt.state)").font(.caption).foregroundStyle(.secondary)
+                }
+                if let pendingControl { PendingControlNotice(kind: pendingControl, podId: pod.id) }
+                if pod.queueLength > 0 { Text("Queue \(pod.queueLength)").font(.caption).foregroundStyle(.secondary) }
+                if let fixLifecycle = pod.prFixLifecycleLabel {
+                    Text(fixLifecycle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+                if pod.isClosedFailure { Text("Closed as failed").font(.caption2).foregroundStyle(.secondary) }
+            }.allowsHitTesting(false)
             Spacer(minLength: 0)
             if let phase = pod.phase, pod.desktopMilestoneToken != nil {
                 VStack(alignment: .leading, spacing: 6) {
@@ -347,9 +359,9 @@ public struct SessionCardFinal: View {
                         }.accessibilityHidden(true)
                     } else { ProgressView(value: Double(phase.current), total: Double(phase.total)) }
                     milestoneNote
-                }
+                }.allowsHitTesting(false)
             } else {
-                milestoneNote
+                milestoneNote.allowsHitTesting(false)
             }
             HStack(spacing: 4) {
                 Button {
@@ -372,14 +384,28 @@ public struct SessionCardFinal: View {
                 TimelineView(.periodic(from: .now, by: 60)) { context in
                     Text(pod.desktopActiveDuration(at: context.date)).fixedSize()
                 }
+                .allowsHitTesting(false)
                 .help("Recorded time in running and validating states, including idle time within those states. Excludes queueing, pauses, human waits and merge/CI waits. Not CPU or billed time. — means historical timing is unavailable.")
                 Text("· \(String(format: "$%.2f", pod.costUsd))").fixedSize()
+                    .allowsHitTesting(false)
                     .help("Stored cost subtotal; billing unverified")
             }.font(.system(size: 10)).foregroundStyle(.secondary)
         }
         .padding(16).frame(minHeight: density == .compact ? 152 : 184, alignment: .top)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("fleet-card-\(pod.id)")
+    }
+
+    @State private var retainedRoute: RecoveryRoute?
+
+    @ViewBuilder private var fleetSupplementalActions: some View {
+        if pod.queueLength > 0 { Button("View queued messages…") { showQueuePopover = true } }
+        if pod.status == .researchReady, let openFindings {
+            Button("Review findings", systemImage: "doc.text") { openFindings(pod.id) }
+        }
+        if pod.usesDedicatedDockerControls {
+            RetainedStorageActions(pod: pod) { retainedRoute = $0 }.disabled(pendingControl != nil)
+        }
     }
 
     @ViewBuilder private var milestoneNote: some View {

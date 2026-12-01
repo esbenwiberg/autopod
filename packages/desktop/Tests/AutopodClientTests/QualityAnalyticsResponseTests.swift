@@ -9,6 +9,7 @@ import Testing
     let response = try JSONDecoder().decode(QualityAnalyticsResponse.self, from: json)
 
     // summary
+    #expect(response.coverage == nil)
     #expect(response.summary.algorithmVersion == 3)
     #expect(response.summary.totalPodsScored == 45)
     #expect(response.summary.legacyRowsExcluded == 12)

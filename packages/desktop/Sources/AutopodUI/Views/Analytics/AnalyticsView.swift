@@ -15,7 +15,7 @@ public struct AnalyticsView: View {
     public var loadCost: ((Int) async throws -> CostAnalyticsResponse)?
     /// Fetches reliability analytics from the daemon for the Reliability card.
     public var loadReliability: ((Int) async throws -> ReliabilityAnalyticsResponse)?
-    /// Fetches quality analytics from the daemon for the Quality card (sparkline, delta, sub-line).
+    /// Fetches quality analytics from the daemon for the Process Health coverage card.
     public var loadQualityAnalytics: ((Int) async throws -> QualityAnalyticsResponse)?
     /// Fetches safety analytics from the daemon for the Safety card (sparkline, delta, sub-line).
     public var loadSafetyAnalytics: ((Int) async throws -> SafetyAnalyticsResponse)?
@@ -76,34 +76,17 @@ public struct AnalyticsView: View {
         analyticsStatusCounts(pods: pods)
     }
 
-    private var avgQualityValue: String {
-        if let q = qualityData {
-            guard q.summary.totalPodsScored > 0 else { return "—" }
-            return "\(Int(q.summary.avgScore.rounded()))"
-        }
+    private var qualityCardValue: String {
         if loadErrors["Process health"] != nil { return "Error" }
-        let measured = scores.compactMap(\.score)
-        guard !measured.isEmpty else { return "—" }
-        let total = measured.reduce(0, +)
-        return "\(Int((Double(total) / Double(measured.count)).rounded()))"
-    }
-
-    private var qualityCardSparkline: [Double]? {
-        qualityData.map { $0.sparkline.filter { $0.podCount > 0 }.map(\.avgScore) }
-    }
-
-    private var qualityCardDelta: AnalyticsCardDelta? {
-        qualityData.map {
-            AnalyticsCardDelta(
-                value: String(format: "%+.0fpp", $0.summary.deltaVsPrior.value),
-                direction: AnalyticsCardDelta.Direction($0.summary.deltaVsPrior.direction)
-            )
-        }
+        if let qualityData { return qualityData.processHealthCardValue }
+        let scored = scores.compactMap(\.score).count
+        return scored == 0 ? "—" : "\(scored) scored rows"
     }
 
     private var qualityCardSubline: String? {
-        guard let q = qualityData, q.summary.redCount > 0 else { return nil }
-        return "\(q.summary.redCount) low-process pod\(q.summary.redCount == 1 ? "" : "s")"
+        guard loadErrors["Process health"] == nil else { return nil }
+        if let qualityData { return qualityData.processHealthCardSubline }
+        return scores.isEmpty ? nil : "Eligible pod count unavailable"
     }
 
     private var costCardValue: String {
@@ -113,10 +96,6 @@ public struct AnalyticsView: View {
     /// Non-nil only when there is actual data in the window; nil means "no data" (show "—").
     private var reliabilityDataIfPopulated: ReliabilityAnalyticsResponse? {
         reliabilityData.flatMap { $0.summary.totalPodsInWindow > 0 ? $0 : nil }
-    }
-
-    private var reliabilityCardValue: String {
-        reliabilityDataIfPopulated.map { String(format: "%.0f%%", $0.firstPassRate * 100) } ?? "—"
     }
 
     private var dominantStatusValue: String {
@@ -322,15 +301,18 @@ public struct AnalyticsView: View {
                     }
                     AnalyticsCard(
                         title: "Outcome Quality",
-                        value: reliabilityCardValue,
-                        sparkline: reliabilityDataIfPopulated.map { $0.firstPassRateSparkline.map(\.rate) },
-                        delta: reliabilityDataIfPopulated.map {
-                            AnalyticsCardDelta(
+                        value: reliabilityData?.outcomeQualityCardValue ?? "—",
+                        sparkline: reliabilityDataIfPopulated.flatMap {
+                            $0.qualityImpactHeadline == nil ? $0.firstPassRateSparkline.map(\.rate) : nil
+                        },
+                        delta: reliabilityDataIfPopulated.flatMap {
+                            guard $0.qualityImpactHeadline == nil else { return nil }
+                            return AnalyticsCardDelta(
                                 value: String(format: "%+.1fpp", $0.firstPassRateDelta.value),
                                 direction: AnalyticsCardDelta.Direction($0.firstPassRateDelta.direction)
                             )
                         },
-                        subline: reliabilityDataIfPopulated == nil ? nil : "first validation passed; no rework",
+                        subline: reliabilityData?.outcomeQualityCardSubline,
                         isLoading: loadReliability != nil && completedWindows[.reliability] != days,
                         isSelected: selectedCard == .reliability,
                         onClick: { selectedCard = selectedCard == .reliability ? nil : .reliability }
@@ -353,9 +335,7 @@ public struct AnalyticsView: View {
                     }
                     AnalyticsCard(
                         title: "Process Health",
-                        value: avgQualityValue,
-                        sparkline: qualityCardSparkline,
-                        delta: qualityCardDelta,
+                        value: qualityCardValue,
                         subline: qualityCardSubline,
                         isLoading: (loadQualityAnalytics != nil || loadScores != nil) && completedWindows[.quality] != days,
                         isSelected: selectedCard == .quality,

@@ -152,6 +152,41 @@ private func cardPod(status: PodStatus = .mergePending) -> Pod {
     #expect(selected == nil)
 }
 
+@MainActor @Test func fleetCardSelectsFromPaddingAndRepositoryWithoutFiltering() async throws {
+    let pod = cardPod()
+    let repo = try #require(DesktopRepository.resolve(pod, profiles: []))
+    var selections = [String]()
+    var filters = [String]()
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer { pasteboard.releaseGlobally() }
+    var card = SessionCardFinal(pod: pod)
+    card.suppliedPasteboard = pasteboard
+    let host = LaunchComposerHost(card
+        .environment(\.desktopRepositories, [pod.id: repo])
+        .environment(\.desktopPodSelection, { selections.append($0) })
+        .environment(\.desktopRepositoryFilter, { filters.append($0) }), width: 310)
+    defer { host.close() }
+    try await host.wait { host.containsText(repo.name) }
+    let node = try #require(host.matches("fleet-repo-\(pod.id)").first)
+    let repoFrame = try #require(node.value(forKey: "accessibilityFrame") as? NSValue).rectValue
+    let copyNode = try #require(host.matches("fleet-copy-\(pod.id)").first)
+    let copyFrame = try #require(copyNode.value(forKey: "accessibilityFrame") as? NSValue).rectValue
+    let points = [NSPoint(x: 8, y: 8), host.window.convertPoint(fromScreen: NSPoint(x: repoFrame.midX, y: repoFrame.midY)),
+                  host.window.convertPoint(fromScreen: NSPoint(x: copyFrame.midX, y: copyFrame.midY))]
+    for (i, point) in points.enumerated() {
+        for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try #require(NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: host.window.windowNumber,
+                context: nil, eventNumber: i, clickCount: 1, pressure: 1))
+            host.window.sendEvent(event)
+        }
+        if i < 2 { try await host.wait { selections.count == i + 1 } }
+        else { try await host.wait { pasteboard.string(forType: .string) == pod.id } }
+    }
+    #expect(selections == [pod.id, pod.id])
+    #expect(filters.isEmpty)
+}
+
 @MainActor @Test(arguments: [true, false]) func cardWithoutProgressOmitsMilestoneChrome(hasNote: Bool) async throws {
     var pod = cardPod(status: .killed)
     pod.latestActivity = hasNote ? "Stopped during setup" : nil

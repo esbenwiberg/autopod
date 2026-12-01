@@ -9,7 +9,10 @@ import Testing
     for days in [7, 14, 30, 60, 90] {
         #expect(try DesktopAnalyticsFixtures.cost(days).total > 0)
         #expect(try DesktopAnalyticsFixtures.reliability(days).summary.totalPodsInWindow > 0)
-        #expect(try DesktopAnalyticsFixtures.quality(days).summary.totalPodsScored > 0)
+        let processHealth = try DesktopAnalyticsFixtures.quality(days)
+        #expect(processHealth.processHealthCardValue == "45 / 65")
+        #expect(processHealth.coverage?.byRuntime.last?.counts.unavailableReasons.first?.reason == "unresolved_write")
+        #expect(processHealth.coverage?.counts.interruptionSummary == "9 of 62 known pods · 3 unknown · 65 eligible")
         #expect(try DesktopAnalyticsFixtures.safety(days).summary.totalEvents > 0)
         #expect(try DesktopAnalyticsFixtures.throughput(days).summary.podsPerDay > 0)
         #expect(try DesktopAnalyticsFixtures.escalations(days).summary.cohortSize > 0)

@@ -25,6 +25,17 @@ static func makeFullFixtureJSON() -> String {
       "firstPassRate": 0.75,
       "firstPassRateSparkline": \(makeSparklineJSON(days: 30)),
       "firstPassRateDelta": { "value": 5.0, "direction": "up" },
+      "qualityImpact": {
+        "from": "2026-04-01T00:00:00.000Z",
+        "through": "2026-05-01T00:00:00.000Z",
+        "totalTasks": 85,
+        "caughtBeforePr": 15,
+        "recoveredBeforePr": 10,
+        "firstPassTasks": 62,
+        "stillBlocked": 3,
+        "unknown": 10,
+        "postPrFirstFailures": null
+      },
       "funnel": {
         "bands": [
           { "band": "queued",       "count": 100 },
@@ -98,11 +109,13 @@ static func makeDistributionJSON() -> String {
 }
 
 static func makeFullFixtureJSON(days: Int) -> String {
+    let through = Date()
+    let from = through.addingTimeInterval(-Double(days) * 86_400)
     let scoreA = """
     {
       "podId": "retry-demoabbccdd",
       "score": 85,
-      "algorithmVersion": 2, "inspectionAvailability": "available",
+      "algorithmVersion": 3, "inspectionAvailability": "available",
       "readCount": 15, "editCount": 8, "readEditRatio": 1.875,
       "editsWithoutPriorRead": 0, "userInterrupts": 0, "editChurnCount": 1,
       "tellsCount": 0, "prFixAttempts": 0, "validationPassed": true,
@@ -116,7 +129,7 @@ static func makeFullFixtureJSON(days: Int) -> String {
     {
       "podId": "pod-11223344",
       "score": 42,
-      "algorithmVersion": 2, "inspectionAvailability": "available",
+      "algorithmVersion": 3, "inspectionAvailability": "available",
       "readCount": 2, "editCount": 9, "readEditRatio": 0.222,
       "editsWithoutPriorRead": 3, "userInterrupts": 2, "editChurnCount": 4,
       "tellsCount": 1, "prFixAttempts": 1, "validationPassed": false,
@@ -128,6 +141,18 @@ static func makeFullFixtureJSON(days: Int) -> String {
     """
     return """
     {
+      "coverage": {
+        "from": "\(from.ISO8601Format())", "through": "\(through.ISO8601Format())",
+        "eligible": 65, "scored": 45, "legacy": 12, "unrecorded": 4, "unavailable": 4,
+        "unavailableReasons": [{"reason":"unresolved_write","count":4}],
+        "blockingInterruptions": {"known":62,"affected":9},
+        "byRuntime": [
+          {"runtime":"claude","eligible":48,"scored":45,"legacy":1,"unrecorded":2,"unavailable":0,
+           "unavailableReasons":[],"blockingInterruptions":{"known":47,"affected":6}},
+          {"runtime":"codex","eligible":17,"scored":0,"legacy":11,"unrecorded":2,"unavailable":4,
+           "unavailableReasons":[{"reason":"unresolved_write","count":4}],"blockingInterruptions":{"known":15,"affected":3}}
+        ]
+      },
       "summary": {
         "algorithmVersion": 3,
         "totalPodsScored": 45,

@@ -4,8 +4,7 @@ import SwiftUI
 
 // MARK: - ReliabilityDrillView
 
-/// Right-pane drill for Outcome Quality — fetches reliability analytics and renders
-/// four sections: funnel, stage failures, profile heatmap, and summary callout.
+/// Right-pane drill for Outcome Quality.
 struct ReliabilityDrillView: View {
     let loadReliability: ((Int) async throws -> ReliabilityAnalyticsResponse)?
     let onSelectPod: ((String) -> Void)?
@@ -35,10 +34,12 @@ struct ReliabilityDrillView: View {
 
                 if let d = data {
                     DesktopAnalyticsColumns {
+                        QualityImpactSectionView(impact: d.qualityImpact).desktopAnalyticsPanel()
                         ReliabilityFunnelSectionView(funnel: d.funnel, onSelectPod: onSelectPod).desktopAnalyticsPanel()
                         ReliabilityStageFailureSectionView(stageFailures: d.stageFailures).desktopAnalyticsPanel()
                         ReliabilityProfileHeatmapSectionView(profileHeatmap: d.profileHeatmap).desktopAnalyticsPanel()
-                        ReliabilitySummaryCalloutView(summary: d.summary).desktopAnalyticsPanel()
+                        ReliabilitySummaryCalloutView(data: d)
+                            .desktopAnalyticsPanel()
                     }
                 } else if isLoading {
                     ProgressView("Loading outcome quality…")
@@ -72,6 +73,69 @@ struct ReliabilityDrillView: View {
                     .frame(height: 40)
             }
         }
+    }
+}
+
+extension ReliabilityAnalyticsResponse {
+    var qualityImpactHeadline: String? {
+        guard let qualityImpact, qualityImpact.caughtBeforePr > 0 else { return nil }
+        return qualityImpact.caughtBeforePr.formatted()
+    }
+
+    var outcomeQualityCardValue: String {
+        qualityImpactHeadline ??
+            (summary.totalPodsInWindow > 0 ? String(format: "%.0f%%", firstPassRate * 100) : "—")
+    }
+
+    var outcomeQualityCardSubline: String? {
+        if qualityImpactHeadline != nil { return "Tasks with blocking failures caught before PR" }
+        return summary.totalPodsInWindow > 0 ? "First validation passed, with no rework" : nil
+    }
+}
+
+extension QualityImpact {
+    var postPrFirstFailuresLabel: String {
+        postPrFirstFailures?.formatted() ?? "Unsupported"
+    }
+}
+
+private struct QualityImpactSectionView: View {
+    let impact: QualityImpact?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Quality impact").font(.headline)
+            if let impact {
+                Text("\(impact.totalTasks) distinct PR-output tasks created in the window, including linked executions")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .help("From \(impact.from) through \(impact.through) (UTC)")
+                if impact.totalTasks > 0 {
+                    metric("Blocking failures caught before PR", impact.caughtBeforePr.formatted())
+                    metric("Fixed and passing before PR", impact.recoveredBeforePr.formatted())
+                    metric("First-pass tasks delivered to PR", impact.firstPassTasks.formatted())
+                    metric("Still blocked before ordinary PR", impact.stillBlocked.formatted())
+                    metric("Unknown timing or outcome", impact.unknown.formatted())
+                    Text("The catch count includes tasks still blocked before publication.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Divider()
+                metric("First failures after PR", impact.postPrFirstFailuresLabel)
+                if impact.postPrFirstFailures == nil {
+                    Text("Retained CI and PR review evidence does not establish when the first failure occurred.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("Quality impact is unavailable from this daemon.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func metric(_ title: String, _ value: String) -> some View {
+        LabeledContent(title) {
+            Text(value).monospacedDigit()
+        }
+        .font(.callout)
     }
 }
 
@@ -386,7 +450,9 @@ private struct ReliabilityProfileHeatmapSectionView: View {
 // MARK: - Section 4: Summary callout
 
 private struct ReliabilitySummaryCalloutView: View {
-    let summary: ReliabilitySummary
+    let data: ReliabilityAnalyticsResponse
+
+    private var summary: ReliabilitySummary { data.summary }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -425,6 +491,24 @@ private struct ReliabilitySummaryCalloutView: View {
                     Text("\(summary.totalPodsInWindow)")
                         .font(.title2.weight(.bold))
                         .monospacedDigit()
+                }
+            }
+            if summary.totalPodsInWindow > 0 {
+                Divider()
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("First validation passed, with no rework")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(data.firstPassRate.formatted(.percent.precision(.fractionLength(0))))
+                            .font(.title2.weight(.bold))
+                        Text(String(format: "%+.1f pp vs prior window", data.firstPassRateDelta.value))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    CardSparklineView(values: data.firstPassRateSparkline.map(\.rate))
+                        .frame(width: 110, height: 36)
                 }
             }
         }

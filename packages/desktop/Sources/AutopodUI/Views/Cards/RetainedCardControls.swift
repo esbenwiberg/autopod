@@ -21,13 +21,22 @@ struct RetainedCardControls: View {
     }
   }
 
-  @ViewBuilder private var entries: some View {
+  private var entries: some View {
+    RetainedStorageActions(pod: pod) { route = $0 }
+  }
+}
+
+struct RetainedStorageActions: View {
+  let pod: Pod
+  let open: (RecoveryRoute) -> Void
+
+  var body: some View {
     if pod.status != .killed {
-      Button("Stop and retain…") { route = .finalization }
+      Button("Stop and retain…") { open(.finalization) }
         .help("End execution without reclaiming storage.")
         .accessibilityIdentifier("pod-control-stop-retain-\(pod.id)")
     }
-    Button("Review retained storage…") { route = .freeStorage }
+    Button("Review retained storage…") { open(.freeStorage) }
       .help("Inspect retained Docker and host targets. Opening this does not delete anything.")
       .accessibilityIdentifier("pod-control-cleanup-retained-\(pod.id)")
   }
