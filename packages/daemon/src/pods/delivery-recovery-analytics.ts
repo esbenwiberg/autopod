@@ -24,7 +24,7 @@ const cohort = `
            p.readiness_review, p.lifecycle_generation, p.launch_config_digest, p.fix_pod_id
     FROM tasks JOIN retained_task_executions e USING (task_id)
     JOIN retained_pods p ON p.id = e.pod_id
-    WHERE p.output_mode != 'workspace' AND julianday(p.created_at) <= julianday(@end)
+    WHERE p.output_mode != 'workspace' AND COALESCE(julianday(p.created_at) <= julianday(@end), 1)
   )
 `;
 
@@ -50,15 +50,15 @@ interface TaskWaits {
   zeroLength: Set<DeliveryWaitKind>;
 }
 
-function timestamp(value: string | null | undefined): number {
-  if (!value) return Number.NaN;
+function timestamp(value: unknown): number {
+  if (typeof value !== 'string' || !value) return Number.NaN;
   // SQLite defaults use UTC without an explicit offset.
   return Date.parse(value.includes(' ') ? `${value.replace(' ', 'T')}Z` : value);
 }
 
 function collectWaits(events: LifecycleEvent[], task: TaskWaits, start: number, end: number) {
   const first = events[0];
-  if (!first?.status) {
+  if (typeof first?.status !== 'string' || !first.status) {
     for (const kind of waitKinds) task.incomplete.add(kind);
   }
   // If the initial entry is absent, its first exit cannot prove the start.
@@ -71,12 +71,13 @@ function collectWaits(events: LifecycleEvent[], task: TaskWaits, start: number, 
     const nextPreviousKind = waitByStatus.get(next?.previous ?? '');
     const from = timestamp(event.at);
     const to = timestamp(next?.at);
-    if (from > end || (to < start && from <= to)) continue;
+    if (from > end || (from < start && to <= start && from <= to)) continue;
     if (nextPreviousKind && next?.previous !== event.status) task.incomplete.add(nextPreviousKind);
     if (!kind) continue;
 
     if (
-      !next?.status ||
+      typeof next?.status !== 'string' ||
+      !next.status ||
       next.previous !== event.status ||
       !Number.isFinite(from) ||
       !Number.isFinite(to) ||
@@ -164,6 +165,8 @@ export function computeDeliveryRecovery(
         THEN json_extract(m.readiness_review, '$.approval.actor.type') END AS approvalActor
     FROM members m LEFT JOIN retained_events e ON e.pod_id = m.id
       AND e.type IN ('pod.created', 'pod.status_changed')
+    WHERE m.status NOT IN ('complete', 'failed', 'killed')
+      OR COALESCE(julianday(m.completed_at) >= julianday(@start), 1)
     ORDER BY m.id, e.id
   `)
     .all(window) as LifecycleEvent[];
@@ -255,9 +258,9 @@ export function computeDeliveryRecovery(
         LEFT JOIN retained_pod_launch_snapshots s ON s.pod_id = child.id
         WHERE julianday(child.created_at) BETWEEN julianday(@start) AND julianday(@end)
           AND (parent.fix_pod_id = child.id OR
-            (s.digest = child.launch_config_digest
-              AND json_extract(s.payload, '$.derivation.kind') = 'fix'
-              AND json_extract(s.payload, '$.derivation.podId') = parent.id) OR
+            (s.digest = child.launch_config_digest AND CASE WHEN json_valid(s.payload) THEN
+              json_extract(s.payload, '$.derivation.kind') = 'fix'
+              AND json_extract(s.payload, '$.derivation.podId') = parent.id END) OR
             EXISTS (SELECT 1 FROM fix_source_handoffs h
               WHERE h.parent_id = parent.id AND h.fix_id = child.id))) AS linkedPrRepairs,
       (SELECT COUNT(DISTINCT r.task_id) FROM recovery r
@@ -274,6 +277,7 @@ export function computeDeliveryRecovery(
             AND (julianday(coding.started_at) IS NULL OR
                  julianday(coding.started_at) <= julianday(m.completed_at))
             AND (julianday(coding.ended_at) IS NULL OR
+                 julianday(coding.started_at) >= julianday(r.failed_at) OR
                  julianday(coding.ended_at) > julianday(r.failed_at)))) AS recoveredWithoutCoding
   `)
     .get(window) as Omit<DeliveryRecoveryAnalytics, 'waits'>;

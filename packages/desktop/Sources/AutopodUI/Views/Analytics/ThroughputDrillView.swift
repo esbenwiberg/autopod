@@ -189,7 +189,7 @@ extension DeliveryWaitEvidence {
     }
 
     var throughputDuration: String {
-        guard let measuredSeconds else { return "No measured time" }
+        guard let measuredSeconds else { return "Unknown" }
         if measuredSeconds > 0 && measuredSeconds < 1 { return "<1s" }
         return formatMttmSeconds(measuredSeconds) ?? "0s"
     }

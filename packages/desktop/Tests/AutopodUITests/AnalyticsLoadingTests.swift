@@ -14,7 +14,7 @@ import Testing
         ]
         """#
         let waits = try JSONDecoder().decode([DeliveryWaitEvidence].self, from: Data(payload.utf8))
-        #expect(waits.map(\.throughputDuration) == ["0s", "No measured time", "2m"])
+        #expect(waits.map(\.throughputDuration) == ["0s", "Unknown", "2m"])
         #expect(waits[1].throughputTitle == "PR wait (including external gates)")
         #expect(waits[1].throughputCoverage == "0 tasks measured · 2 with incomplete evidence")
         #expect(waits[2].throughputCoverage == "3 tasks measured · 1 with incomplete evidence")

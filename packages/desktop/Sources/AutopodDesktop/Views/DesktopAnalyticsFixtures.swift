@@ -329,12 +329,12 @@ static func makeFullThroughputFixtureJSON() -> String {
       ],
       "timeInStatus": \(_fullTimeInStatusJSON()),
       "deliveryRecovery": {
-        "taskCount": 2, "unlinkedPods": 1, "tasksWithCodingEvidence": 2,
+        "taskCount": 1, "unlinkedPods": 1, "tasksWithCodingEvidence": 1,
         "recoveredWithoutCoding": 1, "verifiedBudgetStops": 0, "linkedPrRepairs": 1,
         "waits": [
           {"kind": "human", "measuredSeconds": 960, "measuredTasks": 1, "incompleteTasks": 1},
-          {"kind": "queueProvisioning", "measuredSeconds": 640, "measuredTasks": 2, "incompleteTasks": 0},
-          {"kind": "validation", "measuredSeconds": 1200, "measuredTasks": 2, "incompleteTasks": 0},
+          {"kind": "queueProvisioning", "measuredSeconds": 640, "measuredTasks": 1, "incompleteTasks": 0},
+          {"kind": "validation", "measuredSeconds": 1200, "measuredTasks": 1, "incompleteTasks": 0},
           {"kind": "pullRequest", "measuredSeconds": null, "measuredTasks": 0, "incompleteTasks": 1}
         ]
       }
