@@ -39,6 +39,10 @@ struct OverviewTab: View {
     var onOpenValidation: () -> Void = {}
     var loadValidationHistory: ((String) async throws -> [StoredValidationResponse])? = nil
 
+    var outputFiles: [DiffApiFile] = []
+    var onOpenOutputFile: (String) -> Void = { _ in }
+    var onOpenProof: () -> Void = {}
+
     @State private var selectedPanel = OverviewPanel.summary
     @State private var overviewSheet: OverviewPanel?
     @State private var showingActions = false
@@ -410,6 +414,12 @@ struct OverviewTab: View {
                             if hasValidationDetail {
                                 monitorPanel(.validation, wide: true)
                             }
+                            if !outputFiles.isEmpty || proofShot != nil {
+                                ViewThatFits(in: .vertical) {
+                                    outputShelf.fixedSize(horizontal: false, vertical: true)
+                                    Color.clear.frame(height: 0)
+                                }
+                            }
                     }
                     .frame(maxHeight: .infinity, alignment: .top)
                     monitorCompact(panels, wide: true)
@@ -716,6 +726,37 @@ struct OverviewTab: View {
         let count = "\(pod.commitCount) commit\(pod.commitCount == 1 ? "" : "s")"
         guard elapsed > 0, pod.commitCount > 0 else { return count }
         return count + String(format: " · %.1f/hr", Double(pod.commitCount) * 3600 / elapsed)
+    }
+
+    private var proofShot: ScreenshotRef? {
+        pod.validationChecks?.proofOfWorkScreenshots?.first ?? pod.validationChecks?.taskReviewScreenshots?.first
+    }
+
+    private var outputShelf: some View {
+        HStack(alignment: .top, spacing: 0) {
+            if !outputFiles.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Changed files").font(.system(size: 16, weight: .semibold))
+                    ForEach(Array(outputFiles.prefix(3)), id: \.path) { file in
+                        Button { onOpenOutputFile(file.path) } label: {
+                            HStack {
+                                Image(systemName: "doc.text").foregroundStyle(.secondary)
+                                Text(verbatim: file.path).lineLimit(1).truncationMode(.middle)
+                                Spacer()
+                                Text(file.status.capitalized).foregroundStyle(.secondary)
+                                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                            }.font(.system(size: 12, design: .monospaced)).contentShape(Rectangle())
+                        }.buttonStyle(.plain).help("Open diff for \(file.path)")
+                    }
+                }.overviewInsetBox()
+            }
+            if let shot = proofShot {
+                VStack(alignment: .leading, spacing: 8) {
+                    Button("Captured evidence", action: onOpenProof).buttonStyle(.link)
+                    ScreenshotThumbnail(ref: shot, allRefs: [shot], onOpen: { _ in onOpenProof() }, maxHeight: 84)
+                }.overviewInsetBox()
+            }
+        }
     }
 
     private var monitorFooter: some View {
