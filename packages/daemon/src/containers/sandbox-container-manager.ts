@@ -873,10 +873,19 @@ for root in sys.argv[1:]:
   ): Promise<StreamingExecResult> {
     if (this.managedDatabase)
       assertFinalizationResourceAvailable(this.managedDatabase, containerId);
-    if (
-      (options?.onProcessCreated || options?.assertObservedProcessOwner) &&
-      !this.supportsExecRecovery
-    )
+    if (options?.assertObservedProcessOwner) {
+      const qualified =
+        this.supportsExecRecovery &&
+        this.client.execStream &&
+        this.client.hasOrdinaryCodexReceiptQualification?.(containerId);
+      if (qualified !== true)
+        throw new AutopodError(
+          'Ordinary Sandbox Codex exit receipts require supervisor qualification for the exact admitted image and backend; Codex was not dispatched.',
+          'SANDBOX_CODEX_EXIT_RECEIPT_UNQUALIFIED',
+          409,
+        );
+    }
+    if (options?.onProcessCreated && !this.supportsExecRecovery)
       throw new Error('Recoverable native Goal processes are unavailable on this backend');
     const sandboxOptions = toSandboxExecOptions(options);
 

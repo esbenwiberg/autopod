@@ -210,6 +210,9 @@ export interface SandboxApiClient {
   readonly readyDiskImageId?: string;
   readonly supportsExecRecovery?: boolean;
   readonly supportsBoundedExec?: boolean;
+  /** Optional maintained proof of all supervisor prerequisites for the exact resource,
+   * immutable admitted image and owning backend. Transport support alone is not proof. */
+  hasOrdinaryCodexReceiptQualification?(sandboxId: string): boolean;
   terminateRecordedExec?(identity: NativeGoalProcessIdentity): Promise<number>;
   /** Fresh sandbox-to-disk link and immutable provider image source; null when unverified. */
   getImageDigest?(sandboxId: string): Promise<string | null>;

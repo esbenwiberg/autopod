@@ -100,6 +100,7 @@ interface OutputState {
 interface SandboxRolloutRecovery {
   containerId: string;
   taskSummarySignal?: Promise<void>;
+  strictExitReceipt?: boolean;
 }
 
 interface RolloutCandidate {
@@ -183,6 +184,8 @@ export class CodexRuntime implements Runtime {
     containerManager: ContainerManager,
     podRepo: PodRepository,
     eventBus?: EventBus,
+    // Internal only: no production caller requests this until guest qualification exists.
+    private readonly options: { requestSandboxExitReceipt?: boolean } = {},
   ) {
     this.logger = logger;
     this.containerManager = containerManager;
@@ -338,7 +341,7 @@ export class CodexRuntime implements Runtime {
 
     const shimPath = '/run/autopod/agent-shim.sh';
     const invocation =
-      config.executionTarget === 'sandbox'
+      config.executionTarget === 'sandbox' && this.options.requestSandboxExitReceipt
         ? this.ownSandboxExec(config.podId, config.containerId, recoveryOwner)
         : undefined;
     const summary = this.observeTaskSummary(config.podId);
@@ -358,7 +361,11 @@ export class CodexRuntime implements Runtime {
         config.containerId,
         config.model,
         config.executionTarget === 'sandbox'
-          ? { containerId: config.containerId, taskSummarySignal: summary.signal }
+          ? {
+              containerId: config.containerId,
+              taskSummarySignal: summary.signal,
+              strictExitReceipt: Boolean(invocation),
+            }
           : undefined,
         undefined,
         summary.observed,
@@ -470,7 +477,9 @@ export class CodexRuntime implements Runtime {
 
     const shimPath = '/run/autopod/agent-shim.sh';
     const invocation =
-      pod.executionTarget === 'sandbox' ? this.ownSandboxExec(podId, containerId, pod) : undefined;
+      pod.executionTarget === 'sandbox' && this.options.requestSandboxExitReceipt
+        ? this.ownSandboxExec(podId, containerId, pod)
+        : undefined;
     const summary = this.observeTaskSummary(podId);
     let interrupted: boolean;
     try {
@@ -493,7 +502,11 @@ export class CodexRuntime implements Runtime {
         containerId,
         pod.model,
         pod.executionTarget === 'sandbox'
-          ? { containerId, taskSummarySignal: summary.signal }
+          ? {
+              containerId,
+              taskSummarySignal: summary.signal,
+              strictExitReceipt: Boolean(invocation),
+            }
           : undefined,
         rolloutTail,
         summary.observed,
@@ -738,7 +751,7 @@ export class CodexRuntime implements Runtime {
             yield await stopUsageConflict(event as CodexUsageConflictEvent);
             return false;
           }
-          if (recovery) {
+          if (recovery?.strictExitReceipt) {
             // Consumers stop on a fatal event. An abort frame is not process-exit proof.
             const code = await settledOrNull(handle.exitCode).catch(() => null);
             if (

@@ -2182,6 +2182,70 @@ describe('AzureSandboxApiClient', () => {
     ).rejects.toThrow('invalid exit code');
   });
 
+  it.each([
+    'missing',
+    'exact',
+    'stale',
+  ] as const)('uses only current child proof at a strict timeout (%s)', async (mode) => {
+    const socket = new MockWebSocket();
+    let execId: string | undefined;
+    let stale = false;
+    let reading!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      reading = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { client } = makeClient([], {
+      webSocket: () => {
+        queueMicrotask(() => socket.onopen?.({}));
+        return socket;
+      },
+      fetch: async () => {
+        reading();
+        await gate;
+        return mode === 'missing'
+          ? new Response(null, { status: 404 })
+          : Response.json({ execId, childStarted: true, observedExit: true, exitCode: 7 });
+      },
+    });
+    vi.spyOn(client, 'exec').mockResolvedValue({ stdout: '', stderr: '', exitCode: 0 });
+    const writes = vi.spyOn(client, 'writeFile').mockImplementation(async (_id, path) => {
+      if (path.endsWith('/stop')) throw new Error('Unavailable stop');
+    });
+    const pending = client
+      .execStream('fixture', ['codex', 'exec'], {
+        timeoutMs: 1,
+        onProcessCreated: (identity) => {
+          execId = identity.execId;
+        },
+        assertObservedProcessOwner: (identity) => {
+          expect(identity.execId).toBe(execId);
+          if (stale) throw new Error('Lost owner');
+        },
+      })
+      .next()
+      .catch((err: unknown) => err);
+    await started;
+    socket.emit({ type: 'exit_code', exitCode: 137 });
+    stale = mode === 'stale';
+    release();
+    const result = await pending;
+    expect(result).toMatchObject({
+      code: 'AZURE_SANDBOX_TIMEOUT',
+      execution: {
+        cause: 'timeout',
+        timeoutMs: 1,
+        cleanup: mode === 'exact' ? 'confirmed' : 'failed',
+      },
+    });
+    if (mode === 'exact') expect(result).toHaveProperty('execution.observedExitCode', 7);
+    else expect(result).not.toHaveProperty('execution.observedExitCode');
+    if (mode !== 'missing') expect(writes).toHaveBeenCalledTimes(1); // staging only
+  });
+
   it('fails the exec stream when the socket closes before an exit code', async () => {
     const { client } = makeStreamingClient((socket) => {
       socket.onopen?.({});

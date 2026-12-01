@@ -986,7 +986,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
         const chunk = queue.shift();
         if (chunk) {
           if (timeoutFailure && chunk.exitCode !== undefined) {
-            timedOutExitCode = chunk.exitCode;
+            if (!assertObservedOwner) timedOutExitCode = chunk.exitCode;
             throw timeoutFailure;
           }
           if (identity && chunk.exitCode !== undefined) {
@@ -1034,11 +1034,25 @@ export class AzureSandboxApiClient implements SandboxApiClient {
           this.logger.warn({ err, sandboxId }, 'Failed to terminate timed-out sandbox exec');
         }
         // Keep bytes received during the termination grace period as well.
-        // An actual exit frame is evidence; cleanup's own exit code is not.
+        // In strict mode only the current-owner child receipt is exit evidence.
         let observedExitCode = timedOutExitCode;
         for (const chunk of queue.splice(0)) {
-          if (isObservedExitCode(chunk.exitCode)) observedExitCode = chunk.exitCode;
+          if (!assertObservedOwner && isObservedExitCode(chunk.exitCode))
+            observedExitCode = chunk.exitCode;
           if (chunk.stdout || chunk.stderr) yield { stdout: chunk.stdout, stderr: chunk.stderr };
+        }
+        if (
+          assertObservedOwner &&
+          identity &&
+          cleanup === 'confirmed' &&
+          verifiedChildExit !== null
+        ) {
+          try {
+            assertObservedOwner(identity);
+            observedExitCode = verifiedChildExit;
+          } catch {
+            cleanup = 'failed';
+          }
         }
         Object.assign(timeoutFailure, {
           execution: {

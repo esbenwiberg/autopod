@@ -13,7 +13,12 @@ import { CodexRuntime } from './codex-runtime.js';
 const logger = pino({ level: 'silent' });
 const container = 'fixture-sandbox';
 
-function fixture(proof: string, turn: boolean | 'fatal', withExitFrame = false) {
+function fixture(
+  proof: string,
+  turn: boolean | 'fatal',
+  withExitFrame = false,
+  mode: 'legacy' | 'unqualified' | 'wrong-resource' | 'qualified' = 'qualified',
+) {
   const podId = randomUUID();
   const pod = {
     status: 'running',
@@ -118,9 +123,22 @@ function fixture(proof: string, turn: boolean | 'fatal', withExitFrame = false) 
     // The old PID-only fallback has no available leader proof.
     exitCode: command.join(' ').includes('Untrusted sandbox exec receipt') ? 1 : 0,
   }));
-  const manager = new SandboxContainerManager(client, logger);
+  const qualifiedResource = mode === 'wrong-resource' ? 'different-sandbox' : container;
+  const hasQualification = vi.fn((id: string) => id === qualifiedResource);
+  const manager = new SandboxContainerManager(
+    mode === 'qualified' || mode === 'wrong-resource'
+      ? Object.assign(client, { hasOrdinaryCodexReceiptQualification: hasQualification })
+      : client,
+    logger,
+  );
   vi.spyOn(manager, 'extractDirectoryFromContainer').mockResolvedValue(undefined);
-  const runtime = new CodexRuntime(logger, manager, repo);
+  const runtime = new CodexRuntime(
+    logger,
+    manager,
+    repo,
+    undefined,
+    mode === 'legacy' ? undefined : { requestSandboxExitReceipt: true },
+  );
   const config: SpawnConfig = {
     podId,
     containerId: container,
@@ -136,6 +154,7 @@ function fixture(proof: string, turn: boolean | 'fatal', withExitFrame = false) 
     starts,
     reads,
     stops,
+    hasQualification,
     retries,
     releaseRead,
     suspend: () => runtime.suspend(podId),
@@ -156,6 +175,7 @@ it.each([
   const f = fixture('exact', false);
   const events = await f.run(mode);
   expect(f.starts).toHaveLength(1);
+  expect(f.hasQualification).toHaveBeenCalledExactlyOnceWith(container);
   expect(f.reads).toEqual([f.starts[0]?.replace('/supervisor.py', '/state.json')]);
   expect(f.stops).toEqual([]);
   expect(f.retries.admit).not.toHaveBeenCalled();
@@ -167,6 +187,48 @@ it.each([
       message: expect.stringContaining('without terminal completion'),
     }),
   );
+});
+
+it.each([
+  'spawn',
+  'resume',
+] as const)('leaves unrequested ordinary %s on the legacy stream', async (entry) => {
+  const f = fixture('not-started', false, true, 'legacy');
+  const events = await f.run(entry);
+  expect(f.starts).toEqual([expect.stringMatching(/^\/tmp\/\.autopod-execstream-.*\.sh$/)]);
+  expect(f.reads).toEqual([]);
+  expect(f.stops).toEqual([]);
+  expect(f.hasQualification).not.toHaveBeenCalled();
+  expect(events).toContainEqual(
+    expect.objectContaining({
+      type: 'error',
+      fatal: true,
+      message: expect.stringContaining('without terminal completion'),
+    }),
+  );
+});
+
+it.each([
+  'spawn',
+  'resume',
+] as const)('refuses requested unqualified %s before target dispatch', async (entry) => {
+  const f = fixture('exact', true, true, 'unqualified');
+  await expect(f.run(entry)).rejects.toMatchObject({
+    code: 'SANDBOX_CODEX_EXIT_RECEIPT_UNQUALIFIED',
+  });
+  expect(f.starts).toEqual([]);
+  expect(f.reads).toEqual([]);
+  expect(f.stops).toEqual([]);
+  expect(f.retries.admit).not.toHaveBeenCalled();
+});
+
+it('does not use qualification for a different Sandbox resource', async () => {
+  const f = fixture('exact', true, true, 'wrong-resource');
+  await expect(f.run('spawn')).rejects.toMatchObject({
+    code: 'SANDBOX_CODEX_EXIT_RECEIPT_UNQUALIFIED',
+  });
+  expect(f.hasQualification).toHaveBeenCalledExactlyOnceWith(container);
+  expect(f.starts).toEqual([]);
 });
 
 it('admits only the existing single recovery for a real interrupted turn with exact exit proof', async () => {
