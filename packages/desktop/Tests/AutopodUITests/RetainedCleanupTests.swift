@@ -59,10 +59,10 @@ import Testing
   }
 
   @Test(arguments: [PodStatus.failed, .reviewRequired, .killing, .killed])
-  func retainedCardOpensRecoveryWithoutKillingOrDeleting(status: PodStatus) async throws {
+  func legacyRetainedCardOpensRecoveryWithoutKillingOrDeleting(status: PodStatus) async throws {
     let f = CleanupUIFixture(); defer { f.clean() }
     var pod = f.pod; pod.status = status
-    let host = LaunchComposerHost(SessionCardFinal(pod: pod, actions: f.podActions, density: .compact), width: 485)
+    let host = LaunchComposerHost(SessionCardFinal(pod: pod, actions: f.podActions, density: .compact), width: 485, redesign: false)
     defer {
       for sheet in host.window.sheets { host.window.endSheet(sheet); sheet.close() }
       host.close()
