@@ -2,10 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { PassThrough, Readable } from 'node:stream';
 import { AutopodError, type Pod } from '@autopod/shared';
 import Database from 'better-sqlite3';
+import type Dockerode from 'dockerode';
 import pino from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveLaunchAgentRoute } from '../configuration/agent-route-resolution.js';
 import { resolveLaunch } from '../configuration/launch-resolver.js';
+import { DockerNetworkManager } from '../containers/docker-network-manager.js';
 import { InputBundleStore } from '../inputs/input-bundle-store.js';
 import { createPodRepository } from '../pods/pod-repository.js';
 import { createProviderAccountStore } from '../provider-accounts/provider-account-store.js';
@@ -32,6 +34,7 @@ async function fixture(
   advisor = false,
   withImages = false,
   referenceInputs?: IsolatedReviewerOptions['referenceInputs'],
+  networkOverride?: IsolatedReviewerOptions['network'],
 ) {
   const db = createTestDb();
   databases.push(db);
@@ -138,7 +141,7 @@ async function fixture(
     accounts,
     manager: () => manager,
     image: () => `trusted/reviewer@sha256:${'a'.repeat(64)}`,
-    network,
+    network: networkOverride ?? network,
     logger: pino({ level: 'silent' }),
     readPod: () => pod,
     assertAllowed,
@@ -161,6 +164,7 @@ async function fixture(
     runs,
     service,
     options,
+    restarted: () => new IsolatedReviewer({...options, runs: new ReviewerRunRepository(db)}),
     pod: () => pod,
     assertAllowed,
     execute: service.executor(pod, config, selection.route, advisor ? 'advisor' : 'review'),
@@ -169,6 +173,138 @@ async function fixture(
     },
   };
 }
+
+describe('reviewer network evidence', () => {
+  // Real bounded Docker adapter + reviewer ledger, no Docker socket or DNS.
+  async function bridgeFixture() {
+    const absent = Object.assign(new Error('no such network'), { statusCode: 404 });
+    let exists = false;
+    const remove = vi.fn(async () => {
+      if (!exists) throw absent;
+      exists = false;
+    });
+    const docker = {
+      getNetwork: vi.fn((_name: string) => ({
+        inspect: async () => {
+          throw absent;
+        },
+        remove,
+      })),
+      listNetworks: vi.fn(async () => []),
+      createNetwork: vi.fn(async () => {
+        exists = true;
+        return { id: 'bridge' };
+      }),
+    };
+    const network = new DockerNetworkManager({
+      docker: docker as unknown as Dockerode,
+      logger: pino({ level: 'silent' }),
+    });
+    vi.spyOn(network, 'generateFirewallScript').mockResolvedValue('');
+    const f = await fixture(false, false, false, undefined, network);
+    return { ...f, docker, remove, exists: () => exists };
+  }
+
+  it('keeps definitive Docker subnet refusal after exact removal observes 404', async () => {
+    const f = await bridgeFixture();
+    f.docker.createNetwork.mockRejectedValue(
+      Object.assign(new Error('all predefined address pools have been fully subnetted'), {
+        statusCode: 400,
+        json: { message: 'all predefined address pools have been fully subnetted' },
+      }),
+    );
+    const error = await f.execute({ prompt: 'Review', timeout: 5000 }).catch((e) => e);
+    expect(f.docker.createNetwork).toHaveBeenCalledTimes(2);
+    expect(f.remove).toHaveBeenCalledOnce();
+    expect(f.manager.spawn).not.toHaveBeenCalled();
+    expect.soft(error).toMatchObject({ code: 'HOST_NETWORK_CAPACITY' });
+    expect(f.runs.list('pod')[0]).toMatchObject({
+      state: 'failed',
+      cleanup: 'clean',
+      containerId: null,
+    });
+  });
+
+  it('does not equate an inner timeout and early restart 404 with quiescence', async () => {
+    const f = await bridgeFixture();
+    const gate = deferred();
+    const create = f.docker.createNetwork.getMockImplementation()!;
+    f.docker.createNetwork.mockImplementation(async () => {
+      await gate.promise;
+      return create();
+    });
+    try {
+      vi.stubEnv('AUTOPOD_DOCKER_CALL_TIMEOUT_MS', '30');
+      await expect(f.execute({ prompt: 'Review', timeout: 5000 })).rejects.toMatchObject({
+        code: 'REVIEWER_CLEANUP_UNCONFIRMED',
+      });
+      await f.restarted().recover();
+      expect(f.execute.retryBlocker?.()).toBeTruthy();
+      gate.resolve();
+      await vi.waitFor(() => expect(f.exists()).toBe(true));
+      await f.restarted().recover();
+      // No callback can prove this timed-out Docker request settled.
+      expect(f.execute.retryBlocker?.()).toBeTruthy();
+      expect(f.docker.createNetwork).toHaveBeenCalledOnce();
+      expect(f.manager.spawn).not.toHaveBeenCalled();
+    } finally {
+      gate.resolve();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('does not certify a capacity-like error without Docker refusal evidence', async () => {
+    const f = await bridgeFixture();
+    f.docker.createNetwork.mockRejectedValue(
+      Object.assign(new Error('all predefined address pools have been fully subnetted'), {
+        statusCode: 503,
+      }),
+    );
+    await expect(f.execute({ prompt: 'Review', timeout: 5000 })).rejects.toMatchObject({
+      code: 'REVIEWER_CLEANUP_UNCONFIRMED',
+    });
+    await f.restarted().recover();
+    expect(f.execute.retryBlocker?.()).toBeTruthy();
+    expect(f.manager.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    false,
+    true,
+  ])('holds an outstanding create across 404 and removes its late bridge (early reconcile: %s)', async (earlyReconcile) => {
+    const f = await bridgeFixture();
+    const gate = deferred();
+    const create = f.docker.createNetwork.getMockImplementation()!;
+    f.docker.createNetwork.mockImplementation(async () => {
+      await gate.promise;
+      return create();
+    });
+    const error = await f.execute({ prompt: 'Review', timeout: 150 }).catch((e) => e);
+    expect(error).toMatchObject({ code: 'REVIEWER_CLEANUP_UNCONFIRMED' });
+    const [run] = f.runs.list('pod');
+    expect(run).toMatchObject({ state: 'failed', cleanup: 'uncertain', containerId: null });
+    expect(f.docker.createNetwork).toHaveBeenCalledOnce();
+    expect(f.remove).toHaveBeenCalledOnce();
+    expect(f.execute.retryBlocker?.()).toBeTruthy();
+    if (earlyReconcile && run) {
+      await f.restarted().recover();
+      expect.soft(f.execute.retryBlocker?.()).toBeTruthy();
+      const disposition = await f.service
+        .reconcile('pod', run.id, 'operator', 'fixture only')
+        .catch(() => undefined);
+      expect.soft(disposition?.cleanup).not.toBe('clean');
+      expect.soft(f.execute.retryBlocker?.()).toBeTruthy();
+    }
+    const removesBeforeCreate = f.remove.mock.calls.length;
+    gate.resolve();
+    await vi.waitFor(() => expect(f.remove).toHaveBeenCalledTimes(removesBeforeCreate + 1));
+    expect(f.exists()).toBe(false);
+    expect(f.docker.getNetwork.mock.calls.every(([name]) => name === `autopod-${run?.id}`)).toBe(
+      true,
+    );
+    expect(f.manager.spawn).not.toHaveBeenCalled();
+  });
+});
 
 describe('isolated reviewer execution', () => {
   it('runs one packet-only review after parent exit with a current qualification claim', async () => {
