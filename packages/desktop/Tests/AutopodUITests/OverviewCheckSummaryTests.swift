@@ -240,6 +240,35 @@ import Testing
         #expect(!host.containsText("Restore the original import path and cover it"))
     }
 
+    @Test(arguments: [true, false])
+    func activeTimeSurvivesReprovisioning(redesign: Bool) async throws {
+        let fixture = try OverviewFixture(milestones: false, validation: false)
+        func setActiveTime(_ time: PodActiveTimeResponse?) {
+            fixture.pod.fleetDisplay = .init(repository: .init(kind: "empty"), activeTime: time)
+        }
+        setActiveTime(.init(elapsedMs: 3_000_000))
+        fixture.pod.status = .provisioning
+        fixture.pod.startedAt = .now  // The new provisioning attempt resets this timestamp.
+        let host = LaunchComposerHost(OverviewFixtureView(fixture: fixture), width: 1150, height: 950, redesign: redesign)
+        defer { host.close() }
+        try await host.wait { host.containsText("Active time") && host.containsText("50m") }
+        #expect(!host.containsText("Duration"))
+
+        fixture.pod.status = .running
+        let since = Date.now.addingTimeInterval(-150).ISO8601Format()
+        setActiveTime(.init(elapsedMs: 3_000_000, activeSince: since))
+        try await host.wait { host.containsText("52m") }
+
+        fixture.pod.status = .paused
+        setActiveTime(.init(elapsedMs: 3_180_000))
+        try await host.wait { host.containsText("53m") }
+        #expect(!host.containsText("52m"))
+
+        setActiveTime(nil)
+        try await host.wait { host.containsText("Not recorded") }
+        #expect(!host.containsText("53m"))
+    }
+
     @Test func failingFactsStayInLowerValidationDetailWithoutStoredHistory() async throws {
         let fixture = try OverviewFixture(milestones: false, validation: false)
         fixture.pod.validationChecks = ValidationChecks(smoke: true, factValidation: false)

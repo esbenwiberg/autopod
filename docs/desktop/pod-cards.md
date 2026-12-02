@@ -35,13 +35,17 @@ per minute without loading event history for each card.
 pods with retained history, or older daemon responses show `Active —` when timing
 coverage is missing. Existing pod age is never relabeled as active time. A stale
 open interval received ahead of a non-active status refresh also shows unavailable
-until the authoritative projection arrives. The legacy desktop card/detail
-elapsed-time displays are unchanged; this metric applies to redesigned fleet cards.
+until the authoritative projection arrives. Pod detail Overview (in both layouts)
+shows this same metric as **Active time**, or **Not recorded** when unavailable.
+Reprovisioning for a retry does not reset it. Other legacy elapsed-time displays
+are unchanged.
 
 ## Verification
 
 Regression coverage lives in `pod-active-time.test.ts`, pod route tests and
-`DesktopCardPresentationTests.swift`. Tests cover interval accumulation,
+`DesktopCardPresentationTests.swift`. `OverviewCheckSummaryTests.swift` verifies
+that both Overview layouts retain the prior total through reprovisioning and
+show unavailable timing without falling back to age. Tests cover interval accumulation,
 non-active states, repeated updates, rollback, deletion, unavailable history,
 older transport decoding, profile IDs, repository names, adaptive text contrast,
 and native rendering at 250/420-point widths in both appearances.

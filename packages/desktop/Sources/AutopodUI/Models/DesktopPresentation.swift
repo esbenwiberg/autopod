@@ -111,26 +111,30 @@ extension Pod {
         return name.isEmpty || opaque ? model : "\(name) · \(model)"
     }
 
-    /// Recorded running/validating state time. Never infer missing history from pod age.
     func desktopActiveDuration(at date: Date) -> String {
+        "Active \(desktopActiveDurationValue(at: date) ?? "—")"
+    }
+
+    /// Recorded running/validating state time. Never infer missing history from pod age.
+    func desktopActiveDurationValue(at date: Date) -> String? {
         guard let time = fleetDisplay?.activeTime, time.elapsedMs.isFinite, time.elapsedMs >= 0 else {
-            return "Active —"
+            return nil
         }
         var seconds = time.elapsedMs / 1000
         if let since = time.activeSince {
             // A status event may arrive ahead of the refreshed timing projection.
             guard status == .running || status == .validating,
                   let start = (try? Date(since, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
-                    ?? (try? Date(since, strategy: .iso8601)), start <= date else { return "Active —" }
+                    ?? (try? Date(since, strategy: .iso8601)), start <= date else { return nil }
             seconds += date.timeIntervalSince(start)
         }
         // Bound conversion even when talking to a malformed/older daemon.
-        guard seconds.isFinite, seconds < Double(Int.max / 1000) else { return "Active —" }
+        guard seconds.isFinite, seconds < Double(Int.max / 1000) else { return nil }
         let minutes = Int(seconds / 60)
-        if seconds == 0 { return "Active 0m" }
-        if minutes == 0 { return "Active <1m" }
-        if minutes < 60 { return "Active \(minutes)m" }
-        return "Active \(minutes / 60)h \(minutes % 60)m"
+        if seconds == 0 { return "0m" }
+        if minutes == 0 { return "<1m" }
+        if minutes < 60 { return "\(minutes)m" }
+        return "\(minutes / 60)h \(minutes % 60)m"
     }
 
     var desktopRepositoryPlaceholder: String {
