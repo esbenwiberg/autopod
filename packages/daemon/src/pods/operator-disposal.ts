@@ -463,6 +463,12 @@ export function createOperatorDisposal(deps: {
     return promise;
   }
   return {
+    isRestartIdle(id: string): boolean {
+      return (
+        deps.isSandboxIdle?.(id) === true &&
+        ![...flights.keys()].some((key) => key.startsWith(id + ':'))
+      );
+    },
     submit(id: string, request: OperatorDisposalRequest, actor: OperatorActor) {
       if (actor.type !== 'human')
         throw new AutopodError('Authenticated operator required', 'UNAUTHORIZED', 401);

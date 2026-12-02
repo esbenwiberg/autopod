@@ -9,6 +9,7 @@ import re
 import socket
 import sqlite3
 import stat
+import struct
 import sys
 
 
@@ -20,6 +21,7 @@ KNOWN = set(BLOCKING + "research_ready queued failed complete handoff killed".sp
 DOCKER_ID = re.compile(r"[a-f0-9]{64}")
 ENGINE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9:._-]{0,255}")
 POD_ID = re.compile(r"[a-zA-Z0-9_-]{1,128}")
+SANDBOX_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 MAX_BODY = 8 * 1024 * 1024
 
 
@@ -28,6 +30,10 @@ class Refusal(Exception):
 
 
 class DrainRefusal(Refusal):
+    pass
+
+
+class AzureRunning(Refusal):
     pass
 
 
@@ -272,7 +278,7 @@ UNSUPPORTED = {
 }
 
 
-def check_profile(db, pod):
+def check_profile(db, pod, target="local"):
     snapshot = db.execute("SELECT digest,payload FROM pod_launch_snapshots WHERE pod_id=?",
                           (pod["id"],)).fetchone()
     if snapshot or pod["launch_config_digest"] is not None:
@@ -283,7 +289,7 @@ def check_profile(db, pod):
         require(launch["digest"] == snapshot["digest"]
                 and launch["intent"] == "task" and launch["worker"] is None
                 and "derivation" not in launch and launch["requiredSidecarIds"] == []
-                and launch["execution"]["target"] == execution["target"] == "local"
+                and launch["execution"]["target"] == execution["target"] == target
                 and execution["sidecars"] == {}, "unsupported launch snapshot topology")
     else:
         # Legacy execution settings can still come from the live profile.
@@ -299,18 +305,20 @@ def check_profile(db, pod):
             raise Refusal("unsupported legacy profile inheritance")
         frozen = object_of(pod["profile_snapshot"])
         require(frozen["name"] == pod["profile_name"]
-                and frozen["executionTarget"] in (None, "local") and frozen["testPipeline"] is None,
+                and frozen["executionTarget"] in ((None, target) if target == "local" else (target,))
+                and frozen["testPipeline"] is None,
                 "legacy profile snapshot has unsupported topology")
 
 
-def execution_claims(db, pod, engine):
+def disposal_fence(db, pod, target):
     pid, generation, cid = (pod[key] for key in ("id", "lifecycle_generation", "container_id"))
-    require(pod["execution_target"] == "local" and pod["agent_mode"] == "auto"
+    id_pattern = DOCKER_ID if target == "local" else SANDBOX_ID
+    require(pod["execution_target"] == target and pod["agent_mode"] == "auto"
             and pod["output_mode"] == "pr" and pod["output_target"] in ("pr", "branch")
             and isinstance(pod["worktree_path"], str) and pod["worktree_path"].startswith("/")
             and isinstance(pod["branch"], str) and pod["branch"] and isinstance(cid, str)
-            and DOCKER_ID.fullmatch(cid) and type(generation) is int and generation >= 0,
-            "unsupported local task or missing exact container identity")
+            and id_pattern.fullmatch(cid) and type(generation) is int and generation >= 0,
+            "unsupported task or missing exact container identity")
     task = db.execute("""
         SELECT e.task_id,e.execution_id FROM task_executions e JOIN logical_tasks t ON t.id=e.task_id
         WHERE e.pod_id=? AND t.root_pod_id=e.pod_id AND e.parent_pod_id IS NULL
@@ -339,6 +347,7 @@ def execution_claims(db, pod, engine):
                 and actor["userId"].strip() and intent["accepted_at"]
                 and subject.get("scope") == "exact-pod-unpublished-resources"
                 and subject.get("id") == pid and subject.get("lifecycle_generation") == generation
+                and type(subject["lifecycle_generation"]) is int
                 and all(key in subject and subject[key] == pod[key] for key in
                         ("status", "container_id", "execution_target", "worktree_path", "branch")),
                 "operator disposal does not bind the current exact human subject")
@@ -351,9 +360,17 @@ def execution_claims(db, pod, engine):
     for key, empty in (("depends_on_pod_ids", []), ("require_sidecars", []),
                        ("sidecar_container_ids", {}), ("test_run_branches", [])):
         require(pod[key] is None or decode(pod[key]) == empty, "unsupported topology in " + key)
-    check_profile(db, pod)
+    check_profile(db, pod, target)
     for reason, query in UNSUPPORTED.items():
+        if target == "sandbox" and reason == "sandbox wakeup":
+            continue  # Azure checks settled historical exact claims below.
         require(db.execute("SELECT 1 FROM " + query + " LIMIT 1", {"pod": pid}).fetchone() is None, reason)
+    return task, keys
+
+
+def execution_claims(db, pod, engine):
+    pid, generation, cid = (pod[key] for key in ("id", "lifecycle_generation", "container_id"))
+    task, keys = disposal_fence(db, pod, "local")
 
     ids = {cid}
     engine_bound = set()
@@ -451,6 +468,228 @@ def execution_claims(db, pod, engine):
     return ids
 
 
+def bounded_rows(db, sql, bindings):
+    rows = db.execute(sql + " LIMIT 65", bindings).fetchall()
+    require(len(rows) < 65, "too many Azure execution claims")
+    return rows
+
+
+def azure_claims(db, pod):
+    task, requests = disposal_fence(db, pod, "sandbox")
+    pid, generation, cid = (pod[key] for key in ("id", "lifecycle_generation", "container_id"))
+    require(generation > 0, "Azure lifecycle generation unavailable")
+    keys = {"pod": pid, "task": task["task_id"], "execution": task["execution_id"]}
+    unsupported = (
+        "retained_task_executions WHERE task_id=:task AND pod_id<>:pod",
+        """retained_pods WHERE id<>:pod AND (
+           linked_pod_id=:pod OR fix_pod_id=:pod OR depends_on_pod_id=:pod OR
+           EXISTS(SELECT 1 FROM json_each(depends_on_pod_ids) WHERE value=:pod))""",
+        "managed_sandbox_allocations WHERE pod_id=:pod",
+        "delivery_cleanup_holds WHERE pod_id=:pod",
+        """delivery_intents WHERE (pod_id=:pod OR task_id=:task)
+           AND state IN ('creating','uncertain')""",
+        "validation_recovery_intents WHERE pod_id=:pod OR task_id=:task",
+        "validation_recovery_budgets WHERE pod_id=:pod OR task_id=:task",
+        """pod_finalizations WHERE pod_id=:pod AND
+           (agent_settled_at IS NULL OR phase IN ('running','preserving','finalizing'))""",
+        """source_publication_resources r JOIN source_publication_intents i ON i.id=r.intent_id
+           WHERE i.pod_id=:pod AND r.container_id IS NOT NULL""",
+        "retained_finalization_resources WHERE pod_id=:pod",
+    )
+    for query in unsupported:
+        require(db.execute("SELECT 1 FROM " + query + " LIMIT 1", keys).fetchone() is None,
+                "unsupported or unresolved Azure allocation or operation")
+    observed = {}
+    for row in bounded_rows(db, "SELECT resource_key,sandbox_id FROM sandbox_compute_cost WHERE pod_id=:pod", keys):
+        sid = row["sandbox_id"]
+        binding = decode(row["resource_key"])
+        require(isinstance(binding, list) and len(binding) == 2 and binding[1] == sid
+                and SANDBOX_ID.fullmatch(sid) and sid not in observed, "invalid or conflicting Azure resource key")
+        observed[sid] = binding[0]
+    require(cid in observed and len(observed) <= 32, "current Azure allocation lacks a bounded exact scope")
+    scope = observed[cid]
+    scope_fields = decode(scope)
+    require(isinstance(scope_fields, list) and len(scope_fields) == 4
+            and all(isinstance(part, str) and part for part in scope_fields)
+            and all(value == scope for value in observed.values()), "unknown or conflicting historical Azure scope")
+    ids = set(observed)
+    claimed = {cid: generation}
+    workers = {}
+
+    def claim(sid, at_generation):
+        claimed[sid] = min(claimed.get(sid, at_generation), at_generation)
+
+    for row in bounded_rows(db, "SELECT * FROM task_agent_runs WHERE pod_id=:pod", keys):
+        resource = object_of(row["binding"])["resource"]
+        require(row["ended_at"] and row["outcome"] in ("completed", "failed", "paused", "stopped")
+                and 0 < row["generation"] <= generation and resource["executionTarget"] == "sandbox"
+                and resource["containerId"] in ids, "open or unbound Azure worker run")
+        claim(resource["containerId"], row["generation"])
+        workers[row["id"]] = row["generation"]
+
+    dispatches = {}
+    for row in bounded_rows(db, """SELECT d.*,r.result
+        FROM validation_dispatches d LEFT JOIN validation_dispatch_results r ON r.dispatch_id=d.id
+        WHERE d.pod_id=:pod OR d.task_id=:task""", keys):
+        binding = object_of(row["binding"])
+        result = object_of(row["result"])
+        require(result.get("podId") == pid and result.get("overall") in ("pass", "fail")
+                and isinstance(result.get("timestamp"), str) and result["timestamp"]
+                and row["task_id"] == binding["taskId"] == task["task_id"]
+                and row["pod_id"] == binding["podId"] == pid
+                and 0 < row["generation"] == binding["generation"] <= generation
+                and row["admission_id"] == binding["admissionId"] and row["cycle"] == binding["cycle"]
+                and binding["executionTarget"] == "sandbox" and binding["resourceScope"] == scope
+                and binding["containerId"] in ids and binding["worktreePath"] == pod["worktree_path"],
+                "open or unbound Azure validation dispatch")
+        dispatches[row["admission_id"]] = (row["generation"], binding["containerId"])
+        claim(binding["containerId"], row["generation"])
+    for row in bounded_rows(db, """SELECT i.*,r.intent_id AS result_id FROM validation_source_intents i
+        LEFT JOIN validation_source_results r ON r.intent_id=i.id WHERE i.pod_id=:pod""", keys):
+        binding = object_of(row["binding"])
+        require(row["result_id"] and row["generation"] == binding["generation"]
+                and binding["podId"] == pid and binding["taskId"] == task["task_id"]
+                and binding["executionTarget"] == "sandbox" and binding["worktreePath"] == pod["worktree_path"]
+                and dispatches.get(binding["admissionId"]) == (row["generation"], binding["containerId"]),
+                "open or unbound Azure validation source claim")
+    startups = set()
+    for row in bounded_rows(db, """SELECT * FROM task_retry_attempts
+        WHERE pod_id=:pod OR task_id=:task OR execution_id=:execution""", keys):
+        require(row["pod_id"] == pid and row["task_id"] == task["task_id"]
+                and row["execution_id"] == task["execution_id"] and 0 < row["generation"] <= generation
+                and row["ended_at"], "open or conflicting Azure admission")
+        if row["stage"] == "validation" and row["started_at"]:
+            require(row["outcome"] in ("pass", "nonretryable", "transient", "cancelled")
+                    and dispatches.pop(row["id"], (None, None))[0] == row["generation"],
+                    "started Azure validation admission has no settled exact dispatch")
+        elif row["stage"] == "sandbox_startup" and row["started_at"]:
+            require(row["outcome"] == "pass" and row["generation"] not in startups,
+                    "Azure startup admission has an uncertain or ambiguous allocation")
+            startups.add(row["generation"])
+        elif row["stage"] == "worker":
+            require(row["outcome"] in ("pass", "nonretryable", "transient", "cancelled")
+                    and workers.pop(row["id"], None) == row["generation"],
+                    "Azure worker admission has no settled exact run")
+        else:
+            require(row["outcome"] in ("pass", "nonretryable", "transient", "cancelled")
+                    and row["stage"] in ("validation", "sandbox_startup", "codex_interruption"),
+                    "unsupported Azure admission")
+    require(not dispatches, "Azure validation dispatch has no settled owning admission")
+    require(not workers, "Azure worker run has no settled owning admission")
+    require(set(claimed) == ids and set(claimed.values()) == startups and len(ids) == len(startups),
+            "Azure allocations and successful startup admissions do not bind one-to-one")
+    marked = set()
+    for row in bounded_rows(db, """SELECT a.*,f.kind,f.evidence,r.attempt_id AS create_reply
+        FROM retained_allocation_attempts a
+        LEFT JOIN retained_allocation_facts f ON f.attempt_id=a.id AND f.kind<>'create-reply'
+        LEFT JOIN retained_allocation_facts r ON r.attempt_id=a.id AND r.kind='create-reply'
+        WHERE a.pod_id=:pod OR a.task_id=:task OR a.execution_id=:execution""", keys):
+        # The Docker allocation inventory records this marker before ordinary
+        # Azure provisioning. The independently owned startup accounts for it.
+        require(row["pod_id"] == pid and row["task_id"] == task["task_id"]
+                and row["execution_id"] == task["execution_id"] and row["generation"] in startups
+                and row["generation"] not in marked
+                and row["recovery_id"] is None and row["role"] == "unsupported"
+                and row["locator"] == "provisioning" and row["kind"] == "unverified"
+                and row["create_reply"] is None
+                and object_of(row["evidence"]) == {"detail": "unsupported-provisioning-topology"},
+                "unsupported or unresolved Azure allocation journal")
+        marked.add(row["generation"])
+
+    for row in bounded_rows(db, "SELECT * FROM operator_disposal_events WHERE pod_id=:pod", keys):
+        require(row["request_key"] in requests, "unbound Azure disposal evidence")
+        evidence = object_of(row["evidence"])
+        if row["kind"] == "sandbox-execution-closed":
+            # A receipt is only a historical reference. Every ID still needs
+            # independent durable custody and a new exact GET.
+            historical = evidence["sandboxIds"]
+            require(evidence["scope"] == scope and isinstance(historical, list)
+                    and bool(historical) and set(historical) <= ids, "unbound Azure disposal receipt target")
+        else:
+            require(row["kind"] == "diagnostic", "conflicting Azure disposal operation")
+
+    keys["ids"] = json.dumps(sorted(ids))
+    for row in bounded_rows(db, """SELECT * FROM sandbox_wakeup_intents
+        WHERE pod_id=:pod OR sandbox_id IN (SELECT value FROM json_each(:ids))""", keys):
+        require(row["pod_id"] == pid and row["sandbox_id"] in ids and row["ended_at"]
+                and decode(row["resource_key"]) == [scope, row["sandbox_id"]],
+                "open or conflicting Azure wake claim")
+    require(db.execute("""WITH ids AS (SELECT value FROM json_each(:ids))
+        SELECT 1 FROM retained_pods WHERE id<>:pod AND container_id IN ids
+        UNION ALL SELECT 1 FROM retained_pods p,json_each(p.sidecar_container_ids) WHERE value IN ids
+        UNION ALL SELECT 1 FROM sandbox_compute_cost WHERE pod_id<>:pod AND sandbox_id IN ids
+        UNION ALL SELECT 1 FROM managed_sandbox_allocations WHERE pod_id<>:pod AND sandbox_id IN ids
+        UNION ALL SELECT 1 FROM retained_task_agent_runs WHERE pod_id<>:pod
+            AND json_extract(binding,'$.resource.containerId') IN ids
+        UNION ALL SELECT 1 FROM validation_dispatches WHERE pod_id<>:pod
+            AND json_extract(binding,'$.containerId') IN ids
+        UNION ALL SELECT 1 FROM retained_finalization_resources WHERE container_id IN ids
+        UNION ALL SELECT 1 FROM retained_allocation_facts f JOIN retained_allocation_attempts a
+            ON a.id=f.attempt_id WHERE json_extract(f.evidence,'$.id') IN ids
+        UNION ALL SELECT 1 FROM source_publication_resources WHERE container_id IN ids
+        UNION ALL SELECT 1 FROM validation_source_intents WHERE pod_id<>:pod
+            AND json_extract(binding,'$.containerId') IN ids
+        UNION ALL SELECT 1 FROM isolated_reviewer_runs WHERE container_id IN ids
+        UNION ALL SELECT 1 FROM managed_validations WHERE container_id IN ids
+        UNION ALL SELECT 1 FROM sandbox_recovery_requests WHERE sandbox_id IN ids
+        UNION ALL SELECT 1 FROM retained_checkpoint_recoveries WHERE container_id IN ids
+        UNION ALL SELECT 1 FROM artifact_checks_recoveries WHERE container_id IN ids
+        UNION ALL SELECT 1 FROM stalled_worker_recoveries WHERE container_id IN ids
+        UNION ALL SELECT 1 FROM external_delivery_observations WHERE sandbox_id IN ids
+        UNION ALL SELECT 1 FROM delivery_cleanup_holds WHERE container_id IN ids
+        LIMIT 1""", keys).fetchone() is None, "foreign or auxiliary Azure resource claim")
+    return scope, sorted(ids)
+
+
+def azure_idle(db, pod, db_path, pid, drain):
+    # Older releases have no daemon-owned read path. Keep a named blocker.
+    address = db_path.parent / ".hosted-restart" / (pid + ".sock")
+    require(address.is_socket(), "compatible live Azure restart observer unavailable")
+    scope, ids = azure_claims(db, pod)
+    with socket.socket(socket.AF_UNIX) as provider:
+        provider.settimeout(13)
+        provider.connect(str(address))
+        credentials = provider.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        peer, uid, _ = struct.unpack("3i", credentials)
+        require(str(peer) == pid and uid == os.geteuid(), "Azure observer is not the live daemon")
+        request = {"podId": pod["id"], "generation": pod["lifecycle_generation"],
+                   "scope": scope, "ids": ids, "drain": drain}
+        provider.sendall(json.dumps(request).encode() + b"\n")
+        with provider.makefile("rb") as response:
+            raw = response.readline(MAX_BODY + 1)
+    require(raw.endswith(b"\n"), "incomplete Azure observation")
+    evidence = decode(raw)
+    require(isinstance(evidence, dict) and evidence.get("version") == 1,
+            "fresh exact Azure idle evidence unavailable")
+    inventory, exact = evidence["inventory"], evidence["exact"]
+    require(isinstance(inventory, list) and len(inventory) <= 4096 and isinstance(exact, list)
+            and len(exact) == len(ids), "incomplete Azure inventory or exact observations")
+    states = {}
+    for entry in exact:
+        sid = entry["id"]
+        require(sid in ids and sid not in states and entry["state"] in ("stopped", "absent", "running", "unknown"),
+                "exact Azure state or ownership is unverified")
+        states[sid] = entry["state"]
+    if "running" in states.values():
+        raise AzureRunning("exact Azure execution is running")
+    require("unknown" not in states.values(), "exact Azure state or ownership is unverified")
+    listed = set()
+    for entry in inventory:
+        sid, owner, managed_by, state = (entry[key] for key in ("id", "owner", "managedBy", "state"))
+        require(SANDBOX_ID.fullmatch(sid) and sid not in listed
+                and all(field is None or (isinstance(field, str) and field)
+                        for field in (owner, managed_by, state)), "malformed Azure inventory")
+        listed.add(sid)
+        require(managed_by != "autopod" or bool(owner), "unattributed Autopod sandbox")
+        if owner == pod["id"] or sid in states:
+            if owner == pod["id"] and managed_by == "autopod" and state == "Running":
+                raise AzureRunning("Azure inventory shows owned running execution")
+            require(states.get(sid) == "stopped" and owner == pod["id"] and managed_by == "autopod"
+                    and state in (None, "Stopped", "Suspended"),
+                    "extra, foreign or conflicting Azure sandbox in provider inventory")
+    return True
+
+
 def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_holds=""):
     require(phase in ("preflight", "post-drain", "switch"), "unknown gate phase")
     if not drain and phase != "preflight":
@@ -481,12 +720,22 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_h
         require(len(reviews) <= 64, "too many review pods for a bounded qualification")
         require(not expected_reviews or set(expected_reviews.split(",")) <= {p["id"] for p in reviews},
                 "API and live database disagree on review pods")
-        candidates = []
+        candidates, azure_verified = [], []
         for pod in reviews:
+            require(POD_ID.fullmatch(pod["id"]), "malformed review pod ID")
             require(pod["execution_target"] in ("sandbox", "local"), "unknown review execution target")
-            # The disposal qualification below is Docker-only. A retained Azure
-            # sandbox is a known blocker, not an unknown fleet and not idle proof.
-            if pod["execution_target"] == "local" and db.execute("""
+            if pod["execution_target"] == "sandbox":
+                try:
+                    if azure_idle(db, pod, db_path, pid, drain):
+                        azure_verified.append(pod["id"])
+                        continue
+                except (Refusal, KeyError, TypeError, ValueError, OSError, sqlite3.Error) as error:
+                    reason = str(error) if isinstance(error, Refusal) else "observer or durable evidence unavailable"
+                    if forced_holds and isinstance(error, AzureRunning):
+                        raise Refusal(f'{pod["id"]}: {reason}') from error
+                    print(f'Azure qualification refused for {pod["id"]}: {reason}', file=sys.stderr)
+                blockers.append(pod)
+            elif db.execute("""
                 SELECT 1 FROM operator_disposal_intents WHERE pod_id=? OR
                 task_id=(SELECT task_id FROM task_executions WHERE pod_id=?) LIMIT 1""",
                           (pod["id"], pod["id"])).fetchone():
@@ -500,7 +749,6 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_h
             require(identity[1] == len(inventory), "Docker inventory count conflicts with engine info")
             claimed = set()
             for pod in candidates:
-                require(POD_ID.fullmatch(pod["id"]), "malformed pod ID")
                 try:
                     ids = execution_claims(db, pod, identity[0][2])
                     require(not ids & claimed, "conflicting container claims across review pods")
@@ -532,6 +780,8 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_h
                 raise DrainRefusal("deployment drain expired before restart")
         require(db.execute("PRAGMA data_version").fetchone()[0] == version,
                 "database changed during qualification")
+        for pod_id in sorted(azure_verified):
+            print(f"Azure qualification verified for {pod_id}", file=sys.stderr)
         require(len(blockers) <= 64, "too many restart blockers for a bounded observation")
         for pod in sorted(blockers, key=lambda row: row["id"]):
             require(POD_ID.fullmatch(pod["id"]) and pod["execution_target"] in ("local", "sandbox"),

@@ -241,8 +241,8 @@ api_active_count() {
     python3 "$RESTART_SAFETY_PY" api
 }
 
-# Stream the checked-out helper over Run Command. The live release need only
-# have the existing schema. No files are installed or copied into its tree.
+# Stream the checked-out helper over Run Command. The Azure exception also
+# needs the private read-only observer from the running daemon.
 restart_safety_command() {
   local review_ids="$1" drain="$2" phase="$3"
   printf '%s\n' "
@@ -274,7 +274,7 @@ restart_safety
         /^RESTART_SAFETY=[0-9]+$/ { n++; sub(/^RESTART_SAFETY=/, ""); count=$0 }
         END { if (n == 1) print count; else print "?" }')"
     if [ "$count" != '?' ]; then
-      printf '%s\n' "$raw" | awk '/^Restart blocker: /' >&2
+      printf '%s\n' "$raw" | awk '/^Restart blocker: |^Azure qualification /' >&2
       printf '%s\n' "$count"
       return
     fi
@@ -297,7 +297,7 @@ active_count() {
   if [[ "$count" =~ ^[0-9]+$ ]]; then
     if [ -n "$FORCED_HOLDS" ] && [ "$count" != 0 ]; then vm_db_active_count ""; else echo "$count"; fi
   elif [[ "$count" =~ ^review:[a-zA-Z0-9_,\-]+$ ]]; then
-    note "checking review-held pods against the live VM DB and Docker engine" >&2
+    note "checking review-held pods against the live VM DB and configured execution backends" >&2
     vm_db_active_count "${count#review:}"
   else
     note "WARN: daemon pod observation unavailable or incomplete — falling back to VM DB count" >&2

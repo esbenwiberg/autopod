@@ -27,6 +27,7 @@ export function createControlOperationRegistry(
           typeof value !== 'function' ||
           key === 'submitOperatorDisposal' ||
           key === 'observeOperatorDisposal' ||
+          key === 'isHostedRestartIdle' ||
           key === 'recoverStalledWorker' ||
           key === 'prepareSavedWorkDraft' ||
           key === 'confirmSavedWorkDraft' ||

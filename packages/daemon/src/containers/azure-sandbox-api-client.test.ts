@@ -3303,6 +3303,53 @@ describe('AzureSandboxApiClient', () => {
     expect(requests.map((request) => request.init?.method)).toEqual(['GET', 'GET', 'GET', 'GET']);
   });
 
+  it('reads restart inventory and exact targets without recording lifecycle evidence', async () => {
+    const id = '10000000-0000-0000-0000-000000000001';
+    const podId = 'inventory-held';
+    const labels = { managedBy: 'autopod', podId };
+    const stopped = { id, state: 'Stopped', labels };
+    const observeCompute = vi.fn();
+    const { client, requests } = makeClient(
+      [
+        { status: 200, body: { value: [] } },
+        { status: 200, body: stopped },
+        { status: 404, body: { title: 'SandboxNotFound', status: 404 } },
+        { status: 404, body: { title: 'SandboxGroupNotFound', status: 404 } },
+        { status: 404, body: {} },
+        { status: 200, body: { ...stopped, id: 'foreign-sandbox' } },
+        { status: 200, body: { ...stopped, labels: { ...labels, podId: 'foreign-owner' } } },
+        { status: 200, body: { ...stopped, state: 'Starting' } },
+        { status: 200, body: { ...stopped, state: 'Running' } },
+        { status: 200, body: { ...stopped, properties: { state: 'Running' } } },
+        { status: 200, body: { value: [], nextLink: 'https://example.invalid/next' } },
+        { status: 403, body: { title: 'Forbidden' } },
+      ],
+      { observeCompute },
+    );
+    const signal = new AbortController().signal;
+    await expect(
+      new SandboxContainerManager(client, logger).observeHostedRestart(podId, [id], signal),
+    ).resolves.toEqual({ inventory: [], exact: [{ id, state: 'stopped' }] });
+    await expect(client.observeRestartSandbox(id, podId, signal)).resolves.toBe('absent');
+    for (let count = 0; count < 5; count++)
+      await expect(client.observeRestartSandbox(id, podId, signal)).resolves.toBe('unknown');
+    await expect(client.observeRestartSandbox(id, podId, signal)).resolves.toBe('running');
+    await expect(client.observeRestartSandbox(id, podId, signal)).rejects.toThrow('Conflicting');
+    await expect(client.listSandboxes({ requireComplete: true, signal })).rejects.toThrow(
+      'Complete',
+    );
+    await expect(client.observeRestartSandbox(id, podId, signal)).rejects.toThrow();
+    expect(observeCompute).not.toHaveBeenCalled();
+    expect(requests).toHaveLength(12);
+    expect(requests.every(({ init }) => init?.method === 'GET' && init.redirect === 'error')).toBe(
+      true,
+    );
+    expect(new URL(requests[0]!.url).pathname).toMatch(
+      /\/sandboxGroups\/autopod-spike\/sandboxes$/,
+    );
+    expect(new URL(requests[1]!.url).pathname).toMatch(new RegExp(`/sandboxes/${id}$`));
+  });
+
   it('treats existing directories as successful mkdirs', async () => {
     const { client, requests } = makeClient([
       { status: 409, body: { title: 'FileAlreadyExists', detail: 'directory already exists' } },

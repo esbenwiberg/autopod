@@ -152,6 +152,7 @@ export interface AzureSandboxApiClientConfig {
   assertReleaseAllowed?: (sandboxId: string) => void;
   assertStopAllowed?: (sandboxId: string) => void;
   assertWakeAllowed?: (sandboxId: string) => void;
+  assertCreateAllowed?: (podId: string) => void;
   /**
    * Retry/backoff for the Azure Sandboxes data-plane rate limiter (HTTP 429,
    * 600 req/min). The platform returns `retryAfterSeconds`; we honor it (clamped
@@ -205,6 +206,43 @@ interface SandboxListResponse {
   value?: SandboxResponse[];
   items?: SandboxResponse[];
   sandboxes?: SandboxResponse[];
+}
+
+function isExactSandboxNotFound(body: unknown): boolean {
+  return (
+    typeof body === 'object' &&
+    body !== null &&
+    'title' in body &&
+    body.title === 'SandboxNotFound' &&
+    'status' in body &&
+    body.status === 404
+  );
+}
+
+function assertConsistentRestartDescriptor(sandbox: SandboxResponse): void {
+  const { labels, state, properties } = sandbox;
+  const validLabels = (value: Record<string, string> | undefined) =>
+    value === undefined ||
+    (value !== null &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      ['managedBy', 'podId', 'savedHostRequest', 'executionSpecDigest'].every(
+        (key) => value[key] === undefined || typeof value[key] === 'string',
+      ));
+  if (
+    !validLabels(labels) ||
+    !validLabels(properties?.labels) ||
+    (state !== undefined && typeof state !== 'string') ||
+    (properties?.state !== undefined && typeof properties.state !== 'string') ||
+    (labels &&
+      properties?.labels &&
+      ['managedBy', 'podId', 'savedHostRequest', 'executionSpecDigest'].some(
+        (key) => labels[key] !== properties.labels?.[key],
+      )) ||
+    (state !== undefined && properties?.state !== undefined && state !== properties.state)
+  ) {
+    throw new Error('Conflicting Azure sandbox identity or state');
+  }
 }
 
 interface ExecResponse {
@@ -266,6 +304,8 @@ export class AzureSandboxApiClient implements SandboxApiClient {
   private readonly assertReleaseAllowed?: (sandboxId: string) => void;
   private readonly assertStopAllowed?: (sandboxId: string) => void;
   private readonly assertWakeAllowed?: (sandboxId: string) => void;
+  private readonly assertCreateAllowed?: (podId: string) => void;
+  private readonly creating = new Map<string, number>();
   private readonly retryMaxAttempts: number;
   private readonly retryMaxDelayMs: number;
   private readonly retryBaseDelayMs: number;
@@ -315,6 +355,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     this.assertReleaseAllowed = config.assertReleaseAllowed;
     this.assertStopAllowed = config.assertStopAllowed ?? config.assertReleaseAllowed;
     this.assertWakeAllowed = config.assertWakeAllowed;
+    this.assertCreateAllowed = config.assertCreateAllowed;
     this.retryMaxAttempts = config.retry?.maxAttempts ?? 6;
     this.retryMaxDelayMs = config.retry?.maxDelayMs ?? 30_000;
     this.retryBaseDelayMs = config.retry?.baseDelayMs ?? 1000;
@@ -362,13 +403,22 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     label?: string,
   ): Promise<string> {
     if (options.managedSpecDigest) managedDigestLabel(options.managedSpecDigest);
-    await this.ensureSandboxGroup();
-    const diskImage = this.config.readyDiskImageId
-      ? await this.requireReadyDiskImage(options.image, this.config.readyDiskImageId)
-      : await this.ensureDiskImage(options.image);
-    const diskImageId = requiredId(diskImage, 'disk image');
-    const sandbox = await this.createSandboxFromDiskImage(diskImageId, options, custody, label);
-    return requiredId(sandbox, 'sandbox');
+    const { podId } = options;
+    this.assertCreateAllowed?.(podId);
+    this.creating.set(podId, (this.creating.get(podId) ?? 0) + 1);
+    try {
+      await this.ensureSandboxGroup();
+      const diskImage = this.config.readyDiskImageId
+        ? await this.requireReadyDiskImage(options.image, this.config.readyDiskImageId)
+        : await this.ensureDiskImage(options.image);
+      const diskImageId = requiredId(diskImage, 'disk image');
+      const sandbox = await this.createSandboxFromDiskImage(diskImageId, options, custody, label);
+      return requiredId(sandbox, 'sandbox');
+    } finally {
+      const remaining = (this.creating.get(podId) ?? 1) - 1;
+      if (remaining) this.creating.set(podId, remaining);
+      else this.creating.delete(podId);
+    }
   }
 
   async findManagedSandbox(podId: string, specDigest: string): Promise<string | null> {
@@ -411,11 +461,21 @@ export class AzureSandboxApiClient implements SandboxApiClient {
    * Labels are returned verbatim; callers must gate on `managedBy` themselves,
    * because a sandbox group can legitimately hold objects autopod does not own.
    */
-  async listSandboxes(options?: { requireComplete: boolean }): Promise<SandboxDescriptor[]> {
+  async listSandboxes(options?: {
+    requireComplete: boolean;
+    signal?: AbortSignal;
+  }): Promise<SandboxDescriptor[]> {
     const response = await this.requestData<SandboxListResponse | SandboxResponse[]>(
       'GET',
       `${this.groupPath()}/sandboxes`,
-      { okStatuses: options?.requireComplete ? [200] : [200, 404] },
+      {
+        okStatuses: options?.requireComplete ? [200] : [200, 404],
+        ...(options?.signal && {
+          signal: options.signal,
+          singleAttempt: true,
+          boundedJsonBytes: 2 * 1024 * 1024,
+        }),
+      },
     );
     const items = Array.isArray(response)
       ? response
@@ -426,6 +486,13 @@ export class AzureSandboxApiClient implements SandboxApiClient {
         (!Array.isArray(response) && (response.nextLink || response.continuationToken)))
     )
       throw new Error('Complete sandbox inventory is unavailable');
+    if (
+      options?.signal &&
+      !Array.isArray(response) &&
+      [response.value, response.items, response.sandboxes].filter((value) => value !== undefined)
+        .length !== 1
+    )
+      throw new Error('Ambiguous sandbox inventory');
     const sandboxes: SandboxDescriptor[] = [];
     for (const item of items ?? []) {
       if (options?.requireComplete && (typeof item?.id !== 'string' || !item.id))
@@ -438,6 +505,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       }
       const createdAt = item.createdAt ?? item.properties?.createdAt;
       const state = item.state ?? item.properties?.state;
+      if (options?.signal) assertConsistentRestartDescriptor(item);
       sandboxes.push({
         id: item.id,
         labels: item.labels ?? item.properties?.labels ?? {},
@@ -1619,11 +1687,21 @@ export class AzureSandboxApiClient implements SandboxApiClient {
   }
 
   private readonly resumes = new Map<string, Promise<void>>();
+  private readonly ownedResumes = new Map<string, number>();
 
   async resume(sandboxId: string, options: ContainerStartOptions = {}): Promise<void> {
     // Ownership-specific callers must not inherit a different lifecycle's cancellation.
     // The durable claim, not this optimization, coalesces their actual mutations.
-    if (options.assertCurrent) return this.reconcileResume(sandboxId, options);
+    if (options.assertCurrent) {
+      this.ownedResumes.set(sandboxId, (this.ownedResumes.get(sandboxId) ?? 0) + 1);
+      try {
+        return await this.reconcileResume(sandboxId, options);
+      } finally {
+        const remaining = (this.ownedResumes.get(sandboxId) ?? 1) - 1;
+        if (remaining) this.ownedResumes.set(sandboxId, remaining);
+        else this.ownedResumes.delete(sandboxId);
+      }
+    }
     const existing = this.resumes.get(sandboxId);
     if (existing) return existing;
     const operation = this.reconcileResume(sandboxId, options);
@@ -1815,14 +1893,45 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       { okStatuses: [200, 404], params: { 'api-version': API_VERSION } },
     );
     if (response.status !== 404) return false;
-    const body = await readJsonOrEmpty(response);
+    return isExactSandboxNotFound(await readJsonOrEmpty(response));
+  }
+
+  async observeRestartSandbox(id: string, podId: string, signal: AbortSignal) {
+    // Bypass getSandbox, readStatus and all accounting and wake observations.
+    const response = await this.request(
+      'data',
+      'GET',
+      `${this.dataEndpoint}${this.sandboxPath(id)}`,
+      {
+        okStatuses: [200, 404],
+        params: { 'api-version': API_VERSION },
+        signal,
+        singleAttempt: true,
+        boundedJsonBytes: 64 * 1024,
+      },
+    );
+    const body = await readBoundedExecJson(response, 64 * 1024);
+    if (response.status === 404) return isExactSandboxNotFound(body) ? 'absent' : 'unknown';
+    const sandbox = body as SandboxResponse;
+    assertConsistentRestartDescriptor(sandbox);
+    const labels = sandbox.labels ?? sandbox.properties?.labels;
+    const state = sandbox.state ?? sandbox.properties?.state;
+    if (
+      sandbox.id !== id ||
+      labels?.managedBy !== 'autopod' ||
+      labels.podId !== podId ||
+      labels.savedHostRequest !== undefined ||
+      labels.executionSpecDigest !== undefined
+    )
+      return 'unknown';
+    if (state === 'Stopped' || state === 'Suspended') return 'stopped';
+    return state === 'Running' ? 'running' : 'unknown';
+  }
+
+  hasRestartMutation(podId: string, ids: string[]): boolean {
     return (
-      typeof body === 'object' &&
-      body !== null &&
-      'title' in body &&
-      body.title === 'SandboxNotFound' &&
-      'status' in body &&
-      body.status === 404
+      this.creating.has(podId) ||
+      ids.some((id) => this.resumes.has(id) || this.ownedResumes.has(id))
     );
   }
 
@@ -2163,7 +2272,11 @@ export class AzureSandboxApiClient implements SandboxApiClient {
         singleAttempt:
           Boolean(custody || options.managedSpecDigest) ||
           this.config.readyDiskImageId !== undefined,
-        ...(custody ? { beforeSend: custody.assertCurrent, rejectRedirect: true } : {}),
+        beforeSend: () => {
+          this.assertCreateAllowed?.(options.podId);
+          custody?.assertCurrent();
+        },
+        ...(custody ? { rejectRedirect: true } : {}),
         timeoutMs: CREATE_REQUEST_TIMEOUT_MS,
       },
     );
@@ -2410,7 +2523,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       // Do not read or log an error body, inspect clones, follow redirects, or
       // back off/retry a bounded collection. Its caller owns reconciliation.
       if (options.boundedJsonBytes !== undefined) {
-        if (response.status !== 200 || response.redirected) {
+        if (!(options.okStatuses ?? [200]).includes(response.status) || response.redirected) {
           void response.body?.cancel().catch(() => {});
           throw new AutopodError(
             'Bounded sandbox exec response unavailable',

@@ -295,13 +295,22 @@ export interface SandboxApiClient {
    * clients that cannot list, in which case orphan reaping is disabled rather
    * than silently skipped.
    */
-  listSandboxes?(options?: { requireComplete: boolean }): Promise<SandboxDescriptor[]>;
+  listSandboxes?(options?: {
+    requireComplete: boolean;
+    signal?: AbortSignal;
+  }): Promise<SandboxDescriptor[]>;
   /** Snapshot-suspend the sandbox (maps to ContainerManager.stop). */
   suspend(sandboxId: string, mode?: 'memory' | 'disk'): Promise<void>;
   /** Resume a suspended sandbox (maps to ContainerManager.start). */
   resume(sandboxId: string, options?: ContainerStartOptions): Promise<void>;
   getStatus(sandboxId: string): Promise<SandboxStatus>;
   observeDisposalAbsence?(sandboxId: string): Promise<boolean>;
+  observeRestartSandbox?(
+    id: string,
+    podId: string,
+    signal: AbortSignal,
+  ): Promise<'stopped' | 'absent' | 'running' | 'unknown'>;
+  hasRestartMutation?(podId: string, ids: string[]): boolean;
   /** Configured provider namespace including endpoint, subscription, group and exact resource ID. */
   getResourceKey?(sandboxId: string): string;
 }

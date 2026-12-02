@@ -6,8 +6,9 @@
 existing typecheck commands, then runs `pnpm test:pr`. The secret scan remains a
 separate check. This applies to PRs and pushes to `main` and `codex/reliability`.
 There are no path filters on the required CI check. New commits cancel superseded
-CI runs. The main job has a **5-minute timeout**, with a target of **3–4 minutes**
-of runner execution; GitHub queue time and cold-cache timing are not guaranteed.
+CI runs. The main job has a **7-minute timeout**, with a target of **3–4 minutes**
+of runner execution. This leaves headroom for cold builds and Linux deploy-gate
+fixtures; GitHub queue time and cold-cache timing are not guaranteed.
 
 After installing dependencies and building, run the same test lane locally:
 
