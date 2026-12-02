@@ -40,9 +40,9 @@ internal struct RepairContinuationJournal<Value: Codable & Equatable> {
     }
   }
 
-  func save(_ value: Value) throws {
+  func save(_ value: Value, requireNew: Bool = false) throws {
     if let saved = try load() {
-      guard saved == value else { throw failure("A different saved \(label) request owns this pod") }
+      guard !requireNew, saved == value else { throw failure("A different saved \(label) request owns this pod") }
       return
     }
     let folder = url.deletingLastPathComponent()

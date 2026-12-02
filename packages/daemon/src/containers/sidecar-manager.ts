@@ -10,6 +10,10 @@ import type Database from 'better-sqlite3';
 import Dockerode from 'dockerode';
 import type { Logger } from 'pino';
 import {
+  assertDeliveryCleanupResourceAvailable,
+  createDeliveryCleanupHolds,
+} from '../pods/delivery-cleanup-holds.js';
+import {
   assertRetainedCleanupResourceAvailable,
   withCleanupAllocationFence,
 } from '../pods/retained-cleanup-repository.js';
@@ -172,6 +176,8 @@ export class DockerSidecarManager implements SidecarManager {
       });
     } catch (err) {
       try {
+        if (this.managedDatabase)
+          assertDeliveryCleanupResourceAvailable(this.managedDatabase, container.id, 'local');
         await boundedDockerCall(container.remove({ force: true }), {
           label: 'sidecar.remove (start-failed)',
           timeoutMs: DOCKER_CALL_TIMEOUTS.remove,
@@ -291,8 +297,10 @@ export class DockerSidecarManager implements SidecarManager {
 
   async kill(containerId: string): Promise<void> {
     const assertAvailable = () => {
-      if (this.managedDatabase)
+      if (this.managedDatabase) {
+        assertDeliveryCleanupResourceAvailable(this.managedDatabase, containerId, 'local');
         assertRetainedCleanupResourceAvailable(this.managedDatabase, containerId);
+      }
     };
     assertAvailable();
     try {
@@ -347,7 +355,11 @@ export class DockerSidecarManager implements SidecarManager {
 
     const orphans = containers.filter((info) => {
       const podId = info.Labels?.[SIDECAR_LABEL_POD_ID];
-      return podId && !activePodIds.has(podId);
+      return (
+        podId &&
+        !activePodIds.has(podId) &&
+        (!this.managedDatabase || !createDeliveryCleanupHolds(this.managedDatabase).hasPod(podId))
+      );
     });
 
     // Parallel kill — each kill is independent I/O and we want startup recovery

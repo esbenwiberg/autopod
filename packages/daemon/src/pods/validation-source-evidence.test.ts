@@ -108,8 +108,15 @@ describe('sandbox validation source observation', () => {
     ['adapter_error', 'exec_failed'],
   ] as const)('classifies %s without exposing adapter details', async (mode, refusal) => {
     const { cm, exec } = sandbox(mode);
-    await expect(inspectValidationSource(cm, pod)).resolves.toEqual({ source: null, refusal });
+    const observation = await inspectValidationSource(cm, pod);
+    expect(observation).toMatchObject({ source: null, refusal, gitOperation: 'config' });
+    expect(JSON.stringify(observation)).not.toContain('private');
     expect(exec).toHaveBeenCalledOnce();
+    expect(exec).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ fenceBufferedReplay: true }),
+    );
   });
 
   it('reports an unrecorded resource without trying to exec', async () => {
@@ -133,6 +140,8 @@ describe('sandbox validation source observation', () => {
     await expect(inspectValidationSource(cm, pod)).resolves.toEqual({
       source: null,
       refusal: 'command_failed',
+      gitOperation: 'symbolic-ref',
+      observedExitCode: 128,
     });
   });
 });

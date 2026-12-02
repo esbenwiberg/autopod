@@ -9,10 +9,12 @@ import {
   type TaskRetryOutcome,
   type TaskRetryStage,
   type TaskRetryState,
+  type ValidationOperationDiagnostic,
 } from '@autopod/shared';
 import type Database from 'better-sqlite3';
 import { hasUnansweredDecision } from './decision-admission.js';
 import { createDeletionOwnership } from './deletion-ownership.js';
+import { hasImplementationHold, implementationHoldBlocked } from './implementation-hold.js';
 import { assertNoOperatorDisposal } from './operator-disposal-repository.js';
 import {
   createRetainedCheckpointRepository,
@@ -27,6 +29,11 @@ export class TaskRetryBlockedError extends AutopodError {
     message: string,
     code = 'TASK_RETRY_RECONCILIATION_REQUIRED',
     public readonly authorizationNeeded = false,
+    /** Optional observation on a refused invocation, not admission authority. */
+    readonly diagnostic?: Extract<
+      ValidationOperationDiagnostic,
+      { operation: 'workspace_source_probe' }
+    >,
   ) {
     super(message, code, 409);
   }
@@ -119,6 +126,8 @@ export function createTaskRetryLedger(
     return row;
   };
   const assertNoPendingDecision = (podId: string) => {
+    if (stage !== 'validation' && hasImplementationHold(db, podId))
+      throw implementationHoldBlocked();
     if (hasUnansweredDecision(db, podId))
       throw new TaskRetryBlockedError(
         `An unanswered human decision must be reconciled before ${label} can execute`,

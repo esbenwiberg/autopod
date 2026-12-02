@@ -27,6 +27,7 @@ export function createResourceCleanup(
     assertReleaseAllowed?: () => void,
     strict = false,
   ): Promise<void> {
+    podRepo.deliveryCleanupHolds?.assertPodAvailable(pod.id);
     podRepo.retainedFinalizations?.assertAvailable(pod.id);
     const targetContainerId = pod.containerId;
     if (targetContainerId && mode === 'kill')
@@ -35,6 +36,7 @@ export function createResourceCleanup(
     // Reject retained resources before resolving that identity, then independently
     // require task settlement before any destructive or source-related effect.
     if (targetContainerId) {
+      podRepo.deliveryCleanupHolds?.assertResourceAvailable(targetContainerId, pod.executionTarget);
       podRepo.sourceAdoptions?.assertReleasable(targetContainerId);
       podRepo.sandboxWakeups?.assertReleasable(targetContainerId);
       if (mode === 'kill') podRepo.externalDeliveries?.assertReleasable(targetContainerId);
@@ -95,6 +97,8 @@ export function createResourceCleanup(
     podRepo.sourceAdoptions?.assertReleasable(targetContainerId);
     if (mode === 'kill') podRepo.approvalRewrites?.assertReleasable(targetContainerId);
     podRepo.retainedFinalizations?.assertAvailable(pod.id);
+    podRepo.deliveryCleanupHolds?.assertPodAvailable(pod.id);
+    podRepo.deliveryCleanupHolds?.assertResourceAvailable(targetContainerId, pod.executionTarget);
     const op = mode === 'kill' ? cm.kill(targetContainerId) : cm.stop(targetContainerId);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deleted = await Promise.race([

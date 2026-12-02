@@ -142,7 +142,7 @@ it.each([
       });
     const update = ctx.podRepo.update;
     const fault = vi.spyOn(ctx.podRepo, 'update').mockImplementation((id, changes) => {
-      if (changes.failureReason?.startsWith('Infrastructure blocked'))
+      if (changes.failureReason?.startsWith('Worker reported an infrastructure blocker'))
         throw new Error('injected report write fault');
       return update(id, changes);
     });
@@ -210,7 +210,7 @@ it.each([
       expect(manager.getSession(pod.id)).toMatchObject({
         status: hasQuestion ? 'awaiting_input' : 'failed',
         pendingEscalation: hasQuestion ? expect.objectContaining({ id: 'real-question' }) : null,
-        failureReason: expect.stringContaining('Infrastructure blocked:'),
+        failureReason: expect.stringContaining('Worker reported an infrastructure blocker:'),
         finalization: { sourcePreservedAt: expect.any(String) },
       });
       if (budget) {

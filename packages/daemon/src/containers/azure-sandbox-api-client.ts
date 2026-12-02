@@ -601,8 +601,8 @@ export class AzureSandboxApiClient implements SandboxApiClient {
         {
           json: body,
           timeoutMs: bounded ? undefined : options?.timeoutMs,
-          singleAttempt: bounded || options?.singleAttempt,
-          rejectRedirect: options?.rejectRedirect,
+          singleAttempt: bounded || options?.singleAttempt || options?.fenceBufferedReplay,
+          rejectRedirect: options?.rejectRedirect || options?.fenceBufferedReplay,
           ...(bounded
             ? {
                 signal: AbortSignal.timeout(boundedTimeout),
@@ -623,13 +623,20 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     } catch (err) {
       // A lost response cannot establish whether this command ran remotely.
       // Preserve explicit pre-execution refusals; never replay an unknown exit.
-      if (err instanceof SandboxInfrastructureError) throw err;
-      if (
-        err instanceof AutopodError &&
-        err.code !== 'AZURE_SANDBOX_TIMEOUT' &&
-        err.statusCode < 500
-      ) {
+      if (options?.fenceBufferedReplay && !dispatchAttempted) {
+        if (err instanceof AutopodError && err.code === 'AZURE_AUTH')
+          throw new ExecNotDispatchedError('authentication', err);
+        // beforeSend may reject the current owner. Do not mask that refusal.
         throw err;
+      }
+      if (!options?.fenceBufferedReplay) {
+        if (err instanceof SandboxInfrastructureError) throw err;
+        if (
+          err instanceof AutopodError &&
+          err.code !== 'AZURE_SANDBOX_TIMEOUT' &&
+          err.statusCode < 500
+        )
+          throw err;
       }
       // Never attach the raw cause: SDK/fetch errors may contain credentials,
       // commands, URLs or response bodies. Persist only fixed-vocabulary evidence.
@@ -646,16 +653,57 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       this.logger.warn({ transport }, 'Buffered sandbox execution result unverified');
       throw Object.assign(
         new AutopodError(
-          `Buffered sandbox execution result was not observed; reconcile before another execution. ${JSON.stringify(transport)}`,
+          options?.fenceBufferedReplay
+            ? 'Buffered sandbox command exit was not observed.'
+            : `Buffered sandbox execution result was not observed; reconcile before another execution. ${JSON.stringify(transport)}`,
           'EXEC_EXIT_UNVERIFIED',
           409,
         ),
-        { transport },
+        {
+          transport,
+          ...(options?.fenceBufferedReplay && {
+            command: {
+              dispatch: dispatchAttempted
+                ? ('attempted' as const)
+                : ('not_attempted_proven' as const),
+              cause: {
+                code:
+                  err instanceof SandboxInfrastructureError
+                    ? err.code
+                    : responseStatus !== undefined && responseStatus >= 400
+                      ? 'AZURE_SANDBOX_HTTP_ERROR'
+                      : err instanceof AutopodError && err.code === 'AZURE_SANDBOX_TIMEOUT'
+                        ? err.code
+                        : 'EXEC_EXIT_UNVERIFIED',
+                statusCode: responseStatus,
+                adapterOperationId: operationId,
+              },
+            },
+          }),
+        },
       );
     }
     if (bounded) return boundedExecResult(response, outputLimit);
-    const rawExitCode = response.exitCode ?? response.exit_code;
+    const rawExitCode = response?.exitCode ?? response?.exit_code;
     if (rawExitCode === undefined || !Number.isInteger(rawExitCode)) {
+      if (options?.fenceBufferedReplay)
+        throw Object.assign(
+          new AutopodError(
+            'Buffered sandbox command exit was not observed.',
+            'EXEC_EXIT_UNVERIFIED',
+            409,
+          ),
+          {
+            command: {
+              dispatch: 'attempted' as const,
+              cause: {
+                code: 'AZURE_SANDBOX_EXEC_INVALID_RESPONSE',
+                statusCode: responseStatus,
+                adapterOperationId: operationId,
+              },
+            },
+          },
+        );
       throw new AutopodError(
         `Azure Sandboxes exec on ${sandboxId} completed without a valid exit code`,
         'AZURE_SANDBOX_EXEC_INVALID_RESPONSE',

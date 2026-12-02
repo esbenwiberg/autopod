@@ -24,6 +24,7 @@ import {
 } from '../managed/user-auth.js';
 import type { NamedRunnerRegistry } from '../named-runners/registry.js';
 import { type OperatorRunsConfig, registerOperatorRuns } from '../orchestration/operator-runs.js';
+import { createDeliveryDisposition } from '../pods/delivery-disposition.js';
 import type {
   ContainerManagerFactory,
   EscalationRepository,
@@ -70,6 +71,7 @@ import {
   type ConfigurationRouteDependencies,
   configurationRoutes,
 } from './routes/configuration.js';
+import { deliveryDispositionRoutes } from './routes/delivery-disposition.js';
 import { diffRoutes } from './routes/diff.js';
 import { fileRecoveryRoutes } from './routes/file-recovery.js';
 import { filesRoutes } from './routes/files.js';
@@ -85,6 +87,7 @@ import { podRoutes } from './routes/pods.js';
 import { podsitterRoutes } from './routes/podsitter.js';
 import { profileRoutes } from './routes/profiles.js';
 import { providerAccountRoutes } from './routes/provider-accounts.js';
+import { recoverableWorkRoutes } from './routes/recoverable-work.js';
 import { retainedNetworkRoutes } from './routes/retained-networks.js';
 import { scanReportRoutes } from './routes/scan-reports.js';
 import { scheduledJobRoutes } from './routes/scheduled-jobs.js';
@@ -99,6 +102,8 @@ import './types.js';
 
 export interface ServerDependencies {
   authModule: AuthModule;
+  /** Deliberately absent unless a qualified per-human repository/export policy is composed. */
+  recoverableWork?: import('../pods/recoverable-work.js').RecoverableWork;
   namedRunners?: {
     registry: Pick<NamedRunnerRegistry, 'inventory'>;
     privateListener: { start(): Promise<void>; close(): Promise<void> };
@@ -257,6 +262,10 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     processHealth: deps.processHealth,
   });
   cliAuthBrokerRoutes(app);
+  const disposition =
+    deps.db && deps.podRepo ? createDeliveryDisposition(deps.db, deps.podRepo) : undefined;
+  if (disposition) deliveryDispositionRoutes(app, disposition);
+  recoverableWorkRoutes(app, deps.recoverableWork, disposition);
   podRoutes(
     app,
     deps.podManager,

@@ -118,6 +118,37 @@ describe('observed Sandbox exec', () => {
     expect(f.stopped).toBe(false);
   });
 
+  it.each([
+    'deadline',
+    'ownership',
+  ] as const)('does not restage or launch across the %s fence', async (fence) => {
+    vi.useFakeTimers();
+    const started = Date.now();
+    const f = fixture({
+      onStage: () => {
+        throw forbidden();
+      },
+      onRead: (receipt) => receipt(),
+    });
+    const pending = runSandboxObservedExec(f.client, 'exact-sandbox', command, {
+      timeout: fence === 'deadline' ? 1000 : 2000,
+      assertCurrent() {
+        if (fence === 'ownership' && Date.now() > started) throw new Error('No longer the owner');
+      },
+    });
+    const outcome = pending.catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await outcome).toMatchObject(
+      fence === 'deadline'
+        ? { code: 'EXEC_NOT_DISPATCHED' }
+        : { execution: { cause: 'cancelled' } },
+    );
+    expect(f.stagedRoots).toHaveLength(1);
+    expect(f.launches).toBe(0);
+    expect(f.reads).toBe(0);
+    expect(f.stopped).toBe(false);
+  });
+
   it('does not retry a 403 after the supervisor launch was attempted', async () => {
     const f = fixture({
       onLaunch: async () => {

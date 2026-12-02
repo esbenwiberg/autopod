@@ -4,6 +4,10 @@ A legacy sandbox pod can still appear `validated` after a human merged its PR
 outside Autopod. If ordinary approval tries to restore the sandbox first, an
 unavailable memory snapshot prevents recognizing an already completed delivery.
 
+For the separate source-bound merge-polling hold and read-only delivery/custody
+projection, see [Delivery confirmed; cleanup held](delivery-cleanup-holds.md).
+A null legacy receipt below is not evidence that a PR was not delivered.
+
 ## Supported approval reconciliation
 
 Normal authenticated human approval now checks an existing, unjournaled sandbox

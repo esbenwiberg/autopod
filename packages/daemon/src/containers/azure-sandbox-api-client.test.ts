@@ -10,8 +10,10 @@ import { resolveLaunch } from '../configuration/launch-resolver.js';
 import type { ValidationEngineConfig } from '../interfaces/validation-engine.js';
 import { collectPrivateHead } from '../managed/private-head-export.js';
 import { createSessionBridge, type SessionBridgeDependencies } from '../pods/pod-bridge-impl.js';
+import type { PodRepository } from '../pods/pod-repository.js';
 import { assertSourceResourceReleasable } from '../pods/source-custody-guards.js';
 import { assertValidationResourceSettled } from '../pods/validation-execution-evidence.js';
+import { CodexRuntime } from '../runtimes/codex-runtime.js';
 import { createTestConfiguration } from '../test-utils/configuration-helpers.js';
 import { createTestDb } from '../test-utils/mock-helpers.js';
 import { createSandboxWakeupFixture } from '../test-utils/sandbox-wakeup-helpers.js';
@@ -2364,6 +2366,41 @@ describe('AzureSandboxApiClient', () => {
     expect(sockets.map((socket) => socket.sent.length)).toEqual([0, 0]);
   });
 
+  it('keeps the original deadline after reconnecting before start', async () => {
+    vi.useFakeTimers();
+    try {
+      let connections = 0;
+      const { client, sockets, requests } = makeStreamingClient((socket) => {
+        if (++connections === 1) socket.onerror?.({});
+        // Leave the second connection unopened until after the original timeout.
+      });
+      const settled = vi.fn();
+      const outcome = client
+        .execStream('sbx-1', ['codex', 'exec'], { timeoutMs: 1250 })
+        .next()
+        .catch((error: unknown) => error)
+        .then((value) => {
+          settled();
+          return value;
+        });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sockets).toHaveLength(2);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(settled).toHaveBeenCalledOnce();
+      expect(await outcome).toMatchObject({
+        code: 'EXEC_NOT_DISPATCHED',
+        nonDispatch: { boundary: 'before-start' },
+        cause: { code: 'AZURE_SANDBOX_TIMEOUT' },
+      });
+      sockets[1]?.onopen?.({});
+      expect(sockets.map((socket) => socket.sent.length)).toEqual([0, 0]);
+      expect(requests).toHaveLength(2); // Original wrapper only; no stop request.
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not reconnect if cancelled during the pre-start backoff', async () => {
     vi.useFakeTimers();
     try {
@@ -2400,6 +2437,9 @@ describe('AzureSandboxApiClient', () => {
       transport: { startSent: true },
     });
     expect(sockets).toHaveLength(1);
+    expect(sockets[0]?.send).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining('"type":"start"'),
+    );
     expect(requests).toHaveLength(2);
   });
 
@@ -2876,6 +2916,132 @@ describe('AzureSandboxApiClient', () => {
       expect(fetch).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    'exhausted empty 403',
+    'recovered empty 403',
+    'nonempty denial',
+    'unreadable',
+    'unknown install exit',
+  ] as const)('keeps the Codex config shell RPC budget separate from agent dispatch (%s)', async (mode) => {
+    const ok = { status: 200, body: { stdout: '', stderr: '', exitCode: 0 } };
+    const denied = { status: 403, rawText: '' };
+    const sockets: MockWebSocket[] = [];
+    const { client, requests } = makeClient(
+      [
+        { status: 204 }, // pending config upload
+        ...(mode === 'exhausted empty 403'
+          ? [
+              ...Array<MockHttpResponse>(5).fill(denied),
+              {
+                ...denied,
+                headers: {
+                  'x-ms-request-id': 'config-last',
+                  authorization: 'private-response-header',
+                },
+              },
+            ]
+          : mode === 'recovered empty 403'
+            ? [denied, ok, ok] // install retry, then readability
+            : mode === 'nonempty denial'
+              ? [{ status: 403, rawText: 'Authorization denied' }]
+              : mode === 'unknown install exit'
+                ? [{ status: 500 }]
+                : [ok, { ...ok, body: { ...ok.body, exitCode: 1 } }]),
+        ok, // separately issued pending-file cleanup
+        ...(mode === 'recovered empty 403' ? STREAM_SETUP_RESPONSES : []),
+      ],
+      {
+        retry: { maxDelayMs: 0 }, // default attempt limit; remove only waiting
+        webSocket() {
+          const socket = new MockWebSocket();
+          sockets.push(socket);
+          queueMicrotask(() => {
+            socket.onopen?.({});
+            socket.emit({ type: 'exit_code', exitCode: 0 });
+          });
+          return socket;
+        },
+      },
+    );
+    const manager = new SandboxContainerManager(client, logger);
+    const streaming = vi.spyOn(manager, 'execStreaming');
+    const runtime = new CodexRuntime(logger, manager, {
+      getOrThrow: () => ({}),
+    } as unknown as PodRepository);
+    const run = runtime
+      .spawn({
+        podId: 'pod-1',
+        containerId: 'sbx-1',
+        task: 'Fixture',
+        model: 'gpt-6.1-sol',
+        reasoningEffort: 'auto',
+        workDir: '/workspace',
+        executionTarget: 'sandbox',
+        env: {},
+      })
+      [Symbol.asyncIterator]();
+    try {
+      const first = await run.next().catch((error: unknown) => error);
+      if (mode === 'recovered empty 403') {
+        // This fixture proves the start frame, not completion of a turn.
+        expect(first).toMatchObject({ done: false, value: { type: 'error' } });
+        expect(streaming).toHaveBeenCalledOnce();
+        expect(sockets.map((socket) => socket.sent.map((frame) => JSON.parse(frame).type))).toEqual(
+          [['start']],
+        );
+      } else {
+        expect(streaming).not.toHaveBeenCalled();
+        expect(sockets).toHaveLength(0);
+        if (mode === 'exhausted empty 403') {
+          expect(first).toMatchObject({
+            name: 'CodexSandboxStartRefusal',
+            boundary: 'runtime-config',
+            configOperation: 'install',
+            diagnostics: { 'x-ms-request-id': 'config-last' },
+          });
+          expect(JSON.stringify(first)).not.toContain('private-response-header');
+        } else {
+          expect(first).not.toBeInstanceOf(SandboxInfrastructureError);
+          if (mode === 'unknown install exit') {
+            expect(first).toMatchObject({
+              code: 'EXEC_EXIT_UNVERIFIED',
+              transport: { dispatchAttempted: true },
+            });
+          } else if (mode === 'nonempty denial') {
+            expect(first).toMatchObject({ code: 'AZURE_SANDBOX_HTTP_ERROR', statusCode: 403 });
+          } else {
+            expect(first).toMatchObject({ message: expect.stringContaining('cannot read') });
+          }
+        }
+      }
+      const shell = requests.filter((request) => request.url.includes('executeShellCommand'));
+      expect(requests.map((request) => request.init?.method)).toEqual(
+        {
+          'exhausted empty 403': ['PUT', ...Array<string>(7).fill('POST')],
+          'recovered empty 403': ['PUT', 'POST', 'POST', 'POST', 'POST', 'PUT', 'POST'],
+          'nonempty denial': ['PUT', 'POST', 'POST'],
+          unreadable: ['PUT', 'POST', 'POST', 'POST'],
+          'unknown install exit': ['PUT', 'POST', 'POST'],
+        }[mode],
+      );
+      const commands = shell.map((request) => (jsonBody(request) as { command: string }).command);
+      const installAttempts =
+        mode === 'exhausted empty 403' ? 6 : mode === 'recovered empty 403' ? 2 : 1;
+      expect([...new Set(commands.slice(0, installAttempts))]).toEqual([
+        expect.stringContaining('autopod-config-install'),
+      ]);
+      expect(commands.slice(installAttempts)).toEqual([
+        ...(['recovered empty 403', 'unreadable'].includes(mode)
+          ? [expect.stringMatching(/^test -r /)]
+          : []),
+        expect.stringMatching(/^rm -f .*\.pending-/),
+        ...(mode === 'recovered empty 403' ? [expect.stringMatching(/^chmod /)] : []),
+      ]);
+    } finally {
+      await run.return?.();
     }
   });
 

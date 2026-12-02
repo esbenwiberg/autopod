@@ -160,6 +160,12 @@ async function reconcileSession(
     return;
   }
 
+  if (podRepo.completionJournal?.hasImplementationHold(pod.id)) {
+    // Keep active/unknown execution and source evidence intact; restart is not release.
+    result.skipped.push(pod.id);
+    return;
+  }
+
   const nativeGoal = deps.readNativeGoal?.(pod.id);
   if (
     nativeGoal?.fence &&

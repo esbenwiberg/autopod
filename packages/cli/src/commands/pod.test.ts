@@ -1451,6 +1451,57 @@ it('shows the unavailable-review reason through real status HTTP and preserves f
   }
 });
 
+it('prioritizes the current source park over the prior reviewer operation in status', async () => {
+  const client = createMockClient();
+  const pod = await client.getSession('abcd1234');
+  vi.mocked(client.getSession).mockResolvedValue({
+    ...pod,
+    status: 'review_required',
+    failureReason: 'Workspace source not verified before admission. Checks not started.',
+    lastValidationResult: {
+      podId: pod.id,
+      attempt: 1,
+      timestamp: '2026-12-02T12:00:00Z',
+      duration: 1,
+      overall: 'fail',
+      smoke: {
+        status: 'pass',
+        build: { status: 'pass', duration: 1, output: '' },
+        health: { status: 'skip', duration: 0, url: '', responseCode: null },
+        pages: [],
+      },
+      taskReview: null,
+      test: { status: 'pass', duration: 1 },
+      reviewSkipKind: 'review-failed',
+      reviewSkipReason: 'Old reviewer failure',
+      operationDiagnostic: {
+        version: 1,
+        operation: 'reviewer_allocate',
+        podId: pod.id,
+        generation: pod.lifecycleGeneration,
+        reviewerRunId: 'old-reviewer-run',
+        modelDispatch: 'not_attempted_proven',
+        allocation: 'attempted',
+        stage: 'sandbox allocation',
+      },
+    },
+  });
+  const output = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const program = new Command();
+    registerPodCommands(program, () => client);
+    await program.parseAsync(['node', 'ap', 'status', 'abcd1234']);
+    const text = output.mock.calls.flat().join('\n');
+    expect(text).toContain('Last attempt evidence: Reviewer allocation failed');
+    expect(text.indexOf('Workspace source not verified')).toBeLessThan(
+      text.indexOf('old-reviewer-run'),
+    );
+    expect(text).not.toContain('ap authorize-retry');
+  } finally {
+    output.mockRestore();
+  }
+});
+
 it('propagates an HTTP Resume termination conflict without printing accepted execution', async () => {
   const message =
     'A worker in this logical task has unverified process termination. Retain its source and resources; reconcile termination before Resume, Rework, validation or delivery.';

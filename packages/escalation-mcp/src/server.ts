@@ -149,7 +149,7 @@ export function createEscalationMcpServer(deps: EscalationMcpDeps): {
   const executionPrerequisites = bridge.getExecutionPrerequisites?.(podId);
   server.tool(
     'report_blocker',
-    'Report a true executor/environment failure or missing required input; Autopod holds completion. For an expected external check, supply explicit deferral context and record it in report_task_summary.deferredChecks. A deferral is not proof or a gate waiver; required runner failures remain blockers.',
+    'Report a true executor/environment failure or missing required input; Autopod records a worker claim and holds completion. An owner scope hold or a check that ran and correctly failed is not an environment blocker. For an expected external check, supply explicit deferral context and record it in report_task_summary.deferredChecks. A deferral is not proof or a gate waiver; required runner failures remain blockers.',
     {
       description: z
         .string()

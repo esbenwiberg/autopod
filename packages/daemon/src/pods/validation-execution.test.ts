@@ -7,7 +7,9 @@ import type { TaskRetryIdentity, ValidationResult } from '@autopod/shared';
 import { AutopodError } from '@autopod/shared';
 import pino from 'pino';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AzureSandboxApiClient } from '../containers/azure-sandbox-api-client.js';
 import { ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
+import { SandboxContainerManager } from '../containers/sandbox-container-manager.js';
 import { createDatabase } from '../db/connection.js';
 import type {
   ValidationEngine,
@@ -23,13 +25,17 @@ import {
 } from '../test-utils/mock-helpers.js';
 import { createLocalValidationEngine } from '../validation/local-validation-engine.js';
 import { captureValidationRetryIdentity } from '../validation/retry-identity.js';
+import { ReviewerBudgetAdmissionError } from '../validation/reviewer-budget-admission.js';
 import { createNudgeRepository } from './nudge-repository.js';
 import { createPodRepository } from './pod-repository.js';
 import { RepositoryPreparationError } from './repository-preparation.js';
 import { TaskRetryBlockedError } from './task-retry-ledger.js';
 import { createValidationExecution } from './validation-execution.js';
 import { createValidationExecutionRecovery } from './validation-execution-recovery.js';
+import { isReviewInfrastructureOnlyFailure } from './validation-infrastructure.js';
 import { captureValidationOwnership, ValidationSupersededError } from './validation-ownership.js';
+import { assertValidationMutationSettled } from './validation-recovery-policy.js';
+import { makeUnexpectedValidationFailureResult } from './validation-workflow-policy.js';
 
 vi.mock('node:timers/promises', () => ({ setTimeout: vi.fn(() => Promise.resolve()) }));
 beforeEach(() => {
@@ -181,6 +187,9 @@ function fixture(sandbox = false, exactDocker = false) {
     onReviewProgress: (...args) => {
       if (owner.isCurrent()) callbacks?.onReviewProgress?.(...args);
     },
+    onReviewerBudgetRefused: (...args) => {
+      if (owner.isCurrent()) callbacks?.onReviewerBudgetRefused?.(...args);
+    },
   }));
   const phase = vi.fn();
   const callbacks: ValidationPhaseCallbacks = {
@@ -195,17 +204,7 @@ function fixture(sandbox = false, exactDocker = false) {
   const activity = vi.fn<Dependencies['emitActivityStatus']>();
   const log = logger.child({ test: 'validation-execution' });
   const errors = vi.spyOn(log, 'error');
-  const unexpected = vi.fn<Dependencies['makeUnexpectedValidationFailureResult']>(
-    (podId, attempt, error) => ({
-      ...result('fail'),
-      podId,
-      attempt,
-      smoke: {
-        ...result('fail').smoke,
-        build: { status: 'fail', output: String(error), duration: 0 },
-      },
-    }),
-  );
+  const unexpected = vi.fn(makeUnexpectedValidationFailureResult);
   const start = ledger.start.bind(ledger);
   const finish = ledger.finish.bind(ledger);
   const admitted = vi.spyOn(ledger, 'admit');
@@ -234,7 +233,7 @@ function fixture(sandbox = false, exactDocker = false) {
     },
     makeUnexpectedValidationFailureResult: unexpected,
     validationInfrastructureFailureLabel: () => 'Infrastructure during test',
-    isReviewInfrastructureOnlyFailure: (r) => r.reviewSkipKind === 'review-timeout',
+    isReviewInfrastructureOnlyFailure,
     reviewInfrastructureFailureLabel: () => 'Review unavailable',
   };
   const module = createValidationExecution(dependencies);
@@ -304,6 +303,173 @@ function fixture(sandbox = false, exactDocker = false) {
 }
 
 describe('validation execution durable effects', () => {
+  it.each([
+    403, 429,
+  ])('sends an ambiguous buffered command once through transport and engine, retains restart custody (HTTP %s)', async (status) => {
+    const f = fixture(true);
+    try {
+      Object.assign(f.config, {
+        lintCommand: 'fixture-mutable-lint',
+        buildCommand: '',
+        startCommand: '',
+        hasWebUi: false,
+      });
+      const target = vi.fn();
+      const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+        if (!new URL(url).pathname.endsWith('/executeShellCommand'))
+          throw new Error('Unexpected non-fixture request');
+        const { command } = JSON.parse(String(init?.body)) as { command: string };
+        if (command.includes('fixture-mutable-lint')) {
+          target(init?.method, init?.redirect);
+          return new Response(null, { status });
+        }
+        return new Response(JSON.stringify({ stdout: '', stderr: '', exitCode: 0 }));
+      });
+      // The earlier buffered reset and the failing lint use the actual HTTP adapter.
+      const client = new AzureSandboxApiClient(
+        {
+          subscriptionId: 'offline',
+          resourceGroup: 'offline',
+          location: 'offline',
+          sandboxGroup: 'offline',
+          credential: { getToken: async () => ({ token: 'fixture' }) },
+          fetch,
+          retry: { maxAttempts: 3, maxDelayMs: 0 },
+        },
+        logger,
+      );
+      const manager = new SandboxContainerManager(client, logger);
+      f.dependencies.containerManagerFactory.get = () => manager;
+      const engine = createLocalValidationEngine(manager);
+      f.engine.mockImplementation((...args) => engine.validate(...args));
+
+      const output = await f.run();
+      expect(f.engine).toHaveBeenCalledOnce();
+      expect(target).toHaveBeenCalledExactlyOnceWith('POST', 'error');
+      expect(output.overall).toBe('fail');
+      expect(output.smoke.build.status).toBe('skip');
+      expect(output.smoke.health.status).toBe('skip');
+      expect(output.infrastructureFailure).toMatchObject({
+        phase: 'lint',
+        code: 'EXEC_EXIT_UNVERIFIED',
+        retryable: false,
+      });
+      expect(output.operationDiagnostic).toMatchObject({
+        version: 1,
+        operation: 'validation_engine',
+        phase: 'lint',
+        commandDispatch: 'attempted',
+        dispatchId: output.executionDispatchId,
+        admissionId: expect.any(String),
+        podId: 'worker',
+        cause: {
+          code: status === 403 ? 'AZURE_SANDBOX_TRANSIENT_FORBIDDEN' : 'AZURE_SANDBOX_HTTP_ERROR',
+          statusCode: status,
+          adapterOperationId: expect.any(String),
+        },
+      });
+
+      const reopened = f.reopen();
+      reopened.repo.update('worker', { lastValidationResult: result() });
+      expect(reopened.repo.validationExecutions?.unsettled('worker')?.id).toBe(
+        output.executionDispatchId,
+      );
+      expect(() => assertValidationMutationSettled(reopened.repo, 'worker')).toThrow(
+        'no verified execution settlement',
+      );
+      const recovery = createValidationExecutionRecovery({
+        podRepo: reopened.repo,
+        getContainerManager: () => manager,
+        isActive: () => false,
+      }).getValidationExecutionRecovery('worker');
+      expect(recovery).toMatchObject({
+        required: true,
+        allowed: false,
+        dispatchId: output.executionDispatchId,
+      });
+      const ownership = captureValidationOwnership(reopened.repo.getOrThrow('worker'), {
+        readCurrent: () => reopened.repo.getOrThrow('worker'),
+        isCurrentInvocation: () => true,
+        hasPendingDecision: () => false,
+      });
+      await expect(
+        createValidationExecution({
+          ...f.dependencies,
+          podRepo: reopened.repo,
+        }).validateWithInfrastructureRetries(
+          f.config,
+          new AbortController(),
+          undefined,
+          'fixture',
+          ownership,
+        ),
+      ).rejects.toThrow('no verified execution settlement');
+      expect(f.engine).toHaveBeenCalledOnce();
+      expect(target).toHaveBeenCalledOnce();
+    } finally {
+      f.close();
+    }
+  });
+  it('distinguishes real wrapper staging refusal from a lost mutable Sandbox command response', async () => {
+    const f = fixture(true);
+    try {
+      Object.assign(f.config, {
+        testCommand: 'fixture-must-not-start',
+        buildCommand: '',
+        startCommand: '',
+        hasWebUi: false,
+      });
+      const stage = vi.fn();
+      const socket = vi.fn(() => {
+        throw new Error('Target socket must not open');
+      });
+      const client = new AzureSandboxApiClient(
+        {
+          subscriptionId: 'offline',
+          resourceGroup: 'offline',
+          location: 'offline',
+          sandboxGroup: 'offline',
+          credential: { getToken: async () => ({ token: 'fixture' }) },
+          fetch: async (url, init) => {
+            const path = new URL(url).pathname;
+            if (path.endsWith('/files') && init?.method === 'PUT') {
+              stage();
+              return new Response(null, { status: 403 });
+            }
+            if (path.endsWith('/executeShellCommand'))
+              return new Response(JSON.stringify({ stdout: '', stderr: '', exitCode: 0 }));
+            throw new Error('Unexpected non-fixture request');
+          },
+          webSocket: socket,
+          retry: { maxAttempts: 2, maxDelayMs: 0 },
+        },
+        logger,
+      );
+      const manager = new SandboxContainerManager(client, logger);
+      f.dependencies.containerManagerFactory.get = () => manager;
+      const engine = createLocalValidationEngine(manager);
+      f.engine.mockImplementation((...args) => engine.validate(...args));
+
+      const output = await f.run();
+      expect(output.infrastructureFailure).toMatchObject({
+        phase: 'test',
+        code: 'EXEC_NOT_DISPATCHED',
+        nonDispatch: { boundary: 'wrapper-staging' },
+      });
+      expect(output.operationDiagnostic).toMatchObject({
+        operation: 'validation_engine',
+        phase: 'test',
+        commandDispatch: 'not_attempted_proven',
+      });
+      expect(stage).toHaveBeenCalledTimes(2); // existing bounded retry of staging the same file
+      expect(socket).not.toHaveBeenCalled();
+      expect(f.engine).toHaveBeenCalledOnce();
+      expect(f.reopen().repo.validationExecutions?.unsettled('worker')).toBeNull();
+    } finally {
+      f.close();
+    }
+  });
+
   it.each([
     'confirmed',
     'unverified',
@@ -587,6 +753,63 @@ describe('validation execution durable effects', () => {
     }
   });
 
+  it('preserves actual earlier evidence on engine exception, without making up a failed test', async () => {
+    const f = fixture(true);
+    try {
+      const build = { status: 'pass', output: 'observed build output', duration: 101 } as const;
+      f.engine.mockImplementationOnce(async (_config, _progress, _signal, callbacks) => {
+        callbacks?.onPhaseStarted?.('build');
+        callbacks?.onPhaseCompleted?.('build', 'pass', build);
+        callbacks?.onPhaseStarted?.('test');
+        throw new AutopodError('private request contents', 'AZURE_SANDBOX_HTTP_ERROR', 403);
+      });
+      const output = await f.run();
+      expect(output.smoke.build).toEqual(build);
+      expect(output.smoke.health.status).toBe('skip');
+      expect(output.test).toBeUndefined();
+      expect(output.operationDiagnostic).toMatchObject({
+        operation: 'validation_engine',
+        phase: 'test',
+        commandDispatch: 'unknown',
+        cause: { code: 'AZURE_SANDBOX_HTTP_ERROR', statusCode: 403 },
+        dispatchId: output.executionDispatchId,
+      });
+      expect(JSON.stringify(output)).not.toContain('private request contents');
+      expect(f.engine).toHaveBeenCalledOnce();
+      const reopened = f.reopen();
+      expect(reopened.repo.validationExecutions?.unsettled('worker')?.id).toBe(
+        output.executionDispatchId,
+      );
+    } finally {
+      f.close();
+    }
+  });
+
+  it('does not replay a whole Sandbox validation just because an interrupted target exit was observed', async () => {
+    const f = fixture(true);
+    try {
+      f.engine.mockResolvedValueOnce({
+        ...result('fail'),
+        infrastructureFailure: {
+          code: 'EXEC_INTERRUPTED',
+          message: 'A prior target settled',
+          phase: 'test',
+          retryable: true,
+          execution: { cause: 'timeout', cleanup: 'confirmed', observedExitCode: 143 },
+        },
+      });
+      const output = await f.run();
+      expect(output.operationDiagnostic).toMatchObject({
+        commandDispatch: 'attempted',
+        observedExitCode: 143,
+      });
+      expect(f.engine).toHaveBeenCalledOnce();
+      expect(f.repo.validationExecutions?.unsettled('worker')).toBeNull();
+    } finally {
+      f.close();
+    }
+  });
+
   it('retains an unverified engine outcome before admission closes, even before publication and after restart', async () => {
     const f = fixture(true);
     try {
@@ -676,20 +899,26 @@ describe('validation execution durable effects', () => {
         tree: 'b'.repeat(40),
       };
       if (scenario === 'unavailable')
-        vi.mocked(f.cm.execInContainer).mockResolvedValue({
-          stdout: 'private unframed stdout',
-          stderr: 'private stderr',
-          exitCode: 0,
-        });
+        vi.mocked(f.cm.execInContainer).mockRejectedValue(
+          new AutopodError('private adapter diagnostic', 'AZURE_SANDBOX_HTTP_ERROR', 403),
+        );
       await expect(f.run()).rejects.toMatchObject({
         code: 'REVIEW_SOURCE_UNAVAILABLE',
         message:
           scenario === 'unavailable'
-            ? 'Autopod could not verify the workspace source before validation admission. Workspace probe output could not be verified complete. Inspect workspace and checkpoint status before retrying; no checks ran.'
+            ? expect.stringContaining(
+                'Workspace probe execution did not return a result (config, HTTP 403). No checks ran.',
+              )
             : 'Workspace HEAD or tree differs from the captured review input. Reconcile the workspace and review source before retrying; no checks ran.',
+        diagnostic: {
+          operation: 'workspace_source_probe',
+          stage: 'before_admission',
+          refusal: scenario === 'unavailable' ? 'exec_failed' : 'identity_mismatch',
+        },
       });
       expect(f.engine).not.toHaveBeenCalled();
       expect(f.admitted).not.toHaveBeenCalled();
+      expect(f.db().prepare('SELECT * FROM validation_dispatches').all()).toEqual([]);
     } finally {
       f.close();
     }
@@ -720,7 +949,8 @@ describe('validation execution durable effects', () => {
       vi.mocked(f.cm.execInContainer).mockImplementation(async (...args) => {
         if (!changed || !args[1][2]?.includes('autopod-validation-source-v1'))
           return execute(...args);
-        if (scenario === 'unavailable') throw new Error('private adapter diagnostic');
+        if (scenario === 'unavailable')
+          throw new AutopodError('private adapter diagnostic', 'AZURE_SANDBOX_HTTP_ERROR', 403);
         const value = await execute(...args);
         return {
           ...value,
@@ -738,10 +968,20 @@ describe('validation execution durable effects', () => {
         retryable: false,
         message:
           scenario === 'unavailable'
-            ? 'Autopod could not verify the workspace source after repository preparation. Workspace probe execution did not return a result. Inspect workspace and checkpoint status before retrying; no checks ran.'
+            ? expect.stringContaining(
+                'Workspace probe execution did not return a result (config, HTTP 403). No checks ran.',
+              )
             : 'Repository preparation changed source after review input capture; no checks ran.',
       });
+      expect(result.operationDiagnostic).toMatchObject({
+        operation: 'workspace_source_probe',
+        stage: 'after_preparation',
+        refusal: scenario === 'unavailable' ? 'exec_failed' : 'identity_mismatch',
+        admissionId: expect.any(String),
+      });
+      expect(JSON.stringify(result)).not.toContain('private adapter');
       expect(result.smoke.build.status).toBe('skip');
+      expect(result.smoke.health.status).toBe('skip');
       expect(f.engine).not.toHaveBeenCalled();
       expect(f.db().prepare('SELECT count(*) AS n FROM validation_source_results').get()).toEqual({
         n: 0,
@@ -1300,6 +1540,53 @@ describe('validation execution durable effects', () => {
     }
   });
 
+  it('records a typed reservation refusal without automatic replay or fictitious retry activity', async () => {
+    const f = fixture();
+    try {
+      const refusal = new ReviewerBudgetAdmissionError('reviewer', 80_000, 87_472);
+      const message = `Review failed: ${refusal.message}`;
+      const failed: ValidationResult = {
+        ...result('review'),
+        reviewSkipReason: message,
+        reviewSkipKind: 'review-failed',
+        infrastructureFailure: {
+          phase: 'review',
+          code: 'REVIEW_UNAVAILABLE',
+          message,
+          retryable: false,
+        },
+      };
+      f.engine.mockImplementationOnce(async (_cfg, _progress, _signal, callbacks) => {
+        callbacks?.onReviewerBudgetRefused?.(refusal);
+        return failed;
+      });
+      expect(await f.run()).toMatchObject({
+        ...failed,
+        operationDiagnostic: {
+          operation: 'reviewer_budget',
+          scope: 'reviewer',
+          limit: 80_000,
+          recordedTokens: 87_472,
+        },
+      });
+      expect(failed.operationDiagnostic).not.toHaveProperty('reviewerRunId');
+      expect(f.engine).toHaveBeenCalledOnce();
+      expect(f.activity).toHaveBeenCalledExactlyOnceWith(
+        'worker',
+        expect.stringContaining(message),
+      );
+      expect(f.activity.mock.calls[0]?.[1]).not.toContain('after one Review retry');
+      expect(f.reopen().state).toMatchObject({
+        admissionCount: 1,
+        executedCount: 1,
+        transientRetryCount: 0,
+        latest: { outcome: 'transient' },
+      });
+    } finally {
+      f.close();
+    }
+  });
+
   it('does not retry a typed infrastructure result whose retryable flag is false', async () => {
     const f = fixture();
     try {
@@ -1447,9 +1734,9 @@ describe('validation execution durable effects', () => {
         return executedTimeouts.length === 1 ? result('infra') : result();
       });
       await f.run();
-      expect(timeouts).toEqual([600000, 600000]);
-      expect(executedTimeouts).toEqual([900000, 600000]);
-      expect(f.admitted.mock.calls[0]?.[2].commands).toBe(f.admitted.mock.calls[1]?.[2].commands);
+      expect(timeouts).toEqual([600000]);
+      expect(executedTimeouts).toEqual([900000]);
+      expect(f.admitted).toHaveBeenCalledOnce();
       expect(executions.budgets('worker')[0]).toMatchObject({
         seconds: 900,
         consumedByDispatchId: expect.any(String),

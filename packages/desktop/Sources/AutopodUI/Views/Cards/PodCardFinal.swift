@@ -628,12 +628,14 @@ public struct SessionCardFinal: View {
                 }
             }
         case .awaitingInput:
-            Label(
-                pod.isFixDeliveryFailure ? "Push failed" : "Needs your input",
-                systemImage: pod.isFixDeliveryFailure ? "arrow.up.circle.fill" : "bubble.left.fill"
-            )
-                .font(.caption)
-                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 3) {
+                Label(pod.isFixDeliveryFailure ? "Push failed" : pod.questionActivityCaption == nil ? "Needs your input" : "Decision needed",
+                      systemImage: pod.isFixDeliveryFailure ? "arrow.up.circle.fill" : "bubble.left.fill")
+                    .foregroundStyle(.orange)
+                if let caption = pod.questionActivityCaption {
+                    Text(caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+            }.font(.caption)
         case .validated:
             if isAdvisoryQaRunning {
                 HStack(spacing: 5) {

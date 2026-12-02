@@ -369,6 +369,45 @@ describe('owned merge polling', () => {
     expect(final.pods.getOrThrow('prepare')).toEqual(result);
   });
 
+  it('rolls back a newly inserted hold when the completion transition fails, then settles once on restart', async () => {
+    vi.useFakeTimers();
+    const f = createDeliveryFixture(true);
+    const { entry, publication } = await f.planMerge();
+    f.provider.getPrStatus.mockResolvedValue(
+      pendingStatus({
+        merged: true,
+        open: false,
+        headSha: publication.commitSha,
+        sourceTarget: entry.request.config.expectedTarget,
+      }),
+    );
+    const inspect = f.worktreeManager.inspectSource!;
+    vi.mocked(inspect).mockResolvedValue({
+      branch: publication.branch,
+      commitSha: publication.commitSha,
+      treeSha: publication.treeSha,
+      worktreeClean: false,
+    });
+    f.db.exec(`CREATE TEMP TRIGGER fail_completion BEFORE UPDATE ON pods WHEN NEW.status='complete'
+      BEGIN SELECT RAISE(ABORT, 'synthetic commit failure'); END;`);
+    f.polling().startMergePolling('prepare');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.pod().status).toBe('merge_pending');
+    expect(f.podRepo.deliveryCleanupHolds!.list('prepare')).toEqual([]);
+    expect(f.podRepo.mergeJournal!.find(f.pod())?.state).toBe('merged');
+    expect(f.pollingCaptured.cleanupContainer).not.toHaveBeenCalled();
+    expect(f.pollingCaptured.maybeTriggerDependents).not.toHaveBeenCalled();
+    f.polling().stopMergePolling('prepare');
+    const restart = f.reopenPolling();
+    restart.poll.resumeMergePolling();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(restart.next.pods.getOrThrow('prepare').status).toBe('complete');
+    const [hold] = restart.next.pods.deliveryCleanupHolds!.list('prepare');
+    expect(JSON.parse(hold!.diagnostic).code).toBe('dirty_worktree');
+    expect(restart.captured.maybeTriggerDependents).toHaveBeenCalledOnce();
+    expect(f.provider.mergePr).not.toHaveBeenCalled();
+  });
+
   it('confirms a source-bound merge after SQLite restart before cleanup/completion/dependents', async () => {
     vi.useFakeTimers();
     const f = createDeliveryFixture(true);

@@ -9,6 +9,7 @@ import { inspectCheckpointSource } from '../worktrees/checkpoint-source-identity
 import type { ConfirmedSourcePublication } from '../worktrees/durable-source-publication.js';
 import type { ApprovalDeliveryExecutionCaptured } from './approval-contracts.js';
 import { rewriteError, rewriteHash } from './approval-source-rewrite-repository.js';
+import { assertCodingNotHeld } from './implementation-hold.js';
 import type { PodRepository } from './pod-repository.js';
 import { getPodValidationSkipPhases } from './validation-workflow-policy.js';
 
@@ -35,6 +36,11 @@ export async function prepareApprovalRewrite(
   const { podRepo, worktreeManager } = captured;
   const repo = podRepo.approvalRewrites ?? rewriteError('Rewrite ledger unavailable.');
   if (!worktreeManager.prepareApprovalRebase) rewriteError('Isolated rebase support unavailable.');
+  const assertCurrent = () => {
+    captured.assertApprovalCurrent(pod);
+    assertCodingNotHeld(podRepo, pod.id);
+  };
+  assertCurrent();
   const saved = repo.latest(pod);
   if (saved?.prepared && !saved.activated) {
     if (
@@ -47,7 +53,7 @@ export async function prepareApprovalRewrite(
     )
       rewriteError('Saved rebase candidate no longer matches the approved predecessor.');
     const source = await worktreeManager.inspectSource?.(saved.prepared.worktreePath, pod.branch);
-    captured.assertApprovalCurrent(pod);
+    assertCurrent();
     if (
       !source?.worktreeClean ||
       source.branch !== pod.branch ||
@@ -64,8 +70,6 @@ export async function prepareApprovalRewrite(
     pod.id.replace(/[^a-zA-Z0-9_-]/g, '_'),
   );
   const root = path.join(parent, id);
-  const assertCurrent = () => captured.assertApprovalCurrent(pod);
-  assertCurrent();
   await mkdir(parent, { recursive: true, mode: 0o700 });
   assertCurrent();
   const result = await worktreeManager
@@ -178,6 +182,7 @@ export function activateApprovalRewrite(
     );
   atomicPodChange(captured.podRepo, () => {
     captured.assertApprovalCurrent(pod);
+    assertCodingNotHeld(captured.podRepo, pod.id);
     const current = captured.podRepo.getOrThrow(pod.id);
     if (
       current.task !== pod.task ||

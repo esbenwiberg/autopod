@@ -11,7 +11,15 @@ import { createTestDb } from '../test-utils/mock-helpers.js';
 import { createLocalValidationEngine } from './local-validation-engine.js';
 import { ReviewerRunRepository } from './reviewer-run-repository.js';
 
-it('completes the real artifact council through exclusive reviewer reservations without relaxing ownership', async () => {
+it.each([
+  { limit: null, operation: null, admitted: 7 },
+  { limit: 30, operation: 'contract_completeness axis (attempt 1)', admitted: 2 },
+  { limit: 90, operation: 'synthesis (attempt 1)', admitted: 6 },
+])('uses exclusive artifact reviewer reservations (reviewer limit $limit)', async ({
+  limit,
+  operation,
+  admitted,
+}) => {
   const db = createTestDb();
   try {
     const { services } = createTestConfiguration(db);
@@ -19,7 +27,7 @@ it('completes the real artifact council through exclusive reviewer reservations 
       {
         repositoryId: 'repo-a',
         task: 'Review artifact',
-        overrides: { workflow: { tokenBudget: null } },
+        overrides: { workflow: { tokenBudget: null, reviewerTokenBudget: limit } },
       },
       services,
     );
@@ -51,8 +59,28 @@ it('completes the real artifact council through exclusive reviewer reservations 
         stdout: prompt.includes('synthesizer')
           ? JSON.stringify({ decisions: [] })
           : prompt.includes('You are the ')
-            ? JSON.stringify({ findings: [] })
-            : JSON.stringify({ status: 'pass', reasoning: 'Source reviewed', issues: [] }),
+            ? JSON.stringify({
+                findings:
+                  operation && ordinal === 2
+                    ? [
+                        {
+                          severity: 'HIGH',
+                          path: 'source.js',
+                          claim: 'Missing source validation',
+                          evidence: 'Constant bypasses validation',
+                          remediation: 'Check the source',
+                          confidence: 0.9,
+                        },
+                      ]
+                    : [],
+              })
+            : operation
+              ? JSON.stringify({
+                  status: 'fail',
+                  reasoning: 'Source reviewed',
+                  issues: ['source.js: broad concern'],
+                })
+              : JSON.stringify({ status: 'pass', reasoning: 'Source reviewed', issues: [] }),
         tokenUsage: usage,
       };
     };
@@ -78,26 +106,53 @@ it('completes the real artifact council through exclusive reviewer reservations 
       reviewerExecutor: executor,
       artifactSource: { sha256: 'a'.repeat(64), verify },
     });
-    expect(result.overall).toBe('pass');
-    expect(result.taskReview?.reviewBatch).toMatchObject({
-      quality: 'healthy',
-      synthesis: 'model',
-    });
-    expect(result.taskReview?.reviewBatch?.axes).toHaveLength(5);
-    expect(
-      result.taskReview?.reviewBatch?.axes.every(
-        (axis) => axis.status === 'completed' && axis.attempts === 1,
-      ),
-    ).toBe(true);
+    const batch = result.taskReview?.reviewBatch;
+    expect(batch?.axes).toHaveLength(5);
+    if (operation) {
+      const message = `Frozen review council: ${operation} reservation refused — reviewer token cap ${limit} reached (${limit} recorded tokens). That reservation did not start a reviewer; earlier review evidence is retained.`;
+      expect(result).toMatchObject({
+        overall: 'fail',
+        reviewSkipKind: 'review-failed',
+        reviewSkipReason: message,
+        infrastructureFailure: {
+          phase: 'review',
+          code: 'REVIEW_UNAVAILABLE',
+          message,
+          retryable: false,
+        },
+        reviewTokenUsage: { inputTokens: 10 * admitted, outputTokens: 5 * admitted },
+      });
+      expect(batch).toMatchObject({
+        quality: 'degraded',
+        synthesis: 'unavailable',
+        infrastructureUnavailable: true,
+        degradationReasons: expect.arrayContaining(['REVIEWER_BUDGET_EXHAUSTED']),
+        accepted: [expect.objectContaining({ claim: 'Missing source validation' })],
+      });
+      expect(batch?.degradationReasons).not.toContain('SYNTHESIS_INVALID');
+      expect(result.taskReview?.issues).toEqual(
+        expect.arrayContaining([
+          'source.js: broad concern',
+          '[HIGH] source.js — Missing source validation',
+        ]),
+      );
+      expect(batch?.axes.filter((axis) => axis.attempts === 0)).toHaveLength(limit === 30 ? 3 : 0);
+    } else {
+      expect(result.overall).toBe('pass');
+      expect(batch).toMatchObject({ quality: 'healthy', synthesis: 'model' });
+      expect(batch?.axes.every((axis) => axis.status === 'completed' && axis.attempts === 1)).toBe(
+        true,
+      );
+    }
     expect(maximum).toBe(1);
-    expect(ordinal).toBe(7); // Broad review, all five axes, synthesis.
-    expect(runs.list(pod.id)).toHaveLength(7);
+    expect(ordinal).toBe(admitted + Number(operation !== null));
+    expect(runs.list(pod.id)).toHaveLength(admitted);
     expect(
       runs.list(pod.id).every((run) => run.state === 'completed' && run.cleanup === 'clean'),
     ).toBe(true);
     expect(runs.retryBlocker(pod.id)).toBeNull();
-    for (let index = 1; index <= 5; index++)
-      expect(verifiedAtDispatch[index]).toBeGreaterThan(verifiedAtDispatch[index - 1]!);
+    for (let index = 1; index < ordinal; index++)
+      expect(verifiedAtDispatch[index]).toBeGreaterThan(verifiedAtDispatch[index - 1] ?? Infinity);
     expect(cm.execInContainer).not.toHaveBeenCalled();
   } finally {
     db.close();

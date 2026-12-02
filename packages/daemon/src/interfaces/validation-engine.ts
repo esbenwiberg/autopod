@@ -14,6 +14,7 @@ import type {
   ValidationResult,
   ValidationSuite,
 } from '@autopod/shared';
+import type { ReviewerBudgetAdmissionError } from '../validation/reviewer-budget-admission.js';
 import type { BeforeReviewerLaunch } from './reviewer-launch.js';
 
 export interface ValidationEngineConfig {
@@ -187,6 +188,8 @@ export interface ValidationPhaseCallbacks {
     result: unknown,
   ) => void;
   onReviewProgress?: (progress: ReviewProgressSnapshot) => void;
+  /** Internal evidence for one reservation, not the state of the batch or retry permission. */
+  onReviewerBudgetRefused?: (error: ReviewerBudgetAdmissionError) => void;
 }
 
 export interface ValidationEngine {

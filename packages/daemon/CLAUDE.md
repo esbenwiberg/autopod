@@ -418,6 +418,15 @@ A stopped Docker container is free; an orphaned sandbox bills cold storage forev
 Disk images, snapshots and volumes have **no** reaper. Disk images are GC'd only when
 `ensureDiskImage` runs for the same `sourceImageHash` at a newer digest.
 
+For a fresh Codex sandbox spawn, an exhausted empty-403 refusal during runtime
+config identifies the upload, install, or readability check before Codex
+streaming began. This does not establish whether the setup shell command ran
+or whether the task can restart. The operator message names the config step;
+the separate infrastructure recovery disposition tracks restart admission and
+sandbox custody. A replacement still requires exact non-dispatch evidence,
+remaining startup budget, and confirmed deletion of the previous sandbox. A
+worker retry authorization does not increase the sandbox startup budget.
+
 Operator setup and smoke commands live in `docs/azure-container-apps-sandboxes.md`.
 
 ## Runtimes

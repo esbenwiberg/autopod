@@ -1,4 +1,5 @@
 import SwiftUI
+import AutopodClient
 
 struct DecisionReplyContext: Equatable, Hashable {
   let handlerID: UUID
@@ -92,9 +93,10 @@ struct DecisionReplyInteraction {
   @MainActor func discard() {
     if let decision = context.decisionID { actions.discard(context.podID, decision) }
   }
-  @MainActor func submit(selected: String? = nil) -> Task<DecisionReplyOutcome, Never> {
+  @MainActor func submit(selected: String? = nil, hold: ImplementationHoldChoice? = nil) -> Task<DecisionReplyOutcome, Never> {
     guard let decision = context.decisionID, snapshot.canSubmit else { return Task { .notAdmitted } }
     if let selected { edit(selected) }
+    if let hold { return actions.submitHold(context.podID, decision, hold) }
     return actions.submit(context.podID, decision)
   }
 }

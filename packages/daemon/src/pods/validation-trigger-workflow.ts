@@ -3,6 +3,7 @@ import { AutopodError, generateId } from '@autopod/shared';
 import { atomicPodChange } from '../db/unit-of-work.js';
 import type { ValidationEngine } from '../interfaces/index.js';
 import { detectRecurringFindings, extractFindings } from '../validation/finding-fingerprint.js';
+import { reviewerBudgetDiagnostic } from '../validation/operation-diagnostic.js';
 import { applyOverrides } from '../validation/override-applicator.js';
 import { addTokenUsage } from '../validation/review-synthesizer.js';
 import { isAgentStageInterrupted } from './agent-stage-interruption.js';
@@ -15,6 +16,11 @@ import {
 import { AgentContinuationSupersededError } from './continuation-preflight.js';
 import { buildCorrectionMessage } from './correction-context.js';
 import { assertNoInfrastructureBlocker, persistEscalation } from './escalation-coordinator.js';
+import {
+  assertCodingNotHeld,
+  heldValidationReason,
+  unrelatedCorrectionHeld,
+} from './implementation-hold.js';
 import { assertAgentTurnNotInterrupted, isInterruptedAgentTurn } from './interrupted-turn.js';
 import { RetainedCheckpointReportsError } from './retained-checkpoint-repository.js';
 import { resolvePodModel, resolvePodRuntime } from './runtime-resolver.js';
@@ -133,6 +139,7 @@ export function createValidationTriggerWorkflow(
   ): Promise<void> {
     assertExecutionTerminationVerified(podId);
     assertNoInfrastructureBlocker(podRepo, podId);
+    if (options?.force && !options.validationOnly) assertCodingNotHeld(podRepo, podId);
     let pod = podRepo.getOrThrow(podId);
     const isSavedHost = Boolean(podRepo.retainedCheckpoints?.latest(podId)?.savedHost);
     const savedHost = isSavedHost ? savedHostOwner?.() : undefined;
@@ -200,6 +207,7 @@ export function createValidationTriggerWorkflow(
       goalRework: boolean,
       attempt: number,
     ): Promise<boolean> => {
+      assertCodingNotHeld(podRepo, podId);
       podRepo.update(podId, { lastCorrectionMessage: correctionMessage });
 
       // Transition back to running for retry
@@ -254,6 +262,7 @@ export function createValidationTriggerWorkflow(
         current.options.agentMode === 'interactive' ||
         !(force || attempt < current.maxValidationAttempts) ||
         validationOnly ||
+        podRepo.completionJournal?.hasImplementationHold(podId) ||
         podRepo.retainedCoding?.isOwner(podId) ||
         podRepo.retainedCheckpoints?.latest(podId)?.binding.continuation?.infrastructure
       )
@@ -308,7 +317,12 @@ export function createValidationTriggerWorkflow(
       });
       return;
     }
-    if (force && fromTerminal && (pod.worktreePath || isInteractive || !pod.containerId)) {
+    if (
+      force &&
+      !validationOnly &&
+      fromTerminal &&
+      (pod.worktreePath || isInteractive || !pod.containerId)
+    ) {
       this.assertCanRework(podId);
       emitActivityStatus(podId, 'Re-provisioning pod with fresh container…');
 
@@ -685,17 +699,31 @@ export function createValidationTriggerWorkflow(
       }
 
       // Native termination evidence is independent of overall, dismissals and waivers.
-      if (requiresValidationSettlement({ lastValidationResult: result })) {
-        if (result.infrastructureFailure?.code === 'VALIDATION_ENGINE_TERMINATION_UNVERIFIED') {
-          emitActivityStatus(
-            podId,
-            'Validation engine failed without termination evidence; retain original source and reports. Retry and source mutation remain blocked.',
-          );
-          transition(s2, 'review_required');
-        } else await parkOnValidationInfrastructureFailure(s2, result);
+      if (
+        requiresValidationSettlement({ lastValidationResult: result }) ||
+        result.operationDiagnostic?.operation === 'workspace_source_probe' ||
+        result.operationDiagnostic?.operation === 'reviewer_budget' ||
+        (result.infrastructureFailure &&
+          (result.operationDiagnostic?.operation === 'reviewer_allocate' ||
+            result.operationDiagnostic?.operation === 'reviewer_execution'))
+      ) {
+        await parkOnValidationInfrastructureFailure(s2, result);
         return;
       }
       assertValidationMutationSettled(podRepo, podId);
+
+      const holdReason = heldValidationReason(podRepo, s2, result);
+      if (
+        holdReason &&
+        !(
+          isValidationInfrastructureOnlyFailure(result) || isReviewInfrastructureOnlyFailure(result)
+        )
+      ) {
+        const reason = `${holdReason}${validationSyncOk ? ' Source and checks retained.' : ' Source sync not verified; original resources and reports retained.'}`;
+        transition(s2, 'failed', { failureReason: reason });
+        emitActivityStatus(podId, reason);
+        return;
+      }
 
       // ── Validation overrides: apply existing dismissals, detect recurring findings ──
       let effectiveResult = result;
@@ -800,15 +828,45 @@ export function createValidationTriggerWorkflow(
                 ? await observeValidationSource(reviewCm, reviewPod)
                 : null;
               councilOwnership.assertCurrent();
+              const reviewRefusal: { diagnostic?: ReturnType<typeof reviewerBudgetDiagnostic> } =
+                {};
               const reviewOnly = await validationEngine.validate(
                 withReviewerLaunchPreflight(reviewConfig, councilOwnership),
                 (phase) => {
                   if (councilOwnership.isCurrent()) emitActivityStatus(podId, phase);
                 },
                 councilController.signal,
-                ownedValidationCallbacks(councilOwnership, buildPhaseEventCallbacks(podId)),
+                ownedValidationCallbacks(councilOwnership, {
+                  ...buildPhaseEventCallbacks(podId),
+                  onReviewerBudgetRefused: (error) => {
+                    reviewRefusal.diagnostic ??= reviewerBudgetDiagnostic(reviewPod, error);
+                  },
+                }),
               );
-              councilOwnership.assertCurrent();
+              const current = councilOwnership.assertCurrent();
+              if (
+                reviewRefusal.diagnostic &&
+                reviewOnly.infrastructureFailure?.phase === 'review'
+              ) {
+                // A refused second opinion cannot accept, dismiss, or replace primary findings.
+                const heldResult: typeof result = {
+                  ...result,
+                  overall: 'fail',
+                  reviewSkipReason: reviewOnly.reviewSkipReason,
+                  reviewSkipKind: reviewOnly.reviewSkipKind,
+                  infrastructureFailure: reviewOnly.infrastructureFailure,
+                  operationDiagnostic: reviewRefusal.diagnostic,
+                  reviewTokenUsage: addTokenUsage(
+                    result.reviewTokenUsage ?? result.taskReview?.tokenUsage,
+                    reviewOnly.reviewTokenUsage,
+                  ),
+                  duration: result.duration + reviewOnly.duration,
+                };
+                podRepo.update(podId, { lastValidationResult: heldResult });
+                if (validationRecord) validationRepo?.updateResult(validationRecord.id, heldResult);
+                await parkOnValidationInfrastructureFailure(current, heldResult);
+                return;
+              }
               if (
                 isReviewInfrastructureOnlyFailure(reviewOnly) ||
                 reviewOnly.taskReview?.reviewBatch?.quality !== 'healthy'
@@ -1075,6 +1133,14 @@ export function createValidationTriggerWorkflow(
       }
 
       if (effectiveResult.overall === 'pass') {
+        // Review overrides/adjudication cannot turn missing held fact evidence
+        // into a passing required check.
+        const reason = heldValidationReason(podRepo, s2, effectiveResult);
+        if (reason) {
+          transition(s2, 'failed', { failureReason: reason });
+          emitActivityStatus(podId, reason);
+          return;
+        }
         await completeValidationPass.call(this, {
           podId,
           pod,
@@ -1089,6 +1155,11 @@ export function createValidationTriggerWorkflow(
       } else if (force || attempt < s2.maxValidationAttempts) {
         if (tryConsumeUpdateIntent()) return;
 
+        if (podRepo.completionJournal?.hasImplementationHold(podId)) {
+          transition(s2, 'failed', { failureReason: unrelatedCorrectionHeld });
+          emitActivityStatus(podId, unrelatedCorrectionHeld);
+          return;
+        }
         if (
           validationOnly ||
           podRepo.retainedCoding?.isOwner(podId) ||

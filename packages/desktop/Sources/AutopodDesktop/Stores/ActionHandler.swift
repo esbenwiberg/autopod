@@ -44,14 +44,27 @@ public final class ActionHandler {
   private let replySource: PodStore.Source?
   private let ownership: PodStore.Ownership?
   private let journalRoot: URL?
+  private let recoveryActorScope: String?
+  private let currentRecoveryActor: @MainActor @Sendable () -> String?
 
-  public init(api: DaemonAPI, podStore: PodStore, profileStore: ProfileStore, journalRoot: URL? = nil) {
+  public init(api: DaemonAPI, podStore: PodStore, profileStore: ProfileStore, journalRoot: URL? = nil,
+    recoveryActorScope: String? = nil, currentRecoveryActor: @escaping @MainActor @Sendable () -> String? = { nil }) {
     self.api = api
     self.podStore = podStore
     self.profileStore = profileStore
     self.ownership = podStore.ownership(for: api)
     self.replySource = podStore.ownership(for: api) == nil ? nil : podStore.retainedSource
     self.journalRoot = journalRoot
+    self.recoveryActorScope = recoveryActorScope
+    self.currentRecoveryActor = currentRecoveryActor
+  }
+
+  private var recoveryIsCurrent: Bool {
+    podStore.isCurrent(ownership) && currentRecoveryActor() == recoveryActorScope
+  }
+
+  private func requireRecoveryActor() throws {
+    guard recoveryIsCurrent else { throw DaemonError.unauthorized("The daemon or signed-in operator changed.") }
   }
 
   private func requireCurrent() throws {
@@ -241,6 +254,40 @@ public final class ActionHandler {
     result.savedWorkDraft.cancelPreparation = { [weak self] id, request in
       guard let self else { throw URLError(.notConnectedToInternet) }
       return try await self.perform { try await self.api.cancelSavedWorkDraftPreparation(id, body: request) }
+    }
+    result.recoverableWork = RecoverableWorkActions(scope: replyContextID.uuidString,
+      isCurrent: { [weak self] in self?.recoveryIsCurrent == true },
+      discover: { [weak self] id in
+        guard let self else { throw URLError(.notConnectedToInternet) }
+        try self.requireRecoveryActor()
+        return try await self.perform { try await self.api.discoverRecoverableWork(id, actorScope: self.recoveryActorScope) }
+      }, prepare: { [weak self] id, request in
+        guard let self else { throw URLError(.notConnectedToInternet) }
+        try self.requireRecoveryActor()
+        return try await self.perform { try await self.api.prepareRecoverableWork(id, body: request, actorScope: self.recoveryActorScope) }
+      }, download: { [weak self] id, receipt in
+        guard let self else { throw URLError(.notConnectedToInternet) }
+        try self.requireRecoveryActor()
+        return try await self.perform { try await self.api.downloadRecoverableWork(id, receipt: receipt, actorScope: self.recoveryActorScope) }
+      })
+    if let actor = recoveryActorScope, let connection = replySource?.connectionID {
+      result.recoverableWork.newTask = IndependentRecoveryActions(
+        journalScope: "\(connection.uuidString):\(actor):\(api.baseURL.absoluteString)",
+        journalDirectory: journalRoot?.appendingPathComponent("independent-recovery-v1", isDirectory: true),
+        review: { [weak self] id, draft in
+          guard let self else { throw URLError(.notConnectedToInternet) }
+          try self.requireRecoveryActor()
+          return try await self.perform { try await self.api.reviewIndependentRecovery(id, draft: draft, actorScope: actor) }
+        }, confirm: { [weak self] id, decision in
+          guard let self else { throw URLError(.notConnectedToInternet) }
+          return try await self.perform {
+            try await self.api.confirmIndependentRecovery(id, decision: decision, actorScope: actor, beforeSend: self.requireRecoveryActor)
+          }
+        }, observe: { [weak self] id, decision in
+          guard let self else { throw URLError(.notConnectedToInternet) }
+          try self.requireRecoveryActor()
+          return try await self.perform { try await self.api.observeIndependentRecovery(id, decision: decision, actorScope: actor) }
+        })
     }
     result.recoveryFork = RecoveryForkActions(scope: replyContextID.uuidString,
       draftScope: "\(replySource?.connectionID?.uuidString ?? "direct"):\(api.baseURL.absoluteString)",
@@ -1345,6 +1392,10 @@ extension ActionHandler {
       submit: { [weak self] id, decision in
         guard let self else { return Task { .notAdmitted } }
         return self.submitReply(id, decision)
+      },
+      submitHold: { [weak self] id, decision, choice in
+        guard let self else { return Task { .notAdmitted } }
+        return self.submitReply(id, decision, hold: choice)
       }
     )
   }
@@ -1370,7 +1421,7 @@ extension ActionHandler {
     result.canEdit = true
     result.pending = podStore.decisionReplies.pending(key) != nil
     result.acknowledged = record?.acknowledged ?? false
-    result.canSubmit = podStore.isCurrent(ownership) && !result.pending && !result.acknowledged
+    result.canSubmit = podStore.isCurrent(ownership) && !result.pending && !result.acknowledged && record?.holdOutcomeUnknown != true
     if result.acknowledged {
       result.notice = "Reply acknowledged — waiting for an updated question."
     } else if let notice = record?.notice {
@@ -1406,16 +1457,16 @@ extension ActionHandler {
 
   /// This is intentionally synchronous: capture text/revision and publish admission
   /// before returning to any view. Waiters never own or cancel the shared task.
-  private func submitReply(_ id: String, _ decision: String) -> Task<DecisionReplyOutcome, Never> {
+  private func submitReply(_ id: String, _ decision: String, hold: ImplementationHoldChoice? = nil) -> Task<DecisionReplyOutcome, Never> {
     guard let key = replyKey(id, decision) else { return Task { .notAdmitted } }
     let drafts = podStore.decisionReplies
     if let task = drafts.pending(key) { return task }
     let record = drafts.get(key)
-    guard !record.acknowledged, podStore.isCurrent(ownership) else {
+    guard !record.acknowledged, !record.holdOutcomeUnknown, podStore.isCurrent(ownership) else {
       return Task { .notAdmitted }
     }
-    let message = record.text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !message.isEmpty else { return Task { .notAdmitted } }
+    guard !record.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return Task { .notAdmitted } }
+    let message = hold == nil ? record.text.trimmingCharacters(in: .whitespacesAndNewlines) : record.text
     let revision = record.revision
     let attempt = UUID()
     record.attemptID = attempt
@@ -1439,8 +1490,25 @@ extension ActionHandler {
               read.returned.escalationId == decision,
               read.current.escalationId == decision else { throw CancellationError() }
         // No suspension between this final authority check and the API call.
-        postAdmitted = true
-        try await api.sendMessage(id, message: message)
+        if let hold {
+          guard hold.isValid, read.returned.implementationHoldOffer == hold.offer,
+                read.current.implementationHoldOffer == hold.offer else { throw CancellationError() }
+          postAdmitted = true
+          do {
+            let receipt = try await api.sendImplementationHold(id, message: message, choice: hold)
+            guard receipt.matches(hold, message: message) else { throw URLError(.badServerResponse) }
+          } catch {
+            // Observe an exact receipt once. Never submit again or downgrade to /message.
+            record.holdOutcomeUnknown = true
+            guard podStore.isCurrent(ownership), drafts.owns(key, record),
+                  let receipt = try? await api.observeImplementationHold(id, decisionId: decision),
+                  receipt.matches(hold, message: message) else { throw error }
+            record.holdOutcomeUnknown = false
+          }
+        } else {
+          postAdmitted = true
+          try await api.sendMessage(id, message: message)
+        }
         guard stillOwnsDecision() else { throw CancellationError() }
         record.acknowledged = true
         if record.revision == revision { record.edit("") }
@@ -1450,7 +1518,8 @@ extension ActionHandler {
         return DecisionReplyOutcome.acknowledged
       } catch {
         if postAdmitted {
-          record.notice = "Delivery unconfirmed — draft kept. Inspect activity before retrying."
+          record.notice = hold == nil ? "Delivery unconfirmed — draft kept. Inspect activity before retrying."
+            : "Hold outcome unconfirmed. Draft kept; inspect the decision receipt before sending another answer."
           if stillOwnsDecision() {
             _ = try? await podStore.readSession(id, accepting: stillOwnsDecision)
           }

@@ -144,6 +144,14 @@ export function createOperatorDisposal(deps: {
     if (receipt.cleanupBlocker === 'sandbox_unsupported' && !deps.sandbox) return receipt;
     const subject = store.subject(id, key);
     const guard = () => {
+      pods.deliveryCleanupHolds?.assertPodAvailable(id);
+      if (subject.container_id)
+        pods.deliveryCleanupHolds?.assertResourceAvailable(
+          subject.container_id,
+          subject.execution_target,
+        );
+      if (subject.worktree_path)
+        pods.deliveryCleanupHolds?.assertPathAvailable(subject.worktree_path);
       if (store.receipt(id)?.requestKey !== key)
         pending('A later explicit disposition supersedes this cleanup attempt.');
       const p = pods.getOrThrow(id);
@@ -458,6 +466,7 @@ export function createOperatorDisposal(deps: {
     submit(id: string, request: OperatorDisposalRequest, actor: OperatorActor) {
       if (actor.type !== 'human')
         throw new AutopodError('Authenticated operator required', 'UNAUTHORIZED', 401);
+      pods.deliveryCleanupHolds?.assertPodAvailable(id);
       store.accept(id, request, { type: 'human', userId: actor.userId });
       deps.eventBus?.emit({
         type: 'pod.disposal_changed',

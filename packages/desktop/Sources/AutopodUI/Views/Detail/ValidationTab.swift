@@ -114,6 +114,71 @@ public struct ReviewPhasePresentation: Sendable, Equatable {
   public let failureLabel: String
 }
 
+func validationOperationPresentation(
+  _ diagnostic: ValidationOperationDiagnosticResponse?
+) -> (title: String, detail: String)? {
+  guard let d = diagnostic, d.version == 1 else { return nil }
+  let http = d.cause?.statusCode.map { " (HTTP \($0))" } ?? ""
+  switch d.operation {
+  case "reviewer_allocate", "reviewer_execution":
+    let model = d.modelDispatch == "not_attempted_proven" ? "Model not dispatched." : "No review verdict established."
+    let title = d.operation == "reviewer_allocate" ? "Reviewer allocation failed" : "Reviewer verdict unavailable"
+    let run = d.reviewerRunId.map { " \($0)" } ?? ""
+    return (title + http, model + " Inspect reviewer run\(run) for current cleanup and accounting.")
+  case "reviewer_budget":
+    let scope = d.scope == "task" ? "Hard task" : "Reviewer"
+    guard let limit = d.limit, let recorded = d.recordedTokens else { return nil }
+    let instance = d.reservation.map { " Reservation \($0.requestId), ordinal \($0.ordinal)." } ?? ""
+    return ("Reviewer reservation not started",
+            "\(scope) token cap \(limit) reached (\(recorded) recorded).\(instance) Inspect the applicable usage and budget.")
+  case "workspace_source_probe":
+    let when = d.stage == "after_preparation" ? "after preparation" : "before admission"
+    let operation = d.gitOperation.map { " (\($0))" } ?? ""
+    let refusal = d.refusal?.replacingOccurrences(of: "_", with: " ") ?? "no source observation"
+    return ("Workspace source not verified", "\(when.capitalized): \(refusal)\(operation)\(http). Checks not started. Inspect workspace/checkpoint and the owning recovery.")
+  case "validation_engine":
+    let phase = d.phase.flatMap { ValidationPhase(rawValue: $0)?.displayName }.map { " during \($0)" } ?? ""
+    if d.commandDispatch == "not_attempted_proven" {
+      return ("Validation interrupted" + http, "Target command not dispatched\(phase); other commands may have run. Inspect validation retry state.")
+    }
+    if let exit = d.observedExitCode {
+      return ("Validation interrupted" + http, "Observed exit \(exit)\(phase). This is not permission to retry; inspect current recovery state.")
+    }
+    return ("Validation interrupted" + http, "Command exit unverified\(phase). Preserve source and reports. Inspect current validation custody.")
+  default:
+    return nil
+  }
+}
+
+private func validationReviewOperation(_ checks: ValidationChecks?) -> (title: String, detail: String)? {
+  guard let value = checks?.operationDiagnostic,
+        ["reviewer_allocate", "reviewer_execution", "reviewer_budget"].contains(value.operation)
+  else { return nil }
+  return validationOperationPresentation(value)
+}
+
+func validationCheckUnavailable(_ phase: ValidationPhase, checks: ValidationChecks?) -> Bool {
+  guard let checks else { return false }
+  if let d = checks.operationDiagnostic, d.version == 1 {
+    if d.operation == "workspace_source_probe" { return true }
+    if phase == .review && validationReviewOperation(checks) != nil { return true }
+    if d.operation == "validation_engine" {
+      if d.phase == phase.rawValue, d.observedExitCode == nil { return true }
+      if phase == .setup && checks.setup == nil { return true }
+      if phase == .build && checks.build == nil { return true }
+      if phase == .test && checks.tests == nil { return true }
+      if phase == .lint && checks.lint == nil { return true }
+      if phase == .sast && checks.sast == nil { return true }
+      if phase == .health && (checks.healthCheck == nil || checks.healthCheck?.status == "skip") { return true }
+      return false
+    }
+  }
+  // Old thrown-engine results populated compatibility Build/Health slots with
+  // synthetic failures. Never display them as actual check exits.
+  return checks.infrastructureFailure?.code == "VALIDATION_ENGINE_TERMINATION_UNVERIFIED"
+    && (phase == .build || phase == .health || phase == .test)
+}
+
 public func reviewPhasePresentation(
   progress: ValidationProgress?,
   checks: ValidationChecks?,
@@ -121,6 +186,10 @@ public func reviewPhasePresentation(
 ) -> ReviewPhasePresentation {
   let attemptChecks = progress == nil ? checks : nil
   let skipKind = attemptChecks?.reviewSkipKind
+  if let operation = validationReviewOperation(attemptChecks) {
+    return ReviewPhasePresentation(status: .skipped, councilUnavailableReason: nil,
+                                   failureLabel: "\(operation.title)\n\(operation.detail)")
+  }
   let infrastructure = attemptChecks?.infrastructureFailure
   let reviewInfrastructureFailure = infrastructure?.phase == ValidationPhase.review.rawValue
   let status: PhaseStatus
@@ -533,6 +602,7 @@ public struct ValidationTab: View {
       reviewSkipReason: response.reviewSkipReason,
       reviewSkipKind: response.reviewSkipKind,
       infrastructureFailure: response.infrastructureFailure,
+      operationDiagnostic: response.operationDiagnostic,
       validationSuite: response.validationSuite,
       healthCheck: healthCheck,
       pages: pages,
@@ -677,8 +747,9 @@ public struct ValidationTab: View {
     if phase == .dependencyAudit {
       return dependencyAuditPresentation?.status ?? dependencyAuditAvailability.status
     }
-    if displayedChecks?.infrastructureFailure?.phase == phase.rawValue { return .failed }
     if let p = progress { return p.state(for: phase).status }
+    if validationCheckUnavailable(phase, checks: displayedChecks) { return .skipped }
+    if displayedChecks?.infrastructureFailure?.phase == phase.rawValue { return .failed }
     guard let c = displayedChecks else { return .notStarted }
     switch phase {
     case .setup:
@@ -826,6 +897,7 @@ public struct ValidationTab: View {
             Divider()
             ScrollView {
               VStack(alignment: .leading, spacing: 20) {
+                currentValidationPark
                 currentFactRequestsPanel
                 recoveryControls
                 validationSummaryPanel
@@ -851,6 +923,7 @@ public struct ValidationTab: View {
 
       ScrollView {
         VStack(alignment: .leading, spacing: 16) {
+          currentValidationPark
           currentFactRequestsPanel
           recoveryControls
           validationSummaryPanel
@@ -1073,6 +1146,21 @@ public struct ValidationTab: View {
         .font(.caption)
         .foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)
+    }
+  }
+
+  @ViewBuilder
+  private var currentValidationPark: some View {
+    if selectedHistory == nil, pod.status == .failed || pod.status == .reviewRequired,
+       let reason = pod.errorSummary, !reason.isEmpty {
+      VStack(alignment: .leading, spacing: 4) {
+        Text("Current blocker").font(.subheadline.weight(.semibold))
+        Text(reason).font(.caption).textSelection(.enabled)
+        if displayedChecks != nil {
+          Text("Last attempt evidence below is separate from the current blocker.")
+            .font(.caption).foregroundStyle(.secondary)
+        }
+      }
     }
   }
 
@@ -1309,6 +1397,9 @@ public struct ValidationTab: View {
   }
 
   private var validationSummaryTitle: String {
+    if progress == nil, let operation = validationOperationPresentation(displayedChecks?.operationDiagnostic) {
+      return operation.title
+    }
     if pod.validationWaiver != nil {
       return "Approved with validation waiver"
     }
@@ -1346,6 +1437,9 @@ public struct ValidationTab: View {
     if let waiver = pod.validationWaiver {
       let facts = waiver.failedFactIds.isEmpty ? "" : " Failed facts: \(waiver.failedFactIds.joined(separator: ", "))."
       return ["Human override: \(waiver.reason).\(facts)", contractSummary].compactMap { $0 }.joined(separator: " ")
+    }
+    if progress == nil, let operation = validationOperationPresentation(displayedChecks?.operationDiagnostic) {
+      return [operation.detail, contractSummary].compactMap { $0 }.joined(separator: " ")
     }
     if let reason = reviewerCapFailureReason(progress: progress, checks: displayedChecks) {
       return [reason, contractSummary].compactMap { $0 }.joined(separator: " ")
@@ -1501,7 +1595,9 @@ public struct ValidationTab: View {
 
     VStack(alignment: .leading, spacing: 12) {
       phaseStatusRow(status: status, passLabel: "Build succeeded", failLabel: "Build failed",
-                     skipLabel: setupFailed ? "Setup failed — build skipped" : "Build skipped", duration: dur)
+                     skipLabel: progress == nil && validationCheckUnavailable(.build, checks: displayedChecks)
+                       ? "Build result unavailable"
+                       : (setupFailed ? "Setup failed — build skipped" : "Build skipped"), duration: dur)
       if let output, !output.isEmpty {
         outputBlock(title: "Build Output", text: output, expanded: $expandedBuildOutput, color: status.color)
       }
@@ -1522,9 +1618,10 @@ public struct ValidationTab: View {
         failLabel: displayedChecks?.infrastructureFailure?.phase == ValidationPhase.test.rawValue
           ? "Tests did not complete — inspect output and recovery details"
           : "Tests failed",
-                     skipLabel: setupFailed
-                       ? "Setup failed — tests skipped"
-                       : (smokeOk ? "No test command configured" : "Build failed — tests skipped"),
+                     skipLabel: progress == nil && validationCheckUnavailable(.test, checks: displayedChecks)
+                       ? "Test result unavailable"
+                       : (setupFailed ? "Setup failed — tests skipped"
+                           : (smokeOk ? "No test command configured" : "Build failed — tests skipped")),
                      duration: dur)
       if let evidence = progress?.reusedEvidence["test"] ?? (progress == nil ? displayedChecks?.reusedEvidence["test"] : nil) {
         Text("Reused evidence \(evidence.receiptId). Originally executed \(evidence.originalExecutedAt) in \(evidence.originalDurationMs) ms.")
@@ -1635,7 +1732,9 @@ public struct ValidationTab: View {
 
     VStack(alignment: .leading, spacing: 12) {
       phaseStatusRow(status: status, passLabel: "Health check passed",
-                     failLabel: "Health check failed", skipLabel: "Health check skipped",
+                     failLabel: "Health check failed",
+                     skipLabel: progress == nil && validationCheckUnavailable(.health, checks: displayedChecks)
+                       ? "Health check result unavailable" : "Health check skipped",
                      duration: dur)
       if let h = health, h.status != "skip" {
         VStack(alignment: .leading, spacing: 6) {
@@ -2326,9 +2425,11 @@ public struct ValidationTab: View {
         status: presentation.status,
         passLabel: detail?.status == "uncertain" ? "Review uncertain — treated as pass" : "AI review passed",
         failLabel: presentation.failureLabel,
-        skipLabel: presentation.councilUnavailableReason != nil
-          ? "Review Council infrastructure unavailable"
-          : reviewSkipLabel(kind: skipKind, reason: skipReason)
+        skipLabel: validationReviewOperation(saved) != nil
+          ? presentation.failureLabel
+          : (presentation.councilUnavailableReason != nil
+              ? "Review Council infrastructure unavailable"
+              : reviewSkipLabel(kind: skipKind, reason: skipReason))
       )
       if let council {
         ReviewCouncilView(

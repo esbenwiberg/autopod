@@ -11,7 +11,11 @@ struct SelectedPodHistoryLoader: ViewModifier {
     func body(content: Content) -> some View {
         content.task(id: selectedPodID) {
             guard let id = selectedPodID, let api else { return }
-            await podStore.hydrateSessionIfNeeded(id)
+            if podStore.pods.first(where: { $0.id == id })?.status == .awaitingInput {
+                await podStore.refreshSession(id)
+            } else {
+                await podStore.hydrateSessionIfNeeded(id)
+            }
             guard !Task.isCancelled else { return }
             eventStream?.loadHistoricalEvents(podId: id, api: api)
         }

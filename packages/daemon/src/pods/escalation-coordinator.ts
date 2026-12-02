@@ -96,9 +96,10 @@ export function persistCompletionReply(
   message: string,
   actor: OperatorActor,
   transitionAfterReply: () => void,
+  hold?: import('@autopod/shared').ImplementationHoldSelection,
 ): void {
   atomicPodChange(pods, () => {
-    pods.completionJournal?.recordReply(pod, message, actor);
+    pods.completionJournal?.recordReply(pod, message, actor, hold);
     transitionAfterReply();
   });
 }

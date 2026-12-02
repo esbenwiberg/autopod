@@ -45,6 +45,10 @@ import {
 } from '../test-utils/mock-helpers.js';
 import { seedCheckedValidationSource } from '../test-utils/validation-source-helpers.js';
 import { runToolUseReview } from '../validation/review-tool-runner.js';
+import {
+  councilBudgetRefusal,
+  ReviewerBudgetAdmissionError,
+} from '../validation/reviewer-budget-admission.js';
 import { createNudgeRepository } from './nudge-repository.js';
 import { createSessionBridge } from './pod-bridge-impl.js';
 import { createReworkRequestRepository } from './rework-request-repository.js';
@@ -1294,8 +1298,14 @@ describe('PodManager', () => {
     'proven',
     'ambiguous',
     'proven then complete',
+    'prior exposure',
+    'deletion unconfirmed',
   ])('retries an empty 403 only with exact Codex non-dispatch evidence (%s)', async (scenario) => {
     const proven = scenario !== 'ambiguous';
+    const priorExposure = scenario === 'prior exposure';
+    const heldForDeletion = scenario === 'deletion unconfirmed';
+    const configFailure =
+      'Could not start this Codex invocation: runtime config install failed (HTTP 403).';
     const ctx = createTestContext(undefined, {
       executionTarget: 'sandbox',
       defaultRuntime: 'codex',
@@ -1310,23 +1320,99 @@ describe('PodManager', () => {
     // biome-ignore lint/correctness/useYield: models an iterator that throws before its first event
     vi.mocked(ctx.runtime.spawn).mockImplementation(async function* () {
       const error = new SandboxInfrastructureError(403, { 'x-ms-request-id': 'safe-request-id' });
-      throw proven ? new CodexSandboxStartRefusal('runtime-config', error) : error;
+      throw proven ? new CodexSandboxStartRefusal('runtime-config', error, 'install') : error;
     });
+    if (heldForDeletion)
+      vi.mocked(ctx.containerManager.kill).mockRejectedValue(
+        new Error('Delete acknowledgement lost'),
+      );
     const manager = createPodManager(ctx.deps);
     const created = manager.createSession(
-      { profileName: 'test-profile', task: 'recover once', tokenBudget: 100 },
+      {
+        profileName: 'test-profile',
+        task: 'recover once',
+        tokenBudget: priorExposure ? null : 100,
+      },
       'user-1',
     );
+    const ledger = ctx.podRepo.taskExecutions;
+    if (!ledger) throw new Error('Missing execution ledger');
+    if (priorExposure) {
+      const predecessor = ledger.beginRun(created.id, created.lifecycleGeneration, 1, {
+        runtime: 'codex',
+        model: created.model,
+        providerAccountId: null,
+      });
+      // Settled locally, but no positive non-dispatch or usage evidence.
+      // Let the new invocation reach config setup using a worker-only grant.
+      ledger.finishRun(predecessor, 'failed', 'auth');
+      ctx.podRepo.workerRetries?.authorize(
+        created.id,
+        'prior-worker-only',
+        'Repaired prior worker authentication',
+        { type: 'human', userId: 'operator' },
+      );
+      ctx.podRepo.incrementLifecycleGeneration(created.id);
+      expect(ledger.hasPriorPodAgentUsageExposure?.(created.id)).toBe(true);
+    }
+    const generation = ctx.podRepo.getOrThrow(created.id).lifecycleGeneration;
 
     await manager.processPod(created.id);
     expect(attempts.listRaw(created.id)).toMatchObject([
       { ordinal: 1, outcome: 'failed', nativeSessionId: null, inputTokens: 0 },
     ]);
-    const ledger = ctx.podRepo.taskExecutions;
-    expect(ledger?.snapshot(created.id).budgetCheck?.status).toBe(
-      proven ? 'below_recorded_limit' : 'unavailable',
-    );
-    expect(ledger?.hasPriorPodAgentUsageExposure?.(created.id)).toBe(!proven);
+    if (!priorExposure) {
+      expect(ledger.snapshot(created.id).budgetCheck?.status).toBe(
+        proven ? 'below_recorded_limit' : 'unavailable',
+      );
+    }
+    expect(ledger.hasPriorPodAgentUsageExposure?.(created.id)).toBe(!proven || priorExposure);
+    expect(
+      ctx.runtime.spawn,
+      ctx.podRepo.getOrThrow(created.id).failureReason ?? '',
+    ).toHaveBeenCalledOnce();
+    expect(ctx.containerManager.spawn).toHaveBeenCalledOnce();
+    expect(ctx.validationEngine.validate).not.toHaveBeenCalled();
+    expect(ctx.podRepo.sandboxStartupRetries?.state(created.id)).toMatchObject({
+      executedCount: 1,
+      transientRetryCount: 0,
+    });
+    const refusedContainer = vi.mocked(ctx.runtime.spawn).mock.calls[0]?.[0].containerId;
+    if (priorExposure || heldForDeletion) {
+      const held = ctx.podRepo.getOrThrow(created.id);
+      expect(held).toMatchObject({
+        status: 'failed',
+        containerId: refusedContainer,
+        lifecycleGeneration: generation + (heldForDeletion ? 1 : 0),
+        failureReason: configFailure,
+        infrastructureRecoveryCount: 0,
+        infrastructureFailure: {
+          recoveryDisposition: heldForDeletion
+            ? 'sandbox_cleanup_unconfirmed'
+            : 'agent_execution_ambiguous',
+          safeAgentRestart: false,
+          diagnostics: { 'x-ms-request-id': 'safe-request-id' },
+        },
+      });
+      expect(vi.mocked(ctx.containerManager.kill).mock.calls).toEqual(
+        heldForDeletion ? [[refusedContainer]] : [],
+      );
+      expect(ctx.deps.requeueSessionAfterCurrent).not.toHaveBeenCalled();
+      expect(ctx.podRepo.workerRetries?.state(created.id).authorizations).toEqual(
+        priorExposure
+          ? [expect.objectContaining({ stage: 'worker', usedByAttemptId: expect.any(String) })]
+          : [],
+      );
+      expect(ctx.podRepo.sandboxStartupRetries?.state(created.id).authorizations).toEqual([]);
+      const restarted = createPodManager(ctx.deps);
+      await expect(restarted.resumePod(created.id)).rejects.toMatchObject({
+        code: 'SANDBOX_AGENT_START_UNVERIFIED',
+      });
+      expect(ctx.podRepo.getOrThrow(created.id)).toEqual(held);
+      expect(ctx.runtime.spawn).toHaveBeenCalledOnce();
+      expect(ctx.containerManager.spawn).toHaveBeenCalledOnce();
+      return;
+    }
     if (!proven) {
       expect(ctx.podRepo.workerRetries?.state(created.id).retryFailure).toBe('unknown');
       expect(ctx.podRepo.getOrThrow(created.id)).toMatchObject({
@@ -1353,7 +1439,18 @@ describe('PodManager', () => {
         safeAgentRestart: true,
       }),
     });
-    expect(ctx.deps.requeueSessionAfterCurrent).toHaveBeenCalledWith(created.id);
+    expect(ctx.containerManager.kill).toHaveBeenCalledExactlyOnceWith(refusedContainer);
+    expect(ctx.deps.requeueSessionAfterCurrent).toHaveBeenCalledExactlyOnceWith(created.id);
+    expect(ledger.hasCodexSandboxPredecessorNonDispatch?.(ctx.podRepo.getOrThrow(created.id))).toBe(
+      true,
+    );
+    expect(ctx.eventRepo.getForSession(created.id, { type: 'pod.agent_activity' })).toContainEqual(
+      expect.objectContaining({
+        payload: expect.objectContaining({
+          event: expect.objectContaining({ type: 'status', message: configFailure }),
+        }),
+      }),
+    );
     expect(ctx.podRepo.workerRetries?.state(created.id).retryFailure).toBe('transient');
 
     if (scenario === 'proven then complete') {
@@ -1406,14 +1503,40 @@ describe('PodManager', () => {
       { ordinal: 1, outcome: 'failed' },
       { ordinal: 2, outcome: 'failed' },
     ]);
-    expect(ledger?.hasPriorPodAgentUsageExposure?.(created.id)).toBe(false);
-    expect(ctx.podRepo.getOrThrow(created.id)).toMatchObject({
+    expect(ledger.hasPriorPodAgentUsageExposure?.(created.id)).toBe(false);
+    const exhausted = ctx.podRepo.getOrThrow(created.id);
+    expect(exhausted).toMatchObject({
       status: 'failed',
+      failureReason: configFailure,
       infrastructureRecoveryCount: 1,
       infrastructureFailure: expect.objectContaining({
         recoveryDisposition: 'automatic_retry_exhausted',
       }),
     });
+    expect(ctx.podRepo.sandboxStartupRetries?.state(created.id)).toMatchObject({
+      executedCount: 2,
+      transientRetryCount: 1,
+    });
+    const workerGrant = ctx.podRepo.workerRetries?.authorize(
+      created.id,
+      'extra-worker-not-startup',
+      'Allow a worker retry, not another sandbox startup',
+      { type: 'human', userId: 'operator' },
+    );
+    const restarted = createPodManager(ctx.deps);
+    await expect(restarted.resumePod(created.id)).rejects.toMatchObject({
+      code: 'TASK_RETRY_RECONCILIATION_REQUIRED',
+    });
+    expect(ctx.podRepo.workerRetries?.state(created.id).authorizations).toEqual([
+      expect.objectContaining({ id: workerGrant?.id, stage: 'worker', usedByAttemptId: null }),
+    ]);
+    expect(ctx.podRepo.sandboxStartupRetries?.state(created.id).authorizations).toEqual([]);
+    expect(ctx.podRepo.getOrThrow(created.id)).toEqual(exhausted);
+    expect(ctx.containerManager.kill).toHaveBeenCalledExactlyOnceWith(refusedContainer);
+    expect(ctx.containerManager.spawn).toHaveBeenCalledTimes(2);
+    expect(ctx.runtime.spawn).toHaveBeenCalledTimes(2);
+    expect(ctx.deps.requeueSessionAfterCurrent).toHaveBeenCalledOnce();
+    expect(ctx.validationEngine.validate).not.toHaveBeenCalled();
   });
 
   it('does not replay an old queued Codex sandbox retry without a predecessor receipt', async () => {
@@ -18395,6 +18518,83 @@ describe('PodManager', () => {
         candidateFindingIds: ['review:stale-finding'],
         confirmedFindingIds: [],
       });
+    });
+
+    it('preserves primary findings when the independent retry-finding council reaches a cap', async () => {
+      const ctx = createTestContext();
+      try {
+        const manager = createPodManager(ctx.deps);
+        const pod = manager.createSession(
+          { profileName: 'test-profile', task: 'Preserve the reviewed findings' },
+          'user-1',
+        );
+        const issue = 'A previously recorded finding';
+        const semanticId = 'review:earlier-finding';
+        ctx.validationRepo.insert(
+          pod.id,
+          1,
+          makeCouncilReviewFailure(pod.id, 1, 'prior-batch', issue, semanticId, true),
+        );
+        ctx.podRepo.update(pod.id, {
+          status: 'running',
+          containerId: 'ctr-1',
+          worktreePath: '/tmp/worktree/abc',
+          validationAttempts: 1,
+        });
+        const primary = makeCouncilReviewFailure(
+          pod.id,
+          2,
+          'current-batch',
+          issue,
+          semanticId,
+          true,
+        );
+        primary.reviewTokenUsage = { inputTokens: 10, outputTokens: 4 };
+        const refusal = new ReviewerBudgetAdmissionError('reviewer', 80_000, 87_472);
+        const message = councilBudgetRefusal('synthesis (attempt 1)', refusal);
+        vi.mocked(ctx.validationEngine.validate)
+          .mockResolvedValueOnce(primary)
+          .mockImplementationOnce(async (_config, _progress, _signal, callbacks) => {
+            callbacks?.onReviewerBudgetRefused?.(refusal);
+            return makeValidationResult({
+              podId: pod.id,
+              attempt: 2,
+              overall: 'fail',
+              taskReview: null,
+              reviewSkipKind: 'review-failed',
+              reviewSkipReason: message,
+              infrastructureFailure: {
+                phase: 'review',
+                code: 'REVIEW_UNAVAILABLE',
+                message,
+                retryable: false,
+              },
+              reviewTokenUsage: { inputTokens: 7, outputTokens: 3 },
+            });
+          });
+        await manager.triggerValidation(pod.id);
+        const parked = manager.getSession(pod.id);
+        expect(parked.status).toBe('review_required');
+        expect(parked.pendingEscalation).toBeNull();
+        expect(parked.lastValidationResult).toMatchObject({
+          overall: 'fail',
+          taskReview: primary.taskReview,
+          reviewSkipReason: message,
+          reviewTokenUsage: { inputTokens: 17, outputTokens: 7 },
+          infrastructureFailure: {
+            phase: 'review',
+            code: 'REVIEW_UNAVAILABLE',
+            message,
+            retryable: false,
+          },
+        });
+        expect(ctx.validationRepo.getLatest(pod.id)?.result).toEqual(parked.lastValidationResult);
+        expect(ctx.validationEngine.validate).toHaveBeenCalledTimes(2);
+        expect(ctx.runtime.resume).not.toHaveBeenCalled();
+        expect(ctx.worktreeManager.pushBranch).not.toHaveBeenCalled();
+      } finally {
+        ctx.db.close();
+      }
     });
 
     it('escalates only recurring findings independently confirmed by deep review', async () => {

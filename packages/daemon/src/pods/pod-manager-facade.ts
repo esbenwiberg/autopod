@@ -23,6 +23,7 @@ import type { AgentRunOutcome } from './agent-execution-contracts.js';
 import type { ApproveAllSkippedPod, ApproveSessionOptions } from './approval-contracts.js';
 import { rewriteConfiguration } from './approval-source-rewrite.js';
 import type { ArtifactResumeObservation } from './artifact-resume-observation.js';
+import { assertCodingNotHeld } from './implementation-hold.js';
 import type { BudgetApprovalOptions, BudgetApprovalResult } from './operator-contracts.js';
 import { createValidationTriggerCalls } from './pod-facade-calls.js';
 import type { PodFacadeOwners } from './pod-facade-ports.js';
@@ -585,6 +586,7 @@ export function createPodManagerFacade(captured: PodFacadeOwners) {
       return continuationControls.resumeNativeGoal(podId, revision);
     },
     async processPod(podId: string): Promise<void> {
+      assertCodingNotHeld(podRepo, podId);
       const run = () => processWorkflow.processPod.call(this, podId);
       const checkpointRun = () =>
         captured.checkpointRecovery ? captured.checkpointRecovery.process(podId, run) : run();

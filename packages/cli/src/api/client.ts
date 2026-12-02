@@ -75,6 +75,7 @@ import type {
   UpdateFromBaseResponse,
   UpdateScheduledJobRequest,
   UpdateScheduledJobTemplateRequest,
+  ValidationOperationDiagnostic,
   ValidationResult,
   WatchedIssue,
 } from '@autopod/shared';
@@ -120,6 +121,9 @@ export interface ReviewerRun {
   state: 'preparing' | 'running' | 'completed' | 'failed' | 'uncertain';
   cleanup: 'pending' | 'clean' | 'uncertain';
   failureKind: string | null;
+  allocationAttempted?: boolean | null;
+  bridgeCreateState?: 'not_started' | 'outstanding' | 'returned' | 'refused' | null;
+  operationDiagnostic?: ValidationOperationDiagnostic | null;
   inputTokens: number | null;
   outputTokens: number | null;
   createdAt: string;

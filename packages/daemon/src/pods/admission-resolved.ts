@@ -7,6 +7,7 @@ import type {
   AdmissionResolvedLiveDependencies,
 } from './admission-contracts.js';
 import { admitComposablePod } from './composable-pod-admission.js';
+import { assertCodingNotHeld } from './implementation-hold.js';
 import { prepareIntentionalRerun } from './intentional-rerun-preflight.js';
 import type { PodCreator } from './workspace-contracts.js';
 export function createAdmissionResolved(
@@ -30,6 +31,11 @@ export function createAdmissionResolved(
     actor?: OperatorActor,
     assertRerunSourceQuiescent?: () => string,
   ): Pod {
+    if (config.origin && 'podId' in config.origin)
+      assertCodingNotHeld(podRepo, config.origin.podId);
+    if (config.derivation) assertCodingNotHeld(podRepo, config.derivation.podId);
+    if (config.work.intentionalRerun)
+      assertCodingNotHeld(podRepo, config.work.intentionalRerun.ofPodId);
     if (config.derivation?.kind === 'recovery-fork')
       throw new AutopodError(
         'Recovery forks require operation-owned admission',

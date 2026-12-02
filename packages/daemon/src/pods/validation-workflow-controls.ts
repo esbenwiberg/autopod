@@ -6,6 +6,7 @@ import {
   requiresCheckedDelivery,
 } from './checked-delivery-policy.js';
 import { assertNoInfrastructureBlocker } from './escalation-coordinator.js';
+import { assertCodingNotHeld } from './implementation-hold.js';
 import type { PodManager } from './pod-manager-contracts.js';
 import { captureValidationOwnership } from './validation-ownership.js';
 import {
@@ -124,7 +125,8 @@ export function createValidationWorkflowControls(
   function applySkipValidationDecision(pod: Pod, result: ValidationResult): Pod | null {
     // Older launches may already have the flag. Do not use it to replace a
     // failed result or divert a genuine pass from checked delivery.
-    if (!pod.skipValidation) return null;
+    if (!pod.skipValidation || podRepo.completionJournal?.hasImplementationHold(pod.id))
+      return null;
     assertNoInfrastructureBlocker(podRepo, pod.id);
     assertValidationExecutionSettled({ ...pod, lastValidationResult: result });
     assertValidationMutationSettled(podRepo, pod.id);
@@ -413,6 +415,7 @@ export function createValidationWorkflowControls(
       );
     if (skip) {
       assertNoInfrastructureBlocker(podRepo, podId);
+      assertCodingNotHeld(podRepo, podId);
       assertValidationMutationSettled(podRepo, podId);
       assertValidationBypassAllowed(pod);
     }

@@ -8,6 +8,7 @@ import {
 } from '../test-utils/mock-helpers.js';
 import { createLocalValidationEngine } from '../validation/local-validation-engine.js';
 import { CodexReviewError } from '../validation/review-codex-runner.js';
+import { ReviewerBudgetAdmissionError } from '../validation/reviewer-budget-admission.js';
 import { createSessionBridge } from './pod-bridge-impl.js';
 import { createPodManager } from './pod-manager.js';
 
@@ -212,6 +213,81 @@ describe('review routing incidents', () => {
           retryable: false,
         });
       else expect(stored.lastValidationResult?.taskReview?.status).toBe('pass');
+    } finally {
+      ctx.db.close();
+    }
+  });
+
+  it.each([
+    'allowed',
+    'retry-exhausted',
+    'source-unavailable',
+  ])('requires an explicit, independently admitted checks-only Resume after reviewer refusal (%s)', async (gate) => {
+    const ctx = createTestContext();
+    try {
+      ctx.deps.validationInfrastructureRetryBackoffMs = gate === 'retry-exhausted' ? [] : [0];
+      const refusal = new ReviewerBudgetAdmissionError('reviewer', 80_000, 87_472);
+      const executor = vi
+        .fn()
+        .mockRejectedValueOnce(refusal)
+        .mockResolvedValue({
+          stdout: JSON.stringify({
+            status: 'pass',
+            reasoning: 'Complete source reviewed',
+            issues: [],
+          }),
+        });
+      const producer = createLocalValidationEngine(ctx.containerManager);
+      vi.mocked(ctx.validationEngine.validate).mockImplementation(
+        (config, progress, signal, callbacks) =>
+          producer.validate(
+            {
+              ...config,
+              validationSuite: 'deterministic',
+              hasWebUi: false,
+              buildCommand: '',
+              startCommand: '',
+              reviewerModel: 'claude-sonnet-4-6',
+              reviewerExecutor: executor,
+              skipPhases: ['setup', 'lint', 'sast', 'build', 'test', 'health', 'pages', 'facts'],
+              diff: 'diff --git a/a.ts b/a.ts\n@@ -0,0 +1 @@\n+change\n',
+            },
+            progress,
+            signal,
+            callbacks,
+          ),
+      );
+      const manager = createPodManager(ctx.deps);
+      const pod = manager.createSession(
+        { profileName: 'test-profile', task: 'Check the retained source' },
+        'operator',
+      );
+      await manager.processPod(pod.id);
+      expect(manager.getSession(pod.id)).toMatchObject({
+        status: 'review_required',
+        validationAttempts: 0,
+        lastValidationResult: {
+          overall: 'fail',
+          taskReview: null,
+          reviewSkipReason: `Review failed: ${refusal.message}`,
+        },
+      });
+      expect(ctx.validationEngine.validate).toHaveBeenCalledOnce();
+      expect(executor).toHaveBeenCalledOnce();
+      if (gate === 'source-unavailable')
+        vi.mocked(ctx.worktreeManager.getDiff).mockRejectedValueOnce(new Error('Read failed'));
+      const revalidation = vi.spyOn(manager, 'revalidateSession');
+      await expect(manager.resumePod(pod.id)).resolves.toEqual({ action: 'revalidate' });
+      expect(revalidation).toHaveBeenCalledExactlyOnceWith(pod.id, { force: true });
+      // Acknowledgement is not a checks outcome. Observe the owned invocation in the fixture.
+      await revalidation.mock.results[0]?.value;
+      expect(ctx.validationEngine.validate).toHaveBeenCalledTimes(gate === 'allowed' ? 2 : 1);
+      expect(executor).toHaveBeenCalledTimes(gate === 'allowed' ? 2 : 1);
+      expect(manager.getSession(pod.id).status).toBe(
+        gate === 'allowed' ? 'validated' : 'review_required',
+      );
+      expect(ctx.runtime.spawn).toHaveBeenCalledOnce();
+      expect(ctx.runtime.resume).not.toHaveBeenCalled();
     } finally {
       ctx.db.close();
     }

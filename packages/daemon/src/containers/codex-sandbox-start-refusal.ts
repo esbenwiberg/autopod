@@ -2,12 +2,14 @@ import type { ExecNotDispatchedError } from './exec-exit-evidence.js';
 import { SandboxInfrastructureError } from './sandbox-api-client.js';
 
 export type CodexSandboxStartBoundary = 'runtime-config' | 'wrapper-staging';
+export type CodexSandboxConfigOperation = 'upload' | 'install' | 'readability';
 
-/** A transient 403 at a boundary that has not attempted to start Codex. */
+/** A transient 403 before Codex dispatch. Not proof of config command exit or restart authority. */
 export class CodexSandboxStartRefusal extends SandboxInfrastructureError {
   constructor(
     readonly boundary: CodexSandboxStartBoundary,
     error: SandboxInfrastructureError,
+    readonly configOperation?: CodexSandboxConfigOperation,
   ) {
     super(error.statusCode, error.diagnostics);
     this.name = 'CodexSandboxStartRefusal';

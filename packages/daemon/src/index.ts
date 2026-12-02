@@ -1018,7 +1018,7 @@ const configuration = createHostConfigurationComponents({
 await configuration.recover();
 
 podManager = createPodManager({
-  retainedCleanupDocker: docker ? createRetainedCleanupDocker(docker, true) : undefined,
+  retainedCleanupDocker: docker ? createRetainedCleanupDocker(docker, true, db) : undefined,
   launchConfiguration: configuration.launchConfiguration,
   podRepo,
   providerAttemptRepo,
@@ -1809,7 +1809,10 @@ if (!candidate)
 // Runs after pod reconciliation so the active pod ID set reflects the true state.
 // A separate candidate DB has no authority over other containers' networks or sidecars.
 if (!candidate) {
-  const activePodIds = new Set(podRepo.listNonTerminalPodIds());
+  const activePodIds = new Set([
+    ...podRepo.listNonTerminalPodIds(),
+    ...(podRepo.deliveryCleanupHolds?.podIds() ?? []),
+  ]);
   if (networkManager) {
     networkManager
       .reconcileOrphanNetworks(activePodIds)

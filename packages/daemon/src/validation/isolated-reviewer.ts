@@ -1,16 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   type AgentRoute,
+  AutopodError,
   CONTAINER_HOME_DIR,
   type EffectiveLaunchConfig,
   type Pod,
   PROVIDER_CATALOG,
+  type ValidationOperationDiagnostic,
 } from '@autopod/shared';
 import type { Logger } from 'pino';
 import { withAbort } from '../actions/handlers/handler.js';
 import { assertLaunchAgentAccount } from '../configuration/agent-route-resolution.js';
 import { configurationError } from '../configuration/configuration-store.js';
-import type { DockerNetworkManager } from '../containers/docker-network-manager.js';
+import {
+  type DockerNetworkManager,
+  isDefinitiveBridgeRefusal,
+} from '../containers/docker-network-manager.js';
 import {
   freezeReviewerImages,
   imageContextPrompt,
@@ -29,6 +34,7 @@ import {
   ContainerReviewerUnavailableError,
   runContainerReviewer,
 } from './container-reviewer-runner.js';
+import { safeValidationCause } from './operation-diagnostic.js';
 import { CodexReviewError, type CodexReviewTokenUsage } from './review-codex-runner.js';
 import { MAX_ISOLATED_REVIEW_INPUT_BYTES } from './reviewer-input-bounds.js';
 import {
@@ -273,6 +279,8 @@ export class IsolatedReviewer {
         pod_id: run.podId,
         execution_target: run.executionTarget,
         container_id: run.containerId,
+        allocation_attempted:
+          run.allocationAttempted === null ? null : Number(run.allocationAttempted),
       });
       this.options.runs.cleaned(run.id, clean);
       // A measured run only needed its cleanup confirmed.
@@ -283,9 +291,13 @@ export class IsolatedReviewer {
   }
 
   private async cleanup(run: ReviewerRunRow): Promise<boolean> {
+    // No ID after an attempted (or legacy unknown) allocation is not negative
+    // inventory. The current allocator cannot prove a late create will not land.
+    if (!run.container_id && run.allocation_attempted !== 0) return false;
     try {
       if (run.container_id) await this.options.manager(run.execution_target).kill(run.container_id);
       if (run.execution_target === 'local') {
+        if (!this.options.runs.bridgeQuiescent(run.id)) return false;
         if (!this.options.network) throw new Error('Reviewer network cleanup unavailable');
         await this.options.network.removeNetworkForPod(run.id);
       }
@@ -399,10 +411,11 @@ export class IsolatedReviewer {
       let dispatched = false;
       let completed = false;
       let allocationPending = false;
-      let networkPending = false;
       let result: Awaited<ReturnType<ReviewerExecutor>> | undefined;
       let failedUsage: CodexReviewTokenUsage | undefined;
       let failureKind: string | undefined;
+      let operationDiagnostic: ValidationOperationDiagnostic | undefined;
+      let allocationAttempted = false;
       const deadline = attempt.deadline;
       const bounded = async <T>(promise: Promise<T>): Promise<T> => {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -450,8 +463,8 @@ export class IsolatedReviewer {
               'REVIEWER_NETWORK_UNAVAILABLE',
               503,
             );
-          networkPending = true;
           stage = 'network setup';
+          deps.runs.beginBridge(id);
           network = await bounded(
             deps.network
               .buildNetworkConfig(
@@ -471,11 +484,17 @@ export class IsolatedReviewer {
                 0,
                 false,
               )
-              .then(async (created) => {
-                networkPending = false;
-                if (expired) await deps.network?.removeNetworkForPod(id);
-                return created;
-              }),
+              .then(
+                async (created) => {
+                  deps.runs.settleBridge(id, 'returned');
+                  if (expired) await deps.network?.removeNetworkForPod(id);
+                  return created;
+                },
+                (error: unknown) => {
+                  if (isDefinitiveBridgeRefusal(error, id)) deps.runs.settleBridge(id, 'refused');
+                  throw error;
+                },
+              ),
           );
           if (!network)
             configurationError(
@@ -485,8 +504,10 @@ export class IsolatedReviewer {
             );
         }
         guard();
-        allocationPending = true;
         stage = 'sandbox allocation';
+        deps.runs.beginAllocation(id);
+        allocationAttempted = true;
+        allocationPending = true;
         containerId = await bounded(
           manager
             .spawn({
@@ -622,6 +643,18 @@ export class IsolatedReviewer {
         completed = true;
         return { ...result, model: route.model };
       } catch (error) {
+        operationDiagnostic = {
+          version: 1,
+          operation: stage === 'sandbox allocation' ? 'reviewer_allocate' : 'reviewer_execution',
+          podId: pod.id,
+          generation: pod.lifecycleGeneration,
+          reviewerRunId: id,
+          stage,
+          allocation: allocationAttempted ? 'attempted' : 'not_attempted_proven',
+          modelDispatch: dispatched ? 'attempted' : 'not_attempted_proven',
+          cause: safeValidationCause(error),
+        };
+        deps.runs.recordFailure(id, operationDiagnostic);
         if (
           error instanceof CodexReviewError ||
           error instanceof ContainerReviewerUnavailableError
@@ -637,15 +670,20 @@ export class IsolatedReviewer {
             dispatched,
             elapsedMs: Date.now() - startedAt,
             kind: failureKind,
-            message: error instanceof Error ? error.message.slice(0, 1_000) : String(error),
+            cause: operationDiagnostic.cause,
           },
           'Isolated reviewer attempt failed',
         );
-        throw error;
+        throw Object.assign(error instanceof Error ? error : new Error('Reviewer failed'), {
+          operationDiagnostic,
+        });
       } finally {
         if (watch) clearInterval(watch);
         deps.runs.finish(id, dispatched, completed, result?.tokenUsage ?? failedUsage, failureKind);
-        let clean = !allocationPending && !networkPending;
+        let clean =
+          !allocationPending &&
+          (!allocationAttempted || !!containerId) &&
+          (config.execution.target !== 'local' || deps.runs.bridgeQuiescent(id));
         try {
           if (containerId) await manager.kill(containerId);
         } catch {
@@ -657,12 +695,29 @@ export class IsolatedReviewer {
           clean = false;
         }
         deps.runs.cleaned(id, clean);
-        if (!clean)
-          configurationError(
-            'Reviewer cleanup requires reconciliation',
-            'REVIEWER_CLEANUP_UNCONFIRMED',
-            409,
-          );
+        if (!clean) {
+          const message =
+            'Reviewer resource cleanup is unconfirmed; inspect the exact reviewer run.';
+          if (!operationDiagnostic) {
+            operationDiagnostic = {
+              version: 1,
+              operation: 'reviewer_execution',
+              podId: pod.id,
+              generation: pod.lifecycleGeneration,
+              reviewerRunId: id,
+              stage: 'cleanup',
+              allocation: allocationAttempted ? 'attempted' : 'not_attempted_proven',
+              modelDispatch: dispatched ? 'attempted' : 'not_attempted_proven',
+            };
+            deps.runs.recordFailure(id, operationDiagnostic);
+          }
+          // The custody error must take precedence, with the original operation
+          // retained on the exact run above and carried to the caller.
+          // biome-ignore lint/correctness/noUnsafeFinally: intentionally replace an unsafe verdict or error with a cleanup hold
+          throw Object.assign(new AutopodError(message, 'REVIEWER_CLEANUP_UNCONFIRMED', 409), {
+            operationDiagnostic,
+          });
+        }
       }
     };
   }

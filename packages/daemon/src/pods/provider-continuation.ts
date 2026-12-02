@@ -7,6 +7,7 @@ import type {
 import { AutopodError, PROVIDER_FAILOVER_HANDOFF_PATH } from '@autopod/shared';
 import type { ContinuationCaptured, ContinuationLiveDependencies } from './continuation-ports.js';
 import { assertNoInfrastructureBlocker } from './escalation-coordinator.js';
+import { assertCodingNotHeld } from './implementation-hold.js';
 import {
   capturePreparedDependencySnapshot,
   logCaptureResult,
@@ -169,6 +170,7 @@ export function createProviderContinuation(deps: ContinuationLiveDependencies, c
     handoffPrepared = false,
   ): Promise<void> {
     assertNoInfrastructureBlocker(podRepo, pod.id);
+    assertCodingNotHeld(podRepo, pod.id);
     assertContinuationBudgetAdmissible(pod.id);
     if (!handoffPrepared) {
       await prepareProviderContinuationHandoff(pod, classification);
@@ -377,6 +379,7 @@ export function createProviderContinuation(deps: ContinuationLiveDependencies, c
   ): Promise<{ action: 'same-provider' | 'alternate-provider' | 'primary-provider' }> {
     assertExecutionTerminationVerified(podId);
     assertNoInfrastructureBlocker(podRepo, podId);
+    assertCodingNotHeld(podRepo, podId);
     const pod = podRepo.getOrThrow(podId);
     if (podRepo.taskExecutions?.hasActiveRun(podId))
       throw new AutopodError(

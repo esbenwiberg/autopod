@@ -18,7 +18,10 @@ import type {
 } from '@autopod/shared';
 import { AutopodError, CONTAINER_HOME_DIR } from '@autopod/shared';
 import type { Logger } from 'pino';
-import { CodexSandboxStartRefusal } from '../containers/codex-sandbox-start-refusal.js';
+import {
+  type CodexSandboxConfigOperation,
+  CodexSandboxStartRefusal,
+} from '../containers/codex-sandbox-start-refusal.js';
 import {
   ExecNotDispatchedError,
   isObservedExitCode,
@@ -313,6 +316,7 @@ export class CodexRuntime implements Runtime {
 
     // Write Codex's config.toml so the CLI picks up escalation + profile MCP servers
     // from disk. Codex reads `~/.codex/config.toml` automatically — no flag required.
+    let configOperation: CodexSandboxConfigOperation | undefined;
     try {
       await this.writeMcpConfig(
         config.containerId,
@@ -320,10 +324,13 @@ export class CodexRuntime implements Runtime {
         config.executionTarget,
         config.reasoningEffort,
         config.env,
+        (operation) => {
+          configOperation = operation;
+        },
       );
     } catch (error) {
       if (config.executionTarget === 'sandbox' && error instanceof SandboxInfrastructureError)
-        throw new CodexSandboxStartRefusal('runtime-config', error);
+        throw new CodexSandboxStartRefusal('runtime-config', error, configOperation);
       throw error;
     }
     this.mcpServersBySession.set(config.podId, config.mcpServers);
@@ -605,7 +612,9 @@ export class CodexRuntime implements Runtime {
       return;
     }
 
-    await this.stopIntentionally(podId, handle);
+    const stopped = this.stopIntentionally(podId, handle);
+    this.suspensionSignals.get(podId)?.();
+    await stopped;
     if (this.handles.get(podId) === handle) this.handles.delete(podId);
     this.mcpServersBySession.delete(podId);
     this.reasoningEffortBySession.delete(podId);
@@ -1039,7 +1048,8 @@ export class CodexRuntime implements Runtime {
     const seen = new Set<string>();
     const abortLiveRollout = new AbortController();
     const abortSandboxRollout = new AbortController();
-    const abortSummaryGrace = new AbortController();
+    const abortSummaryObservation = new AbortController();
+    const stopRolloutPolling = new AbortController();
     const expected = structuredClone(this.podRepo.getOrThrow(podId));
     const namespace = this.podRepo.retainedCoding?.sessionNamespace(podId) ?? podId;
     const sandboxRollout = summaryRecovery
@@ -1067,9 +1077,20 @@ export class CodexRuntime implements Runtime {
     const suspend = () => {
       abortLiveRollout.abort();
       abortSandboxRollout.abort();
-      abortSummaryGrace.abort();
+      abortSummaryObservation.abort();
     };
     this.suspensionSignals.set(podId, suspend);
+    let stdoutFinalProofDone: Promise<void> | undefined;
+    const trackStdoutFinalProof = () => {
+      let finish = () => {};
+      stdoutFinalProofDone = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      return () => {
+        stdoutFinalProofDone = undefined;
+        finish();
+      };
+    };
     const stdoutIterator = this.parseCodexLines(
       handle.stdout,
       podId,
@@ -1077,6 +1098,8 @@ export class CodexRuntime implements Runtime {
       outputState,
       modelHint,
       sandboxRollout,
+      false,
+      sandboxRollout ? trackStdoutFinalProof : undefined,
     )[Symbol.asyncIterator]();
     const rolloutIterator = this.pollLatestRollout(
       podId,
@@ -1084,21 +1107,75 @@ export class CodexRuntime implements Runtime {
       modelHint,
       rolloutTail,
       sandboxRollout,
+      stopRolloutPolling.signal,
     )[Symbol.asyncIterator]();
 
     let stdoutStats: ParseStats = { events: 0, nonStatusEvents: 0, sawComplete: false };
     let stdoutDone = false;
     let stdoutNext = nextFrom('stdout', stdoutIterator);
-    let rolloutNext = nextFrom('rollout', rolloutIterator);
+    let rolloutNext: ReturnType<typeof nextFrom<'rollout'>> | undefined = nextFrom(
+      'rollout',
+      rolloutIterator,
+    );
+    const noRollout = neverSettles<'rollout'>();
     let taskSummaryObserved = false;
+    const noSummary = neverRuntimeSignal<'task-summary'>();
     let taskSummaryNext = summaryRecovery?.taskSummarySignal
       ? summaryRecovery.taskSummarySignal.then(() => {
           taskSummaryObserved = true;
           return { source: 'task-summary' as const };
         })
-      : neverRuntimeSignal<'task-summary'>();
-    let summaryRecoveryNext = neverRuntimeSignal<'summary-recovery'>();
+      : noSummary;
+    const noSummaryWake = neverRuntimeSignal<'summary-recovery'>();
+    let summaryRecoveryNext = noSummaryWake;
+    let observation: { initialUntil: number; hardUntil: number; quietMs: number } | undefined;
+    let observeUntil = 0;
+    let finalReason: 'quiet' | 'hard' | 'eof' | undefined;
     let lastMergedEventAt = Date.now();
+    const noteProgress = (event: AgentEvent) => {
+      if (!observation || (event.type !== 'tool_use' && event.type !== 'file_change')) return;
+      const now = performance.now();
+      if (now >= observeUntil) return;
+      observeUntil = Math.min(
+        observation.hardUntil,
+        Math.max(observation.initialUntil, now + observation.quietMs),
+      );
+    };
+    const scheduleSummaryWake = () =>
+      sleep(Math.ceil(observeUntil - performance.now()), abortSummaryObservation.signal).then(
+        () => ({ source: 'summary-recovery' as const }),
+      );
+    async function* mergeRollout(event: AgentEvent) {
+      try {
+        sandboxRollout?.assertCurrent();
+      } catch {
+        return;
+      }
+      const key = dedupeKey(event);
+      if (shouldSkipMergedEvent(event, key, seen, outputState)) return;
+      seen.add(key);
+      noteProgress(event);
+      yield event;
+      recordOutputEvent(outputState, event);
+      lastMergedEventAt = Date.now();
+    }
+    const acceptStdout = (event: AgentEvent) =>
+      !sandboxRollout ||
+      !outputState.sawComplete ||
+      event.type !== 'error' ||
+      (event.codexFinalProofRefusal !== 'timeout' &&
+        event.codexFinalProofRefusal !== 'snapshot_unavailable');
+    async function* drainLiveRollout() {
+      // Intake is closed. This can only finish the in-flight bounded snapshot
+      // or local read and deliver its finite batch, not wait for future appends.
+      while (rolloutNext && !abortSandboxRollout.signal.aborted) {
+        const { result } = await rolloutNext;
+        if (result.done || abortSandboxRollout.signal.aborted) break;
+        yield* mergeRollout(result.value);
+        if (outputState.sawComplete || outputState.sawFatal) break;
+        rolloutNext = nextFrom('rollout', rolloutIterator);
+      }
+    }
     let sandboxIdleRecoveryNext = summaryRecovery
       ? sleep(sandboxIdleRecoveryPeriodMs(), abortLiveRollout.signal).then(() => ({
           source: 'sandbox-idle-recovery' as const,
@@ -1108,48 +1185,51 @@ export class CodexRuntime implements Runtime {
     try {
       while (!stdoutDone) {
         if (abortSandboxRollout.signal.aborted) return;
+        if (outputState.sawComplete || outputState.sawFatal) {
+          abortSummaryObservation.abort();
+          summaryRecoveryNext = noSummaryWake;
+          taskSummaryNext = noSummary;
+        } else if (taskSummaryObserved && !observation) {
+          taskSummaryNext = noSummary;
+          lastMergedEventAt = Date.now();
+          const quietMs = summaryGracePeriodMs();
+          const start = performance.now();
+          // Default: observe for at least 60s, extend to 30s after accepted
+          // progress, and never move the 120s observation cap.
+          observation = {
+            initialUntil: start + 2 * quietMs,
+            hardUntil: start + 4 * quietMs,
+            quietMs,
+          };
+          observeUntil = observation.initialUntil;
+          summaryRecoveryNext = scheduleSummaryWake();
+        } else if (observation && performance.now() >= observeUntil) {
+          // Hot stdout or rollout can keep winning the race against the timer.
+          finalReason = observeUntil === observation.hardUntil ? 'hard' : 'quiet';
+          break;
+        }
         const next = await Promise.race([
           stdoutNext,
-          rolloutNext,
+          rolloutNext ?? noRollout,
           taskSummaryNext,
           summaryRecoveryNext,
           sandboxIdleRecoveryNext,
         ]);
         if (abortSandboxRollout.signal.aborted) return;
-        if (next.source === 'task-summary') {
-          taskSummaryNext = neverRuntimeSignal<'task-summary'>();
-          if (!outputState.sawComplete) {
-            lastMergedEventAt = Date.now();
-            const graceMs = summaryGracePeriodMs();
-            this.logger.info(
-              { component: 'codex-runtime', podId, graceMs },
-              'Codex reported its final task summary — awaiting terminal stream proof',
-            );
-            summaryRecoveryNext = sleep(graceMs, abortSummaryGrace.signal).then(() => ({
-              source: 'summary-recovery' as const,
-            }));
-          }
+        if (next.source === 'task-summary') continue;
+        if (next.source === 'summary-recovery') {
+          // Only rearm when the current timer fires, not for every progress event.
+          if (performance.now() < observeUntil) summaryRecoveryNext = scheduleSummaryWake();
           continue;
         }
-        if (next.source === 'summary-recovery') {
-          if (outputState.sawComplete) {
-            summaryRecoveryNext = neverRuntimeSignal<'summary-recovery'>();
-            continue;
-          }
-          if (summaryRecovery && sandboxRollout) {
-            yield* this.recoverSandboxAfterTaskSummary(
-              summaryRecovery,
-              sandboxRollout,
-              podId,
-              seen,
-              outputState,
-              modelHint,
-              rolloutTail,
-            );
-          }
-          return;
-        }
         if (next.source === 'sandbox-idle-recovery') {
+          if (
+            observation &&
+            performance.now() >= observeUntil &&
+            !outputState.sawComplete &&
+            !outputState.sawFatal
+          )
+            continue;
           const recoveryPeriodMs = sandboxIdleRecoveryPeriodMs();
           const remainingMs = recoveryPeriodMs - (Date.now() - lastMergedEventAt);
           if (remainingMs > 0) {
@@ -1160,7 +1240,7 @@ export class CodexRuntime implements Runtime {
           }
 
           if (summaryRecovery && sandboxRollout) {
-            yield* this.recoverSandboxLiveProgress(
+            for await (const event of this.recoverSandboxLiveProgress(
               summaryRecovery,
               sandboxRollout,
               podId,
@@ -1168,7 +1248,10 @@ export class CodexRuntime implements Runtime {
               outputState,
               modelHint,
               rolloutTail,
-            );
+            )) {
+              noteProgress(event);
+              yield event;
+            }
           }
           lastMergedEventAt = Date.now();
           if (outputState.sawComplete) return;
@@ -1179,70 +1262,87 @@ export class CodexRuntime implements Runtime {
         }
         if (next.source === 'stdout') {
           if (next.result.done) {
-            const readyRollout = await settledOrNull(rolloutNext);
+            if (taskSummaryObserved && !outputState.sawComplete && !outputState.sawFatal) {
+              finalReason = 'eof';
+              break;
+            }
+            const readyRollout = rolloutNext && (await settledOrNull(rolloutNext));
             if (readyRollout && !readyRollout.result.done) {
-              const event = readyRollout.result.value;
-              const key = dedupeKey(event);
-              if (!shouldSkipMergedEvent(event, key, seen, outputState)) {
-                seen.add(key);
-                yield event;
-                recordOutputEvent(outputState, event);
-                lastMergedEventAt = Date.now();
-              }
+              yield* mergeRollout(readyRollout.result.value);
               rolloutNext = nextFrom('rollout', rolloutIterator);
               continue;
             }
             stdoutDone = true;
             stdoutStats = next.result.value;
-            if (
-              taskSummaryObserved &&
-              !outputState.sawComplete &&
-              summaryRecovery &&
-              sandboxRollout
-            ) {
-              yield* this.recoverSandboxAfterTaskSummary(
-                summaryRecovery,
-                sandboxRollout,
-                podId,
-                seen,
-                outputState,
-                modelHint,
-                rolloutTail,
-              );
-              return;
-            }
           } else {
             const event = next.result.value;
             // The duplicate stdout snapshot may have failed while the consumer
             // held an already verified rollout completion. Recheck at merge;
             // lack of a second read is not contradictory native usage evidence.
-            if (
-              !sandboxRollout ||
-              !outputState.sawComplete ||
-              event.type !== 'error' ||
-              (event.codexFinalProofRefusal !== 'timeout' &&
-                event.codexFinalProofRefusal !== 'snapshot_unavailable')
-            ) {
+            if (acceptStdout(event)) {
+              noteProgress(event);
               yield event;
               lastMergedEventAt = Date.now();
             }
             stdoutNext = nextFrom('stdout', stdoutIterator);
           }
         } else if (next.result.done) {
-          rolloutNext = neverSettles<'rollout'>();
+          rolloutNext = undefined;
         } else {
-          const event = next.result.value;
-          const key = dedupeKey(event);
-          if (shouldSkipMergedEvent(event, key, seen, outputState)) {
-            rolloutNext = nextFrom('rollout', rolloutIterator);
-            continue;
-          }
-          seen.add(key);
-          yield event;
-          recordOutputEvent(outputState, event);
-          lastMergedEventAt = Date.now();
+          yield* mergeRollout(next.result.value);
           rolloutNext = nextFrom('rollout', rolloutIterator);
         }
+      }
+      if (finalReason && summaryRecovery && sandboxRollout) {
+        abortSummaryObservation.abort();
+        stopRolloutPolling.abort();
+        const failure = yield* this.recoverSandboxAfterTaskSummary(
+          summaryRecovery,
+          sandboxRollout,
+          podId,
+          seen,
+          outputState,
+          modelHint,
+          rolloutTail,
+          finalReason,
+          drainLiveRollout,
+        );
+        // A verified terminal from stdout may have taken a dedupe key while
+        // the final snapshot was in flight. Deliver ready events, not just flags.
+        // Never wait for new stdout. Only join an already admitted, bounded
+        // native proof read/drain; it can finish without producing an event.
+        const proofDrained = stdoutFinalProofDone?.then(() => null);
+        while (failure && !abortSandboxRollout.signal.aborted) {
+          const ready = proofDrained
+            ? await Promise.race([stdoutNext, proofDrained])
+            : await settledOrNull(stdoutNext);
+          if (!ready || ready.result.done) break;
+          try {
+            sandboxRollout.assertCurrent();
+          } catch {
+            return;
+          }
+          const event = ready.result.value;
+          if (acceptStdout(event)) {
+            if (event.type === 'complete' || (event.type === 'error' && event.fatal)) {
+              // We won't pull the parser again to record this terminal event.
+              recordOutputEvent(outputState, event);
+              yield event;
+              return;
+            }
+            yield event;
+          }
+          stdoutNext = nextFrom('stdout', stdoutIterator);
+        }
+        if (failure && !abortSandboxRollout.signal.aborted) {
+          try {
+            sandboxRollout.assertCurrent();
+          } catch {
+            return;
+          }
+          yield summaryRecoveryError(outputState, failure);
+        }
+        return;
       }
       abortLiveRollout.abort();
       await rolloutIterator.return?.();
@@ -1261,7 +1361,9 @@ export class CodexRuntime implements Runtime {
       if (this.suspensionSignals.get(podId) === suspend) this.suspensionSignals.delete(podId);
       abortLiveRollout.abort();
       abortSandboxRollout.abort();
-      abortSummaryGrace.abort();
+      abortSummaryObservation.abort();
+      // A stalled stdout read is not required for summary settlement.
+      void stdoutIterator.return?.().catch(() => {});
       await rolloutIterator.return?.();
     }
   }
@@ -1272,53 +1374,46 @@ export class CodexRuntime implements Runtime {
     podId: string,
     seen: Set<string>,
     outputState: OutputState,
-    modelHint?: string,
-    rolloutTail: RolloutTailState = { path: null, offset: 0, carry: Buffer.alloc(0) },
-  ): AsyncIterable<AgentEvent> {
+    modelHint: string | undefined,
+    rolloutTail: RolloutTailState,
+    reason: 'quiet' | 'hard' | 'eof',
+    drainLiveRollout: () => AsyncIterable<AgentEvent>,
+  ): AsyncGenerator<AgentEvent, string | undefined> {
     const hostSessionsPath = codexStateDirForPod(
       this.podRepo.retainedCoding?.sessionNamespace(podId) ?? podId,
     );
     const timeoutMs = summaryRecoveryTimeoutMs();
 
     this.logger.warn(
-      { component: 'codex-runtime', podId, containerId: recovery.containerId, timeoutMs },
+      { component: 'codex-runtime', podId, containerId: recovery.containerId, timeoutMs, reason },
       'Codex terminal stream stalled after final task summary — extracting sandbox session state',
     );
 
-    const extraction = await settlePromiseWithin(sandboxRollout.refresh(timeoutMs), timeoutMs);
-    if (extraction.status === 'timed-out') {
-      yield summaryRecoveryError(
-        outputState,
-        'Codex reported its final task summary, but sandbox session extraction timed out before terminal completion',
-      );
+    let extraction: PromiseSettlement<void>;
+    try {
+      extraction = await settlePromiseWithin(sandboxRollout.refresh(timeoutMs), timeoutMs);
+      sandboxRollout.assertCurrent();
+    } catch {
       return;
     }
-    if (extraction.status === 'rejected') {
-      yield summaryRecoveryError(
-        outputState,
-        `Codex reported its final task summary, but sandbox session extraction failed before terminal completion: ${errorMessage(extraction.reason)}`,
-      );
-      return;
-    }
+    // The poller may have advanced the shared tail before yielding all events
+    // from that delta. Hand it off before reading again; never rewind the tail.
+    yield* drainLiveRollout();
+    if (outputState.sawComplete || outputState.sawFatal) return;
+    if (extraction.status === 'timed-out')
+      return 'Codex reported its final task summary, but sandbox session extraction timed out before terminal completion';
+    if (extraction.status === 'rejected')
+      return `Codex reported its final task summary, but sandbox session extraction failed before terminal completion: ${errorMessage(extraction.reason)}`;
 
     const sessionId = this.codexSessionIds.get(podId);
-    if (!sessionId) {
-      yield summaryRecoveryError(
-        outputState,
-        'Codex reported its final task summary, but no active session ID was available for safe rollout recovery',
-      );
-      return;
-    }
+    if (!sessionId)
+      return 'Codex reported its final task summary, but no active session ID was available for safe rollout recovery';
 
     try {
+      sandboxRollout.assertCurrent();
       const rollout = await findLatestCodexRollout(hostSessionsPath, sessionId);
-      if (!rollout) {
-        yield summaryRecoveryError(
-          outputState,
-          'Codex reported its final task summary, but the extracted sandbox state had no rollout for the active session',
-        );
-        return;
-      }
+      if (!rollout)
+        return 'Codex reported its final task summary, but the extracted sandbox state had no rollout for the active session';
 
       this.logger.warn(
         { component: 'codex-runtime', podId, sessionId, rolloutPath: rollout.path },
@@ -1336,19 +1431,11 @@ export class CodexRuntime implements Runtime {
         );
       }
     } catch (err) {
-      yield summaryRecoveryError(
-        outputState,
-        `Codex reported its final task summary, but the active sandbox rollout could not be replayed: ${errorMessage(err)}`,
-      );
-      return;
+      return `Codex reported its final task summary, but the active sandbox rollout could not be replayed: ${errorMessage(err)}`;
     }
 
-    if (!outputState.sawComplete) {
-      yield summaryRecoveryError(
-        outputState,
-        'Codex reported its final task summary, but the active sandbox rollout contained no terminal completion proof',
-      );
-    }
+    if (!outputState.sawComplete && !outputState.sawFatal)
+      return 'Codex reported its final task summary, but the active sandbox rollout contained no terminal completion proof';
   }
 
   private async *recoverSandboxLiveProgress(
@@ -1613,8 +1700,11 @@ export class CodexRuntime implements Runtime {
     modelHint?: string,
     sandboxRollout?: CodexSandboxRollout,
     finalProofDrain = false,
+    trackFinalProof?: () => () => void,
   ): AsyncGenerator<AgentEvent, ParseStats, void> {
-    const iterator = this.parseCodexLinesRaw(lines, podId, modelHint)[Symbol.asyncIterator]();
+    const iterator = this.parseCodexLinesRaw(lines, podId, modelHint, sandboxRollout)[
+      Symbol.asyncIterator
+    ]();
     for (;;) {
       const next = await iterator.next();
       if (next.done) return next.value;
@@ -1629,6 +1719,7 @@ export class CodexRuntime implements Runtime {
       if (shouldSkipMergedEvent(event, key, seen, outputState)) continue;
       if (event.type === 'complete' && event.usageSegmentId !== 'codex-parser') {
         let refusal: CodexUsageConflictEvent['codexFinalProofRefusal'];
+        const finishProof = trackFinalProof?.();
         try {
           const native = await this.nativeUsageAtCompletion(podId, event, sandboxRollout);
           sandboxRollout?.assertCurrent();
@@ -1646,7 +1737,10 @@ export class CodexRuntime implements Runtime {
               sandboxRollout,
               true,
             );
-            continue;
+          } else {
+            seen.add(key);
+            yield event;
+            recordOutputEvent(outputState, event);
           }
         } catch {
           try {
@@ -1667,7 +1761,10 @@ export class CodexRuntime implements Runtime {
             message: 'Native Codex final usage could not be verified',
           } as CodexUsageConflictEvent;
           return { events: 1, nonStatusEvents: 1, sawComplete: false };
+        } finally {
+          finishProof?.();
         }
+        continue;
       }
       seen.add(key);
       if (
@@ -1686,6 +1783,7 @@ export class CodexRuntime implements Runtime {
     lines: Readable,
     podId: string,
     modelHint?: string,
+    sandboxRollout?: CodexSandboxRollout,
   ): AsyncGenerator<AgentEvent, ParseStats, void> {
     const stats: ParseStats = { events: 0, nonStatusEvents: 0, sawComplete: false };
 
@@ -1700,6 +1798,11 @@ export class CodexRuntime implements Runtime {
       if (event.type !== 'status' && event.type !== 'usage') stats.nonStatusEvents += 1;
       if (event.type === 'complete') stats.sawComplete = true;
       if (event.type === 'status' && event.sessionId) {
+        try {
+          sandboxRollout?.assertCurrent();
+        } catch {
+          return stats;
+        }
         this.codexSessionIds.set(podId, event.sessionId);
       }
 
@@ -1780,9 +1883,11 @@ export class CodexRuntime implements Runtime {
     modelHint?: string,
     tail: RolloutTailState = { path: null, offset: 0, carry: Buffer.alloc(0) },
     sandboxRollout?: CodexSandboxRollout,
+    stopPolling?: AbortSignal,
   ): AsyncGenerator<AgentEvent, void, void> {
+    const wake = stopPolling ? AbortSignal.any([signal, stopPolling]) : signal;
     let nextSnapshotAt = 0;
-    while (!signal.aborted) {
+    while (!wake.aborted) {
       try {
         // Do not replay anything until stdout identifies the active thread (spawn)
         // or resume pre-seeds it. Otherwise an older completed rollout can arm the
@@ -1795,7 +1900,7 @@ export class CodexRuntime implements Runtime {
             nextSnapshotAt = Date.now() + sandboxUsagePollMs();
           }
         }
-        if (signal.aborted) return;
+        if (wake.aborted) return;
         sandboxRollout?.assertCurrent();
         const rollout = activeSessionId
           ? await findLatestCodexRollout(
@@ -1810,6 +1915,7 @@ export class CodexRuntime implements Runtime {
               Readable.from([complete]),
               podId,
               modelHint,
+              sandboxRollout,
             )) {
               sandboxRollout?.assertCurrent();
               if (signal.aborted) return;
@@ -1825,7 +1931,7 @@ export class CodexRuntime implements Runtime {
         );
       }
 
-      await sleep(rolloutPollIntervalMs(), signal);
+      await sleep(rolloutPollIntervalMs(), wake);
     }
   }
 
@@ -1847,6 +1953,7 @@ export class CodexRuntime implements Runtime {
     executionTarget?: ExecutionTarget,
     reasoningEffort?: ReasoningEffort,
     env?: Record<string, string>,
+    onSandboxConfigOperation?: (operation: CodexSandboxConfigOperation) => void,
   ): Promise<void> {
     const hasEffort = reasoningEffort !== undefined && reasoningEffort !== 'auto';
     const foundryProvider = foundryCodexProviderSettings(env);
@@ -1921,12 +2028,14 @@ export class CodexRuntime implements Runtime {
       return;
     }
     const uploadPath = `${MCP_CONFIG_PATH}.pending-${randomUUID()}`;
+    onSandboxConfigOperation?.('upload');
     await this.containerManager.writeFile(containerId, uploadPath, content);
     const secureCommand = runtimeConfigInstallCommand(uploadPath, MCP_CONFIG_PATH);
     const timeout = SANDBOX_CONFIG_COMMAND_TIMEOUT_MS;
     try {
       for (let attempt = 1; attempt <= SANDBOX_CONFIG_COMMAND_ATTEMPTS; attempt++) {
         try {
+          onSandboxConfigOperation?.('install');
           const secureConfig = await this.containerManager.execInContainer(
             containerId,
             secureCommand,
@@ -1940,6 +2049,7 @@ export class CodexRuntime implements Runtime {
               `Failed to secure Codex MCP config (exit ${secureConfig.exitCode}): the image must support readable uploads and atomic writes in the Codex config directory for its effective exec user`,
             );
           }
+          onSandboxConfigOperation?.('readability');
           const readable = await this.containerManager.execInContainer(
             containerId,
             ['test', '-r', MCP_CONFIG_PATH],

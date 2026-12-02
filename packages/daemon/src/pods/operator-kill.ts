@@ -30,6 +30,7 @@ export function createOperatorKill(
     eventBus,
   } = captured;
   async function killSession(podId: string): Promise<void> {
+    podRepo.deliveryCleanupHolds?.assertPodAvailable(podId);
     podRepo.sourceAdoptions?.assertDeletable(podId);
     podRepo.approvalRewrites?.assertDeletable(podId);
     podRepo.deletionOwnership?.assertTaskAvailable(podId);
@@ -53,6 +54,10 @@ export function createOperatorKill(
     let expectedContainerId = pod.containerId;
     let expectedWorktreePath = pod.worktreePath;
     const assertDestructionAllowed = () => {
+      podRepo.deliveryCleanupHolds?.assertPodAvailable(podId);
+      if (pod.containerId)
+        podRepo.deliveryCleanupHolds?.assertResourceAvailable(pod.containerId, pod.executionTarget);
+      if (pod.worktreePath) podRepo.deliveryCleanupHolds?.assertPathAvailable(pod.worktreePath);
       const current = podRepo.getOrThrow(podId);
       if (
         current.lifecycleGeneration !== pod.lifecycleGeneration ||

@@ -12,22 +12,33 @@ import {
   createTestContext,
   statusEvent,
 } from '../test-utils/mock-helpers.js';
+import { createCompletionJournal } from './completion-journal.js';
+import { holdOffer } from './implementation-hold.js';
 import { createNudgeRepository } from './nudge-repository.js';
 import { createSessionBridge } from './pod-bridge-impl.js';
 import { createPodManager } from './pod-manager.js';
 
 it.each(
-  (['ask_human', 'report_blocker'] as const).flatMap((tool) =>
-    (['dropped', 'received', 'storage-failure'] as const).map((mode) => ({ tool, mode })),
+  (['ask_human', 'report_blocker', 'implementation_hold'] as const).flatMap((kind) =>
+    (['dropped', 'received', 'storage-failure'] as const).map((mode) => ({ kind, mode })),
   ),
-)('retains the actual attached $tool reply with $mode delivery', async ({ tool, mode }) => {
+)('retains the actual attached $kind reply with $mode delivery', async ({ kind, mode }) => {
+  const tool = kind === 'report_blocker' ? kind : 'ask_human';
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
     release = resolve;
   });
+  let observe!: () => void;
+  let observedAt = '';
+  const observation = new Promise<void>((resolve) => {
+    observe = resolve;
+  });
   const runtime = createMockRuntime({
     spawn: vi.fn(async function* () {
       yield statusEvent('Waiting for operator');
+      await observation;
+      if (observedAt)
+        yield { type: 'tool_use', tool: 'read_file', input: {}, timestamp: observedAt } as const;
       await gate;
       yield completeEvent('Worker settled');
     }),
@@ -40,7 +51,26 @@ it.each(
   } as unknown as NonNullable<typeof ctx.deps.githubAuth>;
   const manager = createPodManager(ctx.deps);
   const pod = manager.createSession(
-    { profileName: 'test-profile', task: 'Preserve attached replies' },
+    {
+      profileName: 'test-profile',
+      task: 'Preserve attached replies',
+      contract: {
+        contractVersion: 1,
+        title: 'Hold fixture',
+        dependsOn: [],
+        scenarios: [],
+        humanReview: [],
+        requiredFacts: [
+          {
+            id: 'api',
+            proves: [],
+            kind: 'unit-test',
+            artifact: { path: 'test.js', change: 'touch' },
+            command: 'node test.js',
+          },
+        ],
+      },
+    },
     'operator',
   );
   const pending = new PendingRequests();
@@ -132,13 +162,38 @@ it.each(
     await vi.waitFor(() => expect(manager.getSession(pod.id).status).toBe('awaiting_input'));
     const decisionId = manager.getSession(pod.id).pendingEscalation?.id;
     if (!decisionId) throw new Error('Missing actual decision');
+    if (kind === 'implementation_hold' && mode === 'received') {
+      const at = Date.parse(manager.getSession(pod.id).pendingEscalation!.timestamp);
+      observedAt = new Date(Math.max(at + 1, Date.now())).toISOString();
+      expect(manager.getSession(pod.id).questionActivity).toEqual({ decisionId });
+    }
+    observe();
+    if (observedAt)
+      await vi.waitFor(() =>
+        expect(manager.getSession(pod.id).questionActivity).toEqual({
+          decisionId,
+          workerActivityAt: observedAt,
+        }),
+      );
     expect(pending.hasPending(decisionId)).toBe(true);
     expect(pending.isDetached(decisionId)).toBe(false);
+    const actor =
+      kind === 'implementation_hold'
+        ? { type: 'human' as const, userId: 'operator' }
+        : { type: 'human' as const, id: 'fixture-operator' };
+    const offer = holdOffer(manager.getSession(pod.id));
+    const implementationHold =
+      kind === 'implementation_hold' && offer
+        ? {
+            version: offer.version,
+            decisionId,
+            generation: offer.generation,
+            contractDigest: offer.contractDigest,
+            factIds: ['api'],
+          }
+        : undefined;
     const send = () =>
-      manager.sendMessage(pod.id, 'Keep existing source', {
-        type: 'human',
-        id: 'fixture-operator',
-      });
+      manager.sendMessage(pod.id, 'Keep existing source', actor, { implementationHold });
     if (mode === 'storage-failure') {
       ctx.db.exec(
         "CREATE TRIGGER fixture_reply_fault BEFORE INSERT ON nudge_messages BEGIN SELECT RAISE(ABORT, 'fixture reply storage failed'); END",
@@ -157,6 +212,14 @@ it.each(
       ctx.db.exec('DROP TRIGGER fixture_reply_fault');
     }
     await send();
+    if (implementationHold) {
+      const first = ctx.nudgeRepo.readPending(pod.id);
+      await send();
+      expect(ctx.nudgeRepo.readPending(pod.id)).toEqual(first);
+      await expect(
+        manager.sendMessage(pod.id, 'Changed answer', actor, { implementationHold }),
+      ).rejects.toMatchObject({ code: 'HOLD_TARGET_CHANGED' });
+    }
     const delivered = await reply;
     expect(delivered === 'lost').toBe(mode === 'dropped');
     expect(dropped).toBe(mode === 'dropped');
@@ -173,10 +236,7 @@ it.each(
         .map((row) => row.message)
         .join('\n'),
     ).not.toContain('fixture-only-credential');
-    expect(ctx.escalationRepo.getOrThrow(decisionId).response?.actor).toEqual({
-      type: 'human',
-      id: 'fixture-operator',
-    });
+    expect(ctx.escalationRepo.getOrThrow(decisionId).response?.actor).toEqual(actor);
     const recorded = ctx.escalationRepo.getOrThrow(decisionId).response;
     if (!recorded) throw new Error('Missing durable response');
     bridge.resolveEscalation(decisionId, {
@@ -207,8 +267,15 @@ it.each(
           .get(pod.id, decisionId);
         expect(decision).toEqual({
           response: 'Keep existing source',
-          actor: JSON.stringify({ type: 'human', id: 'fixture-operator' }),
+          actor: JSON.stringify(actor),
         });
+        const journal = createCompletionJournal(reopened);
+        expect(journal.hasImplementationHold(pod.id)).toBe(Boolean(implementationHold));
+        if (implementationHold)
+          expect(journal.implementationHolds(pod.id)?.[0]).toMatchObject({
+            ...implementationHold,
+            actor,
+          });
         expect(reopened.pragma('integrity_check', { simple: true })).toBe('ok');
         expect(reopened.pragma('foreign_key_check')).toEqual([]);
       } finally {
@@ -237,7 +304,13 @@ it.each(
     }
     release();
     await process;
-    expect(manager.getSession(pod.id).status).toBe(mode === 'dropped' ? 'failed' : 'validated');
+    expect(manager.getSession(pod.id).status).toBe(
+      mode === 'dropped' || implementationHold ? 'failed' : 'validated',
+    );
+    if (implementationHold && mode !== 'dropped')
+      expect(manager.getSession(pod.id).failureReason).toContain(
+        'Held required checks have no passing result',
+      );
     if (mode === 'dropped') {
       expect(manager.getSession(pod.id).failureReason).toContain('human guidance');
       expect(ctx.validationEngine.validate).not.toHaveBeenCalled();
@@ -246,6 +319,7 @@ it.each(
     expect(ctx.worktreeManager.cleanup).not.toHaveBeenCalled();
   } finally {
     pending.cancelAll();
+    observe();
     release();
     await process;
     await client.close();

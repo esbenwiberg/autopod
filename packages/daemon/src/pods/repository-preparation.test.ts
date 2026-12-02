@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import type { RepositoryPreparationEvidence } from '@autopod/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveLaunch } from '../configuration/launch-resolver.js';
-import { ExecInterruptedError, ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
+import { ExecInterruptedError } from '../containers/exec-exit-evidence.js';
 import { RoutingContainerManager } from '../containers/routing-container-manager.js';
 import type { SandboxApiClient } from '../containers/sandbox-api-client.js';
 import { runSandboxObservedExec } from '../containers/sandbox-observed-exec.js';
@@ -61,19 +61,31 @@ async function fixture(command = 'pnpm install --frozen-lockfile') {
 describe('repository preparation', () => {
   it('records exhausted staging as not launched, not an unknown target exit', async () => {
     const f = await fixture();
-    f.cm.execObserved = vi
-      .fn()
-      .mockRejectedValue(
-        new ExecNotDispatchedError('wrapper-staging', new Error('Supervisor staging HTTP 403')),
-      );
+    vi.useFakeTimers();
+    const stagedRoots: string[] = [];
+    const exec = vi.fn<SandboxApiClient['exec']>(async (_id, argv, options) => {
+      expect(options?.singleAttempt).toBe(true);
+      options?.beforeSend?.();
+      if (!argv[3]?.includes('os.mkdir'))
+        throw new Error('Target or cleanup must not run after staging refusal');
+      stagedRoots.push(argv[4] ?? '');
+      throw Object.assign(new Error('Supervisor staging refused'), {
+        transport: { responseStatus: 403 },
+      });
+    });
+    f.cm.execObserved = runSandboxObservedExec.bind(null, { supportsBoundedExec: true, exec });
     const record = vi.fn();
-    await expect(
+    const checked = expect(
       prepareLaunchRepository(f.config, f.cm, 'candidate', {}, { record }),
     ).rejects.toMatchObject({
       terminationUnverified: false,
       message: expect.stringContaining('target command was not dispatched'),
     });
-    expect(record).toHaveBeenCalledWith(
+    await vi.advanceTimersByTimeAsync(1_000);
+    await checked;
+    expect(exec).toHaveBeenCalledTimes(2);
+    expect(new Set(stagedRoots).size).toBe(2);
+    expect(record).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ status: 'unverified', exitCode: null }),
     );
   });

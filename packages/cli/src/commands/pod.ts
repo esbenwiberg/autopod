@@ -26,6 +26,7 @@ import { withJsonOutput } from '../output/json.js';
 import { formatPodProfile } from '../output/pod-profile.js';
 import { withSpinner } from '../output/spinner.js';
 import { type ColumnDef, renderTable } from '../output/table.js';
+import { describeValidationOperation } from '../output/validation-operation.js';
 import { formatToolUse } from '../utils/formatToolUse.js';
 import { resolvePodId } from '../utils/id-resolver.js';
 import { followLogs } from '../utils/log-follow.js';
@@ -1029,7 +1030,10 @@ export function registerPodCommands(program: Command, getClient: () => AutopodCl
       if (s.lastValidationResult) {
         const vr = s.lastValidationResult;
         const color = vr.overall === 'pass' ? chalk.green : chalk.red;
-        if (vr.reviewSkipKind === 'review-failed' || vr.reviewSkipKind === 'review-timeout')
+        const diagnostic =
+          vr.operationDiagnostic && describeValidationOperation(vr.operationDiagnostic);
+        if (diagnostic) console.log(`Last attempt evidence: ${diagnostic}`);
+        else if (vr.reviewSkipKind === 'review-failed' || vr.reviewSkipKind === 'review-timeout')
           console.log(
             chalk.red((vr.reviewSkipReason ?? 'Reviewer execution unavailable.').slice(0, 1024)),
           );

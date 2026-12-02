@@ -23,6 +23,7 @@ import {
 } from './cost-reconciliation.js';
 import { hasUnansweredDecision } from './decision-admission.js';
 import { createDeletionOwnership } from './deletion-ownership.js';
+import { hasImplementationHold, implementationHoldBlocked } from './implementation-hold.js';
 import { ensureMergeIdentityProjection } from './merge-identity-projection.js';
 import { readProviderUsage } from './provider-usage-projection.js';
 import { createRecoveryForkRepository } from './recovery-fork-repository.js';
@@ -894,6 +895,7 @@ export function createTaskExecutionLedger(db: Database.Database): TaskExecutionL
             !isContainerReference(binding.resource.containerId)))
       )
         throw new Error('Resource execution binding does not match the current lifecycle');
+      if (hasImplementationHold(db, podId)) throw implementationHoldBlocked();
       if (hasUnansweredDecision(db, podId))
         throw new AutopodError(
           'An unanswered human decision must be resolved before starting another worker.',

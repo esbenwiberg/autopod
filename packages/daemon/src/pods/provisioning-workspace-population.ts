@@ -11,6 +11,7 @@ import { recoveryFileExclusions } from '../worktrees/recovery-fork-source.js';
 import { PORTABLE_GIT_EXCLUDES } from '../worktrees/source-adoption-git.js';
 import { agentToolingCachePaths } from './agent-tooling-cache-paths.js';
 import { renderPiHandoffFile } from './continuation-policy.js';
+import { materializeIndependentGuest } from './independent-recovery-guest.js';
 import type { ContainerPrepared } from './provisioning-container.js';
 import { provisioningExecTimeout } from './provisioning-exec-timeout.js';
 import { normalizeCommitEmail } from './provisioning-materials.js';
@@ -113,7 +114,19 @@ export function createProvisioningWorkspacePopulation(
     // Dependency/tooling caches are intentionally skipped: they contain native binaries
     // for the filesystem they were created on and must not cross the host/container boundary.
     // Skipped for artifact pods with no worktree.
-    if (worktreePath) {
+    const independent = podRepo.independentRecoveryBinding?.(podId);
+    if (independent) {
+      if (!input.bareRepoPath || !worktreePath || pod.executionTarget !== 'local')
+        throw new Error('Independent checkout bindings unavailable');
+      emitStatus('Materializing the independently reviewed checkout…');
+      await materializeIndependentGuest(
+        containerManager,
+        containerId,
+        input.bareRepoPath,
+        independent,
+        input.independentImage,
+      );
+    } else if (worktreePath) {
       emitStatus('Populating workspace…');
       // Strip the image's baked-in `/workspace/.git` first. The warm image is built
       // with `RUN git clone --depth 1` (dockerfile-generator.ts), which leaves a real

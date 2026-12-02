@@ -22,6 +22,7 @@ import {
   insertTestProfile,
   logger,
 } from '../test-utils/mock-helpers.js';
+import { physicalIdentity } from '../worktrees/allocation-identity.js';
 import { LocalWorktreeManager } from '../worktrees/local-worktree-manager.js';
 import { checkpointSandboxWorkspace } from '../worktrees/sandbox-workspace-checkpoint.js';
 import { prepareSavedCheckpointCheckout } from '../worktrees/saved-checkpoint-checkout.js';
@@ -293,6 +294,7 @@ describe('prospective saved checkpoint capture (not checks admission)', () => {
       tree: f.tree,
       base: f.base,
       objectStore: f.store,
+      recoveryObjectStore: await physicalIdentity(f.store, 'directory'),
       ref: `refs/autopod-quarantine/${podId}/1-committed`,
       recordedAt: expect.any(String),
     });

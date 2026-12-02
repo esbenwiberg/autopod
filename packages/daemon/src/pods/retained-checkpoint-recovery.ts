@@ -38,6 +38,7 @@ import {
 } from './artifact-snapshot-receipt.js';
 import { codexFinalProofNextStep } from './codex-final-proof-hold.js';
 import { assertQualificationExecutionContextSupported } from './environment-qualification.js';
+import { assertCodingNotHeld } from './implementation-hold.js';
 import type { PodRepository } from './pod-repository.js';
 import { createRepairContinuation } from './repair-continuation.js';
 import {
@@ -75,6 +76,7 @@ export function observeCheckpointSelection<T>(read: () => T) {
         'CHECKPOINT_RECOVERY_BLOCKED',
         'MEMORY_RECOVERY_UNAVAILABLE',
         'MEMORY_RECOVERY_REQUIRED',
+        'IMPLEMENTATION_HELD',
       ].includes(error.code) ||
       error.statusCode !== 409
     )
@@ -287,6 +289,9 @@ export function createRetainedCheckpointRecovery(deps: {
     guidanceRecord?: CheckpointRecoveryRecord,
     savedHost = false,
   ) {
+    // Also called by freshness checks and inside the atomic activation. Even a
+    // checks-only replacement would move custody and clear the held result.
+    assertCodingNotHeld(deps.podRepo, pod.id);
     deps.podRepo.retainedFinalizations?.assertAvailable(pod.id);
     const memory = isMemoryFailure(pod) ? memoryPredecessor(pod, infrastructure) : null;
     if (memory && (!infrastructure || infrastructure.mode !== 'checks'))

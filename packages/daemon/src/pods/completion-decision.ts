@@ -9,7 +9,7 @@ import type { CompletionSourcePreparation } from './completion-source.js';
 import type { PodRepository, PodUpdates } from './pod-repository.js';
 
 interface CompletionDecisionDependencies {
-  podRepo: Pick<PodRepository, 'getOrThrow'>;
+  podRepo: Pick<PodRepository, 'getOrThrow' | 'completionJournal'>;
   executionForPod(pod: Pod): PodExecutionSettings;
   isPodValidationDisabled(pod: Pod): boolean;
   getPodValidationSuite(pod: Pod): NonNullable<PodOptions['validationSuite']>;
@@ -62,6 +62,11 @@ export function createCompletionDecision(deps: CompletionDecisionDependencies): 
     // Forked pods (linked or branched off a non-default branch) always validate —
     // the parent branch's changes need validation even when the forked agent adds nothing.
     const refreshed = podRepo.getOrThrow(podId);
+    if (podRepo.completionJournal?.hasImplementationHold(podId)) {
+      // A held fact needs its real result, even if the worker withheld all edits.
+      await triggerValidation(podId);
+      return;
+    }
     const profile2 = executionForPod(refreshed);
     const noChanges =
       pod.executionTarget === 'sandbox'

@@ -36,6 +36,7 @@ import type { PimActivationProvider } from '../pim/activation-service.js';
 import { createPimActivationService } from '../pim/activation-service.js';
 import type { PimEligibilityService } from '../pim/eligibility-service.js';
 import { createPimPodLifecycle } from '../pim/pod-lifecycle.js';
+import { assertCodingNotHeld } from '../pods/implementation-hold.js';
 import { recoverInterruptedNativeGoals } from '../pods/native-goal-startup-recovery.js';
 import { createPodGoalService } from '../pods/pod-goal-service.js';
 import type { PodManager, PodManagerDependencies } from '../pods/pod-manager.js';
@@ -498,6 +499,7 @@ export function createConfigurationComponents(options: ConfigurationComponentsOp
       const requestDigest = configurationDigest({ source: input.source, config: config.digest });
       return atomicPodChange(options.pods, () => {
         const current = options.pods.getOrThrow(owner.id);
+        assertCodingNotHeld(options.pods, owner.id);
         if (
           owner.lifecycleGeneration !== current.lifecycleGeneration ||
           owner.status !== current.status ||

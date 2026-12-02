@@ -7,6 +7,7 @@ import { AutopodError } from '@autopod/shared';
 import { deriveBareRepoPath } from '../worktrees/bare-push.js';
 import { describeEquivalentConflict, equivalentWorkFixes } from './dispatch-preflight-ledger.js';
 import { dockerNetworkCapacityWait } from './execution-capacity-retry.js';
+import { launchBlocked } from './independent-recovery-launch.js';
 import type { PodUpdates } from './pod-repository.js';
 import { resolvedReasoningEffort } from './provider-attempt-policy.js';
 import { resolveProviderPreflight } from './provider-preflight.js';
@@ -51,6 +52,8 @@ export function createProvisioningWorkspace(
     | 'sandboxInfrastructureRecoveryDelay'
     | 'providerAttemptRepo'
     | 'sandboxInfrastructureRetryBackoffMs'
+    | 'savedDelegationWorkspace'
+    | 'independentRecoveryWorkspace'
   >,
   captured: Captured,
 ) {
@@ -81,6 +84,22 @@ export function createProvisioningWorkspace(
   async function prepareWorkspace(input: ProvisioningInput) {
     let { launchConfig, pod, podId, lifecycleGeneration } = input;
     const networkWait = dockerNetworkCapacityWait(pod);
+    const independent = podRepo.independentRecoveryBinding?.(podId);
+    if (
+      independent &&
+      (!deps.independentRecoveryWorkspace ||
+        !launchConfig ||
+        launchConfig.digest !== independent.launch_digest ||
+        pod.executionTarget !== 'local' ||
+        pod.lifecycleGeneration !== 1 ||
+        networkWait ||
+        pod.skipAgent ||
+        pod.recoveryWorktreePath ||
+        pod.worktreePath)
+    )
+      throw launchBlocked(
+        'The independently reviewed source is not qualified for this startup or restart. No worker was dispatched and no remote source was substituted.',
+      );
     const { emitStatus, assertStartupCurrent } = input.run;
     const run = input.run;
     if (launchConfig && deps.launchConfiguration) {
@@ -418,13 +437,18 @@ export function createProvisioningWorkspace(
         .begin('unsupported', 'provisioning')
         .refuse('unverified', 'unsupported-provisioning-topology');
 
+    if (independent && profile.repoUrl !== launchConfig?.repository?.config.remote)
+      throw launchBlocked(
+        'The effective checkout repository no longer matches independent admission. No worker was dispatched.',
+      );
     // Worktree is optional — artifact-mode profiles may have no repoUrl.
     let worktreePath: string | null = null;
     let bareRepoPath: string | null = null;
 
-    const savedWorkspace = networkWait
-      ? undefined
-      : await deps.savedDelegationWorkspace?.(podId, lifecycleGeneration);
+    const savedWorkspace =
+      networkWait || independent
+        ? undefined
+        : await deps.savedDelegationWorkspace?.(podId, lifecycleGeneration);
     if (networkWait) {
       // Do not recreate the branch, refetch its base, or consume recovery a second time.
       // A lost checkout must not silently turn into a fresh launch against newer source.
@@ -505,81 +529,103 @@ export function createProvisioningWorkspace(
             400,
           );
         }
-        const result = await worktreeManager.create({
-          repoUrl: profile.repoUrl,
-          branch: pod.branch,
-          baseBranch: pod.baseBranch ?? profile.defaultBranch ?? 'main',
-          startBranch: pod.startBranch ?? undefined,
-          pat: await resolveGitCredential(profile),
-          sessionId: pod.id,
-          ...(localAllocation ? { allocation: localAllocation } : {}),
-        });
-        worktreePath = result.worktreePath;
-        bareRepoPath = result.bareRepoPath;
-        if (pod.infrastructureFailure?.source === 'git-fetch') {
-          // Only clear the incident after create has fetched every required
-          // remote ref and materialized the worktree successfully.
-          podRepo.update(podId, { infrastructureFailure: null });
-          pod = podRepo.getOrThrow(podId);
-        }
-        if (!isRecovery && !pod.skipAgent && pod.options.agentMode !== 'interactive') {
-          emitStatus('Checking contract declarations against fetched base…');
-          const baseEvidence = await worktreeManager.inspectContractBase(
-            worktreePath,
-            pod.baseBranch ?? profile.defaultBranch ?? 'main',
-            pod.contract?.requiredFacts ?? [],
+        const privateSource =
+          independent && launchConfig
+            ? await deps.independentRecoveryWorkspace?.(independent, launchConfig)
+            : undefined;
+        if (independent && !privateSource)
+          throw launchBlocked(
+            'Reviewed graph reconstruction is unavailable. No remote substitute was attempted.',
           );
-          const dispatchEvidence = podRepo.dispatchPreflight?.inspect(
-            podId,
-            pod.lifecycleGeneration,
-            profile.repoUrl,
-            pod.baseBranch ?? profile.defaultBranch ?? 'main',
-            baseEvidence.baseCommitSha,
-          );
-          if (dispatchEvidence?.status === 'review_required')
-            throw new AutopodError(
-              `Equivalent active work requires review: ${dispatchEvidence.conflicts.map(describeEquivalentConflict).join('; ')}. ${[
-                ...equivalentWorkFixes(dispatchEvidence.conflicts),
-                `Or rerun this pod with a recorded reason: ap rerun ${podId} --reason "<why>" --request-key <key>`,
-              ].join('. ')}.`,
-              'EQUIVALENT_WORK_REVIEW_REQUIRED',
-              409,
+        try {
+          assertStartupCurrent();
+          const result =
+            privateSource?.worktree ??
+            (await worktreeManager.create({
+              repoUrl: profile.repoUrl,
+              branch: pod.branch,
+              baseBranch: pod.baseBranch ?? profile.defaultBranch ?? 'main',
+              startBranch: pod.startBranch ?? undefined,
+              pat: await resolveGitCredential(profile),
+              sessionId: pod.id,
+              ...(localAllocation ? { allocation: localAllocation } : {}),
+            }));
+          worktreePath = result.worktreePath;
+          bareRepoPath = result.bareRepoPath;
+          if (pod.infrastructureFailure?.source === 'git-fetch') {
+            // Only clear the incident after create has fetched every required
+            // remote ref and materialized the worktree successfully.
+            podRepo.update(podId, { infrastructureFailure: null });
+            pod = podRepo.getOrThrow(podId);
+          }
+          if (!isRecovery && !pod.skipAgent && pod.options.agentMode !== 'interactive') {
+            emitStatus('Checking contract declarations against fetched base…');
+            const baseEvidence = await worktreeManager.inspectContractBase(
+              worktreePath,
+              pod.baseBranch ?? profile.defaultBranch ?? 'main',
+              pod.contract?.requiredFacts ?? [],
             );
-        }
-        const materializedStartSha = await materializeSpecFiles(
-          worktreePath,
-          pod.specFiles,
-          worktreeManager,
-          logger,
-        );
-        const startCommitSha = materializedStartSha ?? result.startCommitSha;
-        // Persist startCommitSha now — before the container starts and before
-        // any /diff request can land. Without this, the diff route falls back
-        // to merge-base(HEAD, baseBranch), which for fix pods on a PR branch
-        // surfaces the entire PR's prior sibling commits as the fix pod's
-        // "work". captureStartSha (run later from agent-event consumption)
-        // early-returns when this is already set, and re-tries when this is empty.
-        if (!pod.startCommitSha && startCommitSha) {
-          podRepo.update(podId, { startCommitSha });
-          pod = podRepo.getOrThrow(podId);
-        }
-
-        if (profile.deployment?.enabled && bareRepoPath) {
-          const baseRef = pod.baseBranch ?? profile.defaultBranch ?? 'main';
-          const baselineHashes = await captureDeployBaselineHashes(
-            bareRepoPath,
-            baseRef,
-            profile.deployment.allowedScripts,
+            if (privateSource && baseEvidence.baseCommitSha !== privateSource.base)
+              throw launchBlocked('The reconstructed contract base differs from the reviewed pin.');
+            const dispatchEvidence = podRepo.dispatchPreflight?.inspect(
+              podId,
+              pod.lifecycleGeneration,
+              profile.repoUrl,
+              pod.baseBranch ?? profile.defaultBranch ?? 'main',
+              baseEvidence.baseCommitSha,
+            );
+            if (dispatchEvidence?.status === 'review_required')
+              throw new AutopodError(
+                `Equivalent active work requires review: ${dispatchEvidence.conflicts.map(describeEquivalentConflict).join('; ')}. ${[
+                  ...equivalentWorkFixes(dispatchEvidence.conflicts),
+                  `Or rerun this pod with a recorded reason: ap rerun ${podId} --reason "<why>" --request-key <key>`,
+                ].join('. ')}.`,
+                'EQUIVALENT_WORK_REVIEW_REQUIRED',
+                409,
+              );
+          }
+          const materializedStartSha = await materializeSpecFiles(
+            worktreePath,
+            pod.specFiles,
+            worktreeManager,
             logger,
           );
-          if (baselineHashes !== null) {
-            podRepo.update(podId, { deployBaselineHashes: baselineHashes });
+          // Independent recovered edits have never passed *this* task's review.
+          // Include all of them in ordinary fact/diff/review classification against
+          // the pinned base. The actual checkout start is recorded in provenance.
+          const startCommitSha =
+            privateSource?.base ?? materializedStartSha ?? result.startCommitSha;
+          // Persist startCommitSha now — before the container starts and before
+          // any /diff request can land. Without this, the diff route falls back
+          // to merge-base(HEAD, baseBranch), which for fix pods on a PR branch
+          // surfaces the entire PR's prior sibling commits as the fix pod's
+          // "work". captureStartSha (run later from agent-event consumption)
+          // early-returns when this is already set, and re-tries when this is empty.
+          if (!pod.startCommitSha && startCommitSha) {
+            podRepo.update(podId, { startCommitSha });
             pod = podRepo.getOrThrow(podId);
-            logger.info(
-              { podId, count: Object.keys(baselineHashes).length, baseRef },
-              'deploy baseline hashes captured',
-            );
           }
+
+          if (profile.deployment?.enabled && bareRepoPath) {
+            const baseRef = pod.baseBranch ?? profile.defaultBranch ?? 'main';
+            const baselineHashes = await captureDeployBaselineHashes(
+              bareRepoPath,
+              baseRef,
+              profile.deployment.allowedScripts,
+              logger,
+            );
+            if (baselineHashes !== null) {
+              podRepo.update(podId, { deployBaselineHashes: baselineHashes });
+              pod = podRepo.getOrThrow(podId);
+              logger.info(
+                { podId, count: Object.keys(baselineHashes).length, baseRef },
+                'deploy baseline hashes captured',
+              );
+            }
+          }
+        } catch (error) {
+          await privateSource?.cleanup();
+          throw error;
         }
       }
     }

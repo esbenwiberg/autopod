@@ -1,6 +1,11 @@
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
+import type Database from 'better-sqlite3';
 import type Dockerode from 'dockerode';
+import {
+  assertDeliveryCleanupResourceAvailable,
+  createDeliveryCleanupHolds,
+} from '../pods/delivery-cleanup-holds.js';
 import { block } from '../pods/retained-cleanup-proof.js';
 import { overlaps, type Target } from '../pods/retained-cleanup-repository.js';
 import { retainedPathIdentity } from '../pods/retained-path-identity.js';
@@ -20,7 +25,11 @@ async function inspect<T>(call: Promise<T>): Promise<T | null> {
     throw error;
   }
 }
-export function createRetainedCleanupDocker(docker: Dockerode, requireLocalSocket = false) {
+export function createRetainedCleanupDocker(
+  docker: Dockerode,
+  requireLocalSocket = false,
+  db?: Database.Database,
+) {
   async function endpoint(guard: () => void) {
     if (!requireLocalSocket) return null;
     const modem = docker.modem as {
@@ -338,6 +347,10 @@ export function createRetainedCleanupDocker(docker: Dockerode, requireLocalSocke
   async function remove(t: DockerTarget, guard: () => void, dispatch: () => boolean) {
     await engine(t.namespace, guard);
     guard();
+    if (db) {
+      if (t.kind === 'docker_container') assertDeliveryCleanupResourceAvailable(db, t.id, 'local');
+      else createDeliveryCleanupHolds(db).assertPodAvailable(t.name.replace(/^autopod-/, ''));
+    }
     if (!dispatch()) return;
     await boundedDockerCall(
       t.kind === 'docker_container'
@@ -410,6 +423,7 @@ export function createRetainedCleanupDocker(docker: Dockerode, requireLocalSocke
     )!;
     await engine(t.namespace, guard);
     guard();
+    if (db) assertDeliveryCleanupResourceAvailable(db, t.id, 'local');
     await boundedDockerCall(docker.getContainer(t.id).stop({ t: 10 }), {
       label: 'validation-held exact stop',
       timeoutMs: 15_000,
@@ -518,6 +532,7 @@ export function createRetainedCleanupDocker(docker: Dockerode, requireLocalSocke
     const current = await owned();
     if (!isStopped(current)) {
       guard();
+      if (db) assertDeliveryCleanupResourceAvailable(db, id, 'local');
       if (!admit(target)) return { ...target, stopped: false };
       try {
         await boundedDockerCall(docker.getContainer(id).stop({ t: 10 }), {

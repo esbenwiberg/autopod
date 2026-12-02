@@ -10,6 +10,10 @@ import type Database from 'better-sqlite3';
 import type Dockerode from 'dockerode';
 import type { Logger } from 'pino';
 import {
+  assertDeliveryCleanupResourceAvailable,
+  createDeliveryCleanupHolds,
+} from '../pods/delivery-cleanup-holds.js';
+import {
   type AllocationScope,
   createRetainedAllocationInventory,
   isDockerNativeId,
@@ -64,6 +68,13 @@ export interface SubnetPruneOutcome {
   owned?: number;
   /** Superseded retained bridges released under pressure (oldest first). */
   released?: number;
+}
+
+// Only the create boundary can certify no outstanding create. A capacity error
+// from another path, even with the same code/status, is not that proof.
+const refusedBridge = new WeakMap<AutopodError, string>();
+export function isDefinitiveBridgeRefusal(error: unknown, runId: string): boolean {
+  return error instanceof AutopodError && refusedBridge.get(error) === networkNameForPod(runId);
 }
 
 /** Distinct, actionable failure once pruning could not free a bridge subnet. */
@@ -232,13 +243,19 @@ export class DockerNetworkManager {
   private assertNetworkMutable(name: string, containerIds: string[] = []) {
     if (!this.managedDatabase) return;
     assertRetainedCleanupBridgeAvailable(this.managedDatabase, name);
+    createDeliveryCleanupHolds(this.managedDatabase).assertPodAvailable(
+      name.replace(/^autopod-/, ''),
+    );
     const held = retainedCheckpointNetworkIdentities(this.managedDatabase);
     if ([...held].some((id) => networkNameForPod(id) === name))
       checkpointError(
         'Retained source owns this Docker network; no teardown is authorized',
         'CHECKPOINT_NETWORK_RETAINED',
       );
-    for (const id of containerIds) assertCheckpointResourceNotRetained(this.managedDatabase, id);
+    for (const id of containerIds) {
+      assertDeliveryCleanupResourceAvailable(this.managedDatabase, id, 'local');
+      assertCheckpointResourceNotRetained(this.managedDatabase, id);
+    }
   }
 
   /** Automatic GC is not the exact owner's teardown authority. */
@@ -283,6 +300,7 @@ export class DockerNetworkManager {
       ? createRetainedAllocationInventory(this.managedDatabase).scope(podId)
       : undefined;
     const engine = scope ? await observeDockerEngine(this.docker, this.logger) : null;
+    let initiallyAbsent = false;
     let existing: Awaited<ReturnType<Dockerode.Network['inspect']>> | undefined;
     try {
       existing = await boundedDockerCall(this.docker.getNetwork(name).inspect(), {
@@ -291,7 +309,8 @@ export class DockerNetworkManager {
         logger: this.logger,
       });
     } catch (err) {
-      if (!isExpectedDockerError(err, [404]))
+      initiallyAbsent = isExpectedDockerError(err, [404]);
+      if (!initiallyAbsent)
         scope?.begin('bridge', name).refuse('unverified', 'initial-bridge-observation-unavailable');
       // Preserve ordinary provisioning's create fallback.
     }
@@ -323,7 +342,10 @@ export class DockerNetworkManager {
         'com.docker.network.bridge.enable_icc': 'true',
       },
     };
+    let attempts = 0;
+    let definitiveRefusals = 0;
     const createBridge = async () => {
+      attempts++;
       const before = scope ? await observeDockerEngine(this.docker, this.logger) : null;
       if (this.managedDatabase) assertRetainedCleanupBridgeAvailable(this.managedDatabase, name);
       const allocation = scope?.begin('bridge', name);
@@ -342,6 +364,13 @@ export class DockerNetworkManager {
           logger: this.logger,
         },
       ).catch((err: unknown) => {
+        // Require Docker's structured API rejection at createNetwork, not a
+        // timeout/transport error whose message happens to trigger capacity handling.
+        if (
+          isExpectedDockerError(err, [400]) &&
+          (err as { json?: { message?: string } }).json?.message === DOCKER_SUBNET_EXHAUSTED
+        )
+          definitiveRefusals++;
         if (isExpectedDockerError(err, [409]))
           allocation?.refuse('reused-or-foreign', 'bridge-create-conflict');
         throw err;
@@ -464,7 +493,13 @@ export class DockerNetworkManager {
               }
             }
           }
-          throw hostNetworkCapacityError({ totalPodNetworks: nets.length, ...prune, released });
+          const error = hostNetworkCapacityError({
+            totalPodNetworks: nets.length,
+            ...prune,
+            released,
+          });
+          if (initiallyAbsent && attempts === definitiveRefusals) refusedBridge.set(error, name);
+          throw error;
         }
       } else {
         throw err;

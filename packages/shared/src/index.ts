@@ -422,6 +422,9 @@ export type {
   DockerNetworkCapacityInfrastructureFailure,
   ExecutionCapacityInfrastructureFailure,
   FixFeedback,
+  ImplementationHoldReceipt,
+  ImplementationHoldSelection,
+  ImplementationHoldTarget,
   PhaseTokenUsage,
   Pod,
   PodCostBreakdownResponse,
@@ -443,6 +446,7 @@ export type {
   QualityInspectionUnavailableReason,
   QualitySignals,
   QualityTrend,
+  QuestionActivity,
   ReferenceRepo,
   ResearchFindings,
   SpawnFixResponse,
@@ -742,8 +746,10 @@ export type {
   TestProcessMemoryEvidence,
   ValidationFinding,
   ValidationInfrastructureFailure,
+  ValidationOperationDiagnostic,
   ValidationOverride,
   ValidationResult,
+  ValidationSafeCause,
 } from './types/validation.js';
 export type {
   ReusedValidationEvidence,

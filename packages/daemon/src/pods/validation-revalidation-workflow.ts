@@ -9,6 +9,7 @@ import {
 import { rewriteError } from './approval-source-rewrite-repository.js';
 import { assertBudgetCodingNotInterrupted } from './budget-stop.js';
 import { assertNoInfrastructureBlocker } from './escalation-coordinator.js';
+import { assertCodingNotHeld, heldValidationReason } from './implementation-hold.js';
 import { assertAgentTurnNotInterrupted } from './interrupted-turn.js';
 import { resolveReviewerModel, resolveReviewerProvider } from './runtime-resolver.js';
 import { sourceAdoptionError } from './source-adoption-repository.js';
@@ -185,6 +186,7 @@ export function createValidationRevalidationWorkflow(
           'VALIDATION_RESOURCE_UNAVAILABLE',
           409,
         );
+      assertCodingNotHeld(podRepo, podId);
       emitActivityStatus(podId, message);
       podRepo.update(podId, {
         validationAttempts: 0,
@@ -511,18 +513,31 @@ export function createValidationRevalidationWorkflow(
         return { newCommits, result: 'fail' };
       }
 
-      if (requiresValidationSettlement({ lastValidationResult: result })) {
-        if (result.infrastructureFailure?.code === 'VALIDATION_ENGINE_TERMINATION_UNVERIFIED') {
-          emitActivityStatus(
-            podId,
-            'Validation engine failed without termination evidence; retain original source and reports. Retry and source mutation remain blocked.',
-          );
-          transition(s2, 'failed');
-        } else await parkOnValidationInfrastructureFailure(s2, result);
+      if (
+        requiresValidationSettlement({ lastValidationResult: result }) ||
+        result.operationDiagnostic?.operation === 'workspace_source_probe' ||
+        result.operationDiagnostic?.operation === 'reviewer_budget' ||
+        (result.infrastructureFailure &&
+          (result.operationDiagnostic?.operation === 'reviewer_allocate' ||
+            result.operationDiagnostic?.operation === 'reviewer_execution'))
+      ) {
+        await parkOnValidationInfrastructureFailure(s2, result);
         return { newCommits, result: 'fail' };
       }
       assertValidationMutationSettled(podRepo, podId);
       assertNoInfrastructureBlocker(podRepo, podId);
+
+      const holdReason = heldValidationReason(podRepo, s2, result);
+      if (
+        holdReason &&
+        !(
+          isValidationInfrastructureOnlyFailure(result) || isReviewInfrastructureOnlyFailure(result)
+        )
+      ) {
+        transition(s2, 'failed', { failureReason: holdReason });
+        emitActivityStatus(podId, holdReason);
+        return { newCommits, result: 'fail' };
+      }
 
       const skipValidatedPod = options?.checksOnly
         ? undefined

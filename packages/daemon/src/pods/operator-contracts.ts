@@ -4,6 +4,7 @@ import type {
   BudgetContinuationResponse,
   EffectiveLaunchConfig,
   ExecutionTarget,
+  ImplementationHoldSelection,
   Pod,
   ValidationOverride,
 } from '@autopod/shared';
@@ -34,6 +35,8 @@ import type { createValidationWorkflowState } from './validation-workflow-state.
 import type { createWorkerRuntimeCredentials } from './worker-runtime-credentials.js';
 
 export interface BudgetApprovalOptions {
+  /** Only accepted at the strict authenticated-owner v1 decision boundary. */
+  implementationHold?: ImplementationHoldSelection;
   /** Exact external observation; checked at the owning message boundary. */
   expectedTarget?: string;
   /**

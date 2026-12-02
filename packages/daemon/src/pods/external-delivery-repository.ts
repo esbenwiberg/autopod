@@ -21,6 +21,14 @@ export function createExternalDeliveryRepository(db: Database.Database) {
     );
   return {
     get,
+    list(podId: string): ExternalDeliveryReceipt[] {
+      const rows = db
+        .prepare(
+          'SELECT receipt FROM external_delivery_observations WHERE pod_id=? ORDER BY generation',
+        )
+        .all(podId) as { receipt: string }[];
+      return rows.map(({ receipt }) => JSON.parse(receipt) as ExternalDeliveryReceipt);
+    },
     retains,
     retainedSandboxIds(): string[] {
       return (

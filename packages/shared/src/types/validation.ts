@@ -26,6 +26,72 @@ export interface ScreenshotRef {
   relativePath: string;
 }
 
+export type ValidationTargetDispatch = 'not_attempted_proven' | 'attempted' | 'unknown';
+
+/** First-failure observation, never current custody or permission to replay. */
+export interface ValidationSafeCause {
+  code?: string;
+  statusCode?: number;
+  adapterOperationId?: string;
+}
+
+export type ValidationOperationDiagnostic = {
+  version: 1;
+  podId: string;
+  generation: number;
+  admissionId?: string;
+  dispatchId?: string;
+} & (
+  | {
+      operation: 'reviewer_allocate' | 'reviewer_execution';
+      reviewerRunId: string;
+      stage: string;
+      allocation: ValidationTargetDispatch;
+      modelDispatch: ValidationTargetDispatch;
+      cause?: ValidationSafeCause;
+    }
+  | {
+      operation: 'reviewer_budget';
+      scope: 'reviewer' | 'task';
+      limit: number;
+      recordedTokens: number;
+      reservation?: { requestId: string; ordinal: number };
+    }
+  | {
+      operation: 'workspace_source_probe';
+      stage: 'before_admission' | 'after_preparation';
+      /** Provider-issued resource identity, never a path or URL. */
+      resourceId?: string;
+      refusal:
+        | 'resource_unrecorded'
+        | 'exec_failed'
+        | 'command_failed'
+        | 'incomplete_output'
+        | 'output_limit'
+        | 'source_policy'
+        | 'identity_mismatch'
+        | 'unclassified';
+      gitOperation?:
+        | 'config'
+        | 'symbolic-ref'
+        | 'head'
+        | 'tree'
+        | 'ls-tree'
+        | 'ls-files'
+        | 'status';
+      probeDispatch: ValidationTargetDispatch;
+      observedExitCode?: number;
+      cause?: ValidationSafeCause;
+    }
+  | {
+      operation: 'validation_engine';
+      phase?: ValidationPhase;
+      commandDispatch: ValidationTargetDispatch;
+      observedExitCode?: number;
+      cause?: ValidationSafeCause;
+    }
+);
+
 export interface ValidationInfrastructureFailure {
   /** Validation phase that could not execute because the harness or container transport failed. */
   phase: ValidationPhase;
@@ -45,6 +111,11 @@ export interface ValidationInfrastructureFailure {
     boundary: 'wrapper-staging' | 'authentication' | 'socket-creation' | 'before-start';
     causeCode?: string;
   };
+  /** Safe facts about this command, not the overall validation or a retry grant. */
+  command?: {
+    dispatch: ValidationTargetDispatch;
+    cause?: ValidationSafeCause;
+  };
   /** Optional for old records. Cleanup never implies a successful test outcome. */
   execution?: {
     cause: 'timeout' | 'cancelled';
@@ -57,6 +128,7 @@ export interface ValidationInfrastructureFailure {
 }
 
 export interface ValidationResult {
+  operationDiagnostic?: ValidationOperationDiagnostic;
   /** Daemon-owned dispatch identity; absent on historical results. */
   executionDispatchId?: string;
   podId: string;

@@ -668,6 +668,12 @@ public struct DetailPanelView: View {
     }
 
     @ViewBuilder private var recoveryEntry: some View {
+        if !pod.isWorkspace && pod.linkedSessionId == nil &&
+            ([.failed, .reviewRequired, .paused, .awaitingInput].contains(pod.status) ||
+             pod.needsExecutionInspection || pod.executionRecoveryNote != nil || pod.usesDedicatedDockerControls) {
+            RecoverableWorkButton(pod: pod, actions: actions.recoverableWork)
+                .id(actions.recoverableWork.scope + ":" + pod.id)
+        }
         if RecoveryHubModel.available(actions, workspace: pod.isWorkspace) &&
             (pod.usesDedicatedDockerControls || [.running, .failed, .reviewRequired, .validated, .complete, .killed].contains(pod.status)) {
             RecoveryHubCard(pod: pod, actions: actions, requestedRecovery: requestedRecovery,

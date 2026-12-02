@@ -303,6 +303,30 @@ describe('approval source rewrite custody', () => {
     );
   });
 
+  it('refuses generation-resetting approval activation when a decision holds the prepared source', async () => {
+    const f = fixture(true);
+    f.podRepo.update('prepare', { status: 'merging' });
+    const pod = f.pod();
+    const ledger = f.podRepo.sourcePublications;
+    if (!ledger) throw new Error('Missing source ledger');
+    const publication = await publishSource(
+      ledger,
+      pod,
+      f.captured.executionForPod(pod).repoUrl,
+      f.worktreeManager,
+    );
+    const id = await prepareApprovalRewrite(f.captured, pod, publication, 'main', undefined);
+    if (!id) throw new Error('Missing prepared candidate');
+    vi.spyOn(f.podRepo.completionJournal!, 'hasImplementationHold').mockReturnValue(true);
+    expect(() => activateApprovalRewrite(f.captured, pod, id)).toThrow(/held by an owner decision/);
+    expect(f.pod()).toEqual(pod);
+    expect(f.captured.enqueueSession).not.toHaveBeenCalled();
+    await expect(
+      prepareApprovalRewrite(f.captured, pod, publication, 'main', undefined),
+    ).rejects.toMatchObject({ code: 'IMPLEMENTATION_HELD' });
+    expect(f.prepareRebase).toHaveBeenCalledOnce();
+  });
+
   it('recovers a prepared candidate after interrupted approval without repeating its rebase', async () => {
     const f = fixture(true);
     f.podRepo.update('prepare', { status: 'merging' });

@@ -126,7 +126,12 @@ export class SandboxOrphanReaper {
           result.foreign++;
           continue;
         }
-        if (claimed.has(sandbox.id) || this.hasRecoveryOwner(sandbox)) continue;
+        if (
+          claimed.has(sandbox.id) ||
+          this.deps.podRepo.deliveryCleanupHolds?.retains(sandbox.id, 'sandbox') ||
+          this.hasRecoveryOwner(sandbox)
+        )
+          continue;
 
         const ageMs = this.ageMs(sandbox);
         if (ageMs === undefined) {
@@ -152,6 +157,7 @@ export class SandboxOrphanReaper {
 
       for (const sandbox of batch) {
         if (
+          this.deps.podRepo.deliveryCleanupHolds?.retains(sandbox.id, 'sandbox') ||
           this.deps.podRepo.sourceAdoptions?.retains(sandbox.id) ||
           this.deps.podRepo.externalDeliveries?.retains(sandbox.id) ||
           this.deps.podRepo.approvalRewrites?.retains(sandbox.id) ||
@@ -183,6 +189,7 @@ export class SandboxOrphanReaper {
     // Lost spawn responses may leave evidence outside every recorded container pointer.
     // A terminal receipt must not turn those pod-labelled resources into disposable orphans.
     if (
+      this.deps.podRepo.deliveryCleanupHolds?.unresolvedSandbox(podId) ||
       this.deps.podRepo.retainedFinalizations?.get(podId) ||
       this.deps.podRepo.retainedCheckpoints?.latest(podId)?.savedHost
     )

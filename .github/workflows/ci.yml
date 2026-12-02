@@ -46,6 +46,9 @@ jobs:
         run: pnpm build
 
       - name: Typecheck
+        # Hosted Linux has room for the daemon declaration bundle to exceed its 6 GiB local default.
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
         run: pnpm typecheck
 
       - name: Exercise real systemd inspection bindings on disposable runner

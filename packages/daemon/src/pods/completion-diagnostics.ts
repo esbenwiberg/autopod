@@ -1,9 +1,18 @@
 import type { ScanFinding } from '@autopod/shared';
 import { AutopodError, processContent } from '@autopod/shared';
+import {
+  type CodexSandboxConfigOperation,
+  CodexSandboxStartRefusal,
+} from '../containers/codex-sandbox-start-refusal.js';
 import { ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
 import type { CompletionDiagnosticsCaptured } from './completion-ports.js';
 
 const SECURITY_SCAN_FINDING_LOG_LIMIT = 20;
+const CODEX_CONFIG_OPERATION_LABELS: Record<CodexSandboxConfigOperation, string> = {
+  upload: 'runtime config upload',
+  install: 'runtime config install',
+  readability: 'runtime config readability check',
+};
 
 export type OperatorFailurePhase = 'setup' | 'agent' | 'validation' | 'completion';
 
@@ -47,6 +56,16 @@ export function operatorErrorMessage(err: unknown, phase: OperatorFailurePhase):
   // generic setup prefix so operators free host capacity rather than debug the pod.
   if (err instanceof AutopodError && err.code === 'HOST_NETWORK_CAPACITY')
     return sanitizeFailureReason(err, 'Pod could not start (HOST_NETWORK_CAPACITY)');
+  if (
+    phase === 'agent' &&
+    err instanceof CodexSandboxStartRefusal &&
+    err.boundary === 'runtime-config'
+  ) {
+    const operation = err.configOperation
+      ? CODEX_CONFIG_OPERATION_LABELS[err.configOperation]
+      : 'runtime configuration';
+    return `Could not start this Codex invocation: ${operation} failed (HTTP ${err.statusCode}).`;
+  }
   if (phase === 'agent' && err instanceof ExecNotDispatchedError)
     return sanitizeFailureReason(err, 'Could not start the agent command');
   const prefix =

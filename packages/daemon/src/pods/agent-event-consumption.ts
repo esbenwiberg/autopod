@@ -33,6 +33,7 @@ import {
 } from './budget-stop.js';
 import { claudeResultCost } from './claude-cost-cursor.js';
 import { assertNoInfrastructureBlocker, isBlockingEscalation } from './escalation-coordinator.js';
+import { assertCodingNotHeld } from './implementation-hold.js';
 import { TURN_INTERRUPTED_FAILURE_CATEGORY } from './interrupted-turn.js';
 import type { PodUpdates } from './pod-repository.js';
 import { nativeSessionId } from './provider-attempt-policy.js';
@@ -203,6 +204,20 @@ export function createAgentEventConsumption(
     let attemptProfile: PodExecutionSettings;
     let seenCompleteEvents: Set<string>;
     let taskRunId: string | undefined;
+    let completionCycle: number | undefined;
+    const observeQuestionActivity = (eventAt: string) => {
+      if (!ownsRun() || completionCycle === undefined) return;
+      try {
+        podRepo.completionJournal?.observeQuestionActivity(
+          podRepo.getOrThrow(podId),
+          completionCycle,
+          eventAt,
+        );
+      } catch (error) {
+        // Presentation evidence cannot affect the execution or decision fence.
+        logger.warn({ error, podId }, 'Could not record observation while a question was open');
+      }
+    };
     let workerAdmissionId: string | undefined;
     let workerStartedAt: number | undefined;
     let workerNotBefore: string | undefined;
@@ -212,25 +227,31 @@ export function createAgentEventConsumption(
         assertNoInfrastructureBlocker(podRepo, podId);
         const currentPod = podRepo.getOrThrow(podId);
         const currentProfile = resolveEffectiveBoundProfile(currentPod);
+        assertCodingNotHeld(podRepo, podId);
         podRepo.completionJournal?.begin(currentPod);
+        completionCycle = podRepo.completionJournal?.get(
+          podId,
+          currentPod.lifecycleGeneration,
+        )?.cycle;
         let runId: string | undefined;
         if (podRepo.taskExecutions) {
           podRepo.taskExecutions.register(podId);
-          const cycle = podRepo.completionJournal?.get(
+          if (completionCycle === undefined)
+            throw new Error('Task execution requires a durable completion cycle');
+          runId = podRepo.taskExecutions.beginRun(
             podId,
             currentPod.lifecycleGeneration,
-          )?.cycle;
-          if (cycle === undefined)
-            throw new Error('Task execution requires a durable completion cycle');
-          runId = podRepo.taskExecutions.beginRun(podId, currentPod.lifecycleGeneration, cycle, {
-            runtime: currentPod.runtime,
-            model: currentPod.model,
-            providerAccountId: currentProfile.providerAccountId ?? null,
-            resource: {
-              containerId: currentPod.containerId,
-              executionTarget: currentPod.executionTarget,
+            completionCycle,
+            {
+              runtime: currentPod.runtime,
+              model: currentPod.model,
+              providerAccountId: currentProfile.providerAccountId ?? null,
+              resource: {
+                containerId: currentPod.containerId,
+                executionTarget: currentPod.executionTarget,
+              },
             },
-          });
+          );
         }
         const workerAdmission = runId
           ? podRepo.workerRetries?.admit(
@@ -381,6 +402,7 @@ export function createAgentEventConsumption(
             return status === 'running' || status === 'awaiting_input';
           },
           emit: (event) => {
+            observeQuestionActivity(event.timestamp);
             eventBus.emit({ type: 'pod.agent_activity', timestamp: event.timestamp, podId, event });
           },
           unavailable: () => {
@@ -404,6 +426,7 @@ export function createAgentEventConsumption(
       // Baseline capture awaits native I/O. A current-lifecycle report may have
       // arrived without changing status or reaching the automatic pause threshold.
       assertNoInfrastructureBlocker(podRepo, podId);
+      assertCodingNotHeld(podRepo, podId);
       for await (const event of events) {
         workerEventObserved = true;
         const claudeUsage = event.type === 'claude_result_usage';
@@ -474,6 +497,8 @@ export function createAgentEventConsumption(
           touchHeartbeat(podId);
           continue;
         }
+        if (event.type === 'tool_use' || event.type === 'file_change')
+          observeQuestionActivity(event.timestamp);
         // Usage checkpoints are runtime metadata, not a new public agent-activity wire type.
         if (event.type !== 'usage' && !claudeUsage)
           eventBus.emit({

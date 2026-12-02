@@ -58,6 +58,86 @@ public actor DaemonAPI {
     try await request("POST", "/pods/\(id)/sandbox-recovery", body: encode(body), timeout: 180)
   }
 
+  // MARK: - Independent, inert work recovery (no compute)
+
+  public func discoverRecoverableWork(_ id: String, actorScope: String? = nil) async throws -> RecoverableWorkDiscovery {
+    let result: RecoverableWorkDiscovery = try await request("GET", try recoverableWorkPath(id), timeout: 40,
+      delegate: RefuseDaemonRedirect(), expectedRecoveryActor: actorScope)
+    try result.validate(podId: id)
+    return result
+  }
+
+  public func prepareRecoverableWork(_ id: String, body: RecoverableWorkPreparation, actorScope: String? = nil) async throws -> RecoverableWorkReceipt {
+    let result: RecoverableWorkReceipt = try await request("POST", try recoverableWorkPath(id) + "/prepare",
+      body: encode(body), timeout: 40, delegate: RefuseDaemonRedirect(), expectedRecoveryActor: actorScope)
+    try result.validate(podId: id, request: body)
+    return result
+  }
+
+  public func downloadRecoverableWork(_ id: String, receipt: RecoverableWorkReceipt, actorScope: String? = nil) async throws -> RecoverableWorkExport {
+    guard receipt.podId == id, UUID(uuidString: receipt.id) != nil else { throw URLError(.badServerResponse) }
+    let endpoint = try recoverableWorkPath(id) + "/exports/" + receipt.id
+    var req = URLRequest(url: try makeRequestURL(endpoint), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 40)
+    req.setValue("application/json", forHTTPHeaderField: "Accept")
+    req.setValue(try await recoveryAuthorization(actorScope), forHTTPHeaderField: "Authorization")
+    try Task.checkCancellation()
+    let (stream, response) = try await pod.bytes(for: req, delegate: RefuseDaemonRedirect())
+    defer { stream.task.cancel() }
+    guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+    let limit = http.statusCode == 200 ? 14 * 1024 * 1024 : 16 * 1024
+    guard http.mimeType == "application/json", http.expectedContentLength <= Int64(limit) else {
+      throw URLError(.badServerResponse)
+    }
+    var data = Data()
+    for try await byte in stream {
+      guard data.count < limit else { throw URLError(.dataLengthExceedsMaximum) }
+      data.append(byte)
+    }
+    guard http.statusCode == 200 else {
+      throw DaemonError.serverError(http.statusCode, decodeErrorMessage(data) ?? "The sealed export is unavailable.")
+    }
+    let result = try decoder.decode(RecoverableWorkExport.self, from: data)
+    guard result.receipt == receipt else { throw URLError(.badServerResponse) }
+    return result
+  }
+
+  public func reviewIndependentRecovery(_ id: String, draft: IndependentRecoveryReviewRequest, actorScope: String) async throws -> IndependentRecoveryReview {
+    let result: IndependentRecoveryReview = try await request("POST", try recoverableWorkPath(id) + "/new-task/review",
+      body: encode(draft), timeout: 40, delegate: RefuseDaemonRedirect(), expectedRecoveryActor: actorScope)
+    try result.validate(podId: id, request: draft)
+    return result
+  }
+
+  public func confirmIndependentRecovery(_ id: String, decision: IndependentRecoveryDecision, actorScope: String,
+    beforeSend: @escaping @MainActor @Sendable () throws -> Void) async throws -> IndependentRecoveryLaunchReceipt {
+    let result: IndependentRecoveryLaunchReceipt = try await request("POST", try recoverableWorkPath(id) + "/new-task/confirm",
+      body: encode(decision), timeout: 40, delegate: RetainedCleanupTransportDelegate(), beforeSend: beforeSend,
+      expectedRecoveryActor: actorScope)
+    try result.validate(original: id, decision: decision)
+    return result
+  }
+
+  public func observeIndependentRecovery(_ id: String, decision: IndependentRecoveryDecision, actorScope: String) async throws -> IndependentRecoveryLaunchReceipt {
+    guard UUID(uuidString: decision.requestId) != nil else { throw URLError(.badURL) }
+    let result: IndependentRecoveryLaunchReceipt = try await request("GET", try recoverableWorkPath(id) + "/new-task/requests/" + decision.requestId,
+      delegate: RefuseDaemonRedirect(), expectedRecoveryActor: actorScope)
+    try result.validate(original: id, decision: decision)
+    return result
+  }
+
+  private func recoveryAuthorization(_ expected: String?) async throws -> String {
+    let auth = try await authorizationHeader()
+    if let expected, IndependentRecoveryActor.scope(token: auth) != expected {
+      throw DaemonError.unauthorized("The signed-in operator changed. Open a new recovery review.")
+    }
+    return auth
+  }
+
+  private func recoverableWorkPath(_ id: String) throws -> String {
+    guard id.range(of: #"^[a-zA-Z0-9_-]{1,128}$"#, options: .regularExpression) != nil else { throw URLError(.badURL) }
+    return "/pods/\(id)/recoverable-work"
+  }
+
   // MARK: - Source-bound continuation in a separate pod
 
   public func inspectRecoveryFork(_ id: String) async throws -> RecoveryForkInspection {
@@ -574,6 +654,28 @@ public actor DaemonAPI {
       "POST", "/pods/\(id)/message",
       body: try encode(MessageBody(message: message))
     )
+  }
+
+  public func sendImplementationHold(_ id: String, message: String, choice: ImplementationHoldChoice) async throws -> ImplementationHoldReceipt {
+    struct Body: Encodable {
+      let message: String
+      let version: Int
+      let decisionId: String
+      let generation: Int
+      let contractDigest: String
+      let factIds: [String]
+      let confirmed: Bool
+    }
+    let encoded = try encode(Body(message: message, version: 1, decisionId: choice.offer.decisionId,
+      generation: choice.offer.generation, contractDigest: choice.offer.contractDigest,
+      factIds: choice.factIds, confirmed: true))
+    return try await request("POST", "/pods/\(id)/implementation-hold-v1", body: encoded)
+  }
+
+  public func observeImplementationHold(_ id: String, decisionId: String) async throws -> ImplementationHoldReceipt {
+    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+    guard !decisionId.isEmpty, decisionId.unicodeScalars.allSatisfy(allowed.contains) else { throw URLError(.badURL) }
+    return try await request("GET", "/pods/\(id)/implementation-hold-v1/\(decisionId)")
   }
 
   public func nudgeSession(_ id: String, message: String = "Please refocus on the task.") async throws {
@@ -1732,13 +1834,14 @@ public actor DaemonAPI {
     contentType: String = "application/json",
     recoveryForkRejection: (podId: String, request: RecoveryForkRequest)? = nil,
     delegate: (any URLSessionTaskDelegate)? = nil,
-    beforeSend: (@MainActor @Sendable () throws -> Void)? = nil
+    beforeSend: (@MainActor @Sendable () throws -> Void)? = nil,
+    expectedRecoveryActor: String? = nil
   ) async throws -> T {
     let url = try makeRequestURL(path, query: query)
 
     var req = URLRequest(url: url)
     req.httpMethod = method
-    req.setValue(try await authorizationHeader(), forHTTPHeaderField: "Authorization")
+    req.setValue(try await recoveryAuthorization(expectedRecoveryActor), forHTTPHeaderField: "Authorization")
     req.setValue("application/json", forHTTPHeaderField: "Accept")
     req.timeoutInterval = timeout
 

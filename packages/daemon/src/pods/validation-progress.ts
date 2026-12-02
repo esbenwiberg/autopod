@@ -30,7 +30,7 @@ interface ValidationProgressDependencies {
   timing?: ReturnType<typeof createValidationPhaseTimings>;
   logger?: Pick<Logger, 'warn'>;
 }
-type PhaseEventCallbacks = Required<ValidationPhaseCallbacks>;
+type PhaseEventCallbacks = Required<Omit<ValidationPhaseCallbacks, 'onReviewerBudgetRefused'>>;
 
 export function createValidationProgress(deps: ValidationProgressDependencies): {
   buildPhaseEventCallbacks(podId: string, context?: ValidationTimingContext): PhaseEventCallbacks;
@@ -155,6 +155,9 @@ export function createValidationProgress(deps: ValidationProgressDependencies): 
       },
       onReviewProgress: (...args) => {
         if (ownership.isCurrent()) callbacks?.onReviewProgress?.(...args);
+      },
+      onReviewerBudgetRefused: (...args) => {
+        if (ownership.isCurrent()) callbacks?.onReviewerBudgetRefused?.(...args);
       },
     };
   }

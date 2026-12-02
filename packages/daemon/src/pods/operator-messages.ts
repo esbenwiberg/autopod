@@ -16,6 +16,7 @@ import {
 } from './continuation-preflight.js';
 import { resolvePrBaseBranch } from './delivery-policy.js';
 import { assertNoInfrastructureBlocker, persistCompletionReply } from './escalation-coordinator.js';
+import { assertCodingNotHeld, holdTargetChanged, validateHold } from './implementation-hold.js';
 import type {
   BudgetApprovalOptions,
   BudgetApprovalResult,
@@ -206,6 +207,14 @@ export function createOperatorMessages(
     actor: OperatorActor = { type: 'automation', id: 'direct-pod-manager' },
     options: BudgetApprovalOptions = {},
   ): Promise<void> {
+    const hold = options.implementationHold;
+    if (hold) {
+      const target = podRepo.getOrThrow(podId);
+      if (!podRepo.completionJournal) throw holdTargetChanged();
+      if (podRepo.completionJournal.replayHold(target, message, actor, hold)) return;
+      validateHold(target, hold);
+      if (target.pauseReason || options.expectedTarget) throw holdTargetChanged();
+    }
     if (pauseIntents.has(podId)) {
       throw new AutopodError(
         `Pod ${podId} pause is still settling; resume is not yet allowed`,
@@ -216,8 +225,10 @@ export function createOperatorMessages(
     const pod = podRepo.getOrThrow(podId);
     assertOperatorTarget(pod, options.expectedTarget);
     if (options.expectedTarget) assertDelegableReply(pod);
-    if (pod.status === 'paused' || pod.status === 'failed')
+    if (pod.status === 'paused' || pod.status === 'failed') {
       assertNoInfrastructureBlocker(podRepo, podId);
+      assertCodingNotHeld(podRepo, podId);
+    }
     if (deps.launchConfiguration?.read(podId)?.intent === 'goal') {
       const goal = deps.launchConfiguration.goals?.get(podId);
       const escalation = pod.pendingEscalation;
@@ -678,12 +689,19 @@ export function createOperatorMessages(
       pod.pendingEscalation && pendingForSession?.isDetached(pod.pendingEscalation.id)
         ? buildDetachedMcpFallbackMessage(pod.pendingEscalation.type, message)
         : message;
-    persistCompletionReply(podRepo, pod, message, actor, () => {
-      transition(pod, 'running', { pendingEscalation: null });
-      // Persist delivery custody before wakeup, credentials or dispatch. A
-      // saved response or an attempted resume is not a worker acknowledgement.
-      nudgeRepo.queue(podId, queuedReply);
-    });
+    persistCompletionReply(
+      podRepo,
+      pod,
+      message,
+      actor,
+      () => {
+        transition(pod, 'running', { pendingEscalation: null });
+        // Persist delivery custody before wakeup, credentials or dispatch. A
+        // saved response or an attempted resume is not a worker acknowledgement.
+        nudgeRepo.queue(podId, queuedReply);
+      },
+      hold,
+    );
     emitActivityStatus(podId, 'Human reply recorded.');
 
     // If the pod was blocked on an ask_human MCP call, resolve the pending request.
@@ -723,6 +741,13 @@ export function createOperatorMessages(
       return;
     }
 
+    if (podRepo.completionJournal?.hasImplementationHold(podId)) {
+      // A detached/delayed answer remains in custody. Never spawn a new turn
+      // merely to deliver it; ordinary completion still owns the guidance gate.
+      await this.handleCompletion(podId);
+      return;
+    }
+
     const continuationMessage = [
       resumeMessage,
       '',
@@ -749,6 +774,7 @@ export function createOperatorMessages(
       let outcome: AgentRunOutcome;
       try {
         assertNoInfrastructureBlocker(podRepo, podId);
+        assertCodingNotHeld(podRepo, podId);
         const events = runtime.resume(podId, continuationMessage, pod.containerId, resumeEnv);
         outcome = await this.consumeAgentEvents(podId, events, pod.validationAttempts);
       } catch (err) {
@@ -761,6 +787,7 @@ export function createOperatorMessages(
         );
         const recoveryTask = await buildRecoveryTask(podRepo.getOrThrow(podId), pod.worktreePath);
         await recordContinuationProvenance(pod, pod.containerId);
+        assertCodingNotHeld(podRepo, podId);
         const recoveryEvents = runtime.spawn({
           podId,
           task: recoveryTask,

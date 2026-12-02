@@ -39,6 +39,7 @@ public final class ConnectionManager {
 
   /// The token currently in use — read this instead of re-reading Keychain.
   public private(set) var activeToken: String?
+  public var recoveryActorScope: String? { IndependentRecoveryActor.scope(token: activeToken) }
   /// Fixture builds cannot restore, create or authenticate any live connection.
   public let allowsLiveConnections: Bool
   private nonisolated static let fixtureConnectionMessage = "This sample-data preview cannot connect to a daemon or sign in. Build without --fixtures for a connected preview."

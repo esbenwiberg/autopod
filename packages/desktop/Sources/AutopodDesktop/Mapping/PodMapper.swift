@@ -130,7 +130,7 @@ public enum PodMapper {
       records.isEmpty ? nil : "Saved evidence unavailable in this view: " + records.map { "\($0.field) (\($0.code))" }.joined(separator: ", ")
     }
     let latestActivity: String? = recoveryNote
-      ?? response.finalization?.operatorSummary
+      ?? (response.status == "awaiting_input" ? nil : response.finalization?.operatorSummary)
       ?? evidenceDiagnostic
       ?? response.progressSummary
       ?? response.lastCorrectionMessage
@@ -175,6 +175,8 @@ public enum PodMapper {
       dependsOnPodIds: response.dependsOnPodIds ?? [],
       runningAt: response.runningAt.map { parseDate($0) }
     )
+    result.questionActivity = response.questionActivity
+    result.implementationHolds = response.implementationHolds
     result.createdAt = parseCreationTime(response.createdAt)
     result.profileDisplay = response.profileDisplay
     result.executionTarget = response.executionTarget
@@ -409,6 +411,7 @@ public enum PodMapper {
         reviewSkipReason: v.reviewSkipReason,
         reviewSkipKind: v.reviewSkipKind,
         infrastructureFailure: v.infrastructureFailure,
+        operationDiagnostic: v.operationDiagnostic,
         validationSuite: v.validationSuite,
         healthCheck: healthCheck,
         pages: pages,
@@ -534,7 +537,7 @@ public enum PodMapper {
     }
     let latestActivity: String? = (response.lastRecoveryTrigger != nil ? response.lastCorrectionMessage : nil)
       ?? evidenceDiagnostic
-      ?? response.finalization?.operatorSummary
+      ?? (status == .awaitingInput && escalationType == "ask_human" ? nil : response.finalization?.operatorSummary)
       ?? response.failureReason
       ?? response.mergeBlockReason
       ?? response.plan?.summary
@@ -602,6 +605,13 @@ public enum PodMapper {
       readinessReview: mapReadinessReview(response.readinessReview),
       runningAt: runningAt
     )
+    result.questionActivity = response.questionActivity ?? response.finalization.flatMap { finalization in
+      guard let decision = finalization.pendingDecisionId, decision == escalationId,
+            escalationType == "ask_human", let settled = finalization.agentSettledAt else { return nil }
+      return QuestionActivityResponse(decisionId: decision, agentSettledAt: settled, sourcePreservedAt: finalization.sourcePreservedAt)
+    }
+    result.implementationHolds = response.implementationHolds
+    result.implementationHoldOffer = response.implementationHoldOffer
     result.createdAt = parseCreationTime(response.createdAt)
     result.worktreeCompromised = response.worktreeCompromised ?? false
     result.failureDetail = FailureDetail(

@@ -38,6 +38,7 @@ import {
   ownsArtifactChecksArchive,
   ownsArtifactChecksStop,
 } from '../pods/artifact-checks-recovery-repository.js';
+import { assertDeliveryCleanupResourceAvailable } from '../pods/delivery-cleanup-holds.js';
 import {
   type AllocationScope,
   createRetainedAllocationInventory,
@@ -172,8 +173,10 @@ export class DockerContainerManager implements ContainerManager {
   private imagePuller: ImagePuller | null;
   private managedDatabase?: Database.Database;
   private assertNotRetained(containerId: string) {
-    if (this.managedDatabase)
+    if (this.managedDatabase) {
+      assertDeliveryCleanupResourceAvailable(this.managedDatabase, containerId, 'local');
       assertCheckpointResourceNotRetained(this.managedDatabase, containerId, true);
+    }
   }
   readonly supportsExecRecovery = true;
 
@@ -578,8 +581,10 @@ export class DockerContainerManager implements ContainerManager {
   }
 
   async stop(containerId: string): Promise<void> {
-    if (this.managedDatabase)
+    if (this.managedDatabase) {
+      assertDeliveryCleanupResourceAvailable(this.managedDatabase, containerId, 'local');
       assertRetainedCleanupResourceAvailable(this.managedDatabase, containerId);
+    }
     if (
       !this.managedDatabase ||
       (!ownsRetainedFinalizationStop(this.managedDatabase, containerId, 'local') &&
@@ -1193,6 +1198,7 @@ export class DockerContainerManager implements ContainerManager {
       containerId,
     });
     return {
+      ...(typeof info.Id === 'string' ? { containerId: info.Id } : {}),
       workspaceStorage: !Array.isArray(info.Mounts)
         ? 'unknown'
         : info.Mounts.some((mount) => {

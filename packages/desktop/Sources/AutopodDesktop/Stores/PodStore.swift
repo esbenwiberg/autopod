@@ -196,6 +196,13 @@ public final class PodStore {
     merged.retainedDockerCustody = current.retainedDockerCustody
     if preserveCurrentDecision || current.updatedAt > incoming.updatedAt {
       copyDecision(from: current, to: &merged)
+    } else if let old = current.questionActivity, old.decisionId == incoming.escalationId,
+              let fresh = incoming.questionActivity, fresh.decisionId == old.decisionId,
+              (old.agentSettledAt != nil && fresh.agentSettledAt == nil
+                || old.sourcePreservedAt != nil && fresh.sourcePreservedAt == nil
+                || old.agentSettledAt == nil && fresh.agentSettledAt == nil
+                  && (old.workerActivityAt ?? "") > (fresh.workerActivityAt ?? "")) {
+      merged.questionActivity = old
     }
     if preserveCurrentStatus || current.updatedAt > incoming.updatedAt {
       merged.failureClosedAt = current.failureClosedAt
@@ -241,6 +248,11 @@ public final class PodStore {
   ) -> Pod {
     // Fleet visibility is independent of the execution's updatedAt timestamp.
     var hydrated = hydrated
+    if let holds = incoming.implementationHolds { hydrated.implementationHolds = holds }
+    if let evidence = incoming.questionActivity, evidence.decisionId == hydrated.escalationId,
+       evidence.agentSettledAt != nil || hydrated.questionActivity?.agentSettledAt == nil {
+      hydrated.questionActivity = evidence
+    }
     hydrated.fleetArchivedAt = incoming.fleetArchivedAt
     if let receipt = incoming.operatorDisposal,
        hydrated.operatorDisposal == nil || receipt.acceptedAt >= hydrated.operatorDisposal!.acceptedAt {
@@ -577,6 +589,8 @@ public final class PodStore {
   }
 
   private func copyDecision(from source: Pod, to destination: inout Pod) {
+    destination.implementationHoldOffer = source.implementationHoldOffer
+    destination.questionActivity = source.questionActivity
     destination.escalationId = source.escalationId
     destination.escalationQuestion = source.escalationQuestion
     destination.escalationOptions = source.escalationOptions
@@ -590,6 +604,10 @@ public final class PodStore {
     guard let index = pods.firstIndex(where: { $0.id == podId }) else { return }
     decisionSequence += 1
     decisionRevisions[podId] = decisionSequence
+    if pods[index].escalationId != id {
+      pods[index].implementationHoldOffer = nil
+      pods[index].questionActivity = nil
+    }
     pods[index].escalationId = id.flatMap { $0.isEmpty ? nil : $0 }
     pods[index].escalationQuestion = question
     pods[index].escalationOptions = options

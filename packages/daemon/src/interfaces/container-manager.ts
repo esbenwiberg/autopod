@@ -117,6 +117,8 @@ export interface ExecOptions {
   maxOutputBytes?: number;
   /** Return only a positively observed stopped process and valid exit code, never a synthetic failure. */
   requireObservedExit?: boolean;
+  /** One buffered provider request; a missing response must not be replayed. */
+  fenceBufferedReplay?: boolean;
   /** Use a dedicated process session and bounded cleanup for local Docker validation tests. */
   superviseDockerTest?: boolean;
   /** Run the command as this user inside the container (e.g. 'root'). */
@@ -177,6 +179,8 @@ export interface TerminalSession {
 }
 
 export interface ContainerExecutionMetadata {
+  /** Exact provider-returned ID, not a lookup name. */
+  containerId?: string;
   /** Original artifact recovery requires private container-layer workspace storage. */
   workspaceStorage?: 'container' | 'mounted' | 'unknown';
   /** Immutable Docker creation labels; absence is not proof of retained execution ownership. */

@@ -30,6 +30,7 @@ import {
   type EscalationsAnalyticsScope,
 } from '../../pods/escalations-aggregator.js';
 import type { EventRepository } from '../../pods/event-repository.js';
+import { assertCodingNotHeld, assertHoldOwner, holdOffer } from '../../pods/implementation-hold.js';
 import type { PodManager } from '../../pods/index.js';
 import { computeMemoryEffectivenessAnalytics } from '../../pods/memory-effectiveness-aggregator.js';
 import { computeModelsAnalytics } from '../../pods/models-aggregator.js';
@@ -203,6 +204,8 @@ function compactPod(
     failureClosedAt: pod.failureClosedAt,
     recordDiagnostics: pod.recordDiagnostics,
     finalization: pod.finalization,
+    questionActivity: pod.questionActivity,
+    implementationHolds: pod.implementationHolds,
     title,
     taskExcerpt: pod.task.slice(0, COMPACT_TASK_MAX_CHARS),
     display: {
@@ -294,6 +297,8 @@ function serializePodForRequest(
   wire.profileDisplay = pod.profileDisplay ?? podRepo?.getProfileForDisplay?.(pod.id);
   wire.providerAttempts = attempts;
   wire.reviewProgress = latestActiveReviewProgress(pod, eventRepo);
+  if (request.user?.operatorPrincipal === 'delegated-user' && request.user.oid === pod.userId)
+    wire.implementationHoldOffer = holdOffer(pod);
   if (typeof wire.previewUrl === 'string') {
     wire.previewUrl = rewritePreviewUrlForRequest(pod.id, wire.previewUrl, request);
   }
@@ -902,6 +907,7 @@ export function podRoutes(
 
   app.get('/pods/:podId/rerun-template', async (request) => {
     const { podId } = request.params as { podId: string };
+    if (podRepo) assertCodingNotHeld(podRepo, podId);
     if (configuration) {
       const source = configuration.resolution.readLaunch?.(podId);
       if (!source)
@@ -1083,6 +1089,55 @@ export function podRoutes(
   });
 
   operatorActionRoutes(app, podManager);
+
+  // A separate, strict transport: an older daemon must not silently send an ordinary reply.
+  const requireHoldOwner = (request: FastifyRequest) => {
+    if (request.user?.operatorPrincipal !== 'delegated-user' || !request.user.oid)
+      throw new AutopodError('Authenticated delegated human required', 'HUMAN_AUTH_REQUIRED', 403);
+    const pod = podManager.getSession((request.params as { podId: string }).podId);
+    const actor = humanActor(request);
+    assertHoldOwner(pod, actor);
+    if (!podRepo?.completionJournal)
+      throw new AutopodError('Durable decision storage unavailable', 'HOLD_UNAVAILABLE', 503);
+    return { pod, actor, journal: podRepo.completionJournal };
+  };
+  app.get('/pods/:podId/implementation-hold-v1/:decisionId', async (request, reply) => {
+    const { pod, journal } = requireHoldOwner(request);
+    const { decisionId } = request.params as { decisionId: string };
+    const receipt = journal
+      .implementationHolds(pod.id)
+      ?.find((item) => item.decisionId === decisionId);
+    if (!receipt) throw new AutopodError('Hold receipt unavailable', 'NOT_FOUND', 404);
+    reply.header('Cache-Control', 'no-store');
+    return receipt;
+  });
+  app.post('/pods/:podId/implementation-hold-v1', async (request, reply) => {
+    const { pod, actor, journal } = requireHoldOwner(request);
+    const { message, ...selection } = sendMessageSchema
+      .extend({
+        version: z.literal(1),
+        decisionId: z.string().min(1).max(200),
+        generation: z.number().int().min(0),
+        contractDigest: z.string().regex(/^[a-f0-9]{64}$/),
+        factIds: z.array(z.string().min(1).max(200)).min(1).max(100),
+        confirmed: z.literal(true),
+      })
+      .strict()
+      .parse(request.body);
+    const { confirmed: _confirmed, ...implementationHold } = selection;
+    await podManager.sendMessage(pod.id, message, actor, { implementationHold });
+    const receipt = journal
+      .implementationHolds(pod.id)
+      ?.find((item) => item.decisionId === implementationHold.decisionId);
+    if (!receipt)
+      throw new AutopodError(
+        'Hold receipt unavailable; inspect before taking any action',
+        'HOLD_RECEIPT_UNAVAILABLE',
+        503,
+      );
+    reply.header('Cache-Control', 'no-store');
+    return receipt;
+  });
 
   // POST /pods/:podId/message — send message
   // A reply to a budget-paused pod approves one extension (compatibility for

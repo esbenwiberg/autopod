@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { PassThrough, Readable } from 'node:stream';
-import type { Pod } from '@autopod/shared';
+import { AutopodError, type Pod } from '@autopod/shared';
+import Database from 'better-sqlite3';
+import type Dockerode from 'dockerode';
 import pino from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveLaunchAgentRoute } from '../configuration/agent-route-resolution.js';
 import { resolveLaunch } from '../configuration/launch-resolver.js';
+import { DockerNetworkManager } from '../containers/docker-network-manager.js';
 import { InputBundleStore } from '../inputs/input-bundle-store.js';
 import { createPodRepository } from '../pods/pod-repository.js';
 import { createProviderAccountStore } from '../provider-accounts/provider-account-store.js';
@@ -18,6 +21,7 @@ import { deferred } from '../test-utils/resource-helpers.js';
 import { INTEGRATION_TEST_TIMEOUT_MS } from '../test-utils/test-budgets.js';
 import { ContainerReviewerUnavailableError } from './container-reviewer-runner.js';
 import { IsolatedReviewer, type IsolatedReviewerOptions } from './isolated-reviewer.js';
+import { ReviewerBudgetAdmissionError } from './reviewer-budget-admission.js';
 import { ReviewerRunRepository } from './reviewer-run-repository.js';
 
 const databases: ReturnType<typeof createTestDb>[] = [];
@@ -30,6 +34,7 @@ async function fixture(
   advisor = false,
   withImages = false,
   referenceInputs?: IsolatedReviewerOptions['referenceInputs'],
+  networkOverride?: IsolatedReviewerOptions['network'],
 ) {
   const db = createTestDb();
   databases.push(db);
@@ -131,12 +136,12 @@ async function fixture(
   };
   const runs = new ReviewerRunRepository(db);
   const assertAllowed = vi.fn(async () => {});
-  const service = new IsolatedReviewer({
+  const options: IsolatedReviewerOptions = {
     runs,
     accounts,
     manager: () => manager,
     image: () => `trusted/reviewer@sha256:${'a'.repeat(64)}`,
-    network,
+    network: networkOverride ?? network,
     logger: pino({ level: 'silent' }),
     readPod: () => pod,
     assertAllowed,
@@ -146,7 +151,8 @@ async function fixture(
         launch.work.inputBundle
           ? inputs.reviewInputs(launch.work.inputBundle, target.userId)
           : { context: '', images: [] }),
-  });
+  };
+  const service = new IsolatedReviewer(options);
   const selection = advisor ? config.ai.advisor : config.ai.reviewer;
   if (selection?.mode !== 'independent') throw new Error('fixture inference route');
   return {
@@ -157,6 +163,8 @@ async function fixture(
     network,
     runs,
     service,
+    options,
+    restarted: () => new IsolatedReviewer({ ...options, runs: new ReviewerRunRepository(db) }),
     pod: () => pod,
     assertAllowed,
     execute: service.executor(pod, config, selection.route, advisor ? 'advisor' : 'review'),
@@ -165,6 +173,184 @@ async function fixture(
     },
   };
 }
+
+describe('reviewer network evidence', () => {
+  // Real bounded Docker adapter + reviewer ledger, no Docker socket or DNS.
+  async function bridgeFixture() {
+    const absent = Object.assign(new Error('no such network'), { statusCode: 404 });
+    let exists = false;
+    const remove = vi.fn(async () => {
+      if (!exists) throw absent;
+      exists = false;
+    });
+    const docker = {
+      getNetwork: vi.fn((_name: string) => ({
+        inspect: async () => {
+          throw absent;
+        },
+        remove,
+      })),
+      listNetworks: vi.fn(async () => []),
+      createNetwork: vi.fn(async () => {
+        exists = true;
+        return { id: 'bridge' };
+      }),
+    };
+    const network = new DockerNetworkManager({
+      docker: docker as unknown as Dockerode,
+      logger: pino({ level: 'silent' }),
+    });
+    vi.spyOn(network, 'generateFirewallScript').mockResolvedValue('');
+    const f = await fixture(false, false, false, undefined, network);
+    return { ...f, docker, remove, exists: () => exists };
+  }
+
+  it.each([
+    false,
+    true,
+  ])('keeps definitive Docker subnet refusal (exact cleanup fails: %s)', async (cleanupFails) => {
+    const f = await bridgeFixture();
+    if (cleanupFails) f.remove.mockRejectedValueOnce(new Error('cleanup transport lost'));
+    f.docker.createNetwork.mockRejectedValue(
+      Object.assign(new Error('all predefined address pools have been fully subnetted'), {
+        statusCode: 400,
+        json: { message: 'all predefined address pools have been fully subnetted' },
+      }),
+    );
+    const error = await f.execute({ prompt: 'Review', timeout: 5000 }).catch((e) => e);
+    expect(f.docker.createNetwork).toHaveBeenCalledTimes(2);
+    expect(f.remove).toHaveBeenCalledOnce();
+    expect(f.manager.spawn).not.toHaveBeenCalled();
+    const diagnostic = {
+      stage: 'network setup',
+      allocation: 'not_attempted_proven',
+      modelDispatch: 'not_attempted_proven',
+      cause: { code: 'HOST_NETWORK_CAPACITY', statusCode: 503 },
+    };
+    expect(error).toMatchObject({
+      code: cleanupFails ? 'REVIEWER_CLEANUP_UNCONFIRMED' : 'HOST_NETWORK_CAPACITY',
+      operationDiagnostic: diagnostic,
+    });
+    expect(f.runs.list('pod')).toMatchObject([
+      {
+        state: 'failed',
+        cleanup: cleanupFails ? 'uncertain' : 'clean',
+        operationDiagnostic: diagnostic,
+        containerId: null,
+        inputTokens: null,
+        outputTokens: null,
+      },
+    ]);
+    expect(f.manager.execStreaming).not.toHaveBeenCalled();
+  });
+
+  it('does not equate an inner timeout and early restart 404 with quiescence', async () => {
+    const f = await bridgeFixture();
+    const gate = deferred();
+    const create = f.docker.createNetwork.getMockImplementation()!;
+    f.docker.createNetwork.mockImplementation(async () => {
+      await gate.promise;
+      return create();
+    });
+    try {
+      vi.stubEnv('AUTOPOD_DOCKER_CALL_TIMEOUT_MS', '30');
+      await expect(f.execute({ prompt: 'Review', timeout: 5000 })).rejects.toMatchObject({
+        code: 'REVIEWER_CLEANUP_UNCONFIRMED',
+      });
+      const reopened = new Database(f.db.serialize());
+      databases.push(reopened);
+      const restartedRuns = new ReviewerRunRepository(reopened);
+      const restarted = new IsolatedReviewer({ ...f.options, runs: restartedRuns });
+      await restarted.recover();
+      expect(restartedRuns.retryBlocker('pod')).toBeTruthy();
+      gate.resolve();
+      await vi.waitFor(() => expect(f.exists()).toBe(true));
+      await restarted.recover();
+      // No callback can prove this timed-out Docker request settled.
+      expect(restartedRuns.retryBlocker('pod')).toBeTruthy();
+      expect(f.docker.createNetwork).toHaveBeenCalledOnce();
+      expect(f.manager.spawn).not.toHaveBeenCalled();
+    } finally {
+      gate.resolve();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('never promotes missing legacy bridge evidence to proven absence', async () => {
+    const f = await bridgeFixture();
+    f.remove.mockRejectedValueOnce(new Error('cleanup unavailable'));
+    await expect(f.execute({ prompt: 'Review', timeout: 5000 })).rejects.toMatchObject({
+      code: 'REVIEWER_CLEANUP_UNCONFIRMED',
+    });
+    const [run] = f.runs.list('pod');
+    if (!run) throw new Error('missing run');
+    f.db
+      .prepare('UPDATE isolated_reviewer_runs SET bridge_create_state=NULL WHERE id=?')
+      .run(run.id);
+    await f.restarted().recover();
+    expect(f.runs.get('pod', run.id)?.cleanup).toBe('uncertain');
+  });
+
+  it('does not certify a capacity-like error without Docker refusal evidence', async () => {
+    const f = await bridgeFixture();
+    f.docker.createNetwork.mockRejectedValue(
+      Object.assign(new Error('all predefined address pools have been fully subnetted'), {
+        statusCode: 503,
+      }),
+    );
+    await expect(f.execute({ prompt: 'Review', timeout: 5000 })).rejects.toMatchObject({
+      code: 'REVIEWER_CLEANUP_UNCONFIRMED',
+    });
+    await f.restarted().recover();
+    expect(f.execute.retryBlocker?.()).toBeTruthy();
+    expect(f.manager.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    false,
+    true,
+  ])('holds an outstanding create across 404 and removes its late bridge (early reconcile: %s)', async (earlyReconcile) => {
+    const f = await bridgeFixture();
+    const gate = deferred();
+    const create = f.docker.createNetwork.getMockImplementation()!;
+    f.docker.createNetwork.mockImplementation(async () => {
+      await gate.promise;
+      return create();
+    });
+    const error = await f.execute({ prompt: 'Review', timeout: 150 }).catch((e) => e);
+    expect(error).toMatchObject({ code: 'REVIEWER_CLEANUP_UNCONFIRMED' });
+    const [run] = f.runs.list('pod');
+    expect(run).toMatchObject({ state: 'failed', cleanup: 'uncertain', containerId: null });
+    expect(f.docker.createNetwork).toHaveBeenCalledOnce();
+    expect(f.remove).toHaveBeenCalledOnce();
+    expect(f.execute.retryBlocker?.()).toBeTruthy();
+    if (earlyReconcile && run) {
+      await f.restarted().recover();
+      expect.soft(f.execute.retryBlocker?.()).toBeTruthy();
+      const disposition = await f.service
+        .reconcile('pod', run.id, 'operator', 'fixture only')
+        .catch(() => undefined);
+      expect.soft(disposition?.cleanup).not.toBe('clean');
+      expect.soft(f.execute.retryBlocker?.()).toBeTruthy();
+    }
+    const removesBeforeCreate = f.remove.mock.calls.length;
+    gate.resolve();
+    await vi.waitFor(() => expect(f.remove).toHaveBeenCalledTimes(removesBeforeCreate + 1));
+    expect(f.exists()).toBe(false);
+    if (!run) throw new Error('missing run');
+    const closed = await f.restarted().reconcile('pod', run.id, 'operator', 'exact cleanup');
+    expect(closed).toMatchObject({
+      cleanup: 'clean',
+      state: 'failed',
+      inputTokens: null,
+      outputTokens: null,
+    });
+    expect(f.docker.getNetwork.mock.calls.every(([name]) => name === `autopod-${run?.id}`)).toBe(
+      true,
+    );
+    expect(f.manager.spawn).not.toHaveBeenCalled();
+  });
+});
 
 describe('isolated reviewer execution', () => {
   it('runs one packet-only review after parent exit with a current qualification claim', async () => {
@@ -455,12 +641,40 @@ describe('isolated reviewer execution', () => {
     expect(f.manager.spawn).toHaveBeenCalledOnce();
   });
 
-  it('charges failed attempt usage before admitting its alternate', async () => {
+  it('keeps charged prior usage when an alternate is refused before reservation', async () => {
     const f = await fixture(true);
     f.config.workflow.reviewerTokenBudget = 2;
     providerFailure(f, { input_tokens: 2, output_tokens: 0 });
-    await expect(f.execute({ prompt: 'Review', timeout: 5000 })).rejects.toThrow('budget');
+    const refusal: unknown = await f
+      .execute({ prompt: 'Review', timeout: 5000 })
+      .catch((error) => error);
+    if (!(refusal instanceof ReviewerBudgetAdmissionError) || !refusal.reservation)
+      throw new Error('Expected typed reservation refusal');
+    expect(refusal).toMatchObject({
+      code: 'REVIEWER_BUDGET_EXHAUSTED',
+      statusCode: 409,
+      scope: 'reviewer',
+      limit: 2,
+      recordedTokens: 2,
+      reservation: { requestId: expect.any(String), ordinal: 1 },
+    });
     expect(f.manager.spawn).toHaveBeenCalledOnce();
+    expect(f.manager.execStreaming).toHaveBeenCalledOnce();
+    expect(
+      f.db
+        .prepare(
+          'SELECT request_id, ordinal, input_tokens, output_tokens, cleanup FROM isolated_reviewer_runs',
+        )
+        .all(),
+    ).toEqual([
+      {
+        request_id: refusal.reservation.requestId,
+        ordinal: 0,
+        input_tokens: 2,
+        output_tokens: 0,
+        cleanup: 'clean',
+      },
+    ]);
   });
 
   it('uses only the selected reviewer account in a disposable container and records measured usage', async () => {
@@ -544,11 +758,109 @@ describe('isolated reviewer execution', () => {
   });
 
   it('refuses another invocation once the reviewer sub-budget is spent', async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     f.config.workflow.reviewerTokenBudget = 10;
     await f.execute({ prompt: 'Review', timeout: 5000 });
-    await expect(f.execute({ prompt: 'Second review', timeout: 5000 })).rejects.toThrow('budget');
+    const before = f.runs.list('pod');
+    await expect(f.execute({ prompt: 'Second review', timeout: 5000 })).rejects.toMatchObject({
+      code: 'REVIEWER_BUDGET_EXHAUSTED',
+      statusCode: 409,
+      scope: 'reviewer',
+      limit: 10,
+      recordedTokens: 10,
+      reservation: { requestId: expect.any(String), ordinal: 0 },
+    });
     expect(f.manager.spawn).toHaveBeenCalledOnce();
+    expect(f.manager.execStreaming).toHaveBeenCalledOnce();
+    expect(f.runs.list('pod')).toEqual(before);
+  });
+
+  it('preserves the first allocation failure through masking, restart and unsupported reconcile', async () => {
+    const f = await fixture();
+    f.config.execution.target = 'sandbox';
+    vi.mocked(f.manager.spawn).mockRejectedValueOnce(
+      new AutopodError(
+        'transport pending: https://provider.example/?token=do-not-store',
+        'AZURE_SANDBOX_HTTP_ERROR',
+        403,
+      ),
+    );
+    const inspect = await f
+      .execute({ prompt: 'Review', timeout: 5000 })
+      .catch((error: unknown) => error);
+    const evidence = {
+      operation: 'reviewer_allocate',
+      version: 1,
+      reviewerRunId: expect.any(String),
+      stage: 'sandbox allocation',
+      allocation: 'attempted',
+      modelDispatch: 'not_attempted_proven',
+      cause: { code: 'AZURE_SANDBOX_HTTP_ERROR', statusCode: 403 },
+    };
+    expect(inspect).toMatchObject({
+      code: 'REVIEWER_CLEANUP_UNCONFIRMED',
+      operationDiagnostic: evidence,
+    });
+    const reopened = new Database(f.db.serialize());
+    databases.push(reopened);
+    const runs = new ReviewerRunRepository(reopened);
+    const service = new IsolatedReviewer({ ...f.options, runs });
+    const [run] = runs.list('pod');
+    if (!run) throw new Error('Expected reviewer receipt');
+    expect(run).toMatchObject({
+      allocationAttempted: true,
+      containerId: null,
+      cleanup: 'uncertain',
+      state: 'failed',
+      inputTokens: null,
+      outputTokens: null,
+      operationDiagnostic: { ...evidence, reviewerRunId: run.id },
+    });
+    expect(JSON.stringify(run)).not.toContain('do-not-store');
+    await service.recover();
+    await expect(
+      service.reconcile('pod', run.id, 'operator', 'No evidence available'),
+    ).rejects.toMatchObject({ code: 'REVIEWER_CLEANUP_UNCONFIRMED' });
+    const next = service.executor(f.pod(), f.config, f.config.ai.main, 'review');
+    await expect(next({ prompt: 'Do not replay', timeout: 5000 })).rejects.toMatchObject({
+      code: 'REVIEWER_RECONCILIATION_REQUIRED',
+    });
+    expect(runs.get('pod', run.id)).toMatchObject({
+      cleanup: 'uncertain',
+      operationDiagnostic: run.operationDiagnostic,
+    });
+    expect(f.manager.kill).not.toHaveBeenCalled();
+    expect(f.manager.spawn).toHaveBeenCalledOnce();
+    expect(f.manager.execStreaming).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    null,
+    0,
+    1,
+  ])('does not infer absence on restart from no resource ID (allocation intent %s)', async (intent) => {
+    const f = await fixture();
+    f.config.execution.target = 'sandbox';
+    const id = 'review-crash';
+    f.runs.reserve(id, f.pod(), f.config, f.config.ai.main);
+    if (intent === 1) f.runs.beginAllocation(id);
+    if (intent === null)
+      f.db
+        .prepare('UPDATE isolated_reviewer_runs SET allocation_attempted=NULL WHERE id=?')
+        .run(id);
+    const reopened = new Database(f.db.serialize());
+    databases.push(reopened);
+    const runs = new ReviewerRunRepository(reopened);
+    await new IsolatedReviewer({ ...f.options, runs }).recover();
+    expect(runs.get('pod', id)).toMatchObject({
+      cleanup: intent === 0 ? 'clean' : 'uncertain',
+      containerId: null,
+      state: 'failed',
+      inputTokens: null,
+      outputTokens: null,
+    });
+    expect(f.manager.spawn).not.toHaveBeenCalled();
+    expect(f.manager.kill).not.toHaveBeenCalled();
   });
 
   it('retains cleanup failure and requires confirmed reaping before another invocation', async () => {

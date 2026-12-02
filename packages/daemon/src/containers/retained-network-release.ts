@@ -9,6 +9,7 @@ import type {
 import type Database from 'better-sqlite3';
 import type Dockerode from 'dockerode';
 import type { Logger } from 'pino';
+import { createDeliveryCleanupHolds } from '../pods/delivery-cleanup-holds.js';
 import {
   checkpointResourceIdentity,
   createRetainedCheckpointRepository,
@@ -94,6 +95,7 @@ export function retainedNetworkReleaseScope(db: Database.Database): RetainedNetw
     }
   }
   const excludedPods = new Set<string>([
+    ...createDeliveryCleanupHolds(db).podIds(),
     ...(
       db.prepare('SELECT pod_id AS id FROM retained_finalizations').all() as { id: string }[]
     ).map((row) => row.id),

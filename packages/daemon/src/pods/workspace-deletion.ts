@@ -26,6 +26,7 @@ export function createWorkspaceDeletion(captured: WorkspaceDeletionCaptured) {
   } = captured;
 
   async function deleteSession(podId: string): Promise<void> {
+    podRepo.deliveryCleanupHolds?.assertPodAvailable(podId);
     assertValidationDeletionAllowed(podRepo, podId);
     podRepo.taskExecutions?.assertCanDelete(podId);
     podRepo.retainedFinalizations?.assertAvailable(podId);
@@ -51,7 +52,15 @@ export function createWorkspaceDeletion(captured: WorkspaceDeletionCaptured) {
       );
     }
     const configuration = JSON.stringify(executionForPod(pod).testPipeline ?? null);
+    const assertDeliveryCustody = () => {
+      podRepo.deliveryCleanupHolds?.assertPodAvailable(podId);
+      if (pod.containerId)
+        podRepo.deliveryCleanupHolds?.assertResourceAvailable(pod.containerId, pod.executionTarget);
+      if (pod.worktreePath) podRepo.deliveryCleanupHolds?.assertPathAvailable(pod.worktreePath);
+    };
+    assertDeliveryCustody();
     const assertOwnership = () => {
+      assertDeliveryCustody();
       assertValidationDeletionAllowed(podRepo, podId);
       const current = podRepo.getOrThrow(podId);
       if (

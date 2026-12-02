@@ -78,6 +78,7 @@ export interface ProvisioningLiveDependencies {
   getSecret: (ref: string) => string | undefined;
   sessionTokenIssuer?: PodTokenIssuer;
   provisionParentSession?: (podId: string) => Promise<string | undefined>;
+  independentRecoveryWorkspace?: import('./independent-recovery-launch.js').PrepareIndependentRecovery;
   savedDelegationWorkspace?: (
     podId: string,
     generation: number,
