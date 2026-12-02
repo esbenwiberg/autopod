@@ -446,6 +446,7 @@ public struct DetailPanelView: View {
                         seriesReadiness: seriesReadiness,
                         actions: actions,
                         loadFirewallDenials: loadFirewallDenials,
+                        loadQuality: loadQuality,
                         onOpenTab: { selectedTab = $0 },
                         onOpenEvidence: { anchor in
                             requestedEvidenceSection = anchor

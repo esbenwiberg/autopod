@@ -188,6 +188,9 @@ public extension PodQualitySignals {
     }
 
     var churnTile: (value: String, health: StatHealth, hint: String) {
+        guard inspectionUnavailableReason != "unresolved_write" else {
+            return ("—", .neutral, "Retained file changes cannot establish how many times files were edited.")
+        }
         let n = editChurnCount
         let denominator = max(modifiedFileCount ?? 0, 1)
         let rate = Double(n) / Double(denominator)

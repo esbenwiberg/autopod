@@ -1,4 +1,5 @@
 import AppKit
+import AutopodClient
 import SwiftUI
 import Testing
 @testable import AutopodUI
@@ -103,6 +104,56 @@ func heldStackedSiblingDoesNotBlockIndependentPRApproval(blocked: Bool) throws {
 
 // These render tests share process-global AppKit accessibility settings.
 @Suite(.serialized) struct ReadinessRecoveryTests {
+@Test(arguments: [false, true], [false, true]) @MainActor
+func readinessShowsPartialQualityWithoutChangingApproval(redesign: Bool, staleResponse: Bool) async throws {
+  NSApplication.shared.finishLaunching()
+  let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+  let previous = NSApp.accessibilityAttributeValue(enhanced)
+  NSApp.accessibilitySetValue(true, forAttribute: enhanced)
+  defer { NSApp.accessibilitySetValue(previous ?? false, forAttribute: enhanced) }
+
+  let podId = "partial-quality-fixture"
+  let responsePodId = staleResponse ? "other-pod" : podId
+  let signals = try JSONDecoder().decode(PodQualitySignals.self, from: Data("""
+    {"podId":"\(responsePodId)","inspectionAvailability":"unavailable","inspectionUnavailableReason":"unresolved_write",
+     "editCount":1,"modifiedFileCount":1,"editChurnCount":0,"userInterrupts":1,"tellsCount":0,
+     "prFixAttempts":0,"tokens":{"input":0,"output":0,"costUsd":0},"grade":"green"}
+    """.utf8))
+  var pod = Pod(id: podId, status: .validated, branch: "fix/example",
+    profileName: "fixture", model: "fixture", startedAt: Date(timeIntervalSince1970: 0))
+  pod.readinessReview = ReadinessReview(status: .ready, summary: "Ready to release.", computedAt: Date(),
+    areas: [ReadinessAreaReview(area: .quality, status: .notAvailable, title: "Quality",
+      summary: "Process health unavailable: native write activity could not be resolved safely.", sourceRefs: [])],
+    findings: [])
+  let view = ReadinessTab(pod: pod, seriesReadiness: nil, loadQuality: { id in
+    #expect(id == podId)
+    return signals
+  })
+  #expect(view.canApprove)
+  #expect(signals.churnTile.value == "—")
+  let host = NSHostingView(rootView: view.environment(\.desktopRedesign, redesign)
+    .transaction { $0.disablesAnimations = true })
+  host.sizingOptions = []
+  let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 850),
+    styleMask: [.titled], backing: .buffered, defer: false)
+  window.isReleasedWhenClosed = false
+  window.contentView = host
+  defer { window.contentView = nil; window.close() }
+
+  var labels = ""
+  for _ in 0..<20 {
+    window.layoutIfNeeded(); host.layoutSubtreeIfNeeded(); host.displayIfNeeded()
+    labels = readinessLabels(host).joined(separator: "\n")
+    if labels.contains("Partial evidence") { break }
+    try await Task.sleep(for: .milliseconds(50))
+  }
+  #expect(labels.contains("Partial evidence") != staleResponse)
+  #expect(labels.contains("1 human interruption") != staleResponse)
+  #expect(labels.contains("0 signs of confusion") != staleResponse)
+  #expect(labels.contains("No score") != staleResponse)
+  #expect(labels.contains("native write activity") == staleResponse)
+}
+
 @Test(arguments: [540.0, 1100.0]) @MainActor
 func readinessRecoveryHasAnActionInsteadOfAnUnexplainedDisabledApproval(width: Double) async throws {
   NSApplication.shared.finishLaunching()

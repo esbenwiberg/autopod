@@ -8,6 +8,7 @@ struct ReadinessTab: View {
     let seriesReadiness: SeriesReadinessReview?
     var actions: PodActions = .preview
     var loadFirewallDenials: ((String, String?) async throws -> [FirewallDenialResponse])?
+    var loadQuality: ((String) async throws -> PodQualitySignals)?
     var onOpenTab: (DetailTab) -> Void = { _ in }
     var onOpenEvidence: (String?) -> Void = { _ in }
 
@@ -15,6 +16,45 @@ struct ReadinessTab: View {
     @State private var firewallDenials: [FirewallDenialResponse] = []
     @State private var firewallDenialsError: String?
     @State private var isLoadingFirewallDenials = false
+    @State private var partialQuality: (request: QualityRequest, summary: String)?
+
+    private struct QualityRequest: Equatable {
+        let podId: String
+        let computedAt: Date
+    }
+
+    private var qualityRequest: QualityRequest? {
+        guard let review = pod.readinessReview, review.scope == .pod,
+              review.areas.contains(where: { $0.area == .quality && $0.status == .notAvailable }) else {
+            return nil
+        }
+        return QualityRequest(podId: pod.id, computedAt: review.computedAt)
+    }
+
+    private var partialQualitySummary: String? {
+        guard let partialQuality, partialQuality.request == qualityRequest else { return nil }
+        return partialQuality.summary
+    }
+
+    private func refreshPartialQuality(for request: QualityRequest?) async {
+        guard !Task.isCancelled else { return }
+        partialQuality = nil
+        guard let request, let loadQuality,
+              let signals = try? await loadQuality(request.podId),
+              !Task.isCancelled, signals.podId == request.podId,
+              signals.inspectionAvailability == .unavailable,
+              let reason = signals.inspectionUnavailableReason,
+              reason == "unresolved_write" || reason == "ambiguous_inspection" else { return }
+
+        let interruptions = signals.userInterrupts
+        let tells = signals.tellsCount
+        let interruptLabel = interruptions == 1 ? "human interruption" : "human interruptions"
+        let tellLabel = tells == 1 ? "sign of confusion" : "signs of confusion"
+        partialQuality = (request, """
+            Recorded: \(interruptions) \(interruptLabel), \(tells) \(tellLabel).
+            No score: \(SessionQualityCard.unavailableReasonDescription(reason))
+            """)
+    }
 
     private var decisionStatus: ReadinessStatus? {
         pod.readinessApprovalStatus(seriesReadiness: seriesReadiness)
@@ -126,13 +166,19 @@ struct ReadinessTab: View {
                 summary: readiness.summary,
                 computedAt: readiness.computedAt
             )
-            areaSection(title: "Areas", areas: readiness.areas, findings: readiness.findings)
+            areaSection(
+                title: "Areas", areas: readiness.areas, findings: readiness.findings,
+                partialQualitySummary: partialQualitySummary
+            )
             findingsSection(readiness.findings)
             firewallDenialsSection(readiness)
         }
         .readinessPanel()
         .task(id: "\(pod.id)-\(readiness.computedAt.timeIntervalSince1970)") {
             await refreshFirewallDenials(for: readiness)
+        }
+        .task(id: qualityRequest) { [request = qualityRequest] in
+            await refreshPartialQuality(for: request)
         }
     }
 
@@ -182,7 +228,8 @@ struct ReadinessTab: View {
     private func areaSection(
         title: String,
         areas: [ReadinessAreaReview],
-        findings: [ReadinessFinding]
+        findings: [ReadinessFinding],
+        partialQualitySummary: String? = nil
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title)
@@ -190,7 +237,10 @@ struct ReadinessTab: View {
                 .foregroundStyle(.secondary)
             VStack(spacing: 0) {
                 ForEach(areas) { area in
-                    readinessAreaRow(area, findings: findings.filter { $0.area == area.area })
+                    readinessAreaRow(
+                        area, findings: findings.filter { $0.area == area.area },
+                        partialSummary: area.area == .quality && area.status == .notAvailable ? partialQualitySummary : nil
+                    )
                     if area.id != areas.last?.id {
                         Divider().padding(.leading, 132)
                     }
@@ -205,11 +255,12 @@ struct ReadinessTab: View {
     @ViewBuilder
     private func readinessAreaRow(
         _ area: ReadinessAreaReview,
-        findings: [ReadinessFinding]
+        findings: [ReadinessFinding],
+        partialSummary: String?
     ) -> some View {
         let isExpanded = !area.status.isGreen || !findings.isEmpty
         if redesign {
-            DesktopReadinessArea(area: area, findings: findings, onOpen: open)
+            DesktopReadinessArea(area: area, findings: findings, partialSummary: partialSummary, onOpen: open)
         } else {
         VStack(alignment: .leading, spacing: isExpanded ? 8 : 0) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -217,15 +268,15 @@ struct ReadinessTab: View {
                     .font(.caption.weight(.semibold))
                     .frame(width: 116, alignment: .leading)
                     .lineLimit(1)
-                Text(area.status.label)
+                Text(partialSummary == nil ? area.status.label : "Partial evidence")
                     .font(.system(.caption2, design: .monospaced).weight(.semibold))
                     .foregroundStyle(area.status.color)
                     .frame(width: 92, alignment: .leading)
                     .lineLimit(1)
-                Text(area.summary)
+                Text(partialSummary ?? area.summary)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(isExpanded ? 2 : 1)
+                    .lineLimit(partialSummary != nil ? nil : (isExpanded ? 2 : 1))
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
@@ -670,16 +721,26 @@ private struct FlowLayout: Layout {
 private struct DesktopReadinessArea: View {
     let area: ReadinessAreaReview
     let findings: [ReadinessFinding]
+    let partialSummary: String?
     let onOpen: (ReadinessSourceRef) -> Void
     @State private var expanded: Bool
-    init(area: ReadinessAreaReview, findings: [ReadinessFinding], onOpen: @escaping (ReadinessSourceRef) -> Void) {
-        self.area = area; self.findings = findings; self.onOpen = onOpen
+
+    init(
+        area: ReadinessAreaReview,
+        findings: [ReadinessFinding],
+        partialSummary: String?,
+        onOpen: @escaping (ReadinessSourceRef) -> Void
+    ) {
+        self.area = area
+        self.findings = findings
+        self.partialSummary = partialSummary
+        self.onOpen = onOpen
         _expanded = State(initialValue: !area.status.isGreen || !findings.isEmpty)
     }
     var body: some View {
         DisclosureGroup(isExpanded: $expanded) {
             VStack(alignment: .leading, spacing: 10) {
-                Text(area.summary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(partialSummary ?? area.summary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 ForEach(findings) { finding in
                     VStack(alignment: .leading, spacing: 5) {
                         Label(finding.title, systemImage: "circle.fill").font(.caption.weight(.semibold)).foregroundStyle(finding.severity.color)
@@ -696,7 +757,8 @@ private struct DesktopReadinessArea: View {
             HStack {
                 Text(area.area.label).font(.caption.weight(.semibold))
                 Spacer(minLength: 8)
-                Text(area.status.displayLabel).font(.caption2.weight(.medium)).foregroundStyle(area.status.color)
+                Text(partialSummary == nil ? area.status.displayLabel : "Partial evidence")
+                    .font(.caption2.weight(.medium)).foregroundStyle(area.status.color)
             }
         }
         .padding(12)

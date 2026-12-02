@@ -141,7 +141,7 @@ public struct SessionQualityCard: View {
         case "ambiguous_inspection":
             return "An inspection command could not be verified safely."
         case "unresolved_write":
-            return "Native write activity could not be resolved safely."
+            return "The recorded activity doesn’t show the order or number of edits."
         case "mixed_pi_runtime":
             return "Mixed Pi and non-Pi runtime evidence is unavailable."
         case "historical_pi":
