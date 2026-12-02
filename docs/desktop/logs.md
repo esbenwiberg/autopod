@@ -16,9 +16,11 @@ Expand those rows to inspect their details.
 
 Use **Read / Search**, **Checks**, **Git**, or **Shell** to narrow command
 activity. Mixed or unrecognized shell commands appear under **Shell**. Use
-**MCP** for MCP calls, **Tool** for other tool events, and **File** for
-observed file changes. Search includes the recorded inputs and outputs, and
-copy includes the details from the visible rows.
+**MCP** for MCP calls, **Tool** for other tool events including standalone
+results, and **File** for observed file changes. A standalone Bash result
+with no recorded command appears under **Shell**. Search includes the
+recorded inputs and outputs, and copy includes the details from the visible
+rows.
 
 Turn on **Raw events** to see individual event rows and expand them to inspect
 their IDs, inputs, and output. Search and filters also work in Raw events.

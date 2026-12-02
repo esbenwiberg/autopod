@@ -44,6 +44,27 @@ struct LogActivityTests {
         #expect(LogActivityRow.project([second, resultB], raw: false, showReasoning: false).first?.detail?.contains("Output (empty)") == true)
     }
 
+    @Test(arguments: [false, true]) func standaloneResultsRemainDiscoverable(raw: Bool) throws {
+        let acknowledgement = AgentEvent(
+            id: 1, timestamp: .now, type: .toolResult, summary: "Tool result",
+            toolName: "tool_result", toolOutput: "operation failed"
+        )
+        let bash = try logTool(2, "Bash", #"{"call_id":"outside-window"}"#, output: "git status failed (exit 128)")
+        let explicitBashResult = AgentEvent(
+            id: 3, timestamp: .now, type: .toolResult, summary: "Bash",
+            toolName: "Bash", toolOutput: "exit info unavailable"
+        )
+        let events = [acknowledgement, bash, explicitBashResult]
+        let toolRows = LogActivityRow.project(events, raw: raw, showReasoning: false, filters: [.eventType(.toolUse)])
+        #expect(toolRows.map(\.id) == [1, 2, 3])
+        #expect(toolRows.allSatisfy { $0.result == nil })
+        #expect(toolRows.first?.detail?.contains("operation failed") == true)
+        let shellRows = LogActivityRow.project(events, raw: raw, showReasoning: false, filters: [.category(.shell)])
+        #expect(shellRows.map(\.id) == [2, 3])
+        #expect(shellRows.first?.failure == "Exit 128")
+        #expect(LogActivityRow.project(events, raw: raw, showReasoning: false, filters: [.category(.git)]).isEmpty)
+    }
+
     @Test func namedMCPAndControlKeepOutputAccessible() throws {
         let args = #"{"call_id":"mcp-1","query":"needle"}"#
         let events = try [

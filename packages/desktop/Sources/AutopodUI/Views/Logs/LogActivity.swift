@@ -1,6 +1,10 @@
 import AutopodClient
 import Foundation
 
+private extension AgentEvent {
+    var isLogToolEvent: Bool { type == .toolUse || type == .toolResult }
+}
+
 enum LogToolCategory: String {
     case readSearch = "Read / Search"
     case checks = "Checks"
@@ -17,7 +21,7 @@ enum LogToolCategory: String {
     }
 
     static func classify(_ event: AgentEvent) -> Self? {
-        guard event.type == .toolUse else { return nil }
+        guard event.isLogToolEvent else { return nil }
         switch event.toolName {
         case "Read", "Grep", "Glob", "ToolSearch", "WebSearch":
             return .readSearch
@@ -127,7 +131,7 @@ enum LogEventFilter: Hashable {
     func matches(_ row: LogActivityRow) -> Bool {
         switch self {
         case .eventType(.toolUse):
-            return row.event.type == .toolUse && !row.event.isMCPToolCall
+            return row.event.isLogToolEvent && !row.event.isMCPToolCall
         case .eventType(let type):
             return row.event.type == type
         case .mcp:
@@ -248,7 +252,7 @@ struct LogActivityRow: Identifiable {
 
     private static func pairCalls(_ events: [AgentEvent]) -> (results: [Int: Int], starts: [Int: Int]) {
         var calls: [String: [Int]] = [:]
-        for (index, event) in events.enumerated() where event.type == .toolUse || event.type == .toolResult {
+        for (index, event) in events.enumerated() where event.isLogToolEvent {
             if let id = event.toolInput?["call_id"]?.stringValue, !id.isEmpty {
                 calls[id, default: []].append(index)
             }
