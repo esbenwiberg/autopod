@@ -85,6 +85,7 @@ import { podRoutes } from './routes/pods.js';
 import { podsitterRoutes } from './routes/podsitter.js';
 import { profileRoutes } from './routes/profiles.js';
 import { providerAccountRoutes } from './routes/provider-accounts.js';
+import { recoverableWorkRoutes } from './routes/recoverable-work.js';
 import { retainedNetworkRoutes } from './routes/retained-networks.js';
 import { scanReportRoutes } from './routes/scan-reports.js';
 import { scheduledJobRoutes } from './routes/scheduled-jobs.js';
@@ -99,6 +100,8 @@ import './types.js';
 
 export interface ServerDependencies {
   authModule: AuthModule;
+  /** Deliberately absent unless a qualified per-human repository/export policy is composed. */
+  recoverableWork?: import('../pods/recoverable-work.js').RecoverableWork;
   namedRunners?: {
     registry: Pick<NamedRunnerRegistry, 'inventory'>;
     privateListener: { start(): Promise<void>; close(): Promise<void> };
@@ -257,6 +260,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     processHealth: deps.processHealth,
   });
   cliAuthBrokerRoutes(app);
+  recoverableWorkRoutes(app, deps.recoverableWork);
   podRoutes(
     app,
     deps.podManager,

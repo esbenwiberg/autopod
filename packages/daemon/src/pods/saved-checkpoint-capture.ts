@@ -1,10 +1,12 @@
 import type { Pod } from '@autopod/shared';
 import type Database from 'better-sqlite3';
+import { physicalIdentity, samePhysical } from '../worktrees/allocation-identity.js';
 import type { WorkspaceCheckpointResult } from '../worktrees/sandbox-workspace-checkpoint.js';
 import {
   type SavedCheckpointObjects,
   verifySavedCheckpointObjects,
 } from '../worktrees/saved-checkpoint-checkout.js';
+import type { PhysicalIdentity } from './retained-allocation-inventory.js';
 import { unpublishedSandboxSourceBase } from './sandbox-checkpoint-policy.js';
 
 interface Producer {
@@ -23,6 +25,8 @@ interface Producer {
 /** A producer observation only. This does not certify settlement, host registration or admission. */
 interface CaptureEvidence extends Omit<Producer, 'base' | 'branch'>, SavedCheckpointObjects {
   version: 1;
+  /** Optional, forward-only proof for independent recovery; never inferred for old rows. */
+  recoveryObjectStore?: PhysicalIdentity;
 }
 export interface SavedCheckpointCapture extends CaptureEvidence {
   recordedAt: string;
@@ -127,6 +131,7 @@ export function createSavedCheckpointCaptureWitness(
         head: result.snapshotCommit,
         tree: result.snapshotTree,
       };
+      const location = await physicalIdentity(evidence.objectStore, 'directory').catch(() => null);
       try {
         await verifySavedCheckpointObjects(evidence, assertCurrent);
       } catch {
@@ -135,6 +140,9 @@ export function createSavedCheckpointCaptureWitness(
         assertCurrent();
         return null;
       }
+      const after = await physicalIdentity(evidence.objectStore, 'directory').catch(() => null);
+      if (location && after && samePhysical(location, after) && location.path === location.realpath)
+        evidence.recoveryObjectStore = location;
       return isCurrent() ? { evidence, isCurrent } : null;
     };
   };
