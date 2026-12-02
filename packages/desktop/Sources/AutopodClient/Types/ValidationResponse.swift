@@ -133,7 +133,45 @@ public struct ValidationInfrastructureFailureResponse: Codable, Sendable {
   }
 }
 
+/// Diagnostic only. Neither this receipt nor a verified exit selects a recovery action.
+public struct ValidationOperationDiagnosticResponse: Codable, Sendable {
+  public struct Cause: Codable, Sendable {
+    public let code: String?
+    public let statusCode: Int?
+    public let adapterOperationId: String?
+  }
+
+  public struct Reservation: Codable, Sendable {
+    public let requestId: String
+    public let ordinal: Int
+  }
+
+  public let version: Int
+  public let operation: String
+  public let podId: String
+  public let generation: Int
+  public let admissionId: String?
+  public let dispatchId: String?
+  public let reviewerRunId: String?
+  public let stage: String?
+  public let allocation: String?
+  public let modelDispatch: String?
+  public let cause: Cause?
+  public let scope: String?
+  public let limit: Int?
+  public let recordedTokens: Int?
+  public let reservation: Reservation?
+  public let refusal: String?
+  public let resourceId: String?
+  public let gitOperation: String?
+  public let probeDispatch: String?
+  public let phase: String?
+  public let commandDispatch: String?
+  public let observedExitCode: Int?
+}
+
 public struct ValidationResponse: Codable, Sendable {
+  public let operationDiagnostic: ValidationOperationDiagnosticResponse?
   public let podId: String
   public let attempt: Int
   public let timestamp: String

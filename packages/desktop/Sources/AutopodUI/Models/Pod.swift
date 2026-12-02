@@ -262,6 +262,7 @@ public struct ValidationChecks: Sendable {
     public let reviewSkipKind: String?
     /// Blocking harness/container failure, distinct from a command that exited non-zero.
     public let infrastructureFailure: ValidationInfrastructureFailureResponse?
+    public let operationDiagnostic: ValidationOperationDiagnosticResponse?
     /// Autopod validation suite used for this attempt.
     public let validationSuite: String?
     public let healthCheck: HealthCheckDetail?
@@ -287,6 +288,7 @@ public struct ValidationChecks: Sendable {
         reviewSkipReason: String? = nil,
         reviewSkipKind: String? = nil,
         infrastructureFailure: ValidationInfrastructureFailureResponse? = nil,
+        operationDiagnostic: ValidationOperationDiagnosticResponse? = nil,
         validationSuite: String? = nil,
         healthCheck: HealthCheckDetail? = nil,
         pages: [PageDetail]? = nil,
@@ -313,6 +315,7 @@ public struct ValidationChecks: Sendable {
         self.reviewSkipReason = reviewSkipReason
         self.reviewSkipKind = reviewSkipKind
         self.infrastructureFailure = infrastructureFailure
+        self.operationDiagnostic = operationDiagnostic
         self.validationSuite = validationSuite
         self.healthCheck = healthCheck; self.pages = pages
         self.factValidation = factValidation; self.factChecks = factChecks

@@ -2,6 +2,7 @@ import { reviewerBudgetRevisionRequestSchema } from '@autopod/shared';
 import type { Command } from 'commander';
 import type { AutopodClient, ReviewerRun } from '../api/client.js';
 import { withJsonOutput } from '../output/json.js';
+import { describeValidationOperation } from '../output/validation-operation.js';
 import { resolvePodId } from '../utils/id-resolver.js';
 
 function parseTokenCount(value: string): number {
@@ -22,7 +23,9 @@ function describe(run: ReviewerRun): string {
     `cleanup ${run.cleanup}`,
     run.reconciledAt ? `reconciled ${run.reconciledAt}` : null,
   ].filter(Boolean);
-  return `${run.requiresReconciliation ? '!' : ' '} ${run.id}  ${run.state}  ${run.runtime}/${run.model}  ${usage}  ${run.createdAt}${flags.length ? `  (${flags.join(', ')})` : ''}`;
+  const diagnostic =
+    run.operationDiagnostic && describeValidationOperation(run.operationDiagnostic);
+  return `${run.requiresReconciliation ? '!' : ' '} ${run.id}  ${run.state}  ${run.runtime}/${run.model}  ${usage}  ${run.createdAt}${flags.length ? `  (${flags.join(', ')})` : ''}${diagnostic ? `\n  ${diagnostic}` : ''}`;
 }
 
 function describeBlocker(run: ReviewerRun, id: string): string {
@@ -31,6 +34,9 @@ function describeBlocker(run: ReviewerRun, id: string): string {
     return `${run.id}: reviewer is still active. Wait for it to finish, then inspect ${inspect}.`;
   if (run.cleanup === 'pending')
     return `${run.id}: cleanup is still pending. Wait for it to finish, then inspect ${inspect}.`;
+
+  if (run.cleanup === 'uncertain' && !run.containerId && run.allocationAttempted !== false)
+    return `${run.id}: resource cleanup unknown; no resource ID or authoritative allocation settlement. Supported reconciliation cannot confirm cleanup for this run.`;
 
   const action = `${inspect} --reconcile ${run.id} --note "<reason>"`;
   const cleanup = run.cleanup === 'uncertain' ? 'Reviewer cleanup is unconfirmed. ' : '';

@@ -409,6 +409,7 @@ public enum PodMapper {
         reviewSkipReason: v.reviewSkipReason,
         reviewSkipKind: v.reviewSkipKind,
         infrastructureFailure: v.infrastructureFailure,
+        operationDiagnostic: v.operationDiagnostic,
         validationSuite: v.validationSuite,
         healthCheck: healthCheck,
         pages: pages,

@@ -75,6 +75,37 @@ it.each([
   expect(client.reconcileReviewerRun).not.toHaveBeenCalled();
 });
 
+it('shows allocation separately from unknown cleanup and does not offer unsupported reconciliation', async () => {
+  const { client, log, parse } = setup();
+  client.listReviewerRuns.mockResolvedValueOnce([
+    {
+      ...run,
+      state: 'failed',
+      cleanup: 'uncertain',
+      containerId: null,
+      allocationAttempted: true,
+      operationDiagnostic: {
+        version: 1,
+        operation: 'reviewer_allocate',
+        podId: run.podId,
+        generation: 1,
+        reviewerRunId: run.id,
+        stage: 'sandbox allocation',
+        allocation: 'attempted',
+        modelDispatch: 'not_attempted_proven',
+        cause: { statusCode: 403 },
+      },
+    },
+  ]);
+  await parse();
+  const output = log.mock.calls.flat().join('\n');
+  expect(output).toContain('Reviewer allocation failed (HTTP 403). Model not dispatched.');
+  expect(output).toContain('resource cleanup unknown');
+  expect(output).toContain(run.id);
+  expect(output).not.toContain('--reconcile');
+  expect(client.reconcileReviewerRun).not.toHaveBeenCalled();
+});
+
 it('does not let a newer active row obscure an older actionable accounting hold', async () => {
   const { client, log, parse } = setup();
   const active: ReviewerRun = {

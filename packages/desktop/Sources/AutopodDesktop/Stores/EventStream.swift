@@ -340,6 +340,7 @@ public final class EventStream {
         reviewSkipReason: result.reviewSkipReason,
         reviewSkipKind: result.reviewSkipKind,
         infrastructureFailure: result.infrastructureFailure,
+        operationDiagnostic: result.operationDiagnostic,
         validationSuite: result.validationSuite
       )
       podStore.setValidationChecks(podId, checks: checks)
