@@ -955,6 +955,24 @@ public actor DaemonAPI {
     try await request("POST", "/pods/\(id)/budget", body: encode(input))
   }
 
+  public func getReviewerBudget(_ id: String) async throws -> ReviewerBudgetSnapshot {
+    try await request("GET", try reviewerBudgetPath(id), delegate: RefuseDaemonRedirect())
+  }
+
+  public func increaseReviewerBudget(
+    _ id: String, decision: ReviewerBudgetIncrease,
+    beforeSend: (@MainActor @Sendable () throws -> Void)? = nil
+  ) async throws -> ReviewerBudgetReceipt {
+    try await request("POST", try reviewerBudgetPath(id), body: encode(decision),
+                      delegate: RefuseDaemonRedirect(), beforeSend: beforeSend)
+  }
+
+  private func reviewerBudgetPath(_ id: String) throws -> String {
+    guard id.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$"#, options: .regularExpression) != nil
+    else { throw DaemonError.badRequest("Invalid pod ID") }
+    return "/pods/\(id)/reviewer-budget"
+  }
+
   /// Approve one soft token-budget extension for a pod paused on its token budget
   /// (the CLI's `ap budget <pod> <n> --continue`). Validation continues in the background.
   public func continueBudget(_ id: String) async throws -> BudgetContinuationResponse {

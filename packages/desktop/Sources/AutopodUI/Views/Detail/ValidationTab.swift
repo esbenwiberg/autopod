@@ -119,39 +119,63 @@ public func reviewPhasePresentation(
   checks: ValidationChecks?,
   council: ReviewCouncil?
 ) -> ReviewPhasePresentation {
+  let attemptChecks = progress == nil ? checks : nil
+  let skipKind = attemptChecks?.reviewSkipKind
+  let infrastructure = attemptChecks?.infrastructureFailure
+  let reviewInfrastructureFailure = infrastructure?.phase == ValidationPhase.review.rawValue
   let status: PhaseStatus
-  if checks?.infrastructureFailure?.phase == ValidationPhase.review.rawValue {
-    status = .failed
-  } else if let progress {
+  if let progress {
     status = progress.review.status
+  } else if reviewInfrastructureFailure || skipKind == "review-failed" || skipKind == "review-timeout" {
+    status = .failed
   } else {
-    status = switch checks?.review {
+    status = switch attemptChecks?.review {
     case .some(true): .passed
     case .some(false): .failed
     case .none: .skipped
     }
   }
+  let budgetReason = reviewerCapFailureReason(progress: progress, checks: attemptChecks)
+  let hasFindings = !(progress?.reviewDetail?.issues ?? attemptChecks?.reviewIssues ?? []).isEmpty
+    || !(attemptChecks?.reviewFindings ?? []).isEmpty || (council?.activeCount ?? 0) > 0
   let failureLabel: String
-  switch checks?.reviewSkipKind {
-  case "review-timeout": failureLabel = "Review timed out"
-  case "review-failed": failureLabel = "Review infrastructure failed"
-  default:
-    failureLabel = checks?.infrastructureFailure?.phase == ValidationPhase.review.rawValue
-      ? "Review infrastructure failed"
-      : "Review flagged issues"
+  if budgetReason != nil {
+    failureLabel = "Reviewer didn’t start: token limit reached"
+  } else if skipKind == "review-timeout" {
+    failureLabel = "Review timed out"
+  } else if skipKind == "review-failed" || reviewInfrastructureFailure {
+    failureLabel = "Review infrastructure failed"
+  } else {
+    failureLabel = hasFindings ? "Review flagged issues" : "Review failed"
   }
-  let reviewInfrastructureFailure = checks?.infrastructureFailure?.phase == ValidationPhase.review.rawValue
-  let recordedFailureReason = (checks?.reviewSkipKind == "review-failed"
-    || checks?.reviewSkipKind == "review-timeout" || reviewInfrastructureFailure)
-    ? (checks?.reviewSkipReason ?? (reviewInfrastructureFailure ? checks?.infrastructureFailure?.message : nil))
+  let recordedFailureReason = (skipKind == "review-failed" || skipKind == "review-timeout" || reviewInfrastructureFailure)
+    ? (attemptChecks?.reviewSkipReason ?? (reviewInfrastructureFailure ? infrastructure?.message : nil))
     : nil
-  let failureReason = recordedFailureReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+  let failureReason = (budgetReason ?? recordedFailureReason)?.trimmingCharacters(in: .whitespacesAndNewlines)
   return ReviewPhasePresentation(
     status: status,
     councilUnavailableReason: council?.infrastructureUnavailable == true
       ? "infrastructure unavailable" : nil,
     failureLabel: failureReason.flatMap { $0.isEmpty ? nil : "\(failureLabel)\n\($0)" } ?? failureLabel
   )
+}
+
+/// The daemon currently uses REVIEW_UNAVAILABLE for several refusal causes. Only the
+/// recorded reviewer-cap reason (not live usage or the whole-task cap) identifies this one.
+func reviewerCapFailureReason(progress: ValidationProgress?, checks: ValidationChecks?) -> String? {
+  let reasons: [String?]
+  if let progress {
+    guard progress.review.status == .failed else { return nil }
+    reasons = [progress.reviewDetail?.reasoning]
+  } else {
+    let failure = checks?.infrastructureFailure
+    guard checks?.reviewSkipKind == "review-failed" || failure?.phase == ValidationPhase.review.rawValue else { return nil }
+    reasons = [checks?.reviewSkipReason, failure?.phase == ValidationPhase.review.rawValue ? failure?.message : nil]
+  }
+  return reasons.compactMap { $0 }.first { reason in
+    reason.range(of: #"\bReviewer token limit [0-9]+ exhausted \([0-9]+ recorded tokens\)\. Reviewer not started\b"#,
+                 options: .regularExpression) != nil
+  }
 }
 
 func reviewInfrastructureSummaryCopy(for skipKind: String?) -> (title: String, subtitle: String)? {
@@ -355,8 +379,11 @@ public struct ValidationTab: View {
     displayedChecks?.advisoryQa ?? liveProgress?.advisoryDetail
   }
 
+  // A non-nil live report replaces (rather than extends) the previous saved attempt.
+  private var reviewReportChecks: ValidationChecks? { progress == nil ? displayedChecks : nil }
+
   private var displayedReviewCouncil: ReviewCouncil? {
-    progress?.reviewDetail?.council ?? displayedChecks?.reviewCouncil
+    progress?.reviewDetail?.council ?? reviewReportChecks?.reviewCouncil
   }
 
   private var selectedHistory: StoredValidationResponse? {
@@ -802,6 +829,7 @@ public struct ValidationTab: View {
                 currentFactRequestsPanel
                 recoveryControls
                 validationSummaryPanel
+                reviewerBudgetPanel
                 desktopPhaseNavigation
                 phaseDetailPanel.frame(maxWidth: .infinity, alignment: .leading)
               }.padding(20)
@@ -826,6 +854,7 @@ public struct ValidationTab: View {
           currentFactRequestsPanel
           recoveryControls
           validationSummaryPanel
+          reviewerBudgetPanel
           phaseDetailPanel
         }
         .padding(20)
@@ -1224,9 +1253,9 @@ public struct ValidationTab: View {
     let failedFacts = factChecks.filter { !$0.passed }.count
     let totalFacts = contract?.requiredFacts.count ?? factChecks.count
     let reviewIssueCount = progress?.reviewDetail?.council?.activeCount
-      ?? displayedChecks?.reviewCouncil?.activeCount
+      ?? reviewReportChecks?.reviewCouncil?.activeCount
       ?? progress?.reviewDetail?.issues.count
-      ?? displayedChecks?.reviewIssues?.count ?? 0
+      ?? reviewReportChecks?.reviewIssues?.count ?? 0
 
     VStack(alignment: .leading, spacing: 12) {
       HStack(alignment: .top, spacing: 12) {
@@ -1272,11 +1301,21 @@ public struct ValidationTab: View {
     .overlay(RoundedRectangle(cornerRadius: 10).stroke(validationSummaryColor.opacity(0.16), lineWidth: 1))
   }
 
+  @ViewBuilder private var reviewerBudgetPanel: some View {
+    if selectedHistoryKey == "current", let budget = actions.reviewerBudget {
+      ReviewerBudgetPanel(pod: pod, actions: budget)
+        .id("\(budget.scope.uuidString):\(pod.id)")
+    }
+  }
+
   private var validationSummaryTitle: String {
     if pod.validationWaiver != nil {
       return "Approved with validation waiver"
     }
-    if displayedChecks?.infrastructureFailure != nil {
+    if reviewerCapFailureReason(progress: progress, checks: displayedChecks) != nil {
+      return "Reviewer didn’t start: token limit reached"
+    }
+    if summaryInfrastructureFailure != nil {
       return "Validation infrastructure needs attention"
     }
     if let reviewInfrastructureSummary {
@@ -1308,7 +1347,10 @@ public struct ValidationTab: View {
       let facts = waiver.failedFactIds.isEmpty ? "" : " Failed facts: \(waiver.failedFactIds.joined(separator: ", "))."
       return ["Human override: \(waiver.reason).\(facts)", contractSummary].compactMap { $0 }.joined(separator: " ")
     }
-    if let failure = displayedChecks?.infrastructureFailure {
+    if let reason = reviewerCapFailureReason(progress: progress, checks: displayedChecks) {
+      return [reason, contractSummary].compactMap { $0 }.joined(separator: " ")
+    }
+    if let failure = summaryInfrastructureFailure {
       let phase = ValidationPhase(rawValue: failure.phase)?.displayName ?? failure.phase
       return ["\(phase): \(failure.executionSummary)", contractSummary]
         .compactMap { $0 }.joined(separator: " ")
@@ -1333,8 +1375,14 @@ public struct ValidationTab: View {
     return contractSummary ?? "Build, checks, facts, and review results are shown below."
   }
 
+  private var summaryInfrastructureFailure: ValidationInfrastructureFailureResponse? {
+    guard let failure = displayedChecks?.infrastructureFailure,
+          progress == nil || failure.phase != ValidationPhase.review.rawValue else { return nil }
+    return failure
+  }
+
   private var reviewInfrastructureSummary: (title: String, subtitle: String)? {
-    reviewInfrastructureSummaryCopy(for: displayedChecks?.reviewSkipKind)
+    reviewInfrastructureSummaryCopy(for: reviewReportChecks?.reviewSkipKind)
   }
 
   private var validationSummaryIcon: String {
@@ -2248,12 +2296,13 @@ public struct ValidationTab: View {
   @ViewBuilder
   private var reviewDetail: some View {
     let detail: ReviewPhaseDetail? = progress?.reviewDetail
-    let issues: [String] = detail?.issues ?? displayedChecks?.reviewIssues ?? []
-    let reasoning: String? = detail?.reasoning ?? displayedChecks?.reviewReasoning
-    let skipReason: String? = displayedChecks?.reviewSkipReason
-    let skipKind: String? = displayedChecks?.reviewSkipKind
-    let reqs: [RequirementCheckDetail]? = detail?.requirementsCheck ?? displayedChecks?.requirementsCheck
-    let screenshots: [ScreenshotRef] = detail?.screenshots ?? displayedChecks?.taskReviewScreenshots ?? []
+    let saved = reviewReportChecks
+    let issues: [String] = detail?.issues ?? saved?.reviewIssues ?? []
+    let reasoning: String? = detail?.reasoning ?? saved?.reviewReasoning
+    let skipReason: String? = saved?.reviewSkipReason
+    let skipKind: String? = saved?.reviewSkipKind
+    let reqs: [RequirementCheckDetail]? = detail?.requirementsCheck ?? saved?.requirementsCheck
+    let screenshots: [ScreenshotRef] = detail?.screenshots ?? saved?.taskReviewScreenshots ?? []
     let council = displayedReviewCouncil
     let presentation = reviewPhasePresentation(
       progress: progress,
@@ -2264,7 +2313,7 @@ public struct ValidationTab: View {
     let legacyPresentation = legacyReviewPresentation(
       council: council,
       issues: issues,
-      fallbackFindings: displayedChecks?.reviewFindings ?? [],
+      fallbackFindings: saved?.reviewFindings ?? [],
       reasoning: reasoning
     )
     let findingItems = reviewFindingItems(from: legacyPresentation?.issues ?? [])
@@ -3276,6 +3325,50 @@ private struct CollapsibleSection<Content: View>: View {
     pod: MockData.validatedFailed
   )
   .frame(width: 500, height: 700)
+}
+
+#Preview("Validation — reviewer limit reached") {
+  ReviewerLimitValidationPreview()
+    .frame(width: 720, height: 640)
+}
+
+@MainActor private final class ReviewerLimitPreviewState {
+  let scope = UUID()
+  var receipt: ReviewerBudgetReceipt?
+  let evidenceHash = String(repeating: "a", count: 64)
+
+  func snapshot(_ id: String) throws -> ReviewerBudgetSnapshot {
+    try JSONDecoder().decode(ReviewerBudgetSnapshot.self, from: Data("""
+      {"podId":"\(id)","generation":1,"effectiveLimit":\(receipt?.limit ?? 80000),
+       "frozenLimit":80000,"recordedTokens":90000,"pendingRunCount":0,"unknownUsageRunCount":0,
+       "operatorReportedUsageRunCount":0,"evidenceHash":"\(evidenceHash)","revision":null}
+      """.utf8))
+  }
+
+  func increase(_ id: String, _ input: ReviewerBudgetIncrease) throws -> ReviewerBudgetReceipt {
+    let receipt = try JSONDecoder().decode(ReviewerBudgetReceipt.self, from: Data("""
+      {"podId":"\(id)","requestId":"\(input.requestId)","generation":1,"previousLimit":\(input.expectedLimit),
+       "limit":\(input.limit),"evidenceHash":"\(evidenceHash)"}
+      """.utf8))
+    self.receipt = receipt
+    return receipt
+  }
+}
+
+private struct ReviewerLimitValidationPreview: View {
+  @State private var state = ReviewerLimitPreviewState()
+
+  var body: some View {
+    let reason = "Reviewer token limit 80000 exhausted (90000 recorded tokens). Reviewer not started."
+    let checks = ValidationChecks(smoke: true, tests: true, review: false,
+                                  reviewSkipReason: reason, reviewSkipKind: "review-failed")
+    var actions = PodActions.preview
+    actions.reviewerBudget = ReviewerBudgetActions(scope: state.scope, load: state.snapshot, increase: state.increase)
+    return ValidationTab(
+      pod: Pod(id: "reviewer-limit-demo", status: .reviewRequired, hasWorktree: true,
+               branch: "fix/example", profileName: "Example", model: "Example", startedAt: .now),
+      checks: checks, actions: actions)
+  }
 }
 
 #Preview("Validation — skipped") {
