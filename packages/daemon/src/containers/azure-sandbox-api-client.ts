@@ -668,6 +668,11 @@ export class AzureSandboxApiClient implements SandboxApiClient {
         `${this.sandboxPath(sandboxId)}/executeShellCommand`,
         {
           json: body,
+          // Join the retained adapter operation to the single outbound POST.
+          // This is a diagnostic hint, not an idempotency key or execution receipt.
+          ...(options?.fenceBufferedReplay && {
+            headers: { 'x-ms-client-request-id': operationId },
+          }),
           timeoutMs: bounded ? undefined : options?.timeoutMs,
           singleAttempt: bounded || options?.singleAttempt || options?.fenceBufferedReplay,
           rejectRedirect: options?.rejectRedirect || options?.fenceBufferedReplay,
@@ -3092,6 +3097,7 @@ function safeAzureResponseDiagnostics(response: Response): Record<string, string
 }
 
 function bufferedExecFailure(err: unknown, dispatchAttempted: boolean): string {
+  if (err instanceof SandboxInfrastructureError) return 'http';
   if (err instanceof AutopodError) {
     if (err.code === 'AZURE_SANDBOX_TIMEOUT') return 'timeout';
     if (err.code === 'AZURE_AUTH') return 'authentication';
@@ -3115,9 +3121,11 @@ function safeBufferedExecHeaders(response: Response): Record<string, string> {
     const value = response.headers.get(name)?.trim();
     if (
       value &&
-      /^(?:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|[a-f0-9]{2}-[a-f0-9]{32}-[a-f0-9]{16}-[a-f0-9]{2})$/i.test(
+      (/^(?:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|[a-f0-9]{2}-[a-f0-9]{32}-[a-f0-9]{16}-[a-f0-9]{2})$/i.test(
         value,
-      )
+      ) ||
+        // The preview data plane can return a compact hex request ID on a 403.
+        (name === 'x-ms-request-id' && /^[a-f0-9]{32}$/i.test(value)))
     ) {
       diagnostics[name] = value;
     }

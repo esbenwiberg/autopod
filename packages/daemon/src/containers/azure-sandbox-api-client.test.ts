@@ -1650,7 +1650,10 @@ describe('AzureSandboxApiClient', () => {
     }
   });
 
-  it('executes buffered shell commands and maps the response', async () => {
+  it.each([
+    false,
+    true,
+  ])('maps observed buffered exits (replay fence: %s)', async (fenceBufferedReplay) => {
     const { client, requests } = makeClient([
       { status: 200, body: { stdout: 'out', stderr: 'err', exitCode: 7 } },
     ]);
@@ -1660,10 +1663,15 @@ describe('AzureSandboxApiClient', () => {
       env: { FOO: "a'b" },
       timeoutMs: 5000,
       user: 'root',
+      fenceBufferedReplay,
     });
 
     expect(result).toEqual({ stdout: 'out', stderr: 'err', exitCode: 7 });
+    expect(requests).toHaveLength(1);
     expect(requests[0]?.url).toContain('/sandboxes/sbx-1/executeShellCommand');
+    const requestId = new Headers(requests[0]?.init?.headers).get('x-ms-client-request-id');
+    if (fenceBufferedReplay) expect(requestId).toMatch(/^[a-f0-9-]{36}$/);
+    else expect(requestId).toBeNull();
     expect(jsonBody(requests[0] ?? failRequest())).toEqual({
       command: "env FOO='a'\\''b' sh -lc 'echo \"$FOO\"'",
       workingDirectory: '/workspace',
