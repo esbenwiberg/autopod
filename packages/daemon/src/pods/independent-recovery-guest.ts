@@ -50,6 +50,14 @@ function gitInventory(current, depth=0) {
   }
 }
 check(fs.lstatSync(gitDir).isDirectory());
+// This checkout was created with an empty template. Unexpected Git control
+// files are not part of the reviewed tree and must not reach the worker.
+const allowedTop = new Set(['HEAD','config','index','objects','refs','logs','packed-refs','branches','info','hooks']);
+for (const name of fs.readdirSync(gitDir)) check(allowedTop.has(name));
+for (const dir of ['branches','info','hooks','objects/info']) {
+  const full = path.join(gitDir,dir);
+  if (fs.existsSync(full)) check(fs.lstatSync(full).isDirectory() && fs.readdirSync(full).length === 0);
+}
 gitInventory(gitDir);
 const allowed = new Map([
   ['core.repositoryformatversion','0'], ['core.filemode','true'], ['core.bare','false'],

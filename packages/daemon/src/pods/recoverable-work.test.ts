@@ -875,6 +875,7 @@ describe('independent new-task admission on an ordinary local runner', () => {
     'index',
     'remote',
     'alternate',
+    'control-file',
   ] as const)('does not dispatch on %s drift after isolated copy', async (drift) => {
     const f = await fixture('distant', true, true);
     const previewResponse = await f.review(await choose(f, 'brief'));
@@ -894,6 +895,10 @@ describe('independent new-task admission on an ordinary local runner', () => {
           await writeFile(path.join(f.guest, '.git/info/exclude'), 'ignored-new.txt\n');
           await writeFile(path.join(f.guest, 'ignored-new.txt'), 'unexpected bytes\n');
           expect(git(f.guest, 'status', '--porcelain')).toBe('');
+        }
+        if (drift === 'control-file') {
+          await mkdir(path.join(f.guest, '.git/hooks'), { recursive: true });
+          await writeFile(path.join(f.guest, '.git/hooks/unexpected'), 'inert fixture');
         }
         if (drift === 'index') git(f.guest, 'update-index', '--skip-worktree', 'start.txt');
         if (drift === 'remote')
