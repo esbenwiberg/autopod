@@ -299,6 +299,7 @@ export interface SandboxApiClient {
   /** Resume a suspended sandbox (maps to ContainerManager.start). */
   resume(sandboxId: string, options?: ContainerStartOptions): Promise<void>;
   getStatus(sandboxId: string): Promise<SandboxStatus>;
+  observeDisposalAbsence?(sandboxId: string): Promise<boolean>;
   /** Configured provider namespace including endpoint, subscription, group and exact resource ID. */
   getResourceKey?(sandboxId: string): string;
 }

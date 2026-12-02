@@ -467,7 +467,7 @@ export class AutopodClient {
 
   async getSessionStats(filters?: {
     profile?: string;
-  }): Promise<{ total: number; byStatus: Record<string, number> }> {
+  }): Promise<{ total: number; byStatus: Record<string, number>; executionClosed?: number }> {
     const params = new URLSearchParams();
     if (filters?.profile) params.set('profile', filters.profile);
     const qs = params.toString();

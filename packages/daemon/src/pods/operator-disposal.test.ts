@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import os from 'node:os';
 import path from 'node:path';
 import type Dockerode from 'dockerode';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRetainedCleanupDocker } from '../containers/retained-cleanup-docker.js';
 import { openTestDiskDatabase } from '../test-utils/disk-database.js';
 import { createTestDb, insertTestProfile } from '../test-utils/mock-helpers.js';
@@ -214,6 +214,138 @@ describe('exact operator disposal', () => {
     });
     expect(() => assertSourceDeliveryAllowed(f.db, f.podId)).toThrow('Operator disposal fences');
     expect(await readFile(path.join(f.worktree, 'README'), 'utf8')).toBe('unpublished fixture');
+  });
+  describe('Azure execution closure', () => {
+    const sandboxId = '98569aa8-8588-4254-8cc4-fd91bed3bcc8';
+    const scope = JSON.stringify(['endpoint', 'subscription', 'group', 'sandbox-group']);
+    async function azureFixture(hasContainer = false, recordedScope = scope) {
+      const f = await fixture();
+      f.db
+        .prepare("UPDATE pods SET execution_target='sandbox',status=?,container_id=? WHERE id=?")
+        .run(hasContainer ? 'running' : 'provisioning', hasContainer ? sandboxId : null, f.podId);
+      f.db
+        .prepare(
+          'INSERT INTO sandbox_compute_cost(resource_key,sandbox_id,pod_id,evidence,settled) VALUES(?,?,?,?,1)',
+        )
+        .run(JSON.stringify([recordedScope, sandboxId]), sandboxId, f.podId, '{}');
+      const backend = {
+        executionResourceScope: scope,
+        observeSandboxDisposalAbsence: vi.fn(async (_id: string) => true),
+        listSandboxDisposalInventory: vi.fn(
+          async (): Promise<Array<{ id: string; labels: Record<string, string> }>> => [],
+        ),
+      };
+      const service = createOperatorDisposal({
+        pods: f.pods,
+        sandbox: () => backend,
+        isSandboxIdle: () => true,
+      });
+      const receipt = service.submit(f.podId, f.request('delete'), actor);
+      return {
+        ...f,
+        backend,
+        service: { observe: (id: string, key: string) => service.observe(id, key, actor) },
+        receipt,
+      };
+    }
+
+    it.each([
+      true,
+      false,
+    ])('records only execution closure (pod has current ID: %s)', async (hasId) => {
+      const f = await azureFixture(hasId);
+      expect(f.backend.observeSandboxDisposalAbsence).not.toHaveBeenCalled();
+      const receipt = await f.service.observe(f.podId, f.receipt.requestKey);
+      expect(f.backend.observeSandboxDisposalAbsence).toHaveBeenCalledExactlyOnceWith(sandboxId);
+      expect(receipt).toMatchObject({
+        state: 'cleanup_pending',
+        executionClosure: {
+          proof: 'azure-sandboxes-absent',
+          scope,
+          sandboxIds: [sandboxId],
+          observedBy: actor,
+        },
+      });
+      expect(receipt.cleanupBlocker).toBeUndefined();
+      const originalStatus = hasId ? 'running' : 'provisioning';
+      expect(f.pods.getOrThrow(f.podId).status).toBe(originalStatus);
+      expect(f.pods.getStats({ profileName: 'test-profile' })).toMatchObject({
+        total: 1,
+        executionClosed: 1,
+        byStatus: { [originalStatus]: 0 },
+      });
+      expect(await readFile(path.join(f.worktree, 'README'), 'utf8')).toBe('unpublished fixture');
+      expect(await f.service.observe(f.podId, f.receipt.requestKey)).toEqual(receipt);
+      expect(f.backend.observeSandboxDisposalAbsence).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses a changed execution backend even when generation and pointers are unchanged', async () => {
+      const f = await azureFixture(true);
+      f.db.prepare("UPDATE pods SET execution_target='local' WHERE id=?").run(f.podId);
+      const receipt = await f.service.observe(f.podId, f.receipt.requestKey);
+      expect(receipt.executionClosure).toBeUndefined();
+      expect(receipt.diagnostics.join(' ')).toContain('Exact subject identity changed');
+      expect(f.backend.observeSandboxDisposalAbsence).not.toHaveBeenCalled();
+    });
+
+    it('never queries a different provider namespace', async () => {
+      const f = await azureFixture(false, 'different namespace');
+      const receipt = await f.service.observe(f.podId, f.receipt.requestKey);
+      expect(receipt.executionClosure).toBeUndefined();
+      expect(receipt.diagnostics.join(' ')).toContain('no exact binding');
+      expect(f.backend.observeSandboxDisposalAbsence).not.toHaveBeenCalled();
+    });
+
+    it('keeps pending if a create left no recorded resource ID', async () => {
+      const f = await azureFixture();
+      f.db.prepare('DELETE FROM sandbox_compute_cost WHERE pod_id=?').run(f.podId);
+      const receipt = await f.service.observe(f.podId, f.receipt.requestKey);
+      expect(receipt.executionClosure).toBeUndefined();
+      expect(receipt.diagnostics.join(' ')).toContain('allocation identity is missing');
+    });
+
+    it('keeps pending if a retained allocation still has no ID', async () => {
+      const f = await azureFixture();
+      f.db
+        .prepare(
+          "INSERT INTO managed_sandbox_allocations(pod_id,spec_digest,phase) VALUES (?,'fixture','creating')",
+        )
+        .run(f.podId);
+      const receipt = await f.service.observe(f.podId, f.receipt.requestKey);
+      expect(receipt.executionClosure).toBeUndefined();
+      expect(receipt.diagnostics.join(' ')).toContain('lacks independent identity evidence');
+      expect(f.backend.observeSandboxDisposalAbsence).not.toHaveBeenCalled();
+    });
+
+    it('keeps pending if inventory fails or shows another sandbox for the pod', async () => {
+      const f = await azureFixture();
+      f.backend.listSandboxDisposalInventory.mockRejectedValueOnce(new Error('403'));
+      expect(
+        (await f.service.observe(f.podId, f.receipt.requestKey)).executionClosure,
+      ).toBeUndefined();
+      f.backend.listSandboxDisposalInventory.mockResolvedValueOnce([
+        { id: 'alternate-sandbox', labels: { podId: f.podId } },
+      ]);
+      const receipt = await f.service.observe(f.podId, f.receipt.requestKey);
+      expect(receipt.executionClosure).toBeUndefined();
+      expect(receipt.diagnostics.join(' ')).toContain('inventory still contains');
+    });
+
+    it('rechecks the recorded identity set after awaiting Azure', async () => {
+      const f = await azureFixture();
+      const other = '247597ca-17d2-4e21-80bf-a6cca35ea05f';
+      f.backend.listSandboxDisposalInventory.mockImplementationOnce(async () => {
+        f.db
+          .prepare(
+            'INSERT INTO sandbox_compute_cost(resource_key,sandbox_id,pod_id,evidence) VALUES(?,?,?,?)',
+          )
+          .run(JSON.stringify([scope, other]), other, f.podId, '{}');
+        return [];
+      });
+      const receipt = await f.service.observe(f.podId, f.receipt.requestKey);
+      expect(receipt.executionClosure).toBeUndefined();
+      expect(receipt.diagnostics.join(' ')).toContain('identities changed');
+    });
   });
   it('journals before effects, clears attention, fences late callbacks and preserves outcome/files for Kill', async () => {
     const f = await fixture();

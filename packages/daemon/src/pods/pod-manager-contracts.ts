@@ -387,6 +387,16 @@ export interface PodManager {
   pauseSession(podId: string): Promise<void>;
   nudgeSession(podId: string, message: string, expectedTarget?: string): void;
   killSession(podId: string): Promise<void>;
+  submitOperatorDisposal(
+    podId: string,
+    request: import('@autopod/shared').OperatorDisposalRequest,
+    actor: OperatorActor,
+  ): import('@autopod/shared').OperatorDisposalReceipt;
+  observeOperatorDisposal(
+    podId: string,
+    key: string,
+    actor: OperatorActor,
+  ): Promise<import('@autopod/shared').OperatorDisposalReceipt>;
   completeSession(
     podId: string,
     options?: {

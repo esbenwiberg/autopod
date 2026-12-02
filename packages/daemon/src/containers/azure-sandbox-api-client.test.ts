@@ -3123,6 +3123,20 @@ describe('AzureSandboxApiClient', () => {
     expect(requests[0]?.url).toContain('/sandboxes/sbx-deleted');
   });
 
+  it('requires a provider-specific sandbox 404 to prove disposal absence', async () => {
+    const { client, requests } = makeClient([
+      { status: 404, body: { title: 'SandboxNotFound', status: 404 } },
+      { status: 404, body: { title: 'SandboxGroupNotFound', status: 404 } },
+      { status: 200, body: { state: 'Stopped' } },
+      { status: 403, body: { title: 'Forbidden' } },
+    ]);
+    await expect(client.observeDisposalAbsence('sbx-1')).resolves.toBe(true);
+    await expect(client.observeDisposalAbsence('sbx-1')).resolves.toBe(false);
+    await expect(client.observeDisposalAbsence('sbx-1')).resolves.toBe(false);
+    await expect(client.observeDisposalAbsence('sbx-1')).rejects.toThrow();
+    expect(requests.map((request) => request.init?.method)).toEqual(['GET', 'GET', 'GET', 'GET']);
+  });
+
   it('treats existing directories as successful mkdirs', async () => {
     const { client, requests } = makeClient([
       { status: 409, body: { title: 'FileAlreadyExists', detail: 'directory already exists' } },

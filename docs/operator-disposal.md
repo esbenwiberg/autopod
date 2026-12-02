@@ -27,9 +27,15 @@ endpoint and never fall back to old destructive actions when it is unsupported.
 
 `cleanup_pending` means acceptance only, including refused ownership, unsupported
 backends/topology, partial removal and unknown stop outcomes. It must never be rendered
-as killed/deleted. Azure sandbox receipts explicitly report `cleanupBlocker: sandbox_unsupported`;
-observation does not enqueue or retry cleanup. The request remains an execution fence, not
-proof of an idle sandbox. `stopped` means independent physical observation confirmed the
+as killed/deleted. Azure sandbox disposal does not send Stop or Delete. After external
+deletion, use `ap disposal <id> --observe` to check recorded sandbox IDs in the exact Azure
+group. Autopod requires a fresh `SandboxNotFound` per ID and a complete group inventory
+without any remaining matching sandbox. Missing or unsettled allocation evidence stays pending.
+A receipt with `executionClosure.proof: azure-sandboxes-absent` confirms only execution
+closure; it does not claim that files, volumes, or other resources were discarded, and
+does not change the original pod status. `ap stats` counts those pods separately from
+their old active status. The hosted restart gate and desktop Recovery UI do not yet
+consume this proof. `stopped` means independent physical observation confirmed the
 recorded owned execution stopped; files remain. `discarded` means exact supported
 execution/network/worktree targets were independently observed absent. PRs, branches,
 shared Git stores and durable history are retained. Delete is an explicit later upgrade

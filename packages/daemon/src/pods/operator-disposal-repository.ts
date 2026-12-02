@@ -74,7 +74,9 @@ export function createOperatorDisposalRepository(db: Database.Database) {
     const targets = [...selectedTargets, ...stopTargets].filter(
       (t, i, all) => all.findIndex((q) => q.kind === t.kind && q.id === t.id) === i,
     );
-    const sandboxUnsupported = !complete && JSON.parse(r.subject).execution_target === 'sandbox';
+    const closure = events.find((e) => e.kind === 'sandbox-execution-closed');
+    const sandboxUnsupported =
+      !complete && !closure && JSON.parse(r.subject).execution_target === 'sandbox';
     const diagnostics = events
       .filter((e) => e.kind === 'diagnostic')
       .map((e) => JSON.parse(e.evidence).message);
@@ -89,6 +91,7 @@ export function createOperatorDisposalRepository(db: Database.Database) {
       scope: 'exact-pod-unpublished-resources',
       state: complete ? JSON.parse(complete.evidence).state : 'cleanup_pending',
       ...(sandboxUnsupported && { cleanupBlocker: 'sandbox_unsupported' as const }),
+      ...(closure && { executionClosure: JSON.parse(closure.evidence) }),
       diagnostics: sandboxUnsupported
         ? [SANDBOX_CLEANUP_UNSUPPORTED, ...diagnostics.filter((m) => m !== LEGACY_UNSUPPORTED)]
         : diagnostics,
@@ -111,6 +114,38 @@ export function createOperatorDisposalRepository(db: Database.Database) {
   return {
     receipt,
     event,
+    sandboxCandidates(id: string) {
+      // Compute history discovers previously label-bound IDs, including a create
+      // not reflected in pods.container_id. Its accounting state is not closure proof.
+      const observed = db
+        .prepare(`
+        SELECT resource_key AS resourceKey,sandbox_id AS id
+        FROM sandbox_compute_cost WHERE pod_id=? ORDER BY resource_key LIMIT 33`)
+        .all(id) as { resourceKey: string; id: string }[];
+      const claims = db
+        .prepare(`
+        SELECT container_id AS id FROM pods WHERE id=@id AND container_id IS NOT NULL
+        UNION SELECT sandbox_id FROM managed_sandbox_allocations WHERE pod_id=@id
+        UNION SELECT json_extract(binding,'$.resource.containerId') FROM task_agent_runs WHERE pod_id=@id
+        UNION SELECT json_extract(binding,'$.containerId') FROM validation_dispatches WHERE pod_id=@id
+        ORDER BY id LIMIT 33`)
+        .all({ id }) as { id: string | null }[];
+      return { observed, claims: claims.map((r) => r.id) };
+    },
+    assertSandboxUnshared(id: string, sandboxId: string) {
+      if (
+        db
+          .prepare(`
+        SELECT 1 FROM sandbox_compute_cost WHERE pod_id<>@id AND sandbox_id=@sandboxId
+        UNION ALL SELECT 1 FROM pods WHERE id<>@id AND container_id=@sandboxId
+        UNION ALL SELECT 1 FROM managed_sandbox_allocations WHERE pod_id<>@id AND sandbox_id=@sandboxId
+        UNION ALL SELECT 1 FROM validation_dispatches WHERE pod_id<>@id AND json_extract(binding,'$.containerId')=@sandboxId
+      `)
+          .get({ id, sandboxId })
+      )
+        conflict('Another pod claims this sandbox.');
+      this.assertStopUnshared(id, sandboxId);
+    },
     assertStopUnshared(id: string, containerId: string) {
       if (
         db

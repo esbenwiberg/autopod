@@ -675,13 +675,15 @@ export function registerPodCommands(program: Command, getClient: () => AutopodCl
       withJsonOutput(opts, stats, (data) => {
         console.log(chalk.bold(`Total: ${data.total}`));
         const entries = Object.entries(data.byStatus).filter(([, count]) => count > 0);
-        if (entries.length === 0) {
+        if (entries.length === 0 && !data.executionClosed) {
           console.log(chalk.dim('No pods.'));
           return;
         }
         for (const [status, count] of entries) {
           console.log(`  ${formatStatus(status as PodStatus)}  ${count}`);
         }
+        if (data.executionClosed)
+          console.log(`  Execution closed (cleanup pending)  ${data.executionClosed}`);
       });
     });
 
@@ -1428,7 +1430,7 @@ export function registerPodCommands(program: Command, getClient: () => AutopodCl
   program
     .command('disposal <id>')
     .description('Read exact pod History/Recovery cleanup receipt; never retries effects')
-    .option('--observe', 'Reconcile independently observed closure against saved dispatches')
+    .option('--observe', 'Verify execution closure, including externally deleted Azure sandboxes')
     .action(async (id: string, opts: { observe?: boolean }) => {
       const client = getClient();
       const { receipt } = await client.getOperatorDisposal(id);
