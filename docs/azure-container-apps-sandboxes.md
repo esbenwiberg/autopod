@@ -198,6 +198,21 @@ needed. The exec-stream WebSocket accepts the Bearer token via undici's `headers
 the upgrade, against the regional `management.<region>.azuredevcompute.io` endpoint, with no
 `api-version` query parameter.
 
+### Retrying a failed start
+
+For an ordinary exec stream without a process supervisor, Autopod makes one
+new WebSocket connection after an error before the start frame. It reuses the
+staged wrapper within the original timeout. A failed send is ambiguous and
+never reconnects. If the second connection fails before start, Autopod reports
+non-dispatch, not a running-agent failure.
+
+For supervised repository preparation, an HTTP 403 while uploading the
+supervisor via buffered exec permits one staging retry at a fresh private path,
+within the original timeout. Autopod never retries the supervisor launch
+request itself. If staging is refused again, the preparation result stays
+unverified, but no target command was launched; further recovery still goes
+through normal pod or validation admission.
+
 ### Missing exec-stream exit evidence
 
 A WebSocket close, including code 1000, does not prove that the remote invocation

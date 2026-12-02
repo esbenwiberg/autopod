@@ -786,9 +786,10 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     } catch (error) {
       throw new ExecNotDispatchedError('before-start', error);
     }
+    const connect = () => this.webSocketFactory(wsUrl, { Authorization: `Bearer ${token.token}` });
     let socket: WebSocketLike;
     try {
-      socket = this.webSocketFactory(wsUrl, { Authorization: `Bearer ${token.token}` });
+      socket = connect();
     } catch (error) {
       throw new ExecNotDispatchedError('socket-creation', error);
     }
@@ -877,8 +878,10 @@ export class AzureSandboxApiClient implements SandboxApiClient {
         }, options.timeoutMs)
       : null;
 
-    socket.onopen = () => {
-      if (closed || failure) return;
+    let reconnect: ReturnType<typeof setTimeout> | null = null;
+    let reconnected = false;
+    const onOpen = () => {
+      if (closed || failure || startSent) return;
       try {
         options?.beforeSend?.();
         if (identity) assertObservedOwner?.(identity);
@@ -942,7 +945,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
         });
       }
     };
-    socket.onmessage = (event) => {
+    const onMessage: NonNullable<WebSocketLike['onmessage']> = (event) => {
       try {
         const frame = JSON.parse(String(event.data)) as {
           type?: string;
@@ -969,12 +972,35 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       }
       wake();
     };
-    socket.onerror = () => {
+    const onError = () => {
+      if (!identity && !startSent && !reconnected && !failure && !closed) {
+        // Retry only the connection, using the same staged wrapper and original
+        // deadline. A throwing start send is ambiguous and never enters here.
+        reconnected = true;
+        reconnect = setTimeout(() => {
+          reconnect = null;
+          if (failure || closed) return;
+          try {
+            options?.beforeSend?.();
+            socket = connect();
+            bindSocket(socket);
+          } catch {
+            transport.errorEvent = true;
+            fail(transportError('WebSocket reconnect failed before start'));
+          }
+        }, 1_000);
+        this.logger.warn(
+          { transport: { ...transport, errorEvent: true } },
+          'Sandbox exec WebSocket failed before start; trying one new connection',
+        );
+        socket.close();
+        return;
+      }
       transport.errorEvent = true;
       transportFailure ??= transportError('WebSocket failed');
       fail(transportFailure);
     };
-    socket.onclose = (event) => {
+    const onClose: NonNullable<WebSocketLike['onclose']> = (event) => {
       if (closed) return;
       if (
         typeof event.code === 'number' &&
@@ -998,6 +1024,24 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       closed = true;
       wake();
     };
+
+    const bindSocket = (candidate: WebSocketLike) => {
+      // The retired connection may still deliver queued open/error/close events.
+      const current = () => candidate === socket && reconnect === null;
+      candidate.onopen = () => {
+        if (current()) onOpen();
+      };
+      candidate.onmessage = (event) => {
+        if (current()) onMessage(event);
+      };
+      candidate.onerror = () => {
+        if (current()) onError();
+      };
+      candidate.onclose = (event) => {
+        if (current()) onClose(event);
+      };
+    };
+    bindSocket(socket);
 
     // Cancellation may be requested synchronously; initialize handlers first.
     options?.onCancelReady?.(cancelRemote);
@@ -1131,6 +1175,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       }
     } finally {
       if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (reconnect) clearTimeout(reconnect);
       localClose = true;
       socket.close();
     }

@@ -29,16 +29,25 @@ import {
 
 const logger = pino({ level: 'silent' });
 
-it('observes a long preparation through the real bounded Azure exec transport without replay', async () => {
+it.each([
+  200, 403,
+])('observes a long preparation after staging HTTP %s without replay', async (firstStageStatus) => {
   vi.useFakeTimers();
   const started = Date.now();
   let launches = 0;
   let execId = '';
+  let refusedStage: string | undefined;
   const { client } = makeClient([], {
     fetch: async (_url, init) => {
       const body = JSON.parse(String(init?.body)) as { command: string };
       const match = /autopod-goal-exec-([a-f0-9-]{36})/.exec(body.command);
+      if (body.command.includes('os.mkdir') && firstStageStatus === 403 && !refusedStage) {
+        refusedStage = match?.[1];
+        expect(refusedStage).toHaveLength(36);
+        return new Response(null, { status: 403 });
+      }
       if (match?.[1]) {
+        if (refusedStage) expect(match[1]).not.toBe(refusedStage);
         if (execId) expect(match[1]).toBe(execId);
         execId = match[1];
       }
@@ -2323,6 +2332,75 @@ describe('AzureSandboxApiClient', () => {
     if (mode === 'exact') expect(result).toHaveProperty('execution.observedExitCode', 7);
     else expect(result).not.toHaveProperty('execution.observedExitCode');
     if (mode !== 'missing') expect(writes).toHaveBeenCalledTimes(1); // staging only
+  });
+
+  it('reconnects once before the start frame without restaging or accepting stale events', async () => {
+    let connections = 0;
+    const { client, sockets, requests } = makeStreamingClient((socket) => {
+      if (++connections === 1) {
+        socket.onerror?.({});
+        socket.onopen?.({}); // A retired connection can never send the start frame.
+        return;
+      }
+      sockets[0]?.onopen?.({});
+      socket.onopen?.({});
+      socket.emit({ type: 'exit_code', exitCode: 0 });
+    });
+
+    const chunks: SandboxExecChunk[] = [];
+    for await (const chunk of client.execStream('sbx-1', ['codex', 'exec'])) chunks.push(chunk);
+    expect(chunks).toEqual([{ exitCode: 0 }]);
+    expect(sockets.map((socket) => socket.sent.length)).toEqual([0, 1]);
+    expect(requests).toHaveLength(2); // original write + chmod only
+  });
+
+  it('reports non-dispatch after the second pre-start WebSocket error', async () => {
+    const { client, sockets } = makeStreamingClient((socket) => socket.onerror?.({}));
+    await expect(client.execStream('sbx-1', ['codex', 'exec']).next()).rejects.toMatchObject({
+      code: 'EXEC_NOT_DISPATCHED',
+      nonDispatch: { boundary: 'before-start' },
+      cause: { transport: { startSent: false, errorEvent: true } },
+    });
+    expect(sockets.map((socket) => socket.sent.length)).toEqual([0, 0]);
+  });
+
+  it('does not reconnect if cancelled during the pre-start backoff', async () => {
+    vi.useFakeTimers();
+    try {
+      let cancel: (() => Promise<void>) | undefined;
+      const { client, sockets } = makeStreamingClient((socket) => {
+        socket.onerror?.({});
+        void cancel?.();
+      });
+      const outcome = client
+        .execStream('sbx-1', ['codex', 'exec'], {
+          onCancelReady: (fn) => {
+            cancel = fn;
+          },
+        })
+        .next();
+      await expect(outcome).rejects.toMatchObject({ code: 'EXEC_NOT_DISPATCHED' });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sockets.map((socket) => socket.sent.length)).toEqual([0]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not reconnect after an attempted start send throws', async () => {
+    const { client, sockets, requests } = makeStreamingClient((socket) => {
+      vi.spyOn(socket, 'send').mockImplementation(() => {
+        socket.onerror?.({});
+        throw new Error('start send failed');
+      });
+      socket.onopen?.({});
+    });
+    await expect(client.execStream('sbx-1', ['codex', 'exec']).next()).rejects.toMatchObject({
+      code: 'AZURE_SANDBOX_EXEC_STREAM',
+      transport: { startSent: true },
+    });
+    expect(sockets).toHaveLength(1);
+    expect(requests).toHaveLength(2);
   });
 
   it('fails the exec stream when the socket closes before an exit code', async () => {
