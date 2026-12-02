@@ -5,11 +5,13 @@ import AutopodClient
 public struct DesktopConnectionIdentity: Equatable {
   private let connectionID: UUID
   private let apiID: ObjectIdentifier
+  private let recoveryActorScope: String?
 
-  public init?(isConnected: Bool, connectionID: UUID?, api: DaemonAPI?) {
+  public init?(isConnected: Bool, connectionID: UUID?, api: DaemonAPI?, recoveryActorScope: String? = nil) {
     guard isConnected, let connectionID, let api else { return nil }
     self.connectionID = connectionID
     self.apiID = ObjectIdentifier(api)
+    self.recoveryActorScope = recoveryActorScope
   }
 }
 

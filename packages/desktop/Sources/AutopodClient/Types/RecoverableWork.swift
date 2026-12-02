@@ -12,6 +12,7 @@ public struct RecoverableWorkDiscovery: Codable, Sendable {
   public let inputCount: Int
   public let externalReferenceCount: Int
   public let launchBlocker: String
+  public let launchAvailable: Bool?
 
   public struct OriginalRecovery: Codable, Sendable {
     public let requestId: String

@@ -26,7 +26,8 @@ struct AutopodXcodeApp: App {
 
   private var activeConnectionIdentity: DesktopConnectionIdentity? {
     DesktopConnectionIdentity(isConnected: connectionManager.isConnected,
-      connectionID: connectionManager.connection?.id, api: connectionManager.api)
+      connectionID: connectionManager.connection?.id, api: connectionManager.api,
+      recoveryActorScope: connectionManager.recoveryActorScope)
   }
 
   var body: some Scene {
@@ -134,7 +135,9 @@ struct AutopodXcodeApp: App {
     profileStore.configure(api: api)
     memoryStore.configure(api: api)
     scheduledJobStore.configure(api: api)
-    actionHandler = ActionHandler(api: api, podStore: podStore, profileStore: profileStore)
+    actionHandler = ActionHandler(api: api, podStore: podStore, profileStore: profileStore,
+      recoveryActorScope: connectionManager.recoveryActorScope,
+      currentRecoveryActor: { [weak connectionManager] in connectionManager?.recoveryActorScope })
 
     let connToken = connectionManager.activeToken ?? ""
     let tokenProvider = connectionManager.makeAccessTokenProvider()

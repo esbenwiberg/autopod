@@ -60,26 +60,26 @@ public actor DaemonAPI {
 
   // MARK: - Independent, inert work recovery (no compute)
 
-  public func discoverRecoverableWork(_ id: String) async throws -> RecoverableWorkDiscovery {
+  public func discoverRecoverableWork(_ id: String, actorScope: String? = nil) async throws -> RecoverableWorkDiscovery {
     let result: RecoverableWorkDiscovery = try await request("GET", try recoverableWorkPath(id), timeout: 40,
-      delegate: RefuseDaemonRedirect())
+      delegate: RefuseDaemonRedirect(), expectedRecoveryActor: actorScope)
     try result.validate(podId: id)
     return result
   }
 
-  public func prepareRecoverableWork(_ id: String, body: RecoverableWorkPreparation) async throws -> RecoverableWorkReceipt {
+  public func prepareRecoverableWork(_ id: String, body: RecoverableWorkPreparation, actorScope: String? = nil) async throws -> RecoverableWorkReceipt {
     let result: RecoverableWorkReceipt = try await request("POST", try recoverableWorkPath(id) + "/prepare",
-      body: encode(body), timeout: 40, delegate: RefuseDaemonRedirect())
+      body: encode(body), timeout: 40, delegate: RefuseDaemonRedirect(), expectedRecoveryActor: actorScope)
     try result.validate(podId: id, request: body)
     return result
   }
 
-  public func downloadRecoverableWork(_ id: String, receipt: RecoverableWorkReceipt) async throws -> RecoverableWorkExport {
+  public func downloadRecoverableWork(_ id: String, receipt: RecoverableWorkReceipt, actorScope: String? = nil) async throws -> RecoverableWorkExport {
     guard receipt.podId == id, UUID(uuidString: receipt.id) != nil else { throw URLError(.badServerResponse) }
     let endpoint = try recoverableWorkPath(id) + "/exports/" + receipt.id
     var req = URLRequest(url: try makeRequestURL(endpoint), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 40)
     req.setValue("application/json", forHTTPHeaderField: "Accept")
-    req.setValue(try await authorizationHeader(), forHTTPHeaderField: "Authorization")
+    req.setValue(try await recoveryAuthorization(actorScope), forHTTPHeaderField: "Authorization")
     try Task.checkCancellation()
     let (stream, response) = try await pod.bytes(for: req, delegate: RefuseDaemonRedirect())
     defer { stream.task.cancel() }
@@ -99,6 +99,38 @@ public actor DaemonAPI {
     let result = try decoder.decode(RecoverableWorkExport.self, from: data)
     guard result.receipt == receipt else { throw URLError(.badServerResponse) }
     return result
+  }
+
+  public func reviewIndependentRecovery(_ id: String, draft: IndependentRecoveryReviewRequest, actorScope: String) async throws -> IndependentRecoveryReview {
+    let result: IndependentRecoveryReview = try await request("POST", try recoverableWorkPath(id) + "/new-task/review",
+      body: encode(draft), timeout: 40, delegate: RefuseDaemonRedirect(), expectedRecoveryActor: actorScope)
+    try result.validate(podId: id, request: draft)
+    return result
+  }
+
+  public func confirmIndependentRecovery(_ id: String, decision: IndependentRecoveryDecision, actorScope: String,
+    beforeSend: @escaping @MainActor @Sendable () throws -> Void) async throws -> IndependentRecoveryLaunchReceipt {
+    let result: IndependentRecoveryLaunchReceipt = try await request("POST", try recoverableWorkPath(id) + "/new-task/confirm",
+      body: encode(decision), timeout: 40, delegate: RetainedCleanupTransportDelegate(), beforeSend: beforeSend,
+      expectedRecoveryActor: actorScope)
+    try result.validate(original: id, decision: decision)
+    return result
+  }
+
+  public func observeIndependentRecovery(_ id: String, decision: IndependentRecoveryDecision, actorScope: String) async throws -> IndependentRecoveryLaunchReceipt {
+    guard UUID(uuidString: decision.requestId) != nil else { throw URLError(.badURL) }
+    let result: IndependentRecoveryLaunchReceipt = try await request("GET", try recoverableWorkPath(id) + "/new-task/requests/" + decision.requestId,
+      delegate: RefuseDaemonRedirect(), expectedRecoveryActor: actorScope)
+    try result.validate(original: id, decision: decision)
+    return result
+  }
+
+  private func recoveryAuthorization(_ expected: String?) async throws -> String {
+    let auth = try await authorizationHeader()
+    if let expected, IndependentRecoveryActor.scope(token: auth) != expected {
+      throw DaemonError.unauthorized("The signed-in operator changed. Open a new recovery review.")
+    }
+    return auth
   }
 
   private func recoverableWorkPath(_ id: String) throws -> String {
@@ -1780,13 +1812,14 @@ public actor DaemonAPI {
     contentType: String = "application/json",
     recoveryForkRejection: (podId: String, request: RecoveryForkRequest)? = nil,
     delegate: (any URLSessionTaskDelegate)? = nil,
-    beforeSend: (@MainActor @Sendable () throws -> Void)? = nil
+    beforeSend: (@MainActor @Sendable () throws -> Void)? = nil,
+    expectedRecoveryActor: String? = nil
   ) async throws -> T {
     let url = try makeRequestURL(path, query: query)
 
     var req = URLRequest(url: url)
     req.httpMethod = method
-    req.setValue(try await authorizationHeader(), forHTTPHeaderField: "Authorization")
+    req.setValue(try await recoveryAuthorization(expectedRecoveryActor), forHTTPHeaderField: "Authorization")
     req.setValue("application/json", forHTTPHeaderField: "Accept")
     req.timeoutInterval = timeout
 

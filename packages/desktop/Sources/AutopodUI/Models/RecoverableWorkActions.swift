@@ -19,6 +19,8 @@ public struct RecoverableWorkActions: Sendable {
     self.download = download
   }
 
+  public var newTask: IndependentRecoveryActions?
+
   public static let unavailable = Self(scope: "unavailable", isCurrent: { true },
     discover: { _ in throw DaemonError.serverError(503, "Independent recovery requires a compatible daemon and explicit repository export permission.") },
     prepare: { _, _ in throw URLError(.unsupportedURL) }, download: { _, _ in throw URLError(.unsupportedURL) })

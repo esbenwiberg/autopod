@@ -44,14 +44,27 @@ public final class ActionHandler {
   private let replySource: PodStore.Source?
   private let ownership: PodStore.Ownership?
   private let journalRoot: URL?
+  private let recoveryActorScope: String?
+  private let currentRecoveryActor: @MainActor @Sendable () -> String?
 
-  public init(api: DaemonAPI, podStore: PodStore, profileStore: ProfileStore, journalRoot: URL? = nil) {
+  public init(api: DaemonAPI, podStore: PodStore, profileStore: ProfileStore, journalRoot: URL? = nil,
+    recoveryActorScope: String? = nil, currentRecoveryActor: @escaping @MainActor @Sendable () -> String? = { nil }) {
     self.api = api
     self.podStore = podStore
     self.profileStore = profileStore
     self.ownership = podStore.ownership(for: api)
     self.replySource = podStore.ownership(for: api) == nil ? nil : podStore.retainedSource
     self.journalRoot = journalRoot
+    self.recoveryActorScope = recoveryActorScope
+    self.currentRecoveryActor = currentRecoveryActor
+  }
+
+  private var recoveryIsCurrent: Bool {
+    podStore.isCurrent(ownership) && currentRecoveryActor() == recoveryActorScope
+  }
+
+  private func requireRecoveryActor() throws {
+    guard recoveryIsCurrent else { throw DaemonError.unauthorized("The daemon or signed-in operator changed.") }
   }
 
   private func requireCurrent() throws {
@@ -243,18 +256,39 @@ public final class ActionHandler {
       return try await self.perform { try await self.api.cancelSavedWorkDraftPreparation(id, body: request) }
     }
     result.recoverableWork = RecoverableWorkActions(scope: replyContextID.uuidString,
-      isCurrent: { [weak self] in
-        guard let self else { return false }; return self.podStore.isCurrent(self.ownership)
-      }, discover: { [weak self] id in
+      isCurrent: { [weak self] in self?.recoveryIsCurrent == true },
+      discover: { [weak self] id in
         guard let self else { throw URLError(.notConnectedToInternet) }
-        return try await self.perform { try await self.api.discoverRecoverableWork(id) }
+        try self.requireRecoveryActor()
+        return try await self.perform { try await self.api.discoverRecoverableWork(id, actorScope: self.recoveryActorScope) }
       }, prepare: { [weak self] id, request in
         guard let self else { throw URLError(.notConnectedToInternet) }
-        return try await self.perform { try await self.api.prepareRecoverableWork(id, body: request) }
+        try self.requireRecoveryActor()
+        return try await self.perform { try await self.api.prepareRecoverableWork(id, body: request, actorScope: self.recoveryActorScope) }
       }, download: { [weak self] id, receipt in
         guard let self else { throw URLError(.notConnectedToInternet) }
-        return try await self.perform { try await self.api.downloadRecoverableWork(id, receipt: receipt) }
+        try self.requireRecoveryActor()
+        return try await self.perform { try await self.api.downloadRecoverableWork(id, receipt: receipt, actorScope: self.recoveryActorScope) }
       })
+    if let actor = recoveryActorScope, let connection = replySource?.connectionID {
+      result.recoverableWork.newTask = IndependentRecoveryActions(
+        journalScope: "\(connection.uuidString):\(actor):\(api.baseURL.absoluteString)",
+        journalDirectory: journalRoot?.appendingPathComponent("independent-recovery-v1", isDirectory: true),
+        review: { [weak self] id, draft in
+          guard let self else { throw URLError(.notConnectedToInternet) }
+          try self.requireRecoveryActor()
+          return try await self.perform { try await self.api.reviewIndependentRecovery(id, draft: draft, actorScope: actor) }
+        }, confirm: { [weak self] id, decision in
+          guard let self else { throw URLError(.notConnectedToInternet) }
+          return try await self.perform {
+            try await self.api.confirmIndependentRecovery(id, decision: decision, actorScope: actor, beforeSend: self.requireRecoveryActor)
+          }
+        }, observe: { [weak self] id, decision in
+          guard let self else { throw URLError(.notConnectedToInternet) }
+          try self.requireRecoveryActor()
+          return try await self.perform { try await self.api.observeIndependentRecovery(id, decision: decision, actorScope: actor) }
+        })
+    }
     result.recoveryFork = RecoveryForkActions(scope: replyContextID.uuidString,
       draftScope: "\(replySource?.connectionID?.uuidString ?? "direct"):\(api.baseURL.absoluteString)",
       journalDirectory: journalRoot?.appendingPathComponent("recovery-fork", isDirectory: true),

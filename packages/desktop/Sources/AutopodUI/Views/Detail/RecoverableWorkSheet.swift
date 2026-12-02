@@ -41,8 +41,12 @@ struct RecoverableWorkSheet: View {
       Divider()
       ScrollView {
         VStack(alignment: .leading, spacing: 16) {
+          if actions.isCurrent() {
           RecoverySectionTitle(title: "Save an independent copy", subtitle: "This does not restart the worker, rerun checks, or release resources.")
           RecoveryStatusCard(title: "Original task: \(pod.status.label)", symbol: "lock.shield", detail: originalDetail)
+          if pod.costUsd > 0 {
+            Text("Original recorded cost: USD \(pod.costUsd, specifier: "%.2f"). Not a final bill or a budget for this new task.").font(.caption)
+          }
           if let note = pod.executionRecoveryNote {
             Text(note).font(.callout)
           }
@@ -95,8 +99,14 @@ struct RecoverableWorkSheet: View {
                 Text("Attachment \(item.index + 1) omitted: \(item.reason)").font(.callout)
               }
             }
-            RecoveryNotice(title: "New task unavailable", message: discovery.launchBlocker)
-              .accessibilityIdentifier("recover-work-launch-unavailable")
+            if discovery.launchAvailable == true, let newTask = actions.newTask {
+              IndependentRecoverySection(podId: pod.id, candidate: choice, actions: newTask,
+                isCurrent: actions.isCurrent)
+            } else {
+              RecoveryNotice(title: "New task unavailable", message: discovery.launchBlocker.isEmpty
+                ? "No current signed-in operator and connection scope is available." : discovery.launchBlocker)
+                .accessibilityIdentifier("recover-work-launch-unavailable")
+            }
           }
           if let error {
             RecoveryNotice(title: "Recovery unavailable", message: error)
@@ -106,14 +116,18 @@ struct RecoverableWorkSheet: View {
             Label("Verified and saved to \(saved.path)", systemImage: "checkmark.circle")
               .textSelection(.enabled).accessibilityIdentifier("recover-work-saved")
           }
+          } else {
+            RecoveryNotice(title: "Recovery review invalidated", message: "The daemon connection or signed-in operator changed. Reopen recovery.")
+              .accessibilityIdentifier("recover-work-invalidated")
+          }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(20)
       }
       Divider()
       HStack {
-        Button("Refresh choices", action: load).disabled(busy)
+        Button("Refresh choices", action: load).disabled(busy || !actions.isCurrent())
         Spacer()
         if busy { ProgressView().controlSize(.small).accessibilityLabel("Checking saved work") }
-        if let choice, choice.blocker == nil, saved == nil {
+        if actions.isCurrent(), let choice, choice.blocker == nil, saved == nil {
           if summary != nil {
             Button("Save to this Mac…", action: selectFolder).buttonStyle(.borderedProminent)
               .disabled(busy).accessibilityIdentifier("recover-work-save")
@@ -126,6 +140,9 @@ struct RecoverableWorkSheet: View {
     }.frame(minWidth: 430, idealWidth: 640, minHeight: 450, idealHeight: 630)
       .tint(DesktopTheme.accent).background(DesktopTheme.canvas)
       .onAppear(perform: load).onDisappear { work?.cancel() }
+      .onChange(of: actions.isCurrent()) { _, current in
+        if !current { work?.cancel(); discovery = nil; selected = nil; resetReview() }
+      }
   }
 
   private var originalDetail: String {
@@ -133,9 +150,9 @@ struct RecoverableWorkSheet: View {
       return "Existing recovery, approval and custody remain with this task. A saved copy does not prove that the original stopped or passed checks."
     }
     if owner.needsIntegration {
-      return "Retained request \(owner.requestId) still owns recovery. No checks queued: the prepared candidate does not include the pinned base. Resolve that in the existing retained recovery, not here."
+      return "Retained request \(owner.requestId) recorded a candidate that did not include the pinned base for checks. Inspect the existing recovery for its current operation and check status."
     }
-    return "Retained request \(owner.requestId) still owns recovery. Observe or continue it under Recovery options. Saving here does not change it."
+    return "Latest retained request: \(owner.requestId). This record does not establish current worker or recovery ownership. Existing recovery and custody are unchanged."
   }
   private func identity(_ label: String, _ hash: String) -> some View {
     VStack(alignment: .leading, spacing: 2) {

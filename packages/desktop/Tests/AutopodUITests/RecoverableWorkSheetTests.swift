@@ -1,12 +1,13 @@
 import AppKit
 import AutopodClient
 import Foundation
+import Observation
 import SwiftUI
 import Testing
 @testable import AutopodUI
 
 @MainActor @Suite(.serialized) struct RecoverableWorkSheetTests {
-  @Test(arguments: ["thoughtful", "envious", "distant", "denied"])
+  @Test(arguments: ["thoughtful", "envious", "distant", "denied", "actorChanged"])
   func opensNarrowNativeSheetWithoutPreparingUntilOperatorSelects(scenario: String) async throws {
     let fixture = RecoverableWorkUIFixture(scenario)
     let pod = Pod(id: "original", status: scenario == "distant" ? .failed : .reviewRequired,
@@ -53,6 +54,13 @@ import Testing
       _ = found.value(forKey: "accessibilityPerformPress")
       let prepare = try #require(try await waitFor("recover-work-prepare"))
       #expect(fixture.prepared.isEmpty)
+      if scenario == "actorChanged" {
+        fixture.current = false
+        _ = try #require(try await waitFor("recover-work-invalidated"))
+        #expect(element("recover-work-prepare") == nil && element(stateID) == nil)
+        #expect(fixture.prepared.isEmpty && fixture.downloadCount == 0)
+        return
+      }
       _ = prepare.value(forKey: "accessibilityPerformPress")
       _ = try #require(try await waitFor("recover-work-unavailable"))
       #expect(fixture.prepared.count == 1 && fixture.prepared.first?.candidateId == choice)
@@ -61,14 +69,15 @@ import Testing
   }
 }
 
-@MainActor private final class RecoverableWorkUIFixture {
+@MainActor @Observable private final class RecoverableWorkUIFixture {
+  var current = true
   let scenario: String
   var discoveryCount = 0
   var prepared: [RecoverableWorkPreparation] = []
   var downloadCount = 0
   init(_ scenario: String) { self.scenario = scenario }
   var actions: RecoverableWorkActions {
-    RecoverableWorkActions(scope: "fixture", isCurrent: { true }, discover: { _ in
+    RecoverableWorkActions(scope: "fixture", isCurrent: { self.current }, discover: { _ in
       self.discoveryCount += 1
       if self.scenario == "denied" { throw DaemonError.serverError(403, "No export grant") }
       let distant = self.scenario == "distant"
