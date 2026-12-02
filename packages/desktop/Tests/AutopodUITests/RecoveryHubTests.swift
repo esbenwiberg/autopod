@@ -6,7 +6,8 @@ import Testing
 @testable import AutopodUI
 
 @MainActor @Suite(.serialized) struct RecoveryHubTests {
-  @Test func monitorOptionSelectsWithoutSubmittingAndSendsExactText() async throws {
+  @Test(arguments: [420.0, 960.0])
+  func monitorOptionSelectsWithoutSubmittingAndSendsExactText(width: Double) async throws {
     let option = String(repeating: "A paragraph of instructions. ", count: 8) + "\n" + String(repeating: "x", count: 75)
     var pod = MockData.awaitingInput
     pod.escalationId = "decision"; pod.escalationOptions = [option]; pod.escalationType = nil
@@ -18,34 +19,172 @@ import Testing
     }, edit: { _, _, text in draft = text }, submit: { _, _ in
       submissions.append(draft); return Task { .unconfirmed }
     })
-    let host = LaunchComposerHost(OverviewTab(pod: pod, events: [], actions: actions), width: 420)
+    pod.artifactsPath = "/fixture/artifacts"
+    let compact = width < 700
+    let host = LaunchComposerHost(OverviewTab(pod: pod, events: [], actions: actions), width: width,
+      height: compact ? 240 : 740)
     defer { host.close() }
-    try await host.wait { host.has("overview-actions") }
-    #expect(host.containsText("Run summary · 1 of 3"))
-    #expect(!host.containsText("Open Readiness") && !host.containsText("Delete…"))
-    try host.press("overview-actions")
-    try await host.wait {
-      guard let content = host.window.attachedSheet?.contentView else { return false }
-      return !host.matches("monitor-review-question", in: content).isEmpty
+    try await host.wait { host.has("monitor-review-question") }
+    #expect(host.containsText("Decision needed"))
+    let cta = try #require(host.accessibilityFrame("monitor-review-question"))
+    let pane = host.window.convertToScreen(host.hosting.convert(host.hosting.bounds, to: nil))
+    #expect(pane.contains(cta))
+    if compact {
+      #expect(host.has("overview-open-panel"))
+      try host.press("overview-next")
+      try await host.wait { host.containsText("Details · 2 of 3") }
+      #expect(host.has("monitor-review-question"))
     }
-    let actionsSheet = try #require(host.window.attachedSheet)
-    let actionsContent = try #require(actionsSheet.contentView)
     for cancel in [true, false] {
-      try host.press("monitor-review-question", in: actionsContent)
-      try await host.wait { actionsSheet.attachedSheet != nil }
-      let sheet = try #require(actionsSheet.attachedSheet?.contentView)
-      func button(_ label: String) -> NSObject? {
-        hubNodes(sheet).first { hubValue($0, "accessibilityLabel") as? String == label && $0.responds(to: NSSelectorFromString("accessibilityPerformPress")) }
-      }
+      try host.press("monitor-review-question")
+      try await host.wait { host.window.attachedSheet != nil }
+      let window = try #require(host.window.attachedSheet)
+      let sheet = try #require(window.contentView)
+      #expect(window.attachedSheet == nil)
+      #expect(!host.containsText("Run actions & resources", in: sheet))
+      func button(_ label: String) -> NSObject? { hubButton(label, in: sheet) }
       try await host.wait { button(option) != nil }
       #expect(hubValue(try #require(button("Send reply")), "accessibilityEnabled") as? Bool == false)
       _ = hubValue(try #require(button(option)), "accessibilityPerformPress")
       try await host.wait { button("Send reply").map { hubValue($0, "accessibilityEnabled") as? Bool == true } == true }
       #expect(submissions.isEmpty)
       _ = hubValue(try #require(button(cancel ? "Cancel" : "Send reply")), "accessibilityPerformPress")
-      if cancel { try await host.wait { actionsSheet.attachedSheet == nil }; #expect(submissions.isEmpty) }
+      if cancel {
+        try await host.wait { host.window.attachedSheet == nil }
+        #expect(submissions.isEmpty && draft.isEmpty)
+        try host.press("overview-actions")
+        try await host.wait {
+          host.window.attachedSheet?.contentView.map { host.containsText("Run actions & resources", in: $0) } == true
+        }
+        let overflow = try #require(host.window.attachedSheet?.contentView)
+        #expect(host.matches("monitor-review-question", in: overflow).isEmpty)
+        _ = hubValue(try #require(hubButton("Done", in: overflow)), "accessibilityPerformPress")
+        try await host.wait { host.window.attachedSheet == nil }
+      }
     }
     #expect(submissions == [option])
+  }
+
+  @Test(arguments: ["running", "approval", "delivery", "credential", "no-question"])
+  func monitorQuestionButtonExcludesOtherStates(scenario: String) async throws {
+    var pod = MockData.awaitingInput
+    pod.escalationId = "fixture"
+    pod.escalationType = "ask_human"
+    switch scenario {
+    case "running": pod.status = .running
+    case "approval": pod.escalationType = "action_approval"
+    case "delivery":
+      pod.linkedSessionId = "original"
+      pod.latestActivity = "Validated fix could not be pushed"
+      #expect(pod.isFixDeliveryFailure)
+    case "credential": pod.escalationType = "request_credential"
+    default:
+      pod.escalationId = nil
+      pod.escalationType = nil
+      pod.escalationQuestion = nil
+    }
+    let host = LaunchComposerHost(OverviewTab(pod: pod, events: []), width: 420, height: 420)
+    defer { host.close() }
+    try await host.wait { host.has("overview-panel-position") }
+    #expect(!host.has("monitor-review-question"))
+    if scenario == "approval" {
+      try host.press("overview-actions")
+      try await host.wait {
+        guard let sheet = host.window.attachedSheet?.contentView else { return false }
+        return !host.matches("decision-overview-approve", in: sheet).isEmpty
+          && !host.matches("decision-overview-reject", in: sheet).isEmpty
+      }
+    } else if scenario == "no-question" {
+      try host.press("overview-actions")
+      try await host.wait {
+        guard let sheet = host.window.attachedSheet?.contentView else { return false }
+        return hubButton("Review and respond…", in: sheet) != nil
+      }
+      let actionsSheet = try #require(host.window.attachedSheet)
+      let actionsView = try #require(actionsSheet.contentView)
+      let review = try #require(hubButton("Review and respond…", in: actionsView))
+      _ = hubValue(review, "accessibilityPerformPress")
+      try await host.wait {
+        guard let reply = actionsSheet.attachedSheet?.contentView else { return false }
+        return !host.matches("decision-refresh-question", in: reply).isEmpty
+      }
+      let reply = try #require(actionsSheet.attachedSheet?.contentView)
+      let send = try #require(hubButton("Send reply", in: reply))
+      #expect(hubValue(send, "accessibilityEnabled") as? Bool == false)
+    }
+  }
+
+  @Test(arguments: [false, true])
+  func monitorReplySheetFitsOrdinaryCopyAndScrollsLongCopy(overflow: Bool) async throws {
+    var pod = MockData.awaitingInput
+    pod.escalationId = "fixture"
+    pod.escalationType = "ask_human"
+    pod.escalationQuestion = """
+      For fixture-worker, should the overnight feature remain on hold, or can you identify an existing approved gateway cutoff and owner reconnect mechanism to qualify?
+
+      Recommendation: Hold the feature and preserve the current retention policy. Resume when the model gateway owner can identify a supported process-independent expiry and a same-original reconnect under current permissions.
+      """
+    if overflow {
+      pod.escalationQuestion? += String(repeating: "\n\n**Supporting detail.** Preserve the current retention policy under the existing permissions.", count: 16)
+    }
+    let options = [
+      "Hold the overnight feature and retain current behavior.",
+      "Resume when the model gateway owner identifies an approved cutoff and a supported same-original reconnect mechanism under current permissions."
+    ]
+    pod.escalationOptions = options
+    var actions = PodActions.preview
+    actions.decisionReply = DecisionReplyActions(snapshot: { _, _ in
+      var snapshot = DecisionReplySnapshot()
+      snapshot.canEdit = true
+      snapshot.canSubmit = true
+      return snapshot
+    })
+    let host = LaunchComposerHost(OverviewTab(pod: pod, events: [], actions: actions), width: 800, height: 550)
+    defer { host.close() }
+    try await host.wait { host.has("monitor-review-question") }
+    try host.press("monitor-review-question")
+    try await host.wait {
+      guard let view = host.window.attachedSheet?.contentView else { return false }
+      return hubButton("Send reply", in: view) != nil
+    }
+    let sheet = try #require(host.window.attachedSheet)
+    defer { host.window.endSheet(sheet) }
+    let view = try #require(sheet.contentView)
+    sheet.layoutIfNeeded()
+    view.layoutSubtreeIfNeeded()
+    let scroll = try #require(hubScrollViews(view).first { $0.documentView != nil })
+    let document = try #require(scroll.documentView)
+    let viewport = sheet.convertToScreen(scroll.contentView.convert(scroll.contentView.bounds, to: nil))
+    let bounds = sheet.convertToScreen(view.convert(view.bounds, to: nil))
+    func frame(_ label: String) throws -> NSRect {
+      let button = try #require(hubButton(label, in: view))
+      return try #require(hubValue(button, "accessibilityFrame") as? NSValue).rectValue
+    }
+    let cancel = try frame("Cancel"), send = try frame("Send reply")
+    #expect(bounds.contains(cancel) && bounds.contains(send))
+    #expect(send.maxY <= viewport.minY + 1)
+    #expect((document.bounds.height > viewport.height + 1) == overflow)
+    if let directory = ProcessInfo.processInfo.environment["AUTOPOD_OVERVIEW_RENDER_DIR"] {
+      let url = URL(fileURLWithPath: directory, isDirectory: true)
+      try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+      let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+      view.cacheDisplay(in: view.bounds, to: bitmap)
+      let name = overflow ? "overview-reply-overflow.png" : "overview-reply-normal.png"
+      try #require(bitmap.representation(using: .png, properties: [:])).write(to: url.appendingPathComponent(name))
+    }
+    for label in options + ["Write a different reply…"] {
+      if overflow {
+        let initial = try frame(label)
+        document.scrollToVisible(document.convert(sheet.convertFromScreen(initial), from: nil))
+        scroll.reflectScrolledClipView(scroll.contentView)
+      }
+      try await host.wait {
+        view.layoutSubtreeIfNeeded()
+        return (try? frame(label)).map { viewport.insetBy(dx: -1, dy: -1).contains($0) } == true
+      }
+    }
+    #expect(try frame("Cancel") == cancel)
+    #expect(try frame("Send reply") == send)
   }
 
   @Test func inspectionExplainsUnknownsWithoutMutating() async throws {
@@ -503,6 +642,12 @@ import Testing
 @MainActor private func hubGoal(_ route: String, in view: NSView) -> NSObject? {
   hubNodes(view).first { hubValue($0, "accessibilityIdentifier") as? String == "recovery-route-\(route)"
     && $0.responds(to: NSSelectorFromString("accessibilityPerformPress")) }
+}
+@MainActor private func hubButton(_ label: String, in view: NSView) -> NSObject? {
+  hubNodes(view).first {
+    hubValue($0, "accessibilityLabel") as? String == label
+      && $0.responds(to: NSSelectorFromString("accessibilityPerformPress"))
+  }
 }
 @MainActor private func hubValue(_ node: NSObject, _ key: String) -> Any? {
   let getter = key == "accessibilityEnabled" ? "isAccessibilityEnabled" : key
