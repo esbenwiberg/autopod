@@ -242,6 +242,19 @@ public final class ActionHandler {
       guard let self else { throw URLError(.notConnectedToInternet) }
       return try await self.perform { try await self.api.cancelSavedWorkDraftPreparation(id, body: request) }
     }
+    result.recoverableWork = RecoverableWorkActions(scope: replyContextID.uuidString,
+      isCurrent: { [weak self] in
+        guard let self else { return false }; return self.podStore.isCurrent(self.ownership)
+      }, discover: { [weak self] id in
+        guard let self else { throw URLError(.notConnectedToInternet) }
+        return try await self.perform { try await self.api.discoverRecoverableWork(id) }
+      }, prepare: { [weak self] id, request in
+        guard let self else { throw URLError(.notConnectedToInternet) }
+        return try await self.perform { try await self.api.prepareRecoverableWork(id, body: request) }
+      }, download: { [weak self] id, receipt in
+        guard let self else { throw URLError(.notConnectedToInternet) }
+        return try await self.perform { try await self.api.downloadRecoverableWork(id, receipt: receipt) }
+      })
     result.recoveryFork = RecoveryForkActions(scope: replyContextID.uuidString,
       draftScope: "\(replySource?.connectionID?.uuidString ?? "direct"):\(api.baseURL.absoluteString)",
       journalDirectory: journalRoot?.appendingPathComponent("recovery-fork", isDirectory: true),

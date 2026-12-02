@@ -58,6 +58,54 @@ public actor DaemonAPI {
     try await request("POST", "/pods/\(id)/sandbox-recovery", body: encode(body), timeout: 180)
   }
 
+  // MARK: - Independent, inert work recovery (no compute)
+
+  public func discoverRecoverableWork(_ id: String) async throws -> RecoverableWorkDiscovery {
+    let result: RecoverableWorkDiscovery = try await request("GET", try recoverableWorkPath(id), timeout: 40,
+      delegate: RefuseDaemonRedirect())
+    try result.validate(podId: id)
+    return result
+  }
+
+  public func prepareRecoverableWork(_ id: String, body: RecoverableWorkPreparation) async throws -> RecoverableWorkReceipt {
+    let result: RecoverableWorkReceipt = try await request("POST", try recoverableWorkPath(id) + "/prepare",
+      body: encode(body), timeout: 40, delegate: RefuseDaemonRedirect())
+    try result.validate(podId: id, request: body)
+    return result
+  }
+
+  public func downloadRecoverableWork(_ id: String, receipt: RecoverableWorkReceipt) async throws -> RecoverableWorkExport {
+    guard receipt.podId == id, UUID(uuidString: receipt.id) != nil else { throw URLError(.badServerResponse) }
+    let endpoint = try recoverableWorkPath(id) + "/exports/" + receipt.id
+    var req = URLRequest(url: try makeRequestURL(endpoint), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 40)
+    req.setValue("application/json", forHTTPHeaderField: "Accept")
+    req.setValue(try await authorizationHeader(), forHTTPHeaderField: "Authorization")
+    try Task.checkCancellation()
+    let (stream, response) = try await pod.bytes(for: req, delegate: RefuseDaemonRedirect())
+    defer { stream.task.cancel() }
+    guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+    let limit = http.statusCode == 200 ? 14 * 1024 * 1024 : 16 * 1024
+    guard http.mimeType == "application/json", http.expectedContentLength <= Int64(limit) else {
+      throw URLError(.badServerResponse)
+    }
+    var data = Data()
+    for try await byte in stream {
+      guard data.count < limit else { throw URLError(.dataLengthExceedsMaximum) }
+      data.append(byte)
+    }
+    guard http.statusCode == 200 else {
+      throw DaemonError.serverError(http.statusCode, decodeErrorMessage(data) ?? "The sealed export is unavailable.")
+    }
+    let result = try decoder.decode(RecoverableWorkExport.self, from: data)
+    guard result.receipt == receipt else { throw URLError(.badServerResponse) }
+    return result
+  }
+
+  private func recoverableWorkPath(_ id: String) throws -> String {
+    guard id.range(of: #"^[a-zA-Z0-9_-]{1,128}$"#, options: .regularExpression) != nil else { throw URLError(.badURL) }
+    return "/pods/\(id)/recoverable-work"
+  }
+
   // MARK: - Source-bound continuation in a separate pod
 
   public func inspectRecoveryFork(_ id: String) async throws -> RecoveryForkInspection {
