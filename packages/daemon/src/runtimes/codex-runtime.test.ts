@@ -2,6 +2,7 @@ import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { setTimeout as realDelay } from 'node:timers/promises';
 import type {
   AgentErrorEvent,
   RuntimeEvent as AgentEvent,
@@ -2583,6 +2584,503 @@ describe('CodexRuntime', () => {
       code: 'EXEC_EXIT_UNVERIFIED',
     });
     expect(handle.kill).not.toHaveBeenCalled();
+  });
+
+  describe('sandbox task-summary observation', () => {
+    async function until(check: () => boolean) {
+      // Let actual rollout filesystem I/O settle without advancing observation time.
+      const deadline = process.hrtime.bigint() + 1_000_000_000n;
+      while (!check()) {
+        if (process.hrtime.bigint() >= deadline) throw new Error('Summary fixture did not settle');
+        await realDelay(1);
+      }
+    }
+
+    async function observe(
+      options: { resume?: boolean; discover?: boolean; pollMs?: number; idleMs?: number } = {},
+    ) {
+      const podId = 'summary-window';
+      const session = 'summary-window-thread';
+      const root = await mkdtemp(join(tmpdir(), 'autopod-codex-summary-window-'));
+      const dir = join(root, podId);
+      await mkdir(dir);
+      const rollout = join(dir, `rollout-${session}.jsonl`);
+      const jsonl = (rows: unknown[]) => `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`;
+      const timestamped = (row: object) => ({ timestamp: new Date().toISOString(), ...row });
+      const terminal = (result: string) => ({
+        type: 'event_msg',
+        payload: { type: 'task_complete', last_agent_message: result },
+      });
+      const usage = (id: string, input: number, turnId = 'current-turn') => ({
+        type: 'token_usage_record',
+        payload: {
+          thread_id: session,
+          turn_id: turnId,
+          response_id: id,
+          usage: { input_tokens: input, output_tokens: 7 },
+          turn_token_usage: { input_tokens: input, output_tokens: 7 },
+        },
+      });
+      const historical = [usage('old', 1000, 'old-turn'), terminal('Prior turn')].map((row) => ({
+        ...row,
+        timestamp: '2020-01-01T00:00:00Z',
+      }));
+      if (options.resume && !options.discover) await writeFile(rollout, jsonl(historical));
+      else if (!options.discover) await writeFile(rollout, '');
+      vi.stubEnv('AUTOPOD_CODEX_STATE_DIR', root);
+      vi.stubEnv('AUTOPOD_CODEX_SUMMARY_GRACE_MS', undefined);
+      vi.stubEnv('AUTOPOD_CODEX_ROLLOUT_POLL_MS', String(options.pollMs ?? 300_000));
+      vi.stubEnv('AUTOPOD_CODEX_SANDBOX_IDLE_RECOVERY_MS', String(options.idleMs ?? 300_000));
+      vi.stubEnv('AUTOPOD_CODEX_SUMMARY_RECOVERY_TIMEOUT_MS', '30000');
+      vi.stubEnv('AUTOPOD_CODEX_SANDBOX_FINAL_USAGE_TIMEOUT_MS', '30000');
+      vi.stubEnv('AUTOPOD_EXIT_CODE_TIMEOUT_MS', '20');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
+
+      const handle = createMockHandle();
+      const cm = createMockContainerManager(handle);
+      const summaries = createTaskSummaryEventBus();
+      const history: { reason: string; at: number }[] = [];
+      const testLogger = pino({ level: 'silent' });
+      const warnings = vi.spyOn(testLogger, 'warn').mockImplementation((entry) => {
+        if (typeof entry === 'object' && entry && 'reason' in entry)
+          history.push({ reason: String(entry.reason), at: performance.now() });
+      });
+      const repo = createMockPodRepo(options.resume ? session : null, {
+        executionTarget: 'sandbox',
+      });
+      const runtime = new CodexRuntime(testLogger, cm, repo, summaries.eventBus, {
+        requestSandboxExitReceipt: true,
+      });
+      const events: AgentEvent[] = [];
+      let settled = false;
+      let onEvent: (event: AgentEvent) => void | Promise<void> = () => {};
+      let unpause = () => {};
+      const stream = options.resume
+        ? runtime.resume(podId, 'Continue', 'container-123')
+        : runtime.spawn({
+            podId,
+            containerId: 'container-123',
+            task: 'Observe same invocation',
+            model: 'gpt-6.1-sol',
+            reasoningEffort: 'auto',
+            workDir: '/workspace',
+            env: {},
+            executionTarget: 'sandbox',
+          });
+      const run = (async () => {
+        for await (const event of stream) {
+          events.push(event);
+          await onEvent(event);
+        }
+      })().finally(() => {
+        settled = true;
+      });
+      void run.catch(() => {});
+      const stdout = handle.stdout as PassThrough;
+      const send = (row: object) => stdout.write(jsonl([row]));
+      const finish = (code = 0) =>
+        (handle as unknown as { finish(code: number): void }).finish(code);
+      const append = (...rows: object[]) => appendFile(rollout, jsonl(rows.map(timestamped)));
+      const snapshot = vi.mocked(cm.extractDirectoryFromContainer);
+      const complete = () => events.filter((event) => event.type === 'complete');
+      const fatal = () => events.filter((event) => event.type === 'error' && event.fatal);
+      const checkOneLaunch = () => {
+        expect(cm.execStreaming).toHaveBeenCalledOnce();
+        expect(repo.codexInterruptionRetries?.admit).not.toHaveBeenCalled();
+      };
+      return {
+        events,
+        history,
+        warnings,
+        snapshot,
+        rollout,
+        handle,
+        stdout,
+        send,
+        finish,
+        append,
+        complete,
+        fatal,
+        checkOneLaunch,
+        appendHistorical: () => appendFile(rollout, jsonl(historical)),
+        appendUsage: () => append(usage('a', 100)),
+        appendTerminal: () => append(terminal('Current turn')),
+        appendProof: () => append(usage('a', 100), terminal('Current turn')),
+        unrelatedProof: () => writeFile(join(dir, 'rollout-unrelated.jsonl'), jsonl(historical)),
+        async start() {
+          await summaries.whenSubscribed;
+          send({ type: 'thread.started', thread_id: session });
+          await until(() =>
+            events.some((event) => event.type === 'status' && event.sessionId === session),
+          );
+          summaries.emitTaskSummary(podId);
+          await vi.advanceTimersByTimeAsync(0);
+        },
+        async at(ms: number) {
+          await vi.advanceTimersByTimeAsync(ms - performance.now());
+        },
+        toolRow(id: string) {
+          return timestamped({
+            type: 'item.completed',
+            item: { type: 'command_execution', id, aggregated_output: 'Synthetic tool result' },
+          });
+        },
+        async tool(id: string) {
+          send(this.toolRow(id));
+          await until(
+            () =>
+              fatal().length > 0 ||
+              events.some((event) => event.type === 'tool_use' && event.input.call_id === id),
+          );
+          expect(fatal()).toEqual([]);
+        },
+        holdOnStatus() {
+          const gate = new Promise<void>((resolve) => {
+            unpause = resolve;
+          });
+          onEvent = (event) =>
+            event.type === 'status' && event.message === 'Warning: hold' ? gate : undefined;
+          send({ type: 'event_msg', payload: { type: 'warning', message: 'hold' } });
+          return () => unpause();
+        },
+        onEvent(fn: typeof onEvent) {
+          onEvent = fn;
+        },
+        async done() {
+          await until(() => settled);
+          await run;
+          checkOneLaunch();
+        },
+        stop: () => runtime.suspend(podId),
+        async dispose() {
+          unpause();
+          finish();
+          await runtime.suspend(podId).catch(() => {});
+          stdout.destroy();
+          handle.stderr.destroy();
+          vi.useRealTimers();
+          vi.unstubAllEnvs();
+          await rm(root, { recursive: true, force: true });
+        },
+      };
+    }
+
+    it.each([
+      { toolsAt: [31_000, 34_000], proofAt: 42_000, name: 'incident shape' },
+      { toolsAt: [34_000, 59_000, 83_000], proofAt: 105_000, name: 'quiet extensions' },
+    ])('accepts delayed native proof on the same invocation ($name)', async ({
+      toolsAt,
+      proofAt,
+    }) => {
+      const f = await observe();
+      try {
+        await f.start();
+        for (const ms of toolsAt) {
+          await f.at(ms);
+          expect(f.fatal()).toEqual([]);
+          expect(f.history).toEqual([]);
+          await f.tool(`tool-${ms}`);
+        }
+        await f.at(proofAt);
+        expect(f.complete()).toEqual([]);
+        await f.appendProof();
+        f.send({ type: 'turn.completed', usage: { input_tokens: 100, output_tokens: 7 } });
+        f.finish();
+        await f.done();
+        expect(f.fatal()).toEqual([]);
+        expect(f.history).toEqual([]);
+        expect(f.complete()).toEqual([
+          expect.objectContaining({ totalInputTokens: 100, totalOutputTokens: 7 }),
+        ]);
+        expect(f.handle.kill).not.toHaveBeenCalled();
+      } finally {
+        await f.dispose();
+      }
+    });
+
+    it.each([
+      { repeated: true, deadline: 60_000 },
+      { repeated: false, deadline: 64_000 },
+    ])('settles at the quiet deadline, not at every status or duplicate ($deadline ms)', async ({
+      repeated,
+      deadline,
+    }) => {
+      const f = await observe();
+      try {
+        await f.start();
+        const duplicate = f.toolRow('duplicate');
+        if (repeated) f.send(duplicate);
+        for (const ms of [10_000, 20_000, 34_000, 45_000, 59_000]) {
+          await f.at(ms);
+          f.send({ type: 'event_msg', payload: { type: 'warning', message: `Status ${ms}` } });
+          if (repeated) f.send(duplicate);
+          if (!repeated && ms === 34_000) await f.tool('meaningful');
+        }
+        await f.at(deadline - 1);
+        expect(f.history).toEqual([]);
+        await f.at(deadline);
+        await f.done();
+        expect(f.history).toEqual([{ reason: 'quiet', at: deadline }]);
+        expect(f.complete()).toEqual([]);
+        expect(f.fatal()).toEqual([
+          expect.objectContaining({
+            message: expect.stringContaining('no terminal completion proof'),
+          }),
+        ]);
+        expect(f.events.filter((event) => event.type === 'tool_use')).toHaveLength(1);
+      } finally {
+        await f.dispose();
+      }
+    });
+
+    it('checks the hard deadline even when a busy stdout outruns the summary timer', async () => {
+      const f = await observe();
+      try {
+        await f.start();
+        for (const ms of [25_000, 50_000, 75_000, 100_000, 119_000]) {
+          await f.at(ms);
+          await f.tool(`busy-${ms}`);
+        }
+        expect(f.history).toEqual([]);
+        // Simulate elapsed monotonic time while the timer callback cannot run.
+        f.onEvent((event) => {
+          if (event.type === 'tool_use' && event.input.call_id === 'cross')
+            vi.spyOn(performance, 'now').mockReturnValue(120_000);
+        });
+        f.send(f.toolRow('cross'));
+        for (let i = 0; i < 80; i++) f.send(f.toolRow(`chatter-${i}`));
+        await f.done();
+        expect(f.history).toEqual([{ reason: 'hard', at: 120_000 }]);
+        expect(f.complete()).toEqual([]);
+        expect(f.fatal()).toHaveLength(1);
+        expect(
+          f.events.some(
+            (event) => event.type === 'tool_use' && event.input.call_id === 'chatter-79',
+          ),
+        ).toBe(false);
+      } finally {
+        await f.dispose();
+      }
+    });
+
+    it('delivers a prefetched rollout terminal even if the final read sees no new bytes', async () => {
+      const f = await observe({ pollMs: 59_000 });
+      try {
+        await f.start();
+        await f.at(58_000);
+        const release = f.holdOnStatus();
+        await until(() =>
+          f.events.some((event) => event.type === 'status' && event.message === 'Warning: hold'),
+        );
+        // The malformed fixture sentinel tells us the poller has already taken
+        // the delta. Its first usable event is usage, not the terminal behind it.
+        await appendFile(f.rollout, 'poll-read-barrier\n');
+        await f.appendProof();
+        await f.at(59_000);
+        await until(() =>
+          f.warnings.mock.calls.some(([entry]) =>
+            JSON.stringify(entry).includes('poll-read-barrier'),
+          ),
+        );
+        await f.at(60_000);
+        release();
+        await until(() => f.complete().length > 0);
+        f.finish();
+        await f.done();
+        expect(f.history).toEqual([{ reason: 'quiet', at: 60_000 }]);
+        expect(f.fatal()).toEqual([]);
+        expect(f.complete()).toEqual([
+          expect.objectContaining({
+            result: 'Current turn',
+            totalInputTokens: 100,
+            totalOutputTokens: 7,
+          }),
+        ]);
+      } finally {
+        await f.dispose();
+      }
+    });
+
+    it.each([
+      false,
+      true,
+    ])('defers to an in-flight stdout native proof read (mirror catches up: %s)', async (proof) => {
+      const f = await observe();
+      try {
+        await f.start();
+        await f.at(59_000);
+        await f.appendUsage();
+        f.send({ type: 'turn.completed', usage: { input_tokens: 100, output_tokens: 7 } });
+        await until(() => f.snapshot.mock.calls.length > 0);
+        await f.at(60_000);
+        await until(() => f.history.length === 1);
+        expect(f.history).toEqual([{ reason: 'quiet', at: 60_000 }]);
+        expect(f.fatal()).toEqual([]);
+        if (proof) {
+          await f.appendTerminal();
+          f.finish();
+          await f.at(61_000);
+        } else {
+          // The original final-usage timeout remains authoritative, not a
+          // fresh 30s window starting at the summary observation deadline.
+          for (let ms = 89_050; ms <= 89_500 && f.fatal().length === 0; ms += 50) {
+            await f.at(ms);
+            await realDelay(1);
+          }
+        }
+        await f.done();
+        if (proof) {
+          expect(f.fatal()).toEqual([]);
+          expect(f.complete()).toEqual([
+            expect.objectContaining({ totalInputTokens: 100, totalOutputTokens: 7 }),
+          ]);
+        } else {
+          expect(f.complete()).toEqual([]);
+          expect(f.fatal()).toEqual([
+            expect.objectContaining({
+              codexFinalProofRefusal: 'missing_terminal',
+              usageIncomplete: true,
+            }),
+          ]);
+        }
+      } finally {
+        await f.dispose();
+      }
+    });
+
+    it('counts unique idle-rollout file activity, not the snapshot itself', async () => {
+      const f = await observe({ idleMs: 34_000 });
+      try {
+        f.snapshot.mockImplementationOnce(async () => {
+          await f.append({
+            type: 'item.completed',
+            item: { type: 'file_change', changes: [{ path: 'example.ts', kind: 'update' }] },
+          });
+        });
+        await f.start();
+        await f.at(34_000);
+        await until(() => f.events.some((event) => event.type === 'file_change'));
+        await f.at(63_999);
+        expect(f.history).toEqual([]);
+        await f.at(64_000);
+        await f.done();
+        expect(f.history).toEqual([{ reason: 'quiet', at: 64_000 }]);
+        expect(f.fatal()).toHaveLength(1);
+        expect(f.complete()).toEqual([]);
+      } finally {
+        await f.dispose();
+      }
+    });
+
+    it('bounds the final snapshot independently of the observation deadline', async () => {
+      const f = await observe();
+      try {
+        f.snapshot.mockImplementationOnce(() => new Promise(() => {}));
+        await f.start();
+        await f.at(60_000);
+        await until(() => f.snapshot.mock.calls.length === 1);
+        await f.at(89_999);
+        expect(f.fatal()).toEqual([]);
+        await f.at(90_000);
+        await f.done();
+        expect(f.complete()).toEqual([]);
+        expect(f.fatal()).toEqual([
+          expect.objectContaining({ message: expect.stringContaining('timed out') }),
+        ]);
+        expect(f.snapshot.mock.calls[0]?.[4]?.signal?.aborted).toBe(true);
+        expect(f.snapshot).toHaveBeenCalledOnce();
+      } finally {
+        await f.dispose();
+      }
+    });
+
+    it('cancels the final sandbox snapshot on suspension without accepting late proof', async () => {
+      const f = await observe();
+      let release = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      try {
+        f.snapshot.mockImplementationOnce(async (_id, _from, _to, _excludes, options) => {
+          await held;
+          options?.assertCurrent?.();
+          await f.appendProof();
+        });
+        await f.start();
+        await f.at(60_000);
+        await until(() => f.snapshot.mock.calls.length > 0);
+        const signal = f.snapshot.mock.calls[0]?.[4]?.signal;
+        expect(signal?.aborted).toBe(false);
+        await f.stop();
+        release();
+        await f.done();
+        expect(signal?.aborted).toBe(true);
+        expect(f.complete()).toEqual([]);
+        expect(f.fatal()).toEqual([]);
+        await f.at(120_000);
+        expect(f.snapshot).toHaveBeenCalledOnce();
+      } finally {
+        release();
+        await f.dispose();
+      }
+    });
+
+    it.each([
+      false,
+      true,
+    ])('refuses stale same-thread and unrelated proof (first discovery: %s)', async (discover) => {
+      const f = await observe({ resume: true, discover });
+      try {
+        await f.start();
+        await f.unrelatedProof();
+        await f.at(34_000);
+        await f.appendHistorical();
+        await f.tool('current-activity');
+        await f.at(63_999);
+        expect(f.history).toEqual([]);
+        await f.at(64_000);
+        await f.done();
+        expect(f.history).toEqual([{ reason: 'quiet', at: 64_000 }]);
+        expect(f.fatal()).toHaveLength(1);
+        expect(f.complete()).toEqual([]);
+        expect(f.events.some((event) => event.type === 'usage')).toBe(false);
+      } finally {
+        await f.dispose();
+      }
+    });
+
+    it.each([
+      false,
+      true,
+    ])('checks EOF immediately; terminal proof cannot substitute for exit (proof: %s)', async (proof) => {
+      const f = await observe();
+      try {
+        await f.start();
+        await f.at(10_000);
+        if (proof) {
+          f.handle.exitCode = new Promise(() => {});
+          vi.mocked(f.handle.kill).mockRejectedValue(new Error('Cannot verify stop'));
+          await f.appendProof();
+          f.stdout.end();
+          await until(() => f.complete().length === 1);
+          await vi.advanceTimersByTimeAsync(21);
+        } else {
+          f.finish();
+        }
+        await f.done();
+        expect(f.history).toEqual([{ reason: 'eof', at: 10_000 }]);
+        expect(f.complete()).toHaveLength(proof ? 1 : 0);
+        expect(f.fatal()).toEqual([
+          expect.objectContaining(
+            proof
+              ? { executionTermination: 'unverified' }
+              : { message: expect.stringContaining('no terminal completion proof') },
+          ),
+        ]);
+      } finally {
+        await f.dispose();
+      }
+    });
   });
 
   describe('resume', () => {
