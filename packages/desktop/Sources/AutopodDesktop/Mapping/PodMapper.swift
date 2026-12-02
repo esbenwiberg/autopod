@@ -74,32 +74,50 @@ public enum PodMapper {
 
   // MARK: - API responses → Pod
 
-  private static func failureTitle(_ response: SessionResponse) -> String? {
-    guard let v = response.lastValidationResult, v.podId == response.id,
-          v.overall == "fail", let runningAt = response.runningAt,
-          parseDate(v.timestamp) >= parseDate(runningAt),
-          parseDate(v.timestamp) <= parseDate(response.updatedAt),
-          response.lastCommitAt.map { parseDate(v.timestamp) >= parseDate($0) } ?? true,
+  private struct ValidationBlocker {
+    let title: String
+    let context: String
+  }
+
+  private static func validationBlocker(_ response: SessionResponse, status: PodStatus) -> ValidationBlocker? {
+    guard status == .reviewRequired || status == .failed,
+          let v = response.lastValidationResult, v.podId == response.id, v.overall == "fail",
+          let started = response.runningAt.flatMap(parseTimestamp),
+          let timestamp = parseTimestamp(v.timestamp), let updated = parseTimestamp(response.updatedAt),
+          timestamp >= started, timestamp <= updated,
+          response.lastCommitAt.map({ parseTimestamp($0).map { timestamp >= $0 } ?? false }) ?? true,
           v.attempt == response.validationAttempts
-            || (v.infrastructureFailure != nil && v.attempt == response.validationAttempts + 1)
+            // The daemon restores an attempt on infrastructure failures.
+            || (v.infrastructureFailure != nil && v.attempt > 0 && v.attempt - 1 == response.validationAttempts)
     else { return nil }
+    func checks(_ title: String) -> ValidationBlocker {
+      ValidationBlocker(title: title, context: "Validation attempt \(v.attempt) · see checks")
+    }
     let labels = [
       "setup": "Setup", "lint": "Lint", "sast": "SAST", "build": "Build", "test": "Test",
       "health": "Health", "pages": "Pages", "facts": "Facts", "review": "Review"
     ]
     if let failure = v.infrastructureFailure {
-      guard let phase = labels[failure.phase] else { return nil }
-      if failure.execution?.cause == "timeout" { return "\(phase) timed out" }
+      let phase = labels[failure.phase] ?? "Validation"
+      if failure.code == "EXEC_EXIT_UNVERIFIED" && failure.execution?.observedExitCode == nil {
+        return ValidationBlocker(title: "\(phase) command exit unverified", context: "Inspect recovery before retrying.")
+      }
+      if ["EXEC_EXIT_UNVERIFIED", "CONTINUATION_OUTCOME_UNVERIFIED",
+          "AZURE_SANDBOX_EXEC_INVALID_RESPONSE", "VALIDATION_ENGINE_TERMINATION_UNVERIFIED"].contains(failure.code)
+          || ["failed", "unverified"].contains(failure.execution?.cleanup ?? "") {
+        return ValidationBlocker(title: "\(phase) termination unverified", context: "Inspect recovery before retrying.")
+      }
+      if failure.execution?.cause == "timeout" { return checks("\(phase) timed out") }
       switch failure.code {
-      case "VALIDATION_RUNNER_CRASHED": return "\(phase) runner crashed"
-      case "PROCESS_MEMORY_EXHAUSTED", "SANDBOX_MEMORY_EXHAUSTED": return "\(phase) process memory exhausted"
-      case "PROCESS_KILLED": return "\(phase) process killed"
-      default: return "\(phase) infrastructure failed"
+      case "VALIDATION_RUNNER_CRASHED": return checks("\(phase) runner crashed")
+      case "PROCESS_MEMORY_EXHAUSTED", "SANDBOX_MEMORY_EXHAUSTED": return checks("\(phase) process memory exhausted")
+      case "PROCESS_KILLED": return checks("\(phase) process killed")
+      default: return checks("\(phase) infrastructure failed")
       }
     }
-    if v.reviewSkipKind == "review-timeout" { return "Review timed out" }
+    if v.reviewSkipKind == "review-timeout" { return checks("Review timed out") }
     if v.reviewSkipKind == "review-failed" || v.taskReview?.reviewBatch?.infrastructureUnavailable == true {
-      return "Review infrastructure failed"
+      return checks("Review infrastructure failed")
     }
     let phases: [(String, String?)] = [
       ("Setup", v.setup?.status), ("Lint", v.lint?.status), ("SAST", v.sast?.status),
@@ -109,10 +127,32 @@ public enum PodMapper {
       ("Pages", v.smoke.pages.contains { $0.status == "fail" } ? "fail" : nil),
       ("Facts", v.factValidation?.status), ("Review", v.taskReview?.status)
     ]
-    return phases.first { $0.1 == "fail" }.map { "\($0.0) failed" }
+    return phases.first { $0.1 == "fail" }.map { checks("\($0.0) failed") }
+  }
+
+  private static func hasFleetBlocker(_ status: PodStatus) -> Bool {
+    status == .reviewRequired || status == .failed
+  }
+
+  private static func fleetBlocker(
+    status: PodStatus, reason: String?, mergeReason: String?, recoveryNote: String?,
+    finalization: FinalizationResponse?, validation: ValidationBlocker? = nil
+  ) -> FleetBlocker? {
+    guard hasFleetBlocker(status) else { return nil }
+    let recorded = [reason, mergeReason, recoveryNote]
+      .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .first { !$0.isEmpty }
+    // The compact wire exposes the daemon's reason, not the validation result.
+    let exitUnverified = recorded?.hasPrefix("Validation interrupted; command exit unverified") == true
+    return FleetBlocker(
+      title: validation?.title ?? (exitUnverified ? "Validation command exit unverified" : recorded),
+      context: validation?.context ?? (exitUnverified ? "Inspect recovery before retrying." : nil),
+      sourcePreservationRecorded: finalization.map { $0.sourcePreservedAt != nil }
+    )
   }
 
   public static func map(_ response: CompactPodResponse, baseURL: URL? = nil) -> Pod {
+    let status = PodStatus(rawValue: response.status) ?? .queued
     let searchableTask = [response.taskSummary, response.taskExcerpt]
       .compactMap { $0 }
       .joined(separator: "\n")
@@ -129,8 +169,11 @@ public enum PodMapper {
     let evidenceDiagnostic: String? = response.recordDiagnostics.flatMap { records in
       records.isEmpty ? nil : "Saved evidence unavailable in this view: " + records.map { "\($0.field) (\($0.code))" }.joined(separator: ", ")
     }
-    let latestActivity: String? = recoveryNote
-      ?? (response.status == "awaiting_input" ? nil : response.finalization?.operatorSummary)
+    let activeProgress = status == .running || status == .validating ? response.progressSummary : nil
+    let finalizationActivity = hasFleetBlocker(status) || status == .awaitingInput ? nil : response.finalization?.operatorSummary
+    let latestActivity = recoveryNote
+      ?? activeProgress
+      ?? finalizationActivity
       ?? evidenceDiagnostic
       ?? response.progressSummary
       ?? response.lastCorrectionMessage
@@ -138,7 +181,7 @@ public enum PodMapper {
       ?? response.failureReason
     var result = Pod(
       id: response.id,
-      status: PodStatus(rawValue: response.status) ?? .queued,
+      status: status,
       pod: config,
       hasWorktree: response.worktreePath != nil,
       artifactCollectionPending: response.status == "failed" && (response.options.output == "artifact" || response.completionPolicy == "accept-findings")
@@ -183,7 +226,9 @@ public enum PodMapper {
     result.fleetArchivedAt = response.fleetArchivedAt
     result.operatorDisposal = response.operatorDisposal
     result.retainedDockerCustody = response.retainedDockerCustody
-    result.executionRecoveryNote = response.lastRecoveryTrigger != nil ? response.lastCorrectionMessage : nil
+    result.fleetBlocker = fleetBlocker(status: status, reason: response.failureReason,
+      mergeReason: response.mergeBlockReason, recoveryNote: recoveryNote, finalization: response.finalization)
+    result.executionRecoveryNote = recoveryNote
     result.completionPolicy = response.completionPolicy
     result.failureClosedAt = response.failureClosedAt
     result.failureRevision = response.updatedAt
@@ -508,13 +553,15 @@ public enum PodMapper {
       )
     }()
 
+    let validation = validationBlocker(response, status: status)
     // Error summary for failed pods
     let errorSummary: String? = {
       guard status == .paused || status == .failed || status == .killed || status == .reviewRequired else { return nil }
       if let failureReason = response.failureReason, !failureReason.isEmpty {
         return failureReason
       }
-      // Try to extract from last validation
+      if hasFleetBlocker(status) { return validation?.title }
+      // Preserve the existing detail fallback for paused/killed pods.
       if let issues = response.lastValidationResult?.taskReview?.issues, !issues.isEmpty {
         return issues.first
       }
@@ -535,9 +582,13 @@ public enum PodMapper {
     let evidenceDiagnostic: String? = response.recordDiagnostics.flatMap { records in
       records.isEmpty ? nil : "Saved evidence unavailable in this view: " + records.map { "\($0.field) (\($0.code))" }.joined(separator: ", ")
     }
-    let latestActivity: String? = (response.lastRecoveryTrigger != nil ? response.lastCorrectionMessage : nil)
+    let recoveryNote = response.lastRecoveryTrigger != nil ? response.lastCorrectionMessage : nil
+    let activeProgress = status == .running || status == .validating ? phase?.description : nil
+    let hidesFinalizationActivity = hasFleetBlocker(status) || (status == .awaitingInput && escalationType == "ask_human")
+    let latestActivity = recoveryNote
+      ?? activeProgress
       ?? evidenceDiagnostic
-      ?? (status == .awaitingInput && escalationType == "ask_human" ? nil : response.finalization?.operatorSummary)
+      ?? (hidesFinalizationActivity ? nil : response.finalization?.operatorSummary)
       ?? response.failureReason
       ?? response.mergeBlockReason
       ?? response.plan?.summary
@@ -616,15 +667,18 @@ public enum PodMapper {
     result.worktreeCompromised = response.worktreeCompromised ?? false
     result.failureDetail = FailureDetail(
       podID: result.id, updatedAt: result.updatedAt, status: result.status,
-      reason: response.failureReason, validationTitle: failureTitle(response)
+      reason: response.failureReason, validationTitle: validation?.title
     )
+    result.fleetBlocker = fleetBlocker(status: status, reason: response.failureReason,
+      mergeReason: response.mergeBlockReason, recoveryNote: recoveryNote, finalization: response.finalization,
+      validation: result.failureOverviewTitle == validation?.title ? validation : nil)
     result.skipValidation = response.skipValidation
     result.pauseReason = response.pauseReason
     result.executionTarget = response.executionTarget
     result.validationWaiver = mapValidationWaiver(response.validationWaiver)
     result.preSubmitReview = mapPreSubmitReview(response.preSubmitReview)
     result.fixIteration = response.fixIteration ?? 0
-    result.executionRecoveryNote = response.lastRecoveryTrigger != nil ? response.lastCorrectionMessage : nil
+    result.executionRecoveryNote = recoveryNote
     result.completionPolicy = response.completionPolicy
     result.researchFindings = response.researchFindings
     result.failureClosedAt = response.failureClosedAt

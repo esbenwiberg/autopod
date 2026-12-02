@@ -31,6 +31,7 @@ import { createPodRepository } from './pod-repository.js';
 import { RepositoryPreparationError } from './repository-preparation.js';
 import { TaskRetryBlockedError } from './task-retry-ledger.js';
 import { createValidationExecution } from './validation-execution.js';
+import { validationResultHash } from './validation-execution-ledger.js';
 import { createValidationExecutionRecovery } from './validation-execution-recovery.js';
 import { isReviewInfrastructureOnlyFailure } from './validation-infrastructure.js';
 import { captureValidationOwnership, ValidationSupersededError } from './validation-ownership.js';
@@ -315,13 +316,28 @@ describe('validation execution durable effects', () => {
         hasWebUi: false,
       });
       const target = vi.fn();
+      const azureLog = logger.child({ test: 'azure-exec' });
+      const warn = vi.spyOn(azureLog, 'warn');
+      const providerRequestId = 'c5079ca867f376a9ec700b36314c4c0c';
       const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
         if (!new URL(url).pathname.endsWith('/executeShellCommand'))
           throw new Error('Unexpected non-fixture request');
         const { command } = JSON.parse(String(init?.body)) as { command: string };
         if (command.includes('fixture-mutable-lint')) {
-          target(init?.method, init?.redirect);
-          return new Response(null, { status });
+          target(
+            init?.method,
+            init?.redirect,
+            new Headers(init?.headers).get('x-ms-client-request-id'),
+          );
+          return new Response(null, {
+            status,
+            ...(status === 403 && {
+              headers: {
+                'x-ms-request-id': providerRequestId,
+                'x-ms-correlation-request-id': 'private untrusted header',
+              },
+            }),
+          });
         }
         return new Response(JSON.stringify({ stdout: '', stderr: '', exitCode: 0 }));
       });
@@ -336,7 +352,7 @@ describe('validation execution durable effects', () => {
           fetch,
           retry: { maxAttempts: 3, maxDelayMs: 0 },
         },
-        logger,
+        azureLog,
       );
       const manager = new SandboxContainerManager(client, logger);
       f.dependencies.containerManagerFactory.get = () => manager;
@@ -345,7 +361,21 @@ describe('validation execution durable effects', () => {
 
       const output = await f.run();
       expect(f.engine).toHaveBeenCalledOnce();
-      expect(target).toHaveBeenCalledExactlyOnceWith('POST', 'error');
+      const operationId = output.operationDiagnostic?.cause?.adapterOperationId;
+      expect(operationId).toMatch(/^[a-f0-9-]{36}$/);
+      expect(target).toHaveBeenCalledExactlyOnceWith('POST', 'error', operationId);
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        {
+          transport: expect.objectContaining({
+            operationId,
+            dispatchAttempted: true,
+            failure: 'http',
+            responseStatus: status,
+            responseHeaders: status === 403 ? { 'x-ms-request-id': providerRequestId } : {},
+          }),
+        },
+        'Buffered sandbox execution result unverified',
+      );
       expect(output.overall).toBe('fail');
       expect(output.smoke.build.status).toBe('skip');
       expect(output.smoke.health.status).toBe('skip');
@@ -365,11 +395,19 @@ describe('validation execution durable effects', () => {
         cause: {
           code: status === 403 ? 'AZURE_SANDBOX_TRANSIENT_FORBIDDEN' : 'AZURE_SANDBOX_HTTP_ERROR',
           statusCode: status,
-          adapterOperationId: expect.any(String),
+          adapterOperationId: operationId,
         },
       });
 
       const reopened = f.reopen();
+      const dispatchId = output.executionDispatchId;
+      if (!dispatchId) throw new Error('Missing fixture validation dispatch');
+      const evidence = reopened.repo.validationExecutions?.evidence(
+        'worker',
+        dispatchId,
+        validationResultHash(output),
+      );
+      expect(evidence?.result.operationDiagnostic).toEqual(output.operationDiagnostic);
       reopened.repo.update('worker', { lastValidationResult: result() });
       expect(reopened.repo.validationExecutions?.unsettled('worker')?.id).toBe(
         output.executionDispatchId,

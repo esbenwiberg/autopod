@@ -62,6 +62,30 @@ private func cardPod(status: PodStatus = .mergePending) -> Pod {
     #expect(pod.desktopMilestoneNote == "Implementation")
 }
 
+@MainActor @Test func blockedCardKeepsEvidenceSeparateAndOnlyLoadsMissingReason() async throws {
+    var pod = cardPod(status: .reviewRequired)
+    pod.fleetBlocker = FleetBlocker(title: "Lint command exit unverified", context: "Inspect recovery before retrying.",
+                                   sourcePreservationRecorded: true)
+    pod.retainedDockerCustody = true
+    var requested: [String] = []
+    let host = LaunchComposerHost(
+        SessionCardFinal(pod: pod).environment(\.loadFleetActionDetail, { requested.append($0) }), width: 300)
+    defer { host.close() }
+    try await host.wait {
+        host.has("fleet-note-\(pod.id)") && host.has("fleet-blocker-context-\(pod.id)")
+            && host.has("fleet-blocker-evidence-\(pod.id)")
+    }
+    #expect(pod.desktopBlockerEvidence == "Source preservation recorded · Docker custody retained")
+    #expect(requested.isEmpty)
+
+    pod.fleetBlocker = FleetBlocker(title: nil, sourcePreservationRecorded: false)
+    let compactHost = LaunchComposerHost(
+        SessionCardFinal(pod: pod, density: .compact).environment(\.loadFleetActionDetail, { requested.append($0) }), width: 250)
+    defer { compactHost.close() }
+    try await compactHost.wait { requested.contains(pod.id) }
+    #expect(!compactHost.has("fleet-blocker-context-\(pod.id)"))
+}
+
 @Test func activeCardTimeFreezesWhileWaitingAndAfterCompletion() {
     var pod = cardPod()
     for status in [PodStatus.paused, .awaitingInput, .mergePending, .complete, .failed, .killed] {

@@ -33,6 +33,17 @@ The first command is read only, including when the provider is unavailable. Its 
 contains `generation`, `validationTimestamp`, `resultHash`, immutable `dispatchId` and
 `binding`, `required`, `allowed`, `settled`, `operation`, `receipt`, and audited
 `testBudgets`, and `preservationAttempts` with exact attempt IDs/outcomes. Eligibility is advisory; every mutation checks the current identity again.
+
+For a fenced Azure buffered command, the immutable result's
+`operationDiagnostic.cause.adapterOperationId` is the client request ID sent on
+that one POST as `x-ms-client-request-id`. For transport errors, use it to find
+the daemon's `Buffered sandbox execution result unverified` warning, with HTTP
+status and allowlisted response request IDs when available. Share the IDs and
+incident time with Azure support for investigation. The preview service may not
+echo or index the client ID, and a response ID identifies an HTTP request, not a
+process. An empty 403 after a send proves neither non-dispatch nor exit; never
+retry based on those identifiers or status alone. No historical IDs are backfilled.
+
 A binding includes exact task, pod, lifecycle generation, finalization cycle, attempt,
 admission, sandbox UUID, provider namespace, retained worktree and provider/config digest.
 Current mutable container IDs, human assertions and provenance alone are insufficient.
