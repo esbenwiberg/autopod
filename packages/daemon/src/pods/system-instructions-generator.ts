@@ -592,7 +592,7 @@ export function generateSystemInstructions(
       hasCodeIntel
         ? `**Code-intel MCPs are active — use ${codeIntelExamples}, etc. for ALL symbol discovery. Do NOT use grep, find, or file reads to locate symbols.** `
         : ''
-    }Then call \`report_plan\` with a concrete one-line summary of what this pod will change or investigate, plus numbered steps. The summary is shown as the pod tagline in the UI, so do not use generic text like "Task", "Implement the request", or markdown headings.`,
+    }Then call \`report_plan\` with numbered steps and a summary for the desktop Task brief. Write the summary as one plain-language sentence based only on the original task: describe what was requested, not your planned steps, progress, or results. Keep it to 200 user-visible characters or fewer and omit Markdown headings.`,
   );
   lines.push(
     '2. **Report progress**: Break your work into 3-6 phases. Call `report_progress` at each transition.',

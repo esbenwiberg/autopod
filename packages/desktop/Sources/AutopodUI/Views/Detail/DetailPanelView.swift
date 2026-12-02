@@ -191,7 +191,7 @@ public struct DetailPanelView: View {
 
     @State private var requestedEvidenceSection: EvidenceSection?
     @State private var requestedDiffPath: String?
-    @State private var deviationsPodID: String?
+    @State private var requestedWorkSection: WorkSectionRequest?
     @State private var requestedRecovery: UUID?
     @State private var showSavedWorkDraft = false
     @State private var isInfrastructureResumePending = false
@@ -404,7 +404,8 @@ public struct DetailPanelView: View {
                     loadPreviewStatus: loadPreviewStatus,
                     onReviewRecovery: RecoveryHubModel.available(actions, workspace: pod.isWorkspace) ? { requestedRecovery = UUID() } : nil,
                     onOpenLogs: { selectedTab = .logs },
-                    onOpenDeviations: { deviationsPodID = pod.id; selectedTab = .work },
+                    onOpenDeviations: { openWork(.deviations) },
+                    onOpenTask: { openWork(.task) },
                     onOpenReadiness: { selectedTab = .readiness },
                     onOpenResearchReports: {
                         requestedEvidenceSection = .artifacts
@@ -433,7 +434,7 @@ public struct DetailPanelView: View {
                     loadQuality: loadQuality,
                     loadCost: loadCost,
                     configurationActions: configurationActions,
-                    deviationsPodID: $deviationsPodID
+                    requestedSection: $requestedWorkSection
                 )
                 case .validation: ValidationTab(
                     pod: pod,
@@ -499,11 +500,16 @@ public struct DetailPanelView: View {
             resolveSelectedTabForCurrentPod()
             requestedEvidenceSection = nil
             requestedDiffPath = nil
-            deviationsPodID = nil
+            requestedWorkSection = nil
         }
         .onChange(of: requestedTab) { _, tab in
             consumeRequestedTab(tab)
         }
+    }
+
+    private func openWork(_ destination: WorkSectionRequest.Destination) {
+        requestedWorkSection = WorkSectionRequest(podID: pod.id, destination: destination)
+        selectedTab = .work
     }
 
     private func presentingActions<Content: View>(_ content: Content) -> some View {

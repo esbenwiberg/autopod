@@ -125,6 +125,20 @@ describe('createEscalationMcpServer memory reporting schema', () => {
     expect(result.content[0]?.text).toContain('1 memory intent recorded');
   });
 
+  it('documents the task brief limit without rejecting legacy plan payloads', async () => {
+    const { createEscalationMcpServer } = await import('./server.js');
+    const bridge = makeBridge();
+    createEscalationMcpServer({ podId: 'sess-1', bridge });
+    const reportPlan = getTool('report_plan');
+    const schema = z.object(reportPlan.schema);
+    expect(schema.shape.summary?.description).toContain('original task requested');
+    expect(schema.shape.summary?.description).toContain('200 user-visible characters');
+    const summary = 'a'.repeat(240);
+    const input = schema.parse({ summary, steps: ['Inspect'] });
+    await reportPlan.handler(input);
+    expect(bridge.reportPlan).toHaveBeenCalledWith('sess-1', summary, ['Inspect'], undefined);
+  });
+
   it('rejects invalid report_plan memory intent items before bridge invocation', async () => {
     const { createEscalationMcpServer } = await import('./server.js');
     const bridge = makeBridge();

@@ -2,6 +2,13 @@ import AutopodClient
 import MarkdownUI
 import SwiftUI
 
+struct WorkSectionRequest {
+    enum Destination: Equatable { case task, deviations }
+
+    let podID: String
+    let destination: Destination
+}
+
 /// Work tab — task, plan, task summary, deviations, quality signals, and cost.
 struct WorkTab: View {
     @Environment(\.desktopRedesign) private var redesign
@@ -13,7 +20,7 @@ struct WorkTab: View {
     var loadCost: ((String) async throws -> PodCostBreakdownResponse)? = nil
     var configurationActions: LaunchConfigurationActions? = nil
 
-    var deviationsPodID: Binding<String?> = .constant(nil)
+    var requestedSection: Binding<WorkSectionRequest?> = .constant(nil)
 
     @State private var quality: PodQualitySignals? = nil
     @State private var cost: PodCostBreakdownResponse? = nil
@@ -73,8 +80,12 @@ struct WorkTab: View {
     }
 
     private func selectInitialSection() {
-        if deviationsPodID.wrappedValue == pod.id { selectedSection = .deviations; deviationsPodID.wrappedValue = nil }
-        else { selectedSection = defaultSection }
+        if let request = requestedSection.wrappedValue, request.podID == pod.id {
+            selectedSection = request.destination == .task ? .task : .deviations
+            requestedSection.wrappedValue = nil
+        } else {
+            selectedSection = defaultSection
+        }
     }
 
     private var workContent: some View {

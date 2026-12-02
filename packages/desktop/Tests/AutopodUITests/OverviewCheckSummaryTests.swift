@@ -12,10 +12,13 @@ import Testing
     let events: [AgentEvent]
     let quality: PodQualitySignals
     var openedPreview = false
+    var openedTask = false
 
     init(milestones: Bool, validation: Bool) throws {
         let now = Date()
         var pod = MockData.runningWithWebUi
+        pod.task = "## Task\nRestore the original import path and cover it with a regression test.\n## Checks\nRun the focused suite."
+        pod.plan = nil
         pod.startedAt = now.addingTimeInterval(-4_260)
         pod.branch = "feat/restore-editor-import"
         pod.profileName = "Desktop development"
@@ -66,7 +69,8 @@ import Testing
         actions.openLiveApp = { [weak self] _ in self?.openedPreview = true }
         let history = history, quality = quality
         return OverviewTab(pod: pod, events: events, actions: actions,
-                           loadQuality: { _ in quality }, loadValidationHistory: { _ in history })
+                           loadQuality: { _ in quality }, onOpenTask: { [weak self] in self?.openedTask = true },
+                           loadValidationHistory: { _ in history })
     }
 }
 
@@ -107,14 +111,17 @@ import Testing
         let compact = viewport.name == "390x740" || (viewport.name == "1100x768" && scenario.validation)
         #expect(host.has("overview-panel-position") == compact)
         #expect(host.containsText(scenario.milestones ? "Milestone 3 / 3" : "No milestones reported"))
-        #expect(host.containsText(scenario.validation ? "Attempt 2 in progress" : "No validation results reported."))
+        #expect(host.containsText("Restore the original import path and cover it"))
+        #expect(!host.has("overview-check-status"))
 
         let latestChange = try #require(host.accessibilityFrame("overview-latest-change"))
-        let checkStatus = try #require(host.accessibilityFrame("overview-check-status"))
+        let taskBrief = try #require(host.accessibilityFrame("overview-task-brief"))
+        if viewport.paneWidth > 700 { #expect(taskBrief.maxX < latestChange.minX) }
+        else { #expect(taskBrief.minY > latestChange.maxY) }
         fixture.pod.phase = scenario.milestones ? nil : OverviewFixture.milestone
         try await host.wait { host.containsText(scenario.milestones ? "No milestones reported" : "Milestone 3 / 3") }
         #expect(host.accessibilityFrame("overview-latest-change") == latestChange)
-        #expect(host.accessibilityFrame("overview-check-status") == checkStatus)
+        #expect(host.accessibilityFrame("overview-task-brief") == taskBrief)
         #expect(host.has("overview-panel-position") == compact)
         fixture.pod.phase = scenario.milestones ? OverviewFixture.milestone : nil
         try await host.wait { host.containsText(scenario.milestones ? "Milestone 3 / 3" : "No milestones reported") }
@@ -208,24 +215,39 @@ import Testing
         }
     }
 
-    @Test func failingFactsCountWithoutStoredHistory() throws {
+    @Test func taskBriefCanOpenFromExpandedSummary() async throws {
         let fixture = try OverviewFixture(milestones: false, validation: false)
-        fixture.pod.validationChecks = ValidationChecks(smoke: true, factValidation: false)
-        #expect(OverviewValidationSummary(pod: fixture.pod, lastCompleted: nil).message == "1 passed · 1 failed")
+        let host = LaunchComposerHost(OverviewFixtureView(fixture: fixture), width: 388, height: 150)
+        defer { host.close() }
+        try await host.wait { host.has("overview-open-panel") }
+        try host.press("overview-open-panel")
+        try await host.wait {
+            guard let content = host.window.attachedSheet?.contentView else { return false }
+            return !host.matches("overview-task-brief", in: content).isEmpty
+        }
+        let content = try #require(host.window.attachedSheet?.contentView)
+        try host.press("overview-task-brief", in: content)
+        try await host.wait { fixture.openedTask && host.window.attachedSheet == nil }
     }
 
-    @Test func absentActivePhaseNeverTurnsAnOldResultIntoCurrentWork() throws {
-        let fixture = try OverviewFixture(milestones: false, validation: true)
-        fixture.pod.validationProgress = .initial(attempt: 3)
-        let idle = OverviewValidationSummary(pod: fixture.pod, lastCompleted: fixture.history.first)
-        #expect(idle.hasCompletedResult && idle.caption == "Last validation")
-        #expect(idle.message == "Attempt 1 · Failed")
-        fixture.pod.status = .validating
-        let running = OverviewValidationSummary(pod: fixture.pod, lastCompleted: fixture.history.first)
-        #expect(running.message == "Validation is running. No active phase reported.")
-        fixture.pod.validationChecks = nil
-        let first = OverviewValidationSummary(pod: fixture.pod, lastCompleted: nil)
-        #expect(!first.hasCompletedResult && first.caption == "Being checked")
+    @Test func taskBriefUpdatesWhenSamePodReceivesPlan() async throws {
+        let fixture = try OverviewFixture(milestones: false, validation: false)
+        let host = LaunchComposerHost(OverviewFixtureView(fixture: fixture), width: 800, height: 900)
+        defer { host.close() }
+        try await host.wait { host.containsText("Restore the original import path and cover it") }
+        fixture.pod.plan = SessionPlan(summary: "Restore the previous editor workflow.", steps: ["Inspect"])
+        try await host.wait { host.containsText("Restore the previous editor workflow.") }
+        #expect(!host.containsText("Restore the original import path and cover it"))
+    }
+
+    @Test func failingFactsStayInLowerValidationDetailWithoutStoredHistory() async throws {
+        let fixture = try OverviewFixture(milestones: false, validation: false)
+        fixture.pod.validationChecks = ValidationChecks(smoke: true, factValidation: false)
+        let host = LaunchComposerHost(OverviewFixtureView(fixture: fixture), width: 850, height: 900)
+        defer { host.close() }
+        try await host.wait { host.containsText("Validation detail") && host.containsText("Facts") }
+        #expect(host.containsText("Failed"))
+        #expect(host.containsText("Passed"))
     }
 }
 
