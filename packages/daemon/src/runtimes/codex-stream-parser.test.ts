@@ -429,6 +429,37 @@ describe('CodexStreamParser', () => {
       });
     });
 
+    it.each([
+      'Reconnecting... 1/5 (Selected model is at capacity. Please try a different model.)',
+      'Reconnecting... 1/5',
+    ])('maps %s to status without provider detail', (message) => {
+      expect(CodexStreamParser.mapEvent({ type: 'error', message }, 'pod-1')).toEqual({
+        type: 'status',
+        timestamp: expect.any(String),
+        message: 'Reconnecting... 1/5',
+      });
+    });
+
+    it.each([
+      'rate limited',
+      'Reconnecting...',
+      'Failed while Reconnecting... 1/5',
+      'Reconnecting... 1/5 (retry) failed',
+    ])('keeps top-level error %s fatal', (message) => {
+      expect(CodexStreamParser.mapEvent({ type: 'error', message }, 'pod-1')).toMatchObject({
+        type: 'error',
+        fatal: true,
+        message,
+      });
+    });
+
+    it('keeps wrapped errors fatal even with reconnect wording', () => {
+      const message = 'Reconnecting... 1/5';
+      expect(
+        CodexStreamParser.mapEvent({ msg: { type: 'error', message } }, 'pod-1'),
+      ).toMatchObject({ type: 'error', fatal: true, message });
+    });
+
     it('maps error to a fatal AgentErrorEvent', () => {
       const e = CodexStreamParser.mapEvent(
         { id: 's', msg: { type: 'error', message: 'rate limited' } },
@@ -493,7 +524,19 @@ describe('CodexStreamParser', () => {
       for await (const event of CodexStreamParser.parse(stream, 'pod-1', logger)) {
         events.push(event);
       }
-      expect(events[0]).toMatchObject({ classification: { category, definitive } });
+      expect(events[0]).toMatchObject({ fatal: true, classification: { category, definitive } });
+    });
+
+    it('keeps turn.failed fatal even when its message matches reconnect progress', async () => {
+      const message = 'Reconnecting... 1/5';
+      const stream = createMockStream([
+        JSON.stringify({ type: 'turn.failed', error: { message } }),
+      ]);
+      const events: AgentEvent[] = [];
+      for await (const event of CodexStreamParser.parse(stream, 'pod-1', logger)) {
+        events.push(event);
+      }
+      expect(events).toEqual([expect.objectContaining({ type: 'error', fatal: true, message })]);
     });
 
     it('preserves turn_aborted reason and turn id', () => {

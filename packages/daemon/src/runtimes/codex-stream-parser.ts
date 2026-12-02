@@ -623,6 +623,16 @@ function mapEvent(event: CodexEnvelope, podId: string, logger?: Logger): CodexPa
 
     case 'error': {
       const message = typeof msg.message === 'string' ? msg.message : 'Codex error';
+      // codex exec --json reports reconnect progress as a top-level error.
+      // Retain the counter and omit the provider-supplied detail.
+      if (msg === event) {
+        const reconnect = /^(Reconnecting\.\.\. [1-9]\d*\/[1-9]\d*)(?: \([\s\S]+\))?$/.exec(
+          message,
+        );
+        if (reconnect?.[1]) {
+          return { type: 'status', timestamp: ts, message: reconnect[1] };
+        }
+      }
       const classification = classifyProviderError('codex', {
         message,
         code: msg.code,
