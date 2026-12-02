@@ -51,6 +51,13 @@ struct RecoverableWorkSheet: View {
             Text(note).font(.callout)
           }
           if let discovery {
+            DisclosureGroup("Delivery and resource cleanup") {
+              VStack(alignment: .leading, spacing: 5) {
+                ForEach(Array(discovery.dispositionSummary.enumerated()), id: \.offset) { _, line in
+                  Text(verbatim: line).font(.callout)
+                }
+              }.frame(maxWidth: .infinity, alignment: .leading)
+            }
             Text("Saved choices").font(.headline)
             if discovery.externalReferenceCount > 0 {
               Text("\(discovery.externalReferenceCount) external repository reference(s) are not included.").font(.callout)

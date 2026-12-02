@@ -13,6 +13,46 @@ public struct RecoverableWorkDiscovery: Codable, Sendable {
   public let externalReferenceCount: Int
   public let launchBlocker: String
   public let launchAvailable: Bool?
+  public let deliveryDisposition: RecoveryDispositionEnvelope?
+
+  /// The optional observation is never input to source selection, export, or admission.
+  public var dispositionSummary: [String] {
+    guard let value = deliveryDisposition?.value, value.contract == "delivery-disposition-v1",
+      value.podId == podId, value.generation == generation else {
+      return ["Delivery and resource cleanup have not been verified here."]
+    }
+    var lines: [String] = []
+    if value.deliveryReconciliationRequired {
+      lines.append("Delivery records disagree. Reconcile them before relying on source inclusion.")
+    }
+    for item in value.delivery {
+      let prefix = item.generation == generation ? "" : "Historical generation \(item.generation): "
+      if item.kind == "reported", item.scope == "task_only" {
+        lines.append(prefix + "A human linked an independent implementation. This does not prove that the original source shipped.")
+      } else if item.kind == "provider_merged" {
+        let subject = item.scope == "retained_candidate" ? "retained candidate" : "published source"
+        let proved = ["retained_candidate", "published_source"].contains(item.scope)
+          && ["exact_source", "includes_source"].contains(item.relation) && !value.deliveryReconciliationRequired
+        lines.append(prefix + (proved ? "Provider confirmed a merge including the \(subject)." : "Provider confirmed a merge; source inclusion is unresolved."))
+      }
+    }
+    if !value.delivery.contains(where: { ["reported", "provider_merged"].contains($0.kind) }) {
+      lines.append("No recognized delivery evidence is available here.")
+    }
+    for record in value.custody.records {
+      let status: String = switch record.disposition {
+      case "held": "Cleanup is on hold"
+      case "cleanup_pending": "Cleanup is pending, not confirmed"
+      case "released_confirmed": "Release confirmed for the recorded resources only"
+      default: "Resource disposition unknown"
+      }
+      lines.append("\(status) · generation \(record.generation) · \(record.operationId)")
+    }
+    if value.custody.records.isEmpty { lines.append("Resource cleanup is unverified.") }
+    if value.custody.costs == "may_continue" { lines.append("Retained resources may still incur charges.") }
+    if !value.unavailable.isEmpty { lines.append("Some evidence is unavailable.") }
+    return lines
+  }
 
   public struct OriginalRecovery: Codable, Sendable {
     public let requestId: String
@@ -58,6 +98,27 @@ public struct RecoverableWorkDiscovery: Codable, Sendable {
         (candidate.blocker != nil || candidate.isBrief || (candidate.head != nil && candidate.tree != nil && candidate.changedCount != nil))
       }) else { throw URLError(.badServerResponse) }
   }
+}
+
+/// Malformed or future evidence must not invalidate an otherwise usable recovery packet.
+public struct RecoveryDispositionEnvelope: Codable, Sendable {
+  struct Payload: Codable, Sendable {
+    struct Delivery: Codable, Sendable { let kind, scope, relation: String; let generation: Int }
+    struct Custody: Codable, Sendable {
+      struct Record: Codable, Sendable { let operationId, disposition: String; let generation: Int }
+      let records: [Record]
+      let costs: String
+    }
+    let contract, podId: String
+    let generation: Int
+    let deliveryReconciliationRequired: Bool
+    let delivery: [Delivery]
+    let custody: Custody
+    let unavailable: [String]
+  }
+  let value: Payload?
+  public init(from decoder: Decoder) throws { value = try? Payload(from: decoder) }
+  public func encode(to encoder: Encoder) throws { try value.encode(to: encoder) }
 }
 
 public struct RecoverableWorkPreparation: Codable, Sendable {

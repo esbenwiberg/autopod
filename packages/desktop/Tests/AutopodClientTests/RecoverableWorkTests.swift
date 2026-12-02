@@ -63,6 +63,33 @@ import Testing
     #expect(valid.discovery.candidates.last?.changedCount == nil)
   }
 
+  @Test func dispositionIsScopedOptionalAndNotAnAuthorization() throws {
+    let discovery = try Fixture("envious").discovery
+    let generation = discovery.generation
+    var raw = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(discovery)) as? [String: Any])
+    func decode(_ value: Any) throws -> [String] {
+      raw["deliveryDisposition"] = value
+      let fresh = try JSONDecoder().decode(RecoverableWorkDiscovery.self, from: JSONSerialization.data(withJSONObject: raw))
+      try fresh.validate(podId: discovery.podId)
+      return fresh.dispositionSummary
+    }
+    var evidence: [String: Any] = ["contract": "delivery-disposition-v1", "podId": discovery.podId, "generation": generation,
+      "deliveryReconciliationRequired": false, "unavailable": [], "delivery": [
+        ["kind": "reported", "scope": "task_only", "generation": generation, "relation": "independent_reimplementation"],
+        ["kind": "provider_merged", "scope": "retained_candidate", "generation": generation - 1, "relation": "includes_source"]],
+      "custody": ["records": [["operationId": "hold1", "generation": generation, "disposition": "held"]], "costs": "may_continue"]]
+    let lines = try decode(evidence)
+    #expect(lines.contains { $0.contains("does not prove") })
+    #expect(lines.contains { $0.hasPrefix("Historical generation") && $0.contains("including the retained candidate") })
+    #expect(lines.contains { $0.contains("Cleanup is on hold") })
+    #expect(lines.contains { $0.contains("charges") })
+    evidence["deliveryReconciliationRequired"] = true
+    #expect(try decode(evidence).contains { $0.contains("inclusion is unresolved") })
+    evidence["podId"] = "other"
+    #expect(try decode(evidence) == discovery.dispositionSummary)
+    #expect(try decode("unsupported") == discovery.dispositionSummary)
+  }
+
   private func privateFolder() throws -> URL {
     let root = FileManager.default.temporaryDirectory.appending(path: "recoverable-test-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
