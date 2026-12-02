@@ -32,26 +32,17 @@ public struct LogStreamView: View {
 
     @State private var activeFilters: Set<LogEventFilter> = []
     @State private var searchText = ""
+    @State private var rawEvents = false
     @State private var pinnedToBottom = true
     @State private var expandedEventId: Int?
     @State private var showCopiedFeedback = false
     @State private var isNearBottom = true
     @AppStorage("logs.showReasoning") private var showReasoning = false
 
-    private var filteredEvents: [AgentEvent] {
-        events.filter { event in
-            // Always filter tool_result noise (same as CLI)
-            !event.type.isNoise
-            && (showReasoning || event.type != .reasoning)
-            && (activeFilters.isEmpty || activeFilters.contains { $0.matches(event) })
-            && (searchText.isEmpty || event.summary.localizedCaseInsensitiveContains(searchText)
-                || (event.detail?.localizedCaseInsensitiveContains(searchText) ?? false))
-        }
-    }
-
     private var filterPillTypes: [LogEventFilter] {
         var types: [LogEventFilter] = [
-            .eventType(.status), .eventType(.toolUse), .mcp, .eventType(.fileChange),
+            .eventType(.status), .eventType(.toolUse), .mcp, .category(.readSearch),
+            .category(.checks), .category(.git), .category(.shell), .eventType(.fileChange),
             .eventType(.escalation), .eventType(.plan), .eventType(.progress), .eventType(.error),
             .eventType(.firewallDenied),
         ]
@@ -65,7 +56,9 @@ public struct LogStreamView: View {
     }
 
     public var body: some View {
-        let visibleEvents = filteredEvents
+        let visibleEvents = LogActivityRow.project(
+            events, raw: rawEvents, showReasoning: showReasoning, filters: activeFilters, search: searchText
+        )
         VStack(spacing: 0) {
             toolbar(visibleEvents: visibleEvents)
             Divider()
@@ -76,15 +69,19 @@ public struct LogStreamView: View {
 
     // MARK: - Toolbar
 
-    private func toolbar(visibleEvents: [AgentEvent]) -> some View {
+    private func toolbar(visibleEvents: [LogActivityRow]) -> some View {
         VStack(spacing: 8) {
             HStack {
                 Image(systemName: "text.line.last.and.arrowtriangle.forward")
                     .foregroundStyle(.secondary)
-                if redesign { Text("Logs").font(.title3.weight(.semibold)) }
+                if redesign { Text(rawEvents ? "Logs" : "Activity").font(.title3.weight(.semibold)) }
                 Text(sessionBranch)
                     .font(.system(.subheadline, design: .monospaced).weight(.medium))
+                    .lineLimit(1)
                 Spacer()
+                Toggle("Raw events", isOn: $rawEvents)
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
                 if let historyStatusLabel {
                     Text(historyStatusLabel)
                         .font(.caption)
@@ -105,7 +102,7 @@ public struct LogStreamView: View {
                     .disabled(isLoading)
                 }
                 Button {
-                    copyLogsToClipboard()
+                    copyLogsToClipboard(visibleEvents)
                 } label: {
                     Image(systemName: showCopiedFeedback ? "checkmark" : "doc.on.doc")
                 }
@@ -123,35 +120,10 @@ public struct LogStreamView: View {
                 .help(pinnedToBottom ? "Auto-scroll on" : "Auto-scroll off")
             }
 
-            if redesign {
-                TextField("Filter logs…", text: $searchText).textFieldStyle(.roundedBorder)
-                    .font(.caption).accessibilityIdentifier("desktop-log-search")
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 75, maximum: 110), alignment: .leading)], alignment: .leading, spacing: 6) {
-                    ForEach(filterPillTypes, id: \.self) { filter in filterPill(filter) }
-                }
-            } else {
-            HStack(spacing: 6) {
-                // Search
-                HStack(spacing: 4) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
-                    TextField("Filter logs...", text: $searchText)
-                        .textFieldStyle(.plain)
-                        .font(.system(.caption, design: .monospaced))
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color(nsColor: .controlBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-
-                Spacer()
-
-                // Type filter pills
-                ForEach(filterPillTypes, id: \.self) { filter in
-                    filterPill(filter)
-                }
-            }
+            TextField("Filter logs…", text: $searchText).textFieldStyle(.roundedBorder)
+                .font(.caption).accessibilityIdentifier("desktop-log-search")
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 90), alignment: .leading)], alignment: .leading, spacing: 6) {
+                ForEach(filterPillTypes, id: \.self) { filter in filterPill(filter) }
             }
         }
         .padding(.horizontal, 12)
@@ -189,27 +161,13 @@ public struct LogStreamView: View {
 
     // MARK: - Copy
 
-    private func copySingleEvent(_ event: AgentEvent) {
-        var line = "[\(event.timeString)] [\(event.type.label)]"
-        if let tool = event.toolName { line += " (\(tool))" }
-        line += " \(event.summary)"
-        if let detail = event.detail {
-            line += "\n    \(detail.replacingOccurrences(of: "\n", with: "\n    "))"
-        }
+    private func copySingleEvent(_ row: LogActivityRow) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(line, forType: .string)
+        NSPasteboard.general.setString(row.copyText(timestamp: row.event.timeString), forType: .string)
     }
 
-    private func copyLogsToClipboard() {
-        let text = filteredEvents.map { event in
-            var line = "[\(event.timeString)] [\(event.type.label)]"
-            if let tool = event.toolName { line += " (\(tool))" }
-            line += " \(event.summary)"
-            if let detail = event.detail {
-                line += "\n    \(detail.replacingOccurrences(of: "\n", with: "\n    "))"
-            }
-            return line
-        }.joined(separator: "\n")
+    private func copyLogsToClipboard(_ rows: [LogActivityRow]) {
+        let text = rows.map { $0.copyText(timestamp: $0.event.timeString) }.joined(separator: "\n")
 
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
@@ -222,7 +180,7 @@ public struct LogStreamView: View {
 
     // MARK: - Log content
 
-    private func logContent(visibleEvents: [AgentEvent]) -> some View {
+    private func logContent(visibleEvents: [LogActivityRow]) -> some View {
         // Share within this render; new renders still use current locale and time zone.
         let timestampFormatter = DateFormatter()
         timestampFormatter.dateFormat = "HH:mm:ss"
@@ -289,8 +247,8 @@ public struct LogStreamView: View {
                             LazyVStack(alignment: .leading, spacing: 0) {
                                 ForEach(visibleEvents) { event in
                                     LogEventRow(
-                                        event: event,
-                                        timestampText: timestampFormatter.string(from: event.timestamp),
+                                        row: event,
+                                        timestampText: timestampFormatter.string(from: event.event.timestamp),
                                         isExpanded: expandedEventId == event.id,
                                         onTap: {
                                             withAnimation(.easeOut(duration: 0.15)) {
@@ -329,6 +287,15 @@ public struct LogStreamView: View {
                                 proxy.scrollTo("__bottom__", anchor: .bottom)
                             }
                         }
+                        .onChange(of: events.last?.id) {
+                            if pinnedToBottom { proxy.scrollTo("__bottom__", anchor: .bottom) }
+                        }
+                        .onChange(of: rawEvents) {
+                            if pinnedToBottom { proxy.scrollTo("__bottom__", anchor: .bottom) }
+                        }
+                        .onChange(of: pinnedToBottom) { _, pinned in
+                            if pinned { proxy.scrollTo("__bottom__", anchor: .bottom) }
+                        }
 
                         // Scroll-to-bottom FAB
                         if !isNearBottom {
@@ -352,14 +319,12 @@ public struct LogStreamView: View {
     }
 }
 
-private enum LogEventFilter: Hashable {
-    case eventType(AgentEventType)
-    case mcp
-
+private extension LogEventFilter {
     var label: String {
         switch self {
         case .eventType(let type): type.label
         case .mcp: "MCP"
+        case .category(let category): category.rawValue
         }
     }
 
@@ -367,6 +332,7 @@ private enum LogEventFilter: Hashable {
         switch self {
         case .eventType(let type): type.icon
         case .mcp: "point.3.connected.trianglepath.dotted"
+        case .category(let category): category.icon
         }
     }
 
@@ -374,17 +340,7 @@ private enum LogEventFilter: Hashable {
         switch self {
         case .eventType(let type): type.color
         case .mcp: .teal
-        }
-    }
-
-    func matches(_ event: AgentEvent) -> Bool {
-        switch self {
-        case .eventType(.toolUse):
-            return event.type == .toolUse && !event.isMCPToolCall
-        case .eventType(let type):
-            return event.type == type
-        case .mcp:
-            return event.isMCPToolCall
+        case .category: .purple
         }
     }
 }
@@ -392,12 +348,13 @@ private enum LogEventFilter: Hashable {
 // MARK: - Event row
 
 struct LogEventRow: View {
-    let event: AgentEvent
+    let row: LogActivityRow
     let timestampText: String
     let isExpanded: Bool
     let onTap: () -> Void
 
     var body: some View {
+        let event = row.event
         Button(action: onTap) {
             HStack(alignment: .top, spacing: 8) {
                 // Timestamp
@@ -409,19 +366,32 @@ struct LogEventRow: View {
                 // Type indicator
                 Image(systemName: event.displayIcon)
                     .font(.system(size: 10))
-                    .foregroundStyle(event.displayColor)
+                    .foregroundStyle(row.isMuted ? Color.secondary : event.displayColor)
                     .frame(width: 16)
 
                 // Content
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(event.summary)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(event.type == .error ? .red : .primary)
-                        .lineLimit(isExpanded ? nil : 1)
-                        .truncationMode(.tail)
-                        .fixedSize(horizontal: false, vertical: isExpanded)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(row.summary)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(event.type == .error ? Color.red : (row.isMuted ? Color.secondary : Color.primary))
+                            .lineLimit(isExpanded ? nil : 1)
+                            .truncationMode(.tail)
+                            .fixedSize(horizontal: false, vertical: isExpanded)
+                        if !row.raw, let failure = row.failure {
+                            Label(failure, systemImage: "exclamationmark.triangle")
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                                .fixedSize()
+                        } else if !row.raw, !row.isMuted, let output = row.output, !output.isEmpty {
+                            Text("Output")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                        }
+                    }
 
-                    if isExpanded, let detail = event.detail {
+                    if isExpanded, let detail = row.detail {
                         Text(detail)
                             .font(.system(.caption2, design: .monospaced))
                             .foregroundStyle(.secondary)
