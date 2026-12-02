@@ -189,6 +189,12 @@ After validation, the container is **stopped** (not removed). Launch an on-deman
 
 Before approval, Autopod computes a compact **Readiness Review** snapshot from validation, security, action audit, network denials, advisory QA, scope, quality, and PR state. Automation only approves `ready` pods. Manual approval can proceed through `needs_review`; `risky` and `waived` approvals require a reason (`ap approve <id> --reason "..."`).
 
+In the desktop Readiness tab, **Quality** describes how the session went, not whether the code
+passed validation. When incomplete edit or inspection telemetry prevents scoring, the desktop can
+show **Partial evidence**: recorded human interruptions and signs of confusion, with the reason
+no score is shown. Workspace snapshots show net file changes, not edit counts or read-before-edit
+order. Partial evidence does not change approval eligibility.
+
 **When retries are exhausted** (`maxValidationAttempts` reached), the pod moves to `review_required` instead of just failing. From there you can:
 
 - Grant more validation attempts from the desktop/API so the agent retries with accumulated feedback.
