@@ -190,12 +190,14 @@ describe('exact operator disposal', () => {
     const sandboxId = '98569aa8-8588-4254-8cc4-fd91bed3bcc8';
     const otherId = '247597ca-17d2-4e21-80bf-a6cca35ea05f';
     const scope = JSON.stringify(['endpoint', 'subscription', 'group', 'sandbox-group']);
-    async function azureKillFixture(running = true) {
+    async function azureKillFixture(running = true, generation = 1) {
       const f = await fixture();
       const originalStatus = running ? 'running' : 'review_required';
       f.db
-        .prepare("UPDATE pods SET execution_target='sandbox',status=?,container_id=? WHERE id=?")
-        .run(originalStatus, sandboxId, f.podId);
+        .prepare(
+          "UPDATE pods SET execution_target='sandbox',status=?,container_id=?,lifecycle_generation=? WHERE id=?",
+        )
+        .run(originalStatus, sandboxId, generation, f.podId);
       f.db
         .prepare(
           'INSERT INTO sandbox_compute_cost(resource_key,sandbox_id,pod_id,evidence) VALUES(?,?,?,?)',
@@ -203,11 +205,12 @@ describe('exact operator disposal', () => {
         .run(JSON.stringify([scope, sandboxId]), sandboxId, f.podId, '{}');
       f.db
         .prepare(
-          'INSERT INTO task_agent_runs(id,pod_id,generation,cycle,binding,started_at,ended_at) VALUES (?,?,1,1,?,?,?)',
+          'INSERT INTO task_agent_runs(id,pod_id,generation,cycle,binding,started_at,ended_at) VALUES (?,?,?,1,?,?,?)',
         )
         .run(
           'bound-worker',
           f.podId,
+          generation,
           JSON.stringify({
             version: 2,
             resource: { executionTarget: 'sandbox', containerId: sandboxId },
@@ -252,7 +255,7 @@ describe('exact operator disposal', () => {
       function request(previewToken: string) {
         return {
           requestKey: 'azure-decision',
-          expectedGeneration: 1,
+          expectedGeneration: generation,
           intent: 'azure-sandbox-kill',
           acknowledgeDataLoss: true,
           previewToken,
@@ -345,11 +348,12 @@ describe('exact operator disposal', () => {
       );
     });
 
-    it('dispatches each exact sandbox once and records partial observed absence separately', async () => {
-      const f = await azureKillFixture(false);
+    it('dispatches a settled earlier-generation sandbox and records partial absence separately', async () => {
+      const f = await azureKillFixture(false, 2);
       f.addSettledPredecessor();
       const s = f.service();
       const preview = await s.previewAzureSandboxKill(f.podId, actor);
+      expect(preview.generation).toBe(2);
       expect(preview.sandboxIds).toEqual([otherId, sandboxId]);
       f.transport.mockImplementation(async (id) => {
         f.setState(id === otherId ? 'deleting' : 'absent', id);

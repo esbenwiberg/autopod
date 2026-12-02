@@ -168,8 +168,10 @@ export function createAzureSandboxKill(deps: {
         version !== 2 ||
         resource?.executionTarget !== 'sandbox' ||
         !ids.has(resource.containerId) ||
-        worker.generation !== generation ||
-        (!worker.ended_at && resource.containerId !== pod.containerId)
+        worker.generation < 1 ||
+        worker.generation > generation ||
+        (!worker.ended_at &&
+          (worker.generation !== generation || resource.containerId !== pod.containerId))
       )
         refuse('A worker has incomplete or incompatible sandbox custody.');
       bound.add(resource.containerId);
@@ -179,7 +181,9 @@ export function createAzureSandboxKill(deps: {
       if (
         b.executionTarget !== 'sandbox' ||
         b.resourceScope !== scope ||
-        b.generation !== generation ||
+        b.generation !== validation.generation ||
+        validation.generation < 1 ||
+        validation.generation > generation ||
         !ids.has(b.containerId)
       )
         refuse('A validation execution lacks settled, scoped ownership.');

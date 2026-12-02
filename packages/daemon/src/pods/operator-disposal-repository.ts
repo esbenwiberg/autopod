@@ -200,9 +200,9 @@ export function createOperatorDisposalRepository(db: Database.Database) {
         failure_category: string | null;
       }>;
       const validations = db
-        .prepare(`SELECT binding FROM validation_dispatches
+        .prepare(`SELECT binding,generation FROM validation_dispatches
         WHERE pod_id=? ORDER BY id LIMIT 33`)
-        .all(id) as Array<{ binding: string }>;
+        .all(id) as Array<{ binding: string; generation: number }>;
       return { workers, validations };
     },
     sandboxCandidates(id: string) {
