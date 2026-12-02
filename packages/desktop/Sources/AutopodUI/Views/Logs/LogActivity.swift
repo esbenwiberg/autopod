@@ -177,7 +177,7 @@ struct LogActivityRow: Identifiable {
         if source.isFatal || source.toolInput?["isError"]?.displayValue == "true" { return "Error" }
         if let code = source.toolInput?["exit_code"]?.displayValue ?? source.toolInput?["exitCode"]?.displayValue,
            let number = Int(code), number != 0 { return "Exit \(number)" }
-        if source.toolName == "Bash", let match = output?.suffix(64).firstMatch(of: / \(exit (-?[0-9]+)\)$/),
+        if source.toolName == "Bash", let match = output?.suffix(64).firstMatch(of: #/ \(exit (-?[0-9]+)\)$/#),
            let number = Int(match.1), number != 0 { return "Exit \(number)" }
         return nil
     }
