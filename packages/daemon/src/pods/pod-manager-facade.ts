@@ -90,8 +90,8 @@ export function createPodManagerFacade(captured: PodFacadeOwners) {
     ) {
       return captured.operatorDisposal.submit(podId, request, actor);
     },
-    observeOperatorDisposal(podId: string, key: string) {
-      return captured.operatorDisposal.observe(podId, key);
+    observeOperatorDisposal(podId: string, key: string, actor: OperatorActor) {
+      return captured.operatorDisposal.observe(podId, key, actor);
     },
     async cancelSavedWorkDraftPreparation(
       podId: string,

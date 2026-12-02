@@ -1757,6 +1757,27 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     }
   }
 
+  async observeDisposalAbsence(sandboxId: string): Promise<boolean> {
+    // Do not settle wakeup claims, write compute observations, or accept a
+    // generic gateway/group 404 as proof that an exact sandbox was removed.
+    const response = await this.request(
+      'data',
+      'GET',
+      `${this.dataEndpoint}${this.sandboxPath(sandboxId)}`,
+      { okStatuses: [200, 404], params: { 'api-version': API_VERSION } },
+    );
+    if (response.status !== 404) return false;
+    const body = await readJsonOrEmpty(response);
+    return (
+      typeof body === 'object' &&
+      body !== null &&
+      'title' in body &&
+      body.title === 'SandboxNotFound' &&
+      'status' in body &&
+      body.status === 404
+    );
+  }
+
   async getStatus(sandboxId: string): Promise<SandboxStatus> {
     return this.readStatus(sandboxId, true);
   }

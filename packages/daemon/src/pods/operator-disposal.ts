@@ -5,6 +5,7 @@ import {
   type OperatorDisposalRequest,
 } from '@autopod/shared';
 import type { RetainedCleanupDocker } from '../containers/retained-cleanup-docker.js';
+import type { ContainerManager } from '../interfaces/container-manager.js';
 import { gitWorktreeIdentity } from '../worktrees/allocation-identity.js';
 import {
   createRetainedCleanupHost,
@@ -19,6 +20,11 @@ import { overlaps, type Target } from './retained-cleanup-repository.js';
 export function createOperatorDisposal(deps: {
   pods: PodRepository;
   docker?: RetainedCleanupDocker;
+  sandbox?: () => Pick<
+    ContainerManager,
+    'executionResourceScope' | 'observeSandboxDisposalAbsence' | 'listSandboxDisposalInventory'
+  >;
+  isSandboxIdle?: (id: string) => boolean;
   host?: RetainedCleanupHost;
   eventBus?: EventBus;
 }) {
@@ -26,13 +32,116 @@ export function createOperatorDisposal(deps: {
   const store = pods.operatorDisposals!;
   const host = deps.host ?? createRetainedCleanupHost();
   const flights = new Map<string, Promise<OperatorDisposalReceipt>>();
-  const pending = (message: string): never => {
+  function pending(message: string): never {
     throw new AutopodError(message, 'DISPOSAL_CLEANUP_PENDING', 409);
-  };
-  async function reconcile(id: string, key: string): Promise<OperatorDisposalReceipt> {
+  }
+  async function observeSandboxExecution(
+    receipt: OperatorDisposalReceipt,
+    guard: () => void,
+    actor?: OperatorActor,
+  ): Promise<void> {
+    const { podId: id, requestKey: key } = receipt;
+    if (actor?.type !== 'human' || !actor.userId.trim())
+      return pending('An authenticated operator must observe Azure disposal.');
+    const observedBy = { type: 'human', userId: actor.userId } as const;
+    const manager = deps.sandbox?.();
+    const scope = manager?.executionResourceScope;
+    const inventory = manager?.listSandboxDisposalInventory?.bind(manager);
+    const observeAbsence = manager?.observeSandboxDisposalAbsence?.bind(manager);
+    if (!scope || !manager || !inventory || !observeAbsence || !pods.atomically)
+      return pending('Exact Azure inventory or durable observation is unavailable.');
+
+    const inspect = () => {
+      guard();
+      if (manager.executionResourceScope !== scope || !deps.isSandboxIdle?.(id))
+        pending('Azure scope changed or a control operation remains active.');
+      const pod = pods.getOrThrow(id);
+      if (
+        pod.executionTarget !== 'sandbox' ||
+        pod.linkedPodId ||
+        pod.fixPodId ||
+        pod.recoveryWorktreePath ||
+        Object.keys(pod.sidecarContainerIds ?? {}).length ||
+        pods.sourceAdoptions?.taskPodIds(id).some((member) => member !== id) ||
+        pods.retainedCheckpoints?.latest(id) ||
+        pods.approvalRewrites?.has(id)
+      )
+        pending('Additional execution or recovery custody requires its own reconciliation.');
+      pods.assertFailureCloseoutSettled(id);
+      pods.taskExecutions?.assertCanDelete(id);
+      pods.validationExecutions?.assertTaskSettled(id);
+      pods.sandboxWakeups?.assertPodReleasable(id);
+      const { observed, claims } = store.sandboxCandidates(id);
+      if (!observed.length || observed.length > 32 || claims.length > 32)
+        pending('Recorded Azure allocation identity is missing or exceeds the observation limit.');
+      const ids = new Set<string>();
+      for (const candidate of observed) {
+        if (
+          !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(candidate.id) ||
+          candidate.resourceKey !== JSON.stringify([scope, candidate.id])
+        )
+          pending('A recorded sandbox has no exact binding to the configured Azure group.');
+        store.assertSandboxUnshared(id, candidate.id);
+        ids.add(candidate.id);
+      }
+      if (claims.some((candidate) => !candidate || !ids.has(candidate)))
+        pending('A recorded Azure allocation or execution lacks independent identity evidence.');
+      return [...ids].sort();
+    };
+    const ids = inspect();
+    // A GET on each exact ID provides absence evidence. The complete group list
+    // also checks for label-owned allocations that never reached the pod row.
+    const probes = async () => {
+      const absent = await Promise.all(ids.map((sandboxId) => observeAbsence(sandboxId)));
+      if (absent.some((observed) => !observed))
+        pending('At least one recorded sandbox still exists or Azure could not confirm absence.');
+      const listed = await inventory();
+      if (
+        listed.some(
+          (entry) =>
+            ids.includes(entry.id) ||
+            entry.labels.podId === id ||
+            (entry.labels.managedBy === 'autopod' && !entry.labels.podId),
+        )
+      )
+        pending('The Azure inventory still contains a matching or unattributed Autopod sandbox.');
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        probes(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('Azure inventory observation timed out')),
+            15_000,
+          );
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    pods.atomically(() => {
+      if (JSON.stringify(inspect()) !== JSON.stringify(ids))
+        pending('Recorded Azure allocation identities changed during observation.');
+      store.event(id, key, 'sandbox-execution-closed', {
+        proof: 'azure-sandboxes-absent',
+        observedAt: new Date().toISOString(),
+        observedBy,
+        scope,
+        sandboxIds: ids,
+      } satisfies NonNullable<OperatorDisposalReceipt['executionClosure']>);
+    });
+  }
+
+  async function reconcile(
+    id: string,
+    key: string,
+    actor?: OperatorActor,
+  ): Promise<OperatorDisposalReceipt> {
     const receipt = store.receipt(id, key) ?? pending('No disposal receipt exists.');
-    if (receipt.state !== 'cleanup_pending' || receipt.cleanupBlocker === 'sandbox_unsupported')
-      return receipt;
+    if (receipt.state !== 'cleanup_pending' || receipt.executionClosure) return receipt;
+    if (receipt.cleanupBlocker === 'sandbox_unsupported' && !deps.sandbox) return receipt;
     const subject = store.subject(id, key);
     const guard = () => {
       if (store.receipt(id)?.requestKey !== key)
@@ -48,6 +157,15 @@ export function createOperatorDisposal(deps: {
     try {
       guard();
       const p = pods.getOrThrow(id);
+      if (p.executionTarget === 'sandbox') {
+        await observeSandboxExecution(receipt, guard, actor);
+        deps.eventBus?.emit({
+          type: 'pod.disposal_changed',
+          podId: id,
+          timestamp: new Date().toISOString(),
+        });
+        return store.receipt(id, key) ?? pending('Disposal receipt disappeared after observation.');
+      }
       if (
         !docker ||
         !pods.retainedCleanup ||
@@ -311,12 +429,14 @@ export function createOperatorDisposal(deps: {
         store.event(id, key, 'complete', { state: 'discarded' });
       }
     } catch (error) {
-      store.event(id, key, 'diagnostic', {
-        message:
-          error instanceof AutopodError
-            ? error.message
-            : 'Exact ownership or physical closure observation failed; retained diagnostics require inspection.',
-      });
+      const message =
+        error instanceof AutopodError
+          ? error.message
+          : receipt.cleanupBlocker === 'sandbox_unsupported'
+            ? 'Complete Azure absence observation failed or timed out.'
+            : 'Exact ownership or physical closure observation failed; retained diagnostics require inspection.';
+      if (!store.receipt(id, key)?.diagnostics.includes(message))
+        store.event(id, key, 'diagnostic', { message });
     }
     deps.eventBus?.emit({
       type: 'pod.disposal_changed',
@@ -325,11 +445,11 @@ export function createOperatorDisposal(deps: {
     });
     return store.receipt(id, key)!;
   }
-  function observe(id: string, key: string) {
+  function observe(id: string, key: string, actor?: OperatorActor) {
     const token = id + ':' + key;
     const running = flights.get(token);
     if (running) return running;
-    const promise = reconcile(id, key).finally(() => flights.delete(token));
+    const promise = reconcile(id, key, actor).finally(() => flights.delete(token));
     flights.set(token, promise);
     return promise;
   }
@@ -343,9 +463,11 @@ export function createOperatorDisposal(deps: {
         podId: id,
         timestamp: new Date().toISOString(),
       });
-      // Return acceptance immediately. Physical effects run only after durable intent.
-      void observe(id, request.requestKey);
-      return store.receipt(id, request.requestKey)!;
+      // Azure is explicit observation only. Docker effects run after durable intent.
+      const receipt = store.receipt(id, request.requestKey)!;
+      if (store.subject(id, request.requestKey).execution_target !== 'sandbox')
+        void observe(id, request.requestKey);
+      return receipt;
     },
     observe,
   };

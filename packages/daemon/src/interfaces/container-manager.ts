@@ -222,6 +222,9 @@ export interface ContainerManager {
   ensureManagedContainer?(config: ContainerSpawnConfig): Promise<string>;
   /** Read-only exhaustive observation for an ordinary pod, including unbound allocations. */
   isPodExecutionStopped?(podId: string, containerId: string | null): Promise<boolean>;
+  /** Complete Azure group inventory; errors and partial lists must not prove absence. */
+  listSandboxDisposalInventory?(): Promise<Array<{ id: string; labels: Record<string, string> }>>;
+  observeSandboxDisposalAbsence?(sandboxId: string): Promise<boolean>;
   /**
    * Stream the Docker-style tar archive of `containerPath` to `hostFile` (#644 prepared
    * dependency snapshots). Rejects, leaving a partial file for the caller to remove, when

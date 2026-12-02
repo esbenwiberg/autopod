@@ -2081,6 +2081,18 @@ export function createPodManager(deps: PodManagerDependencies): PodManager {
       operatorDisposal: createOperatorDisposal({
         pods: podRepo,
         docker: deps.retainedCleanupDocker,
+        sandbox: () => containerManagerFactory.get('sandbox'),
+        isSandboxIdle: (id) =>
+          !controlOperations.isActive(id) &&
+          !activeAgentRuns.has(id) &&
+          !validationAbortControllers.has(id) &&
+          !validationResumeRuns.has(id) &&
+          !artifactResumeRuns.has(id) &&
+          !artifactCompletionRuns.has(id) &&
+          !attemptExtensionRuns.has(id) &&
+          !mergePolling.isActive(id) &&
+          !checkpointRecovery?.isActive(id) &&
+          !retainedFinalization?.isActive(id),
         eventBus,
       }),
       closeFailure,

@@ -84,3 +84,13 @@ it('returns distinct 202 acceptance, authenticates actor and rejects bypass or l
   });
   expect(result.headers['cache-control']).toBe('no-store');
 });
+
+it('binds observation to the authenticated operator and exact request', async () => {
+  const { app, manager } = await fixture();
+  const result = await app.inject({ method: 'POST', url: `${url}/request/observe`, headers });
+  expect(result.statusCode).toBe(200);
+  expect(manager.observeOperatorDisposal).toHaveBeenCalledWith('exact-pod', 'request', {
+    type: 'human',
+    userId: 'operator-oid',
+  });
+});

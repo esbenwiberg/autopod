@@ -29,6 +29,14 @@ export interface OperatorDisposalReceipt {
   /** No automatic physical cleanup support; not evidence of stop or absence. */
   cleanupBlocker?: 'sandbox_unsupported';
   diagnostics: string[];
+  /** Verified absence of Azure execution only; does not certify deletion of source or artifacts. */
+  executionClosure?: {
+    proof: 'azure-sandboxes-absent';
+    observedAt: string;
+    observedBy: { type: 'human'; userId: string };
+    scope: string;
+    sandboxIds: string[];
+  };
   resources?: Array<{
     kind: string;
     id: string;

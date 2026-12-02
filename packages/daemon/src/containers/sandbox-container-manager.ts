@@ -679,6 +679,15 @@ for root in sys.argv[1:]:
     });
   }
 
+  async observeSandboxDisposalAbsence(sandboxId: string): Promise<boolean> {
+    return (await this.client.observeDisposalAbsence?.(sandboxId)) ?? false;
+  }
+
+  async listSandboxDisposalInventory(): Promise<SandboxDescriptor[]> {
+    if (!this.client.listSandboxes) throw new Error('Sandbox inventory unavailable');
+    return this.client.listSandboxes({ requireComplete: true });
+  }
+
   /** Enumerate the configured group for the orphan reaper. */
   async listSandboxes(): Promise<SandboxDescriptor[] | undefined> {
     if (!this.client.listSandboxes) return undefined;

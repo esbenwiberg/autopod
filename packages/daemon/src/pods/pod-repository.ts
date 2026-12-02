@@ -327,6 +327,7 @@ export interface PodUpdates {
 export interface PodStats {
   total: number;
   byStatus: Record<PodStatus, number>;
+  executionClosed?: number;
 }
 
 import { HISTORY_JSON_FIELDS, HISTORY_POD_COLUMNS } from '../history/history-pod-projection.js';
@@ -1934,8 +1935,19 @@ export function createPodRepository(db: Database.Database): PodRepository {
       const params = filters?.profileName !== undefined ? { profileName: filters.profileName } : {};
 
       const rows = db
-        .prepare(`SELECT status, COUNT(*) as count FROM pods ${where} GROUP BY status`)
-        .all(params) as { status: PodStatus; count: number }[];
+        .prepare(`
+        SELECT CASE WHEN p.execution_target='sandbox'
+          AND p.status NOT IN ('failed','complete','killed')
+          AND EXISTS (
+            SELECT 1 FROM operator_disposal_events e
+            JOIN operator_disposal_intents i ON i.pod_id=e.pod_id AND i.request_key=e.request_key
+            WHERE i.pod_id=p.id AND i.generation=p.lifecycle_generation
+              AND i.rowid=(SELECT max(latest.rowid) FROM operator_disposal_intents latest WHERE latest.pod_id=p.id)
+              AND e.kind='sandbox-execution-closed'
+          ) THEN 'execution_closed' ELSE p.status END AS bucket, COUNT(*) AS count
+        FROM pods p ${where} GROUP BY bucket
+      `)
+        .all(params) as { bucket: PodStatus | 'execution_closed'; count: number }[];
 
       const allStatuses: PodStatus[] = [
         'queued',
@@ -1962,12 +1974,14 @@ export function createPodRepository(db: Database.Database): PodRepository {
       >;
 
       let total = 0;
+      let executionClosed = 0;
       for (const row of rows) {
-        byStatus[row.status] = row.count;
+        if (row.bucket === 'execution_closed') executionClosed = row.count;
+        else byStatus[row.bucket] = row.count;
         total += row.count;
       }
 
-      return { total, byStatus };
+      return { total, byStatus, ...(executionClosed ? { executionClosed } : {}) };
     },
 
     getPodsDependingOn(podId: string): Pod[] {
