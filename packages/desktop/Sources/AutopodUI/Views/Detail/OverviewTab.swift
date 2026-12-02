@@ -57,6 +57,25 @@ struct OverviewTab: View {
     @State private var reviewingQuestion = false
     @State private var reviewingOtherInput = false
     @State private var selectedOption: String?
+    @State private var wantsImplementationHold = false
+    @State private var reviewedImplementationHold: ImplementationHoldOffer?
+    @State private var confirmedImplementationHold = false
+    @State private var heldFacts: Set<String> = []
+
+    private var holdChoice: ImplementationHoldChoice? {
+        guard wantsImplementationHold, confirmedImplementationHold,
+              let offer = reviewedImplementationHold, pod.implementationHoldOffer == offer,
+              offer.decisionId == pod.escalationId else { return nil }
+        let choice = ImplementationHoldChoice(offer: offer, factIds: Array(heldFacts))
+        return choice.isValid ? choice : nil
+    }
+
+    private func resetImplementationHold() {
+        wantsImplementationHold = false
+        reviewedImplementationHold = nil
+        confirmedImplementationHold = false
+        heldFacts = []
+    }
     @State private var customReply = false
     @State private var replySurface = DecisionReplySurface()
     private var replyContext: DecisionReplyContext {
@@ -147,6 +166,7 @@ struct OverviewTab: View {
             reviewingOtherInput = false
             selectedOption = nil
             customReply = false
+            resetImplementationHold()
         }
         .onChange(of: showsMonitorQuestion) { _, _ in
             reviewingQuestion = false
@@ -360,7 +380,7 @@ struct OverviewTab: View {
         switch pod.status {
         case .failed: return "Pod failed"
         case .reviewRequired: return "Human review required"
-        case .awaitingInput: return "Agent needs input"
+        case .awaitingInput: return pod.questionActivityCaption == nil ? "Agent needs input" : "Decision needed"
         case .complete: return "Pod complete"
         case .validating: return "Validation running"
         case .running: return "Agent running"
@@ -376,6 +396,7 @@ struct OverviewTab: View {
         if pod.isFixDeliveryFailure {
             return pod.latestActivity ?? "Retry delivery to push the validated fix branch."
         }
+        if let caption = pod.questionActivityCaption { return caption }
         if [.failed, .reviewRequired, .killed].contains(pod.status) {
             return "See recorded reason and validation evidence below."
         }
@@ -421,6 +442,10 @@ struct OverviewTab: View {
             if showsMonitorQuestion {
                 VStack(alignment: .leading, spacing: 8) {
                     monitorStatus
+                    if let caption = pod.questionActivityCaption {
+                        Text(caption).font(.caption).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("monitor-question-activity")
+                    }
                     Button {
                         prepareMonitorReply()
                         reviewingQuestion = true
@@ -431,6 +456,14 @@ struct OverviewTab: View {
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 .fixedSize(horizontal: false, vertical: true)
                 .layoutPriority(1)
+            }
+            if let holds = pod.implementationHolds, !holds.isEmpty {
+                DisclosureGroup("Owner implementation decisions") {
+                    ForEach(holds, id: \.decisionId) { hold in
+                        Text("Hold: \(hold.factIds.joined(separator: ", ")) · \(hold.actor.displayName ?? hold.actor.userId ?? "Owner") · Decision \(hold.decisionId). Check results are recorded separately in Readiness.")
+                            .font(.caption).textSelection(.enabled)
+                    }
+                }.padding(.horizontal, 16).padding(.bottom, 8)
             }
             monitorPanels
         }.tint(DesktopTheme.accent)
@@ -1051,6 +1084,7 @@ struct OverviewTab: View {
 
     private func prepareMonitorReply() {
         selectedOption = nil
+        resetImplementationHold()
         customReply = !replySnapshot.text.isEmpty || (pod.escalationOptions ?? []).isEmpty
     }
 
@@ -1064,13 +1098,14 @@ struct OverviewTab: View {
             HStack {
                 Spacer()
                 Button("Cancel") { presented.wrappedValue = false }.buttonStyle(.plain).keyboardShortcut(.cancelAction)
-                Button("Send reply") {
+                Button(wantsImplementationHold ? "Send reply & hold implementation" : "Send reply") {
+                    guard !wantsImplementationHold || holdChoice != nil else { return }
                     guard replySurface.context == replyContext, replyContext.awaitingInput else { return }
                     if !customReply { guard let selectedOption, (pod.escalationOptions ?? []).contains(selectedOption) else { return } }
                     let context = replyContext
                     let lease = replySurface.lease
                     let interaction = DecisionReplyInteraction(context: context, actions: actions.decisionReply)
-                    let task = interaction.submit(selected: customReply ? nil : selectedOption)
+                    let task = interaction.submit(selected: customReply ? nil : selectedOption, hold: holdChoice)
                     let record = interaction.snapshot.recordID
                     Task {
                         if await task.value == .acknowledged,
@@ -1079,7 +1114,7 @@ struct OverviewTab: View {
                         }
                     }
                 }.buttonStyle(MonitorActionStyle())
-                    .disabled(!replySnapshot.canSubmit || (customReply ? replySnapshot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : selectedOption == nil))
+                    .disabled(!replySnapshot.canSubmit || (wantsImplementationHold && holdChoice == nil) || (customReply ? replySnapshot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : selectedOption == nil))
             }.padding(.horizontal, 24).padding(.vertical, 14).background(DesktopTheme.line.opacity(0.18))
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -1113,6 +1148,32 @@ struct OverviewTab: View {
             if customReply || options.isEmpty {
                 TextField("Your reply", text: replyText, axis: .vertical)
                     .textFieldStyle(.roundedBorder).disabled(!replySnapshot.canEdit)
+            }
+            if let offer = pod.implementationHoldOffer, offer.version == 1, offer.decisionId == pod.escalationId {
+                Toggle("Hold implementation for this run", isOn: Binding(get: { wantsImplementationHold }, set: { enabled in
+                    resetImplementationHold()
+                    wantsImplementationHold = enabled
+                    reviewedImplementationHold = enabled ? offer : nil
+                }))
+                    .accessibilityIdentifier("monitor-implementation-hold")
+                    .disabled(!replySnapshot.canSubmit)
+                if wantsImplementationHold && reviewedImplementationHold == offer {
+                    Text("Choose required checks for the held scope and explain the limit in your reply. This does not interrupt an attached worker or change your answer. Checks are not waived and can fail. This run will not start another coding turn.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ForEach(offer.availableFactIds, id: \.self) { fact in
+                        Toggle(fact, isOn: Binding(get: { heldFacts.contains(fact) }, set: { selected in
+                            if selected { heldFacts.insert(fact) } else { heldFacts.remove(fact) }
+                            confirmedImplementationHold = false
+                        })).accessibilityIdentifier("monitor-hold-fact-\(fact)")
+                    }
+                    Toggle("I confirm this hold for the selected checks", isOn: $confirmedImplementationHold)
+                        .accessibilityIdentifier("monitor-hold-confirm")
+                        .disabled(heldFacts.isEmpty || !replySnapshot.canSubmit)
+                } else if wantsImplementationHold {
+                    Text("Hold target changed — turn the hold off and review the current scope before choosing it again.").font(.caption)
+                }
+            } else if wantsImplementationHold {
+                Text("Hold target changed — refresh before submitting.").font(.caption)
             }
             replyNotice
         }.padding(20).frame(maxWidth: .infinity, alignment: .leading)

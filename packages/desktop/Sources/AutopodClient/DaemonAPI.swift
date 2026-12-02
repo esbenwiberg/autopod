@@ -656,6 +656,28 @@ public actor DaemonAPI {
     )
   }
 
+  public func sendImplementationHold(_ id: String, message: String, choice: ImplementationHoldChoice) async throws -> ImplementationHoldReceipt {
+    struct Body: Encodable {
+      let message: String
+      let version: Int
+      let decisionId: String
+      let generation: Int
+      let contractDigest: String
+      let factIds: [String]
+      let confirmed: Bool
+    }
+    let encoded = try encode(Body(message: message, version: 1, decisionId: choice.offer.decisionId,
+      generation: choice.offer.generation, contractDigest: choice.offer.contractDigest,
+      factIds: choice.factIds, confirmed: true))
+    return try await request("POST", "/pods/\(id)/implementation-hold-v1", body: encoded)
+  }
+
+  public func observeImplementationHold(_ id: String, decisionId: String) async throws -> ImplementationHoldReceipt {
+    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+    guard !decisionId.isEmpty, decisionId.unicodeScalars.allSatisfy(allowed.contains) else { throw URLError(.badURL) }
+    return try await request("GET", "/pods/\(id)/implementation-hold-v1/\(decisionId)")
+  }
+
   public func nudgeSession(_ id: String, message: String = "Please refocus on the task.") async throws {
     let _: OkResponse = try await request(
       "POST", "/pods/\(id)/nudge",

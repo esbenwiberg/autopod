@@ -400,6 +400,10 @@ export function createRecoveryFork(deps: {
     if (lineage.length >= 7)
       fail('Recovery history is limited to eight attempts; originals retained');
     if (!pods.hasUnansweredDecision) fail('Durable human-decision evidence unavailable');
+    if (pods.completionJournal?.hasImplementationHold(podId))
+      fail(
+        'Cannot carry an implementation hold into a new coding selection. Start a separately scoped task; original evidence is retained.',
+      );
     if (!owned) store.assertOriginalAvailable(podId);
     const config = launch().read(podId) ?? fail('Original frozen task launch required');
     if (

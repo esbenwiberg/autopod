@@ -28,6 +28,7 @@ import {
   QUALIFICATION_SOURCE_PROBE,
   qualificationExecutionContextHash,
 } from './environment-qualification.js';
+import { assertCodingNotHeld } from './implementation-hold.js';
 import type { PodRepository } from './pod-repository.js';
 import { inspectRepairPrerequisiteReports } from './prerequisite-blocker.js';
 import type { PreparedExecution } from './provisioning-ports.js';
@@ -81,6 +82,7 @@ export function createRepairContinuation(deps: Dependencies) {
   function staticSelection(podId: string) {
     const pod = pods.getOrThrow(podId);
     deps.assertPolicy(podId);
+    assertCodingNotHeld(pods, podId);
     checkpoints.assertAvailable(podId);
     const config = deps.readLaunch?.(podId) ?? checkpointError('Frozen launch required');
     if (

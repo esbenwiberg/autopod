@@ -16,6 +16,11 @@ import {
 import { AgentContinuationSupersededError } from './continuation-preflight.js';
 import { buildCorrectionMessage } from './correction-context.js';
 import { assertNoInfrastructureBlocker, persistEscalation } from './escalation-coordinator.js';
+import {
+  assertCodingNotHeld,
+  heldValidationReason,
+  unrelatedCorrectionHeld,
+} from './implementation-hold.js';
 import { assertAgentTurnNotInterrupted, isInterruptedAgentTurn } from './interrupted-turn.js';
 import { RetainedCheckpointReportsError } from './retained-checkpoint-repository.js';
 import { resolvePodModel, resolvePodRuntime } from './runtime-resolver.js';
@@ -134,6 +139,7 @@ export function createValidationTriggerWorkflow(
   ): Promise<void> {
     assertExecutionTerminationVerified(podId);
     assertNoInfrastructureBlocker(podRepo, podId);
+    if (options?.force && !options.validationOnly) assertCodingNotHeld(podRepo, podId);
     let pod = podRepo.getOrThrow(podId);
     const isSavedHost = Boolean(podRepo.retainedCheckpoints?.latest(podId)?.savedHost);
     const savedHost = isSavedHost ? savedHostOwner?.() : undefined;
@@ -201,6 +207,7 @@ export function createValidationTriggerWorkflow(
       goalRework: boolean,
       attempt: number,
     ): Promise<boolean> => {
+      assertCodingNotHeld(podRepo, podId);
       podRepo.update(podId, { lastCorrectionMessage: correctionMessage });
 
       // Transition back to running for retry
@@ -255,6 +262,7 @@ export function createValidationTriggerWorkflow(
         current.options.agentMode === 'interactive' ||
         !(force || attempt < current.maxValidationAttempts) ||
         validationOnly ||
+        podRepo.completionJournal?.hasImplementationHold(podId) ||
         podRepo.retainedCoding?.isOwner(podId) ||
         podRepo.retainedCheckpoints?.latest(podId)?.binding.continuation?.infrastructure
       )
@@ -309,7 +317,12 @@ export function createValidationTriggerWorkflow(
       });
       return;
     }
-    if (force && fromTerminal && (pod.worktreePath || isInteractive || !pod.containerId)) {
+    if (
+      force &&
+      !validationOnly &&
+      fromTerminal &&
+      (pod.worktreePath || isInteractive || !pod.containerId)
+    ) {
       this.assertCanRework(podId);
       emitActivityStatus(podId, 'Re-provisioning pod with fresh container…');
 
@@ -698,6 +711,19 @@ export function createValidationTriggerWorkflow(
         return;
       }
       assertValidationMutationSettled(podRepo, podId);
+
+      const holdReason = heldValidationReason(podRepo, s2, result);
+      if (
+        holdReason &&
+        !(
+          isValidationInfrastructureOnlyFailure(result) || isReviewInfrastructureOnlyFailure(result)
+        )
+      ) {
+        const reason = `${holdReason}${validationSyncOk ? ' Source and checks retained.' : ' Source sync not verified; original resources and reports retained.'}`;
+        transition(s2, 'failed', { failureReason: reason });
+        emitActivityStatus(podId, reason);
+        return;
+      }
 
       // ── Validation overrides: apply existing dismissals, detect recurring findings ──
       let effectiveResult = result;
@@ -1107,6 +1133,14 @@ export function createValidationTriggerWorkflow(
       }
 
       if (effectiveResult.overall === 'pass') {
+        // Review overrides/adjudication cannot turn missing held fact evidence
+        // into a passing required check.
+        const reason = heldValidationReason(podRepo, s2, effectiveResult);
+        if (reason) {
+          transition(s2, 'failed', { failureReason: reason });
+          emitActivityStatus(podId, reason);
+          return;
+        }
         await completeValidationPass.call(this, {
           podId,
           pod,
@@ -1121,6 +1155,11 @@ export function createValidationTriggerWorkflow(
       } else if (force || attempt < s2.maxValidationAttempts) {
         if (tryConsumeUpdateIntent()) return;
 
+        if (podRepo.completionJournal?.hasImplementationHold(podId)) {
+          transition(s2, 'failed', { failureReason: unrelatedCorrectionHeld });
+          emitActivityStatus(podId, unrelatedCorrectionHeld);
+          return;
+        }
         if (
           validationOnly ||
           podRepo.retainedCoding?.isOwner(podId) ||

@@ -30,6 +30,7 @@ import { IsolatedReviewer } from '../validation/isolated-reviewer.js';
 import { ReviewerRunRepository } from '../validation/reviewer-run-repository.js';
 import { physicalIdentity } from '../worktrees/allocation-identity.js';
 import { inspectContractBase } from '../worktrees/contract-base-preflight.js';
+import { holdOffer } from './implementation-hold.js';
 import {
   createIndependentRecoveryWorkspace,
   type IndependentRecoveryAuthority,
@@ -641,6 +642,46 @@ async function fixture(
 }
 
 describe('independent new-task admission on an ordinary local runner', () => {
+  it('refuses pre-hold previews and either paid reuse mode without taking away export', async () => {
+    const f = await fixture('envious', true, true);
+    const copy = await choose(f, 'checkpoint-1');
+    const brief = await choose(f, 'brief');
+    const preview = await f.review(copy);
+    expect(preview.statusCode, preview.body).toBe(200);
+    const pod = f.pods.getOrThrow('envious');
+    const q = {
+      id: 'api-hold',
+      podId: pod.id,
+      type: 'ask_human' as const,
+      timestamp: new Date().toISOString(),
+      payload: { kind: 'decision' as const, question: 'Hold native work?' },
+      response: null,
+    };
+    f.db.prepare('UPDATE pods SET contract=? WHERE id=?').run(JSON.stringify(contract), pod.id);
+    f.pods.update(pod.id, { status: 'awaiting_input', pendingEscalation: q });
+    const current = f.pods.getOrThrow(pod.id);
+    const { availableFactIds, ...offer } = holdOffer(current)!;
+    f.pods.completionJournal!.recordReply(
+      current,
+      'Hold that scope',
+      { type: 'human', userId: pod.userId },
+      { ...offer, factIds: availableFactIds },
+    );
+    f.pods.update(pod.id, { status: pod.status, pendingEscalation: null });
+    expect((await f.confirm(preview.json())).json().error).toBe('IMPLEMENTATION_HELD');
+    expect((await f.discover()).json()).toMatchObject({
+      launchAvailable: false,
+      launchBlocker: expect.stringContaining('implementation hold'),
+    });
+    for (const candidate of [copy, brief]) {
+      expect((await f.review(candidate)).json().error).toBe('IMPLEMENTATION_HELD');
+      const prepared = await f.prepare(candidate);
+      expect(prepared.statusCode, prepared.body).toBe(200);
+      expect((await f.download(prepared.json().id)).statusCode).toBe(200);
+    }
+    await f.runQueue();
+    expect(f.dispatched).toEqual([]);
+  }, 15_000);
   const count = (f: Awaited<ReturnType<typeof fixture>>) =>
     (f.db.prepare('SELECT count(*) AS n FROM independent_recovery_launches').get() as { n: number })
       .n;

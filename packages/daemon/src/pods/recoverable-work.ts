@@ -165,7 +165,10 @@ function releaseFile(file: RecoveryFile): ExportFile {
 /** Independent of the original's worker, validation, cleanup and linked-recovery controls. */
 export function createRecoverableWork(deps: {
   db: Database.Database;
-  pods: Pick<PodRepository, 'getOrThrow' | 'retainedCheckpoints' | 'retainedCoding'>;
+  pods: Pick<
+    PodRepository,
+    'getOrThrow' | 'retainedCheckpoints' | 'retainedCoding' | 'completionJournal'
+  >;
   snapshots: Pick<LaunchSnapshotRepository, 'getOriginal'>;
   inputs?: Pick<InputBundleStore, 'assert' | 'read'>;
   roots: readonly string[];
@@ -516,6 +519,11 @@ export function createRecoverableWork(deps: {
       select: (podId, principal, draft, until) =>
         exclusive(async () => {
           const ctx = await authorized(podId, principal, until);
+          if (deps.pods.completionJournal?.hasImplementationHold(podId))
+            throw launchBlocked(
+              'Saved work has an implementation hold. This recovery carries the original brief and contract and cannot bind a distinct scope.',
+              'IMPLEMENTATION_HELD',
+            );
           const choice = candidates(ctx).find(
             (c) => c.id === draft.candidateId && c.digest === draft.expectedDigest,
           );
@@ -676,10 +684,12 @@ export function createRecoverableWork(deps: {
           candidates: summaries,
           inputCount: ctx.config.work.inputBundle?.files.length ?? 0,
           externalReferenceCount: ctx.config.references.length,
-          launchAvailable: !!launch,
-          launchBlocker: launch
-            ? ''
-            : 'No independent runner and launch authority are qualified on this daemon. Export does not allocate compute or release any hold.',
+          launchAvailable: !!launch && !deps.pods.completionJournal?.hasImplementationHold(podId),
+          launchBlocker: deps.pods.completionJournal?.hasImplementationHold(podId)
+            ? 'The original contract has a recorded implementation hold. Saved bytes may be exported, but neither new-task mode can bind a separate scope. Start a separately scoped task through normal admission.'
+            : launch
+              ? ''
+              : 'No independent runner and launch authority are qualified on this daemon. Export does not allocate compute or release any hold.',
         };
       });
     },

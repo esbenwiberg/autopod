@@ -22,6 +22,7 @@ import {
   sealRecoveryGraph,
 } from '../worktrees/independent-recovery-graph.js';
 import { type RecoverySource, RecoveryTreeLimit } from '../worktrees/recoverable-tree.js';
+import { hasImplementationHold } from './implementation-hold.js';
 import type { PodManager } from './pod-manager-contracts.js';
 import type { RecoveryExportSubject } from './recoverable-work.js';
 
@@ -206,6 +207,15 @@ export function createIndependentRecoveryLaunch(deps: {
     hash: string;
   };
   const previews = new Map<string, Decision>();
+  function assertIndependentScope(podId: string) {
+    // Both v1 modes carry the original brief/contract. Free-text scope cannot
+    // prove exclusion of held facts. No-compute export is independently available.
+    if (hasImplementationHold(deps.db, podId))
+      throw launchBlocked(
+        'Saved work has an implementation hold. This recovery carries the original brief and contract and cannot bind a distinct scope. Start a separately scoped task through normal admission.',
+        'IMPLEMENTATION_HELD',
+      );
+  }
   function prune() {
     for (const [id, decision] of previews) if (decision.expires <= Date.now()) previews.delete(id);
   }
@@ -352,6 +362,7 @@ export function createIndependentRecoveryLaunch(deps: {
           throw launchBlocked('Too many reviews are pending; wait for expiration.');
         const until = Date.now() + 25_000;
         const selection = await deps.select(podId, principal, draft, until);
+        assertIndependentScope(podId);
         const { original, subject, candidate, packetHash } = selection;
         const requestId = randomUUID();
         const branch = `autopod/recovery-${requestId}`;
@@ -520,6 +531,7 @@ export function createIndependentRecoveryLaunch(deps: {
       try {
         const until = Math.min(decision.expires, Date.now() + 25_000);
         const selection = await deps.select(podId, principal, decision.draft, until);
+        assertIndependentScope(podId);
         const { binding, raw } = decision;
         const prepare = deps.manager.prepareResolvedSession?.bind(deps.manager);
         if (!prepare) throw unsupported();
@@ -563,6 +575,7 @@ export function createIndependentRecoveryLaunch(deps: {
           },
           authorize: () => (newPodId, config) => {
             if (Date.now() >= until || !assertGrant) throw stale();
+            assertIndependentScope(podId);
             selection.assertCurrent();
             assertGrant();
             deps.resolution.store.assertCurrent(config.revisions);

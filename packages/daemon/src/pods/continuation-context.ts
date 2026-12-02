@@ -6,6 +6,7 @@ import {
   prepareRetainedAgentContinuation,
 } from './continuation-preflight.js';
 import { assertNoInfrastructureBlocker } from './escalation-coordinator.js';
+import { assertCodingNotHeld } from './implementation-hold.js';
 import { resolvedReasoningEffort } from './provider-attempt-policy.js';
 import {
   buildContinuationPrompt as buildContinuationPromptFromWorktree,
@@ -81,6 +82,7 @@ export function createContinuationContext(deps: ContinuationLiveDependencies, ca
   }
 
   async function beginGoalTaskRework(pod: Pod, task: string): Promise<boolean> {
+    assertCodingNotHeld(podRepo, pod.id);
     const configuration = deps.launchConfiguration;
     if (configuration?.read(pod.id)?.intent !== 'goal') return false;
     const goal = configuration.goals?.get(pod.id);
@@ -111,6 +113,7 @@ export function createContinuationContext(deps: ContinuationLiveDependencies, ca
     message: string,
     fresh: boolean,
   ): Promise<AsyncIterable<AgentEvent>> {
+    assertCodingNotHeld(podRepo, podId);
     const pod = podRepo.getOrThrow(podId);
     if (!pod.containerId) throw new Error(`Pod ${podId} has no container`);
     await prepareRetainedAgentContinuation(pod, pod.containerId, {
@@ -124,6 +127,7 @@ export function createContinuationContext(deps: ContinuationLiveDependencies, ca
     const mcpServers = await primeRuntimeForResume(pod, runtime, pod.containerId, env);
     const continuationMessage = appendDecisionContext(pod, message);
     assertNoInfrastructureBlocker(podRepo, podId);
+    assertCodingNotHeld(podRepo, podId);
     if (!fresh) return runtime.resume(podId, continuationMessage, pod.containerId, env);
     const profile = executionForPod(pod);
     return runtime.spawn({

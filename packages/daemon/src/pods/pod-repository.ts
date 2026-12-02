@@ -1123,7 +1123,12 @@ export function createPodRepository(db: Database.Database): PodRepository {
         | undefined;
       if (!row) throw new PodNotFoundError(id);
       const pod = rowToSession(row);
-      return { ...pod, finalization: completionJournal.get(pod.id, pod.lifecycleGeneration) };
+      return {
+        ...pod,
+        finalization: completionJournal.get(pod.id, pod.lifecycleGeneration),
+        questionActivity: completionJournal.questionActivity(pod),
+        implementationHolds: completionJournal.implementationHolds(pod.id),
+      };
     },
 
     getForHistory(id: string): Pod {
@@ -1752,6 +1757,8 @@ export function createPodRepository(db: Database.Database): PodRepository {
                 : null,
             finalization:
               completionJournal.getForDisplay?.(pod.id, pod.lifecycleGeneration) ?? null,
+            questionActivity: completionJournal.questionActivity(pod),
+            implementationHolds: completionJournal.implementationHolds(pod.id),
           };
         },
       );
@@ -1760,7 +1767,12 @@ export function createPodRepository(db: Database.Database): PodRepository {
     listForDisplay(filters?: PodFilters): Pod[] {
       return Array.from(listRows(filters, `*, ${profileDisplayColumns('pods')}`), (row) => {
         const pod = rowToDisplaySession(row);
-        return { ...pod, finalization: completionJournal.get(pod.id, pod.lifecycleGeneration) };
+        return {
+          ...pod,
+          finalization: completionJournal.get(pod.id, pod.lifecycleGeneration),
+          questionActivity: completionJournal.questionActivity(pod),
+          implementationHolds: completionJournal.implementationHolds(pod.id),
+        };
       });
     },
 

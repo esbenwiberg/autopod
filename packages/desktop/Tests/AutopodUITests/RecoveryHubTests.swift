@@ -6,6 +6,78 @@ import Testing
 @testable import AutopodUI
 
 @MainActor @Suite(.serialized) struct RecoveryHubTests {
+  @Test(arguments: ["observed", "settled", "preserved", "stale", "missing"])
+  func monitorQuestionActivityUsesOnlyBoundEvidence(scenario: String) async throws {
+    var pod = MockData.awaitingInput
+    pod.escalationId = "question-1"
+    pod.escalationType = "ask_human"
+    let at = "2026-12-02T09:30:01.000Z"
+    let expected: String
+    switch scenario {
+    case "observed":
+      pod.questionActivity = .init(decisionId: "question-1", workerActivityAt: at)
+      expected = "Worker activity recorded at"
+    case "settled", "preserved":
+      pod.questionActivity = .init(decisionId: "question-1", workerActivityAt: at, agentSettledAt: at,
+        sourcePreservedAt: scenario == "preserved" ? at : nil)
+      expected = scenario == "preserved" ? "Source preservation: verified" : "Source preservation: not verified"
+    case "stale":
+      pod.questionActivity = .init(decisionId: "old-question", workerActivityAt: at, agentSettledAt: at, sourcePreservedAt: at)
+      expected = "Worker activity not confirmed"
+    default:
+      expected = "Worker activity not confirmed"
+    }
+    let host = LaunchComposerHost(OverviewTab(pod: pod, events: []), width: 800, height: 550)
+    defer { host.close() }
+    try await host.wait { host.has("monitor-question-activity") && host.has("monitor-review-question") }
+    #expect(host.containsText("Decision needed"))
+    #expect(host.containsText(expected))
+  }
+
+  @Test
+  func monitorHoldRequiresSeparateFactSelectionAndConfirmation() async throws {
+    var pod = MockData.awaitingInput
+    pod.escalationId = "question-1"; pod.escalationType = "ask_human"
+    let answer = "Keep the docs only."
+    pod.escalationOptions = [answer]
+    let offer = ImplementationHoldOffer(decisionId: "question-1", generation: 1,
+      contractDigest: String(repeating: "a", count: 64), availableFactIds: ["overnight-api"])
+    pod.implementationHoldOffer = offer
+    var draft = "", ordinary = 0
+    var chosen: [ImplementationHoldChoice] = []
+    var actions = PodActions.preview
+    actions.decisionReply = DecisionReplyActions(snapshot: { _, _ in
+      var result = DecisionReplySnapshot(); result.canEdit = true; result.canSubmit = true; result.text = draft
+      return result
+    }, edit: { _, _, text in draft = text }, submit: { _, _ in
+      ordinary += 1; return Task { .unconfirmed }
+    }, submitHold: { _, _, choice in
+      chosen.append(choice); return Task { .unconfirmed }
+    })
+    let host = LaunchComposerHost(OverviewTab(pod: pod, events: [], actions: actions), width: 800, height: 550)
+    defer { host.close() }
+    try host.press("monitor-review-question")
+    try await host.wait { host.window.attachedSheet != nil }
+    let sheet = try #require(host.window.attachedSheet?.contentView)
+    try await host.wait { hubButton(answer, in: sheet) != nil }
+    let option = try #require(hubButton(answer, in: sheet))
+    _ = hubValue(option, "accessibilityPerformPress")
+    try host.press("monitor-implementation-hold", in: sheet)
+    let label = "Send reply & hold implementation"
+    func sendEnabled() -> Bool {
+      hubButton(label, in: sheet).map { hubValue($0, "accessibilityEnabled") as? Bool == true } ?? false
+    }
+    try await host.wait { !host.matches("monitor-hold-fact-overnight-api", in: sheet).isEmpty }
+    #expect(!sendEnabled() && chosen.isEmpty && ordinary == 0)
+    try host.press("monitor-hold-fact-overnight-api", in: sheet)
+    #expect(!sendEnabled())
+    try host.press("monitor-hold-confirm", in: sheet)
+    try await host.wait { sendEnabled() }
+    _ = hubValue(try #require(hubButton(label, in: sheet)), "accessibilityPerformPress")
+    #expect(chosen == [.init(offer: offer, factIds: ["overnight-api"])])
+    #expect(draft == answer && ordinary == 0)
+  }
+
   @Test(arguments: [420.0, 960.0])
   func monitorOptionSelectsWithoutSubmittingAndSendsExactText(width: Double) async throws {
     let option = String(repeating: "A paragraph of instructions. ", count: 8) + "\n" + String(repeating: "x", count: 75)

@@ -1,3 +1,4 @@
+import AutopodClient
 import Foundation
 
 public enum DecisionReplyOutcome: Sendable, Equatable {
@@ -34,6 +35,7 @@ public struct DecisionReplyActions: Sendable {
   public var discard: @MainActor @Sendable (String, String) -> Void
   public var prepare: @MainActor @Sendable (String) async -> DecisionReplyPreparation
   public var submit: @MainActor @Sendable (String, String) -> Task<DecisionReplyOutcome, Never>
+  public var submitHold: @MainActor @Sendable (String, String, ImplementationHoldChoice) -> Task<DecisionReplyOutcome, Never>
 
   public init(
     contextID: UUID = UUID(),
@@ -43,7 +45,8 @@ public struct DecisionReplyActions: Sendable {
     edit: @escaping @MainActor @Sendable (String, String, String) -> Void = { _, _, _ in },
     discard: @escaping @MainActor @Sendable (String, String) -> Void = { _, _ in },
     prepare: @escaping @MainActor @Sendable (String) async -> DecisionReplyPreparation = { _ in .unavailable("Connect to load this question.") },
-    submit: @escaping @MainActor @Sendable (String, String) -> Task<DecisionReplyOutcome, Never> = { _, _ in Task { .notAdmitted } }
+    submit: @escaping @MainActor @Sendable (String, String) -> Task<DecisionReplyOutcome, Never> = { _, _ in Task { .notAdmitted } },
+    submitHold: @escaping @MainActor @Sendable (String, String, ImplementationHoldChoice) -> Task<DecisionReplyOutcome, Never> = { _, _, _ in Task { .notAdmitted } }
   ) {
     self.contextID = contextID
     self.pod = pod
@@ -53,5 +56,6 @@ public struct DecisionReplyActions: Sendable {
     self.discard = discard
     self.prepare = prepare
     self.submit = submit
+    self.submitHold = submitHold
   }
 }

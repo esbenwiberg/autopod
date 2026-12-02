@@ -9,6 +9,7 @@ import { launchPodOptions } from '../configuration/launch-pod-options.js';
 import type { PrMergeStatus } from '../interfaces/index.js';
 import type { FixAdmissionCaptured, FixAdmissionLiveDependencies } from './fix-contracts.js';
 import { FIX_DELIVERY_FAILED_PREFIX } from './fix-policy.js';
+import { unrelatedCorrectionHeld } from './implementation-hold.js';
 export function createFixAdmission(
   deps: FixAdmissionLiveDependencies,
   captured: FixAdmissionCaptured,
@@ -34,6 +35,10 @@ export function createFixAdmission(
   ): Promise<void> => {
     // Re-read from DB to avoid stale closure state across 60s intervals
     const parent = podRepo.getOrThrow(parentSessionId);
+    if (podRepo.completionJournal?.hasImplementationHold(parent.id)) {
+      emitActivityStatus(parent.id, unrelatedCorrectionHeld);
+      return;
+    }
 
     // Guard: fix pods must never spawn sub-fixers.
     // The root parent's merge poller owns all fix-spawn decisions.
@@ -79,6 +84,13 @@ export function createFixAdmission(
           emitActivityStatus(
             parentSessionId,
             `Fix pod ${fix.id} validated but could not push — awaiting operator retry`,
+          );
+          return;
+        }
+        if (podRepo.completionJournal?.hasImplementationHold(fix.id)) {
+          emitActivityStatus(
+            parent.id,
+            `Fix pod ${fix.id} has an implementation hold. No automatic coding or recycle was started.`,
           );
           return;
         }
@@ -136,6 +148,13 @@ export function createFixAdmission(
     // this parent's merge journal. Provision against those same refs.
     const conflictTarget = status.mergeConflict ? status.sourceTarget : undefined;
     const branchSource = conflictTarget ? parent : resolveBranchSource(parent);
+    if (podRepo.completionJournal?.hasImplementationHold(branchSource.id)) {
+      emitActivityStatus(
+        parent.id,
+        `Original branch owner ${branchSource.id} has an implementation hold. No correction was started.`,
+      );
+      return;
+    }
     const baseBranch = conflictTarget?.baseBranch ?? branchSource.baseBranch;
 
     // Recycle the terminal fix pod via the legal `complete|failed|killed →

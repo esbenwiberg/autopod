@@ -3,8 +3,13 @@ import type { EscalationRequest } from '@autopod/shared';
 import Fastify from 'fastify';
 import { describe, expect, it } from 'vitest';
 import type { PodManager } from '../../pods/pod-manager.js';
+import { createPodManager } from '../../pods/pod-manager.js';
 import { createPodRepository } from '../../pods/pod-repository.js';
-import { createTestDb, insertTestProfile } from '../../test-utils/mock-helpers.js';
+import {
+  createTestContext,
+  createTestDb,
+  insertTestProfile,
+} from '../../test-utils/mock-helpers.js';
 import { podRoutes } from './pods.js';
 
 const timestamp = '2026-10-15T12:00:00.000Z';
@@ -19,6 +24,117 @@ const decision: EscalationRequest = {
 };
 
 describe('decision response contract', () => {
+  it('only accepts an explicit owner hold on the current ordinary question and contract', async () => {
+    const ctx = createTestContext();
+    const manager = createPodManager(ctx.deps);
+    const app = Fastify({ logger: false });
+    // Synthetic principal fixtures at the authenticated boundary; no external auth.
+    app.addHook('preHandler', async (request) => {
+      request.user = {
+        oid: request.headers['x-fixture-user'] === 'other' ? 'other' : 'owner',
+        operatorPrincipal:
+          request.headers['x-fixture-auth'] === 'delegated' ? 'delegated-user' : 'local-dev',
+        preferred_username: 'owner@example.test',
+        name: 'Owner',
+        roles: [],
+        aud: 'test',
+        iss: 'fixture',
+        exp: 0,
+        iat: 0,
+      };
+    });
+    podRoutes(app, manager, undefined, undefined, ctx.podRepo);
+    try {
+      const pod = manager.createSession(
+        {
+          profileName: 'test-profile',
+          task: 'Preserve the docs only',
+          contract: {
+            contractVersion: 1,
+            title: 'Hold fixture',
+            dependsOn: [],
+            scenarios: [],
+            humanReview: [],
+            requiredFacts: ['overnight-api', 'docs'].map((id) => ({
+              id,
+              proves: [],
+              kind: 'unit-test',
+              artifact: { path: 'report.md', change: 'touch' },
+              command: 'exit 1',
+            })),
+          },
+        },
+        'owner',
+      );
+      const question = { ...decision, podId: pod.id };
+      ctx.podRepo.update(pod.id, { status: 'awaiting_input', pendingEscalation: question });
+      const auth = { 'x-fixture-auth': 'delegated' };
+      const path = `/pods/${pod.id}`;
+      const detail = await app.inject({ method: 'GET', url: path, headers: auth });
+      expect(detail.statusCode).toBe(200);
+      const { availableFactIds, ...offer } = detail.json().implementationHoldOffer;
+      expect(availableFactIds).toEqual(['overnight-api', 'docs']);
+      const input = {
+        ...offer,
+        message: '  Keep only the docs  ',
+        confirmed: true,
+        factIds: ['overnight-api'],
+      };
+      const submit = (body = input, headers: Record<string, string> = auth) =>
+        app.inject({
+          method: 'POST',
+          url: `${path}/implementation-hold-v1`,
+          headers,
+          payload: body,
+        });
+      for (const [body, headers] of [
+        [input, {}],
+        [input, { ...auth, 'x-fixture-user': 'other' }],
+        [{ ...input, confirmed: false }, auth],
+        [{ ...input, decisionId: 'stale' }, auth],
+        [{ ...input, generation: offer.generation + 1 }, auth],
+        [{ ...input, contractDigest: 'a'.repeat(64) }, auth],
+        [{ ...input, factIds: ['foreign-check'] }, auth],
+      ] as const)
+        expect((await submit(body, headers)).statusCode).toBeGreaterThanOrEqual(400);
+      ctx.podRepo.update(pod.id, {
+        pendingEscalation: { ...question, type: 'request_credential' },
+      });
+      expect((await submit()).statusCode).toBe(409);
+      ctx.podRepo.update(pod.id, { pendingEscalation: question });
+      expect(ctx.nudgeRepo.hasPending(pod.id)).toBe(false);
+      expect(ctx.podRepo.completionJournal!.hasImplementationHold(pod.id)).toBe(false);
+      const accepted = await submit();
+      expect(accepted.statusCode, accepted.body).toBe(200);
+      const receipt = accepted.json();
+      expect(receipt).toMatchObject({
+        ...offer,
+        factIds: ['overnight-api'],
+        actor: { type: 'human', userId: 'owner' },
+      });
+      expect(ctx.nudgeRepo.listPending(pod.id)[0]?.message).toBe(input.message);
+      expect((await submit()).json()).toEqual(receipt);
+      expect((await submit({ ...input, factIds: ['docs'] })).statusCode).toBe(409);
+      expect(
+        (
+          await app.inject({
+            method: 'GET',
+            url: `${path}/implementation-hold-v1/${decision.id}`,
+            headers: auth,
+          })
+        ).json(),
+      ).toEqual(receipt);
+      expect(ctx.nudgeRepo.listPending(pod.id)).toHaveLength(1);
+      expect(
+        (await app.inject({ method: 'GET', url: `${path}/rerun-template`, headers: auth }))
+          .statusCode,
+      ).toBe(409);
+      expect(ctx.runtime.resume).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+      ctx.db.close();
+    }
+  });
   it('preserves the existing pending decision through detail and both list routes', async () => {
     const db = createTestDb();
     const app = Fastify({ logger: false });
@@ -85,6 +201,9 @@ describe('decision response contract', () => {
       expect.soft(listed.pendingEscalation).toEqual(decision);
       expect.soft(summary.pendingEscalationSummary).toBe(question);
       for (const pod of [full, listed, summary]) {
+        expect
+          .soft(pod.questionActivity)
+          .toEqual({ decisionId: decision.id, agentSettledAt: timestamp });
         expect.soft(pod.finalization.pendingDecisionId).toBe(decision.id);
         expect
           .soft(pod.recordDiagnostics ?? [])

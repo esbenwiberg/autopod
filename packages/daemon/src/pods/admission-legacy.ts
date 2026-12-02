@@ -13,6 +13,7 @@ import type {
   AdmissionLegacyLiveDependencies,
 } from './admission-contracts.js';
 import { dispatchRequestHash } from './dispatch-preflight-ledger.js';
+import { implementationHoldBlocked } from './implementation-hold.js';
 import { findPreflightConflicts, type PreflightConflict } from './preflight.js';
 import { resolveProviderPreflight } from './provider-preflight.js';
 import { isAcrQualifiedImage } from './provisioning-image-policy.js';
@@ -58,6 +59,11 @@ export function createAdmissionLegacy(
       const existing = podRepo.dispatchPreflight.findRerun(request, userId);
       if (existing) return podRepo.getOrThrow(existing);
     }
+    if (
+      request.intentionalRerun &&
+      podRepo.completionJournal?.hasImplementationHold(request.intentionalRerun.ofPodId)
+    )
+      throw implementationHoldBlocked();
     const profile = profileStore.get(request.profileName);
     const executionTarget = request.executionTarget ?? profile.executionTarget ?? 'local';
     if (executionTarget !== 'local' && executionTarget !== 'sandbox') {

@@ -801,7 +801,7 @@ describe('qualified infrastructure recovery from real incident shapes', () => {
       code: 'CHECKPOINT_CHECKS_UNVERIFIED',
     });
     expect(f.pod().status).toBe('failed');
-    expect(f.pod().failureReason).toContain('Infrastructure blocked');
+    expect(f.pod().failureReason).toContain('Worker reported an infrastructure blocker');
     expect(f.ctx.validationEngine.validate).not.toHaveBeenCalled();
     expect(f.recovery.list(f.podId)[0]!.infrastructure?.candidate).toBeNull();
     expect(f.recovery.list(f.podId)[0]!.checked).toBeNull();

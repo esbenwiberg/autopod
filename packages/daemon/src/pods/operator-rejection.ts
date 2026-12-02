@@ -10,6 +10,7 @@ import {
 } from './continuation-preflight.js';
 import { assertNoInfrastructureBlocker } from './escalation-coordinator.js';
 import { formatFeedback } from './feedback-formatter.js';
+import { assertCodingNotHeld } from './implementation-hold.js';
 import type { OperatorRejectionCalls, OperatorRejectionCaptured } from './operator-contracts.js';
 import { isTerminalState } from './state-machine.js';
 import { assertTaskExecutionTerminationVerified } from './task-execution-ledger.js';
@@ -48,6 +49,7 @@ export function createOperatorRejection(captured: OperatorRejectionCaptured) {
       podRepo.deletionOwnership?.assertTaskAvailable(podId);
       assertTaskExecutionTerminationVerified(podRepo.taskExecutions, podId);
       assertNoInfrastructureBlocker(podRepo, podId);
+      assertCodingNotHeld(podRepo, podId);
       assertAgentContinuationCurrent(pod, pod.containerId, {
         readCurrent: () => podRepo.getOrThrow(podId),
         expectedStatus: pod.status,

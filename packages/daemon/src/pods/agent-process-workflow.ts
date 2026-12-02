@@ -28,6 +28,7 @@ import { AgentContinuationSupersededError } from './continuation-preflight.js';
 import { persistEscalation } from './escalation-coordinator.js';
 import { dockerNetworkCapacityWait } from './execution-capacity-retry.js';
 import { inspectExecutionPreflight } from './execution-preflight.js';
+import { assertCodingNotHeld } from './implementation-hold.js';
 import { ProviderAttemptSupersededError } from './provider-attempt-repository.js';
 import { assertPreparationSourceCurrent } from './repository-preparation.js';
 import { RetainedCheckpointReportsError } from './retained-checkpoint-repository.js';
@@ -117,6 +118,7 @@ export function createAgentProcessWorkflow(
       return;
     }
 
+    assertCodingNotHeld(podRepo, podId);
     const infrastructure = pod.infrastructureFailure;
     if (
       pod.executionTarget === 'sandbox' &&
@@ -343,6 +345,7 @@ export function createAgentProcessWorkflow(
       ): AsyncIterable<AgentEvent> {
         await assertPrepared();
         assertRepositoryOwner();
+        assertCodingNotHeld(podRepo, podId);
         yield* runtime.spawn(...args);
       }
       async function* resumeWorker(
@@ -350,6 +353,7 @@ export function createAgentProcessWorkflow(
       ): AsyncIterable<AgentEvent> {
         await assertPrepared();
         assertRepositoryOwner();
+        assertCodingNotHeld(podRepo, podId);
         yield* runtime.resume(...args);
       }
       let events: AsyncIterable<AgentEvent>;
@@ -476,6 +480,7 @@ export function createAgentProcessWorkflow(
           try {
             await assertPrepared();
             assertCurrent();
+            assertCodingNotHeld(podRepo, podId);
             const goal = await goals.run({
               pod: podRepo.getOrThrow(podId),
               config,

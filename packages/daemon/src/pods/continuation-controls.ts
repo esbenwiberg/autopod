@@ -16,6 +16,7 @@ import type {
   ContinuationResumeCalls,
 } from './continuation-ports.js';
 import { assertNoInfrastructureBlocker } from './escalation-coordinator.js';
+import { assertCodingNotHeld } from './implementation-hold.js';
 import { assertAgentTurnNotInterrupted } from './interrupted-turn.js';
 import type { PodRepository } from './pod-repository.js';
 import { sandboxStartupRetryInput } from './sandbox-startup-admission.js';
@@ -125,6 +126,7 @@ export function createContinuationControls(deps: ContinuationLiveDependencies, c
 
   async function resumeNativeGoal(podId: string, revision: number): Promise<void> {
     assertNoInfrastructureBlocker(podRepo, podId);
+    assertCodingNotHeld(podRepo, podId);
     assertExecutionTerminationVerified(podId);
     const config = deps.launchConfiguration?.read(podId);
     const goals = deps.launchConfiguration?.goals;
@@ -236,6 +238,7 @@ export function createContinuationControls(deps: ContinuationLiveDependencies, c
   } {
     assertOrdinaryRecoveryAllowed(podId);
     assertNoInfrastructureBlocker(podRepo, podId);
+    assertCodingNotHeld(podRepo, podId);
     assertExecutionTerminationVerified(podId);
     const pod = podRepo.getOrThrow(podId);
     assertValidationExecutionSettled(pod, podRepo.validationExecutions?.isSettled(pod));
@@ -307,6 +310,7 @@ export function createContinuationControls(deps: ContinuationLiveDependencies, c
       await reconcilePendingPublication(publicationPod);
     }
     assertNoInfrastructureBlocker(podRepo, podId);
+    assertCodingNotHeld(podRepo, podId);
     assertGuidanceCollected(podId);
     const pendingCollection = artifactResumeRuns.get(podId);
     if (pendingCollection) {

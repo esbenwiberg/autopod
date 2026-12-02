@@ -954,6 +954,24 @@ public struct Pod: Identifiable, Sendable {
     public var escalationId: String?
     /// Durable decision can remain pending even when the visible escalation was cleared.
     public var pendingDecisionId: String?
+    public var questionActivity: QuestionActivityResponse?
+    public var implementationHoldOffer: ImplementationHoldOffer?
+    public var implementationHolds: [ImplementationHoldReceipt]?
+
+    public var questionActivityCaption: String? {
+        guard status == .awaitingInput, !isFixDeliveryFailure,
+              escalationType == "ask_human" || (escalationType == nil && questionActivity != nil) else { return nil }
+        let evidence = questionActivity.flatMap { activity in
+            escalationId == activity.decisionId ? activity : nil
+        }
+        if let settledAt = evidence?.agentSettledAt {
+            return "Worker finished its turn at \(settledAt). Waiting for your answer. Source preservation: \(evidence?.sourcePreservedAt == nil ? "not verified" : "verified")."
+        }
+        if let observedAt = evidence?.workerActivityAt {
+            return "Worker activity recorded at \(observedAt) while this question was open."
+        }
+        return "Question open. Worker activity not confirmed."
+    }
     public var escalationQuestion: String?
     public var escalationOptions: [String]?
     public var escalationType: String?

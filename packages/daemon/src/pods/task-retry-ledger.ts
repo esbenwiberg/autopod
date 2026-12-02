@@ -14,6 +14,7 @@ import {
 import type Database from 'better-sqlite3';
 import { hasUnansweredDecision } from './decision-admission.js';
 import { createDeletionOwnership } from './deletion-ownership.js';
+import { hasImplementationHold, implementationHoldBlocked } from './implementation-hold.js';
 import { assertNoOperatorDisposal } from './operator-disposal-repository.js';
 import {
   createRetainedCheckpointRepository,
@@ -125,6 +126,8 @@ export function createTaskRetryLedger(
     return row;
   };
   const assertNoPendingDecision = (podId: string) => {
+    if (stage !== 'validation' && hasImplementationHold(db, podId))
+      throw implementationHoldBlocked();
     if (hasUnansweredDecision(db, podId))
       throw new TaskRetryBlockedError(
         `An unanswered human decision must be reconciled before ${label} can execute`,

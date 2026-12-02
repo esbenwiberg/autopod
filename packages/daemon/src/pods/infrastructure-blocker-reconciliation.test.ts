@@ -314,7 +314,9 @@ describe('infrastructure blocker restart reconciliation', () => {
         validationAttempts: 2,
         recoveryCount: 2,
         pendingEscalation: null,
-        failureReason: expect.stringContaining('Infrastructure blocked during build'),
+        failureReason: expect.stringContaining(
+          'Worker reported an infrastructure blocker during build',
+        ),
         finalization: { cycle: f.cycle, sourcePreservedAt: expect.any(String) },
       });
       expect(result.skipped).toContain(f.pod.id);
@@ -348,7 +350,9 @@ describe('infrastructure blocker restart reconciliation', () => {
         validationAttempts: 2,
         recoveryCount: 2,
         lastRecoveryTrigger: target === 'local' ? 'wake' : 'restart',
-        failureReason: expect.stringContaining('Infrastructure blocked during build'),
+        failureReason: expect.stringContaining(
+          'Worker reported an infrastructure blocker during build',
+        ),
         finalization: {
           agentSettledAt: expect.any(String),
           sourcePreservedAt: expect.any(String),

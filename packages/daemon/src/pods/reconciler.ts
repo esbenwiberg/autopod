@@ -132,6 +132,7 @@ async function reconcileSession(pod: Pod, deps: ReconcilerDependencies): Promise
     }
     return;
   }
+  if (podRepo.completionJournal?.hasImplementationHold(pod.id)) return;
   if (hasInterruptedArtifactCollection(pod)) {
     parkSession(pod, 'failed', ARTIFACT_RESTART_REASON, podRepo, eventBus);
     return;

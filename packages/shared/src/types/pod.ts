@@ -268,6 +268,10 @@ export interface ResearchFindings {
 }
 
 export interface Pod {
+  /** Current question evidence, bound to the generation/cycle by the daemon. */
+  questionActivity?: QuestionActivity;
+  /** Historical decisions do not become release authority. */
+  implementationHolds?: ImplementationHoldReceipt[];
   /** Hidden from the default fleet only; no execution or resource custody is released. */
   fleetArchivedAt?: string | null;
   operatorDisposal?: import('./operator-disposal.js').OperatorDisposalReceipt | null;
@@ -770,7 +774,33 @@ export interface PodFleetDisplay {
   activeTime?: { elapsedMs: number; activeSince: string | null } | null;
 }
 
+export interface ImplementationHoldTarget {
+  version: 1;
+  decisionId: string;
+  generation: number;
+  contractDigest: string;
+}
+
+export interface ImplementationHoldSelection extends ImplementationHoldTarget {
+  factIds: string[];
+}
+
+export interface ImplementationHoldReceipt extends ImplementationHoldSelection {
+  actor: OperatorActor;
+  respondedAt: string;
+  responseDigest: string;
+}
+
+export interface QuestionActivity {
+  decisionId: string;
+  workerActivityAt?: string;
+  agentSettledAt?: string;
+  sourcePreservedAt?: string;
+}
+
 export interface CompactPod {
+  questionActivity?: QuestionActivity;
+  implementationHolds?: ImplementationHoldReceipt[];
   operatorDisposal?: import('./operator-disposal.js').OperatorDisposalReceipt | null;
   /** Normalized parents; absent on older daemons or when compact metadata is unavailable. */
   dependsOnPodIds?: string[];

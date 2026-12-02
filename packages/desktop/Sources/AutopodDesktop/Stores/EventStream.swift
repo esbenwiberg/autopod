@@ -77,6 +77,8 @@ public final class EventStream {
   private var pendingGlobalEvents: [AgentEvent] = []
   private var pendingSessionEvents: [(String, AgentEvent)] = []
   private var flushTask: Task<Void, Never>?
+  private var questionRefreshTask: Task<Void, Never>?
+  private var invalidatedQuestionPod: String?
 
   // MARK: - Init
 
@@ -159,6 +161,9 @@ public final class EventStream {
     }
     flushTask?.cancel()
     flushTask = nil
+    questionRefreshTask?.cancel()
+    questionRefreshTask = nil
+    invalidatedQuestionPod = nil
     flushPendingEvents()
     connectionState = "Disconnected"
   }
@@ -258,6 +263,27 @@ public final class EventStream {
     }
   }
 
+  // Activity events only invalidate REST evidence. Their presence does not
+  // establish which question/cycle they belong to (especially on replay).
+  private func invalidateSelectedQuestion(_ id: String) {
+    guard podStore.selectedSessionId == id,
+          podStore.pods.first(where: { $0.id == id })?.status == .awaitingInput else { return }
+    invalidatedQuestionPod = id
+    guard questionRefreshTask == nil else { return }
+    let generation = connectionGeneration
+    questionRefreshTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      while !Task.isCancelled, self.connectionGeneration == generation, self.invalidatedQuestionPod != nil {
+        try? await Task.sleep(for: .milliseconds(200))
+        guard !Task.isCancelled, self.connectionGeneration == generation else { return }
+        let latest = self.invalidatedQuestionPod
+        self.invalidatedQuestionPod = nil
+        if let latest, self.podStore.selectedSessionId == latest { await self.podStore.refreshSession(latest) }
+      }
+      if self.connectionGeneration == generation { self.questionRefreshTask = nil }
+    }
+  }
+
   // MARK: - Event dispatch
 
   private func handleRawEvent(_ raw: RawSystemEvent) {
@@ -298,6 +324,9 @@ public final class EventStream {
         agentEvent.eventId = raw._eventId
       }
       handleAgentActivity(podId: podId, event: agentEvent)
+      if ["tool_use", "file_change", "complete", "status"].contains(agentEvent.type) {
+        invalidateSelectedQuestion(podId)
+      }
 
     case .validationStarted(let podId, let attempt):
       podStore.updateStatus(podId, to: .validating)

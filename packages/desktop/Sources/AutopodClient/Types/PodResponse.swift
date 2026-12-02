@@ -115,6 +115,8 @@ public struct CompactPodResponse: Codable, Sendable {
   public let display: PodFleetDisplayResponse?
   public let recordDiagnostics: [RecordDiagnosticResponse]?
   public let finalization: FinalizationResponse?
+  public let questionActivity: QuestionActivityResponse?
+  public let implementationHolds: [ImplementationHoldReceipt]?
   public let id: String
   public let completionPolicy: String?
   public let failureClosedAt: String?
@@ -204,6 +206,9 @@ public struct SessionResponse: Codable, Sendable {
   public let display: PodFleetDisplayResponse?
   public let recordDiagnostics: [RecordDiagnosticResponse]?
   public let finalization: FinalizationResponse?
+  public let questionActivity: QuestionActivityResponse?
+  public let implementationHolds: [ImplementationHoldReceipt]?
+  public let implementationHoldOffer: ImplementationHoldOffer?
   public let id: String
   public let profileDisplay: PodProfileDisplayResponse?
   public let profileName: String
@@ -329,6 +334,7 @@ public struct SessionResponse: Codable, Sendable {
     case containerId, worktreePath, validationAttempts, maxValidationAttempts, reworkCount
     case providerAttempts, recordDiagnostics, finalization, fleetArchivedAt, retainedDockerCustody, operatorDisposal
     case completionPolicy, researchFindings, failureClosedAt, lifecycleGeneration
+    case questionActivity, implementationHolds, implementationHoldOffer
     case lastValidationResult, validationWaiver, lastValidationFindings, pendingEscalation, escalationCount, skipValidation
     case createdAt, startedAt, runningAt, completedAt, failureReason, pauseReason, updatedAt, userId
     case filesChanged, linesAdded, linesRemoved, previewUrl, hasWebUi, prUrl

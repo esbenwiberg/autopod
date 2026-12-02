@@ -9,6 +9,7 @@ import {
 import { rewriteError } from './approval-source-rewrite-repository.js';
 import { assertBudgetCodingNotInterrupted } from './budget-stop.js';
 import { assertNoInfrastructureBlocker } from './escalation-coordinator.js';
+import { assertCodingNotHeld, heldValidationReason } from './implementation-hold.js';
 import { assertAgentTurnNotInterrupted } from './interrupted-turn.js';
 import { resolveReviewerModel, resolveReviewerProvider } from './runtime-resolver.js';
 import { sourceAdoptionError } from './source-adoption-repository.js';
@@ -185,6 +186,7 @@ export function createValidationRevalidationWorkflow(
           'VALIDATION_RESOURCE_UNAVAILABLE',
           409,
         );
+      assertCodingNotHeld(podRepo, podId);
       emitActivityStatus(podId, message);
       podRepo.update(podId, {
         validationAttempts: 0,
@@ -524,6 +526,18 @@ export function createValidationRevalidationWorkflow(
       }
       assertValidationMutationSettled(podRepo, podId);
       assertNoInfrastructureBlocker(podRepo, podId);
+
+      const holdReason = heldValidationReason(podRepo, s2, result);
+      if (
+        holdReason &&
+        !(
+          isValidationInfrastructureOnlyFailure(result) || isReviewInfrastructureOnlyFailure(result)
+        )
+      ) {
+        transition(s2, 'failed', { failureReason: holdReason });
+        emitActivityStatus(podId, holdReason);
+        return { newCommits, result: 'fail' };
+      }
 
       const skipValidatedPod = options?.checksOnly
         ? undefined

@@ -73,5 +73,5 @@ export async function reportBlocker(
 
   if (input.deferral)
     return `Expected external check recorded as NOT RUN: ${input.deferral.check}. This claim is not proof or a gate waiver; also record it in report_task_summary.deferredChecks.`;
-  return `Infrastructure blocker recorded: ${input.description}. No human answer is requested. Stop blocked attempts; preserve work and report incomplete checks in report_task_summary, then finish. Autopod will hold completion after execution settles. This report is not a validation receipt, permission, or gate waiver.`;
+  return `Worker infrastructure blocker report recorded: ${input.description}. No human answer is requested. Stop blocked attempts; preserve work and report incomplete checks in report_task_summary, then finish. Autopod will hold completion after execution settles. This report is not a validation receipt, permission, or gate waiver.`;
 }

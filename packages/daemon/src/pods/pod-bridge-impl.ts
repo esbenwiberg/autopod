@@ -408,7 +408,7 @@ export function createSessionBridge(deps: SessionBridgeDependencies): PodBridge 
               409,
             );
           const report = escalation.payload;
-          const reason = `Infrastructure blocked${report.phase ? ` during ${report.phase}` : ''}: ${report.description}. Checks remain incomplete. Responsible system: ${report.owner ?? 'autopod'}. Inspect the recorded report before supported recovery; no answer, receipt or waiver is requested.`;
+          const reason = `Worker reported an infrastructure blocker${report.phase ? ` during ${report.phase}` : ''}: ${report.description}. Claimed responsible system: ${report.owner ?? 'autopod'}. Reported need: ${report.needs}. Check results are recorded separately. Inspect the worker report before supported recovery; no answer, receipt or waiver is requested.`;
           podRepo.update(pod.id, { failureReason: reason });
           const reports = escalationRepo
             .listBySession(pod.id)

@@ -110,6 +110,35 @@ const guidanceReason =
   'Worker settled with uncollected human guidance. Use Rework to read check_messages, acknowledge its receipt, and apply the saved guidance before validation or delivery.';
 
 describe('completion human gate persistence', () => {
+  it('distinguishes observed work from matching settlement even when preservation failed', async () => {
+    const f = fixture();
+    try {
+      const pod = () => f.repo.getOrThrow('worker');
+      const journal = f.repo.completionJournal!;
+      journal.begin(pod());
+      journal.begin(pod());
+      f.ask();
+      journal.observeQuestionActivity(pod(), 1, '2026-10-17T12:01:00Z');
+      journal.observeQuestionActivity(pod(), 2, '2026-10-17T11:59:59Z');
+      expect(pod().questionActivity).toEqual({ decisionId: 'decision' });
+      journal.observeQuestionActivity(pod(), 2, '2026-10-17T12:01:00Z');
+      expect(pod().questionActivity).toEqual({
+        decisionId: 'decision',
+        workerActivityAt: '2026-10-17T12:01:00.000Z',
+      });
+      f.preserve.mockRejectedValueOnce(new Error('preservation unavailable'));
+      await f.holdCompletionForHumanWork(pod());
+      const { repo } = f.reopen();
+      expect(repo.getOrThrow('worker').questionActivity).toEqual({
+        decisionId: 'decision',
+        agentSettledAt: expect.any(String),
+      });
+      repo.update('worker', { pendingEscalation: { ...f.question, id: 'later' } });
+      expect(repo.getOrThrow('worker').questionActivity).toEqual({ decisionId: 'later' });
+    } finally {
+      f.close();
+    }
+  });
   it('retains an unanswered decision and exact queue across close/reopen, and skips repeat capture', async () => {
     const f = fixture();
     try {
@@ -352,7 +381,9 @@ describe('completion human gate persistence', () => {
       expect(reopened.repo.getOrThrow('worker')).toMatchObject({
         status: 'failed',
         pendingEscalation: null,
-        failureReason: expect.stringContaining('Infrastructure blocked: Runner unavailable'),
+        failureReason: expect.stringContaining(
+          'Worker reported an infrastructure blocker: Runner unavailable',
+        ),
       });
       expect(reopened.repo.getOrThrow('worker').finalization?.sourcePreservedAt).toEqual(
         expect.any(String),

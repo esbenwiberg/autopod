@@ -18,6 +18,7 @@ final class DecisionReplyStore {
     var text = ""
     var notice: String?
     var acknowledged = false
+    var holdOutcomeUnknown = false
     var attemptID: UUID?
     @ObservationIgnored var task: Task<DecisionReplyOutcome, Never>?
 

@@ -131,7 +131,9 @@ export function createCompletionHumanGate(deps: CompletionHumanGateDependencies)
     const current = podRepo.getOrThrow(podId);
     const recovery = podRepo.hasInfrastructureBlocker?.(podId)
       ? 'Infrastructure also remains blocked. The Autopod execution owner must diagnose the recorded need; preserve this guidance for a qualified execution, without ordinary coding retry.'
-      : 'Use Rework to read check_messages, acknowledge its receipt, and apply the saved guidance before validation or delivery.';
+      : podRepo.completionJournal?.hasImplementationHold(podId)
+        ? 'Implementation remains held. No new coding turn will be started to deliver the answer.'
+        : 'Use Rework to read check_messages, acknowledge its receipt, and apply the saved guidance before validation or delivery.';
     const reason = `Worker settled with uncollected human guidance. ${recovery}${preservationFailure} Original resources and guidance retained.`;
     atomicPodChange(podRepo, () => {
       podRepo.completionJournal?.mark(current, 'awaiting_human', preserved);
@@ -166,7 +168,7 @@ export function createCompletionHumanGate(deps: CompletionHumanGateDependencies)
     if (!ownsArtifactCompletion(pod, false, true)) return;
     const current = podRepo.getOrThrow(pod.id);
     if (current.pendingEscalation || current.status !== 'running') return;
-    const reason = `Infrastructure blocked${report.phase ? ` during ${report.phase}` : ''}: ${report.description}. Checks remain incomplete. Responsible system: ${report.owner ?? 'autopod'}. The execution owner must inspect the recorded report before supported recovery; no human answer or automatic coding retry is requested.${detail}`;
+    const reason = `Worker reported an infrastructure blocker${report.phase ? ` during ${report.phase}` : ''}: ${report.description}. Claimed responsible system: ${report.owner ?? 'autopod'}. Reported need: ${report.needs}. Check results are recorded separately. The execution owner must inspect the worker report before supported recovery; no human answer or automatic coding retry is requested.${detail}`;
     atomicPodChange(podRepo, () => {
       podRepo.completionJournal?.mark(current, 'ready', preserved);
       transition(current, 'failed', { failureReason: reason });
