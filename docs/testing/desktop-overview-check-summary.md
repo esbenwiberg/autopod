@@ -45,6 +45,18 @@ that adding or removing milestones keeps both summary cards in place and
 preserves the selected panel. A first active attempt can have a live status
 with no completed validation detail.
 
+The matrix also checks the Overview milestone plan popover in wide and compact
+panes, including Markdown content, accessible button activation, missing and
+live-updated plans, bounded scrolling, and closing on pod switch or milestone
+removal. The render command above writes `milestone-plan.png` alongside the
+matrix captures.
+
+In the built app, hover over the milestone label and its rail. Move into the
+popover and scroll a long plan, then move the pointer off both surfaces to
+dismiss it. Click or activate with the keyboard to keep it open while reading;
+verify Escape and an outside click dismiss it. The reported milestone is
+separate from the numbered plan steps. Switching pods should close the preview.
+
 In the built app, resize with the native header and tabs present and verify
 the switch occurs when the available detail pane runs out of space. Verify
 the pager, preview launch, full event text, and the run-actions sheet with

@@ -134,42 +134,6 @@ struct OverviewReading: Identifiable {
     let text: String
 }
 
-struct OverviewMilestoneSlot: View {
-    let phase: PhaseProgress?
-    var open: (() -> Void)? = nil
-
-    var body: some View {
-        HStack(spacing: 14) {
-            if let phase {
-                let label = "Milestone \(phase.current) / \(phase.total)"
-                if let open {
-                    Button(label, action: open).buttonStyle(.plain)
-                        .help(phase.description)
-                } else {
-                    Text(label)
-                }
-                if phase.total <= 12 {
-                    HStack(spacing: 6) {
-                        ForEach(0..<phase.total, id: \.self) { segment in
-                            Rectangle().fill(segment + 1 == phase.current ? DesktopTheme.statusColor(.running)
-                                : segment < phase.current ? DesktopTheme.accent : DesktopTheme.line)
-                        }
-                    }.frame(maxWidth: 360).frame(height: 3).accessibilityHidden(true)
-                } else {
-                    ProgressView(value: Double(phase.current), total: Double(phase.total))
-                        .controlSize(.mini).frame(maxWidth: 360).accessibilityHidden(true)
-                }
-            } else {
-                Text("No milestones reported")
-            }
-        }
-        .font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
-        .lineLimit(1)
-        .frame(height: 18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
 /// Reports the height of both regions when measured without a height proposal.
 /// With a finite proposal, reserves the footer before offering space to the content.
 struct OverviewFooterLayout: Layout {

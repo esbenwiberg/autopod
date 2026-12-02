@@ -544,14 +544,8 @@ struct OverviewTab: View {
                 monitorStatus
                 lastEvent.frame(maxWidth: .infinity, alignment: .trailing)
             }
-            OverviewMilestoneSlot(phase: pod.desktopMilestoneToken == nil ? nil : pod.phase, open: expanded ? nil : {
-                if let phase = pod.phase {
-                    reading = OverviewReading(title: "Milestone \(phase.current) / \(phase.total)", text: phase.description)
-                }
-            })
-            if expanded, let phase = pod.phase {
-                Text(verbatim: phase.description).textSelection(.enabled)
-            }
+            OverviewMilestoneSlot(phase: pod.desktopMilestoneToken == nil ? nil : pod.phase, plan: pod.plan)
+                .id(pod.id)
             let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 12))
                 : AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
             layout {
