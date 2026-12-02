@@ -1,14 +1,27 @@
 import { randomUUID } from 'node:crypto';
-import { AutopodError, type Pod, type ValidationResult } from '@autopod/shared';
+import {
+  AutopodError,
+  type Pod,
+  type ValidationOperationDiagnostic,
+  type ValidationResult,
+  type ValidationSafeCause,
+} from '@autopod/shared';
 import type Database from 'better-sqlite3';
 import { configurationDigest } from '../configuration/configuration-digest.js';
+import { ExecNotDispatchedError, isObservedExitCode } from '../containers/exec-exit-evidence.js';
 import type { ContainerManager } from '../interfaces/container-manager.js';
 import type { PodExecutionSettings } from '../interfaces/pod-execution-settings.js';
 import type { BranchPublicationSource } from '../interfaces/worktree-manager.js';
+import { safeValidationCause } from '../validation/operation-diagnostic.js';
 import { assertMergeTarget } from '../worktrees/merge-source-identity.js';
 import { inspectAdoptionGit } from '../worktrees/source-adoption-git.js';
 import { recoveryCheckHash } from './recovery-fork-checks.js';
 import { failedValidationPhases, hasPendingFactDecision } from './validation-workflow-policy.js';
+
+type SourceDiagnostic = Extract<
+  ValidationOperationDiagnostic,
+  { operation: 'workspace_source_probe' }
+>;
 
 function deterministicCheckHash(result: ValidationResult): string {
   const value = structuredClone(result);
@@ -18,6 +31,12 @@ function deterministicCheckHash(result: ValidationResult): string {
   delete value.reviewTokenUsage;
   delete value.reviewSkipKind;
   delete value.reviewSkipReason;
+  if (
+    value.operationDiagnostic?.operation === 'reviewer_allocate' ||
+    value.operationDiagnostic?.operation === 'reviewer_execution' ||
+    value.operationDiagnostic?.operation === 'reviewer_budget'
+  )
+    delete value.operationDiagnostic;
   return recoveryCheckHash(value);
 }
 
@@ -62,15 +81,35 @@ type ProbeRefusal = Extract<
   'exec_failed' | 'command_failed' | 'incomplete_output' | 'output_limit'
 >;
 
+// Only fixed Git operations selected by inspectAdoptionGit. Never retain argv.
+function probeOperation(args: string[]): SourceDiagnostic['gitOperation'] {
+  const operation = args[0] === '--no-replace-objects' ? args[5] : undefined;
+  if (operation === '-c' && args[7] === 'status') return 'status';
+  if (operation === 'rev-parse') return args[6] === 'HEAD^{tree}' ? 'tree' : 'head';
+  return (['config', 'symbolic-ref', 'ls-tree', 'ls-files'] as const).find(
+    (name) => name === operation,
+  );
+}
+
+interface ProbeFailureEvidence {
+  gitOperation?: SourceDiagnostic['gitOperation'];
+  cause?: ValidationSafeCause;
+  observedExitCode?: number;
+  probeDispatch?: SourceDiagnostic['probeDispatch'];
+}
+
 class ValidationSourceProbeError extends Error {
-  constructor(readonly reason: ProbeRefusal) {
+  constructor(
+    readonly reason: ProbeRefusal,
+    readonly evidence: ProbeFailureEvidence,
+  ) {
     super(validationSourceRefusals[reason]);
   }
 }
 
 export type ValidationSourceObservation =
   | { source: CheckedSource; refusal?: never }
-  | { source: null; refusal: SourceRefusal };
+  | ({ source: null; refusal: SourceRefusal } & ProbeFailureEvidence);
 
 /** An unavailable observation grants no publication or historical delivery authority. */
 export async function inspectValidationSource(
@@ -83,6 +122,7 @@ export async function inspectValidationSource(
   try {
     const source = await inspectAdoptionGit(async (args) => {
       const sandbox = pod.executionTarget === 'sandbox';
+      const gitOperation = probeOperation(args);
       const trailer = sandbox ? randomUUID() : '';
       const result = await cm
         .execInContainer(
@@ -110,7 +150,9 @@ export async function inspectValidationSource(
           {
             cwd: '/workspace',
             timeout: 15_000,
-            ...(sandbox ? {} : { maxOutputBytes: SOURCE_PROBE_MAX_BYTES }),
+            ...(sandbox
+              ? { fenceBufferedReplay: true }
+              : { maxOutputBytes: SOURCE_PROBE_MAX_BYTES }),
           },
         )
         .catch((error: unknown) => {
@@ -118,20 +160,36 @@ export async function inspectValidationSource(
             error instanceof AutopodError && error.code === 'EXEC_OUTPUT_LIMIT'
               ? 'output_limit'
               : 'exec_failed',
+            {
+              gitOperation,
+              cause: safeValidationCause(error),
+              probeDispatch:
+                error instanceof ExecNotDispatchedError
+                  ? 'not_attempted_proven'
+                  : error instanceof AutopodError &&
+                      (error as { command?: { dispatch: string } }).command?.dispatch ===
+                        'attempted'
+                    ? 'attempted'
+                    : 'unknown',
+            },
           );
         });
-      if (result.exitCode !== 0) throw new ValidationSourceProbeError('command_failed');
+      if (!isObservedExitCode(result.exitCode))
+        throw new ValidationSourceProbeError('incomplete_output', { gitOperation });
+      const evidence = { gitOperation, observedExitCode: result.exitCode };
+      if (result.exitCode !== 0) throw new ValidationSourceProbeError('command_failed', evidence);
       if (sandbox && !result.stdout.endsWith(trailer))
-        throw new ValidationSourceProbeError('incomplete_output');
+        throw new ValidationSourceProbeError('incomplete_output', evidence);
       const stdout = sandbox ? result.stdout.slice(0, -trailer.length) : result.stdout;
       if (Buffer.byteLength(stdout) > SOURCE_PROBE_MAX_BYTES)
-        throw new ValidationSourceProbeError('output_limit');
+        throw new ValidationSourceProbeError('output_limit', evidence);
       return { stdout, stderr: result.stderr };
     }, pod.branch);
     return { source };
   } catch (error) {
     return {
       source: null,
+      ...(error instanceof ValidationSourceProbeError && error.evidence),
       refusal:
         error instanceof ValidationSourceProbeError
           ? error.reason

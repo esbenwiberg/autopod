@@ -22,10 +22,17 @@ export function isValidationInfrastructureOnlyFailure(result: ValidationResult):
 export function validationInfrastructureFailureLabel(result: ValidationResult): string {
   const failure = result.infrastructureFailure;
   if (!failure) return 'Validation infrastructure failure';
+  const diagnostic = result.operationDiagnostic;
+  if (diagnostic?.operation === 'workspace_source_probe') return 'Workspace source not verified';
+  if (diagnostic?.operation === 'reviewer_budget') return 'Reviewer reservation refused';
+  if (diagnostic?.operation === 'reviewer_allocate') return 'Reviewer allocation failed';
+  if (diagnostic?.operation === 'reviewer_execution') return 'Reviewer verdict unavailable';
   if (failure.execution?.cause === 'timeout') {
     const budget = failure.execution.timeoutMs;
     return `Validation timed out${budget === undefined ? '' : ` after ${budget / 1_000}s`} during ${failure.phase}; cleanup ${failure.execution.cleanup}; automatic retry blocked`;
   }
+  if (requiresValidationSettlement({ lastValidationResult: result }))
+    return 'Validation interrupted; command exit unverified';
   return `Validation infrastructure failure during ${failure.phase}`;
 }
 
@@ -96,6 +103,7 @@ export function createValidationInfrastructure(deps: ValidationInfrastructureDep
       podRepo.retainedCheckpoints?.savedHost.recordRefusal(pod, error.code) === 'rejected'
     )
       logger.warn({ podId: pod.id }, 'Supplemental saved-host refusal receipt was not recorded');
+    if (error.diagnostic?.operation === 'workspace_source_probe') return;
     if (pod.containerId) {
       try {
         await stopSandboxPreviewProxy(pod.id);
@@ -114,15 +122,24 @@ export function createValidationInfrastructure(deps: ValidationInfrastructureDep
     result: ValidationResult,
   ): Promise<void> {
     const label = validationInfrastructureFailureLabel(result);
-    const recoveryGuidance = requiresValidationSettlement({ ...pod, lastValidationResult: result })
-      ? `termination proof required; inspect ap reconcile-validation ${pod.id} --json before retry or repair`
-      : result.infrastructureFailure?.code === 'PROCESS_MEMORY_EXHAUSTED'
-        ? 'inspect retained checks recovery; effective command memory improvement and retry permission are required'
-        : result.infrastructureFailure?.retryable
-          ? 'parked for explicit Resume within the retry budget'
-          : `plain Resume is blocked for unchanged nonretryable inputs; inspect ap retry-state ${pod.id} --stage validation --json, change relevant conditions or use ap authorize-retry ${pod.id} --stage validation --reason <reason> --request-key <key> before Resume`;
+    const diagnostic = result.operationDiagnostic;
+    const settlementRequired = requiresValidationSettlement({ lastValidationResult: result });
+    const recoveryGuidance = settlementRequired
+      ? `retain source and reports; inspect ap reconcile-validation ${pod.id} --json. Retry, repair and source mutation remain blocked`
+      : diagnostic?.operation === 'workspace_source_probe'
+        ? `inspect workspace/checkpoint and the owning recovery or ap retry-state ${pod.id} --stage validation --json; unchanged source could not qualify`
+        : diagnostic?.operation === 'reviewer_budget'
+          ? `inspect ${diagnostic.scope === 'reviewer' ? 'reviewer' : 'task'} usage and budget; this reservation did not start`
+          : diagnostic?.operation === 'reviewer_allocate' ||
+              diagnostic?.operation === 'reviewer_execution'
+            ? `inspect exact run ${diagnostic.reviewerRunId} with ap reviewer-runs ${pod.id}; this is not a review verdict`
+            : result.infrastructureFailure?.code === 'PROCESS_MEMORY_EXHAUSTED'
+              ? 'inspect retained checks recovery; effective command memory improvement and retry permission are required'
+              : result.infrastructureFailure?.retryable
+                ? 'parked for explicit Resume within the retry budget'
+                : `plain Resume is blocked for unchanged nonretryable inputs; inspect ap retry-state ${pod.id} --stage validation --json, change relevant conditions or use ap authorize-retry ${pod.id} --stage validation --reason <reason> --request-key <key> before Resume`;
     emitActivityStatus(pod.id, `${label} — ${recoveryGuidance}`);
-    if (pod.failureReason) transition(pod, 'review_required');
+    if (pod.failureReason && !diagnostic && !settlementRequired) transition(pod, 'review_required');
     else
       transition(pod, 'review_required', {
         failureReason: `${label}: ${result.infrastructureFailure?.message ?? 'Execution unavailable'}. Responsible system: Autopod validation. Checks remain incomplete; ${recoveryGuidance}.`,
@@ -132,7 +149,7 @@ export function createValidationInfrastructure(deps: ValidationInfrastructureDep
       lastCorrectionMessage: null,
     });
 
-    if (requiresValidationSettlement({ lastValidationResult: result })) return;
+    if (settlementRequired || diagnostic?.operation === 'workspace_source_probe') return;
 
     if (pod.containerId) {
       try {

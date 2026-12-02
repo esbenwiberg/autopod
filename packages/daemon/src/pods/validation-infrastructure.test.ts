@@ -461,6 +461,44 @@ function expectedPrefix(kind: Parking) {
 }
 
 describe('createValidationInfrastructure parking contracts', () => {
+  it('parks current pre-admission source refusal without replacing prior review evidence', async () => {
+    const f = fixture(true, 'sandbox');
+    const old = {
+      ...result(),
+      operationDiagnostic: {
+        version: 1,
+        operation: 'reviewer_allocate',
+        podId: f.pod.id,
+        generation: f.pod.lifecycleGeneration,
+        reviewerRunId: 'review-old',
+        stage: 'sandbox allocation',
+        allocation: 'attempted',
+        modelDispatch: 'not_attempted_proven',
+      },
+    } satisfies ValidationResult;
+    f.repo.update(f.pod.id, { lastValidationResult: old });
+    const error = new TaskRetryBlockedError(
+      'Workspace probe execution did not return a result. No checks ran.',
+      'REVIEW_SOURCE_UNAVAILABLE',
+      false,
+      {
+        version: 1,
+        operation: 'workspace_source_probe',
+        podId: f.pod.id,
+        generation: f.pod.lifecycleGeneration,
+        stage: 'before_admission',
+        gitOperation: 'config',
+        refusal: 'exec_failed',
+        probeDispatch: 'unknown',
+      },
+    );
+    await f.make().parkOnRetryAdmission(f.repo.getOrThrow(f.pod.id), error);
+    expect(f.stop).not.toHaveBeenCalled();
+    const restarted = f.reopen().pod;
+    expect(restarted.failureReason).toBe(error.message);
+    expect(restarted.lastValidationResult?.operationDiagnostic).toEqual(old.operationDiagnostic);
+    expect(restarted.validationAttempts).toBe(2);
+  });
   it('gives actionable authorization guidance for nonretryable settled failure', async () => {
     const f = fixture();
     f.r.infrastructureFailure!.retryable = false;

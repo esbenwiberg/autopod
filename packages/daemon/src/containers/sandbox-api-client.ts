@@ -59,6 +59,8 @@ export interface SandboxExecOptions {
   beforeSend?: () => void;
   /** Cleanup must not spend the normal data-plane rejection/backoff budget. */
   singleAttempt?: boolean;
+  /** After send, report any missing command result as unknown execution. */
+  fenceBufferedReplay?: boolean;
   /** Refuse all provider redirects for this exact-resource invocation. */
   rejectRedirect?: boolean;
   /** Opt-in bounded, one-send execution; unsupported clients must not receive it. */

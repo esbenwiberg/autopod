@@ -511,14 +511,15 @@ export function createValidationRevalidationWorkflow(
         return { newCommits, result: 'fail' };
       }
 
-      if (requiresValidationSettlement({ lastValidationResult: result })) {
-        if (result.infrastructureFailure?.code === 'VALIDATION_ENGINE_TERMINATION_UNVERIFIED') {
-          emitActivityStatus(
-            podId,
-            'Validation engine failed without termination evidence; retain original source and reports. Retry and source mutation remain blocked.',
-          );
-          transition(s2, 'failed');
-        } else await parkOnValidationInfrastructureFailure(s2, result);
+      if (
+        requiresValidationSettlement({ lastValidationResult: result }) ||
+        result.operationDiagnostic?.operation === 'workspace_source_probe' ||
+        result.operationDiagnostic?.operation === 'reviewer_budget' ||
+        (result.infrastructureFailure &&
+          (result.operationDiagnostic?.operation === 'reviewer_allocate' ||
+            result.operationDiagnostic?.operation === 'reviewer_execution'))
+      ) {
+        await parkOnValidationInfrastructureFailure(s2, result);
         return { newCommits, result: 'fail' };
       }
       assertValidationMutationSettled(podRepo, podId);

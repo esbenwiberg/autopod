@@ -1,6 +1,11 @@
 import { AutopodError } from '@autopod/shared';
-import { ExecInterruptedError, isObservedExitCode } from '../containers/exec-exit-evidence.js';
+import {
+  ExecInterruptedError,
+  ExecNotDispatchedError,
+  isObservedExitCode,
+} from '../containers/exec-exit-evidence.js';
 import type { ContainerManager, ExecOptions } from '../interfaces/container-manager.js';
+import { safeValidationCause } from './operation-diagnostic.js';
 
 /** Per-validation fence: a swallowed helper error cannot authorize another
  * command or paid review. Preserve backend receivers (including private fields).
@@ -8,6 +13,7 @@ import type { ContainerManager, ExecOptions } from '../interfaces/container-mana
 export function createArtifactExecutionBoundary(
   target: ContainerManager,
   assertSourceCurrent?: () => void,
+  sandboxBuffered = false,
 ) {
   let uncertain: AutopodError | undefined;
   const assertVerified = () => {
@@ -20,6 +26,7 @@ export function createArtifactExecutionBoundary(
       const result = await target.execInContainer(id, command, {
         ...options,
         requireObservedExit: true,
+        ...(sandboxBuffered && { fenceBufferedReplay: true }),
         assertCurrent: () => {
           assertVerified();
           options?.assertCurrent?.();
@@ -33,6 +40,7 @@ export function createArtifactExecutionBoundary(
         );
       return result;
     } catch (error) {
+      if (sandboxBuffered && error instanceof ExecNotDispatchedError) throw error;
       if (
         error instanceof ExecInterruptedError &&
         error.execution?.cleanup === 'confirmed' &&
@@ -45,11 +53,15 @@ export function createArtifactExecutionBoundary(
           ? error
           : Object.assign(
               new AutopodError(
-                `Buffered artifact execution has unverified termination: ${error instanceof Error ? error.message : String(error)}`,
+                sandboxBuffered
+                  ? 'Buffered sandbox command exit was not observed.'
+                  : `Buffered artifact execution has unverified termination: ${error instanceof Error ? error.message : String(error)}`,
                 'EXEC_EXIT_UNVERIFIED',
                 409,
               ),
-              { partialOutput: (error as { partialOutput?: string } | null)?.partialOutput },
+              sandboxBuffered
+                ? { command: { dispatch: 'unknown', cause: safeValidationCause(error) } }
+                : { partialOutput: (error as { partialOutput?: string } | null)?.partialOutput },
             );
       throw uncertain;
     }

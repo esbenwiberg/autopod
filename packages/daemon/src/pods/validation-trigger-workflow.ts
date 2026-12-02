@@ -3,6 +3,7 @@ import { AutopodError, generateId } from '@autopod/shared';
 import { atomicPodChange } from '../db/unit-of-work.js';
 import type { ValidationEngine } from '../interfaces/index.js';
 import { detectRecurringFindings, extractFindings } from '../validation/finding-fingerprint.js';
+import { reviewerBudgetDiagnostic } from '../validation/operation-diagnostic.js';
 import { applyOverrides } from '../validation/override-applicator.js';
 import { addTokenUsage } from '../validation/review-synthesizer.js';
 import { isAgentStageInterrupted } from './agent-stage-interruption.js';
@@ -685,14 +686,15 @@ export function createValidationTriggerWorkflow(
       }
 
       // Native termination evidence is independent of overall, dismissals and waivers.
-      if (requiresValidationSettlement({ lastValidationResult: result })) {
-        if (result.infrastructureFailure?.code === 'VALIDATION_ENGINE_TERMINATION_UNVERIFIED') {
-          emitActivityStatus(
-            podId,
-            'Validation engine failed without termination evidence; retain original source and reports. Retry and source mutation remain blocked.',
-          );
-          transition(s2, 'review_required');
-        } else await parkOnValidationInfrastructureFailure(s2, result);
+      if (
+        requiresValidationSettlement({ lastValidationResult: result }) ||
+        result.operationDiagnostic?.operation === 'workspace_source_probe' ||
+        result.operationDiagnostic?.operation === 'reviewer_budget' ||
+        (result.infrastructureFailure &&
+          (result.operationDiagnostic?.operation === 'reviewer_allocate' ||
+            result.operationDiagnostic?.operation === 'reviewer_execution'))
+      ) {
+        await parkOnValidationInfrastructureFailure(s2, result);
         return;
       }
       assertValidationMutationSettled(podRepo, podId);
@@ -800,7 +802,8 @@ export function createValidationTriggerWorkflow(
                 ? await observeValidationSource(reviewCm, reviewPod)
                 : null;
               councilOwnership.assertCurrent();
-              let budgetRefused = false;
+              const reviewRefusal: { diagnostic?: ReturnType<typeof reviewerBudgetDiagnostic> } =
+                {};
               const reviewOnly = await validationEngine.validate(
                 withReviewerLaunchPreflight(reviewConfig, councilOwnership),
                 (phase) => {
@@ -809,13 +812,16 @@ export function createValidationTriggerWorkflow(
                 councilController.signal,
                 ownedValidationCallbacks(councilOwnership, {
                   ...buildPhaseEventCallbacks(podId),
-                  onReviewerBudgetRefused: () => {
-                    budgetRefused = true;
+                  onReviewerBudgetRefused: (error) => {
+                    reviewRefusal.diagnostic ??= reviewerBudgetDiagnostic(reviewPod, error);
                   },
                 }),
               );
               const current = councilOwnership.assertCurrent();
-              if (budgetRefused && reviewOnly.infrastructureFailure?.phase === 'review') {
+              if (
+                reviewRefusal.diagnostic &&
+                reviewOnly.infrastructureFailure?.phase === 'review'
+              ) {
                 // A refused second opinion cannot accept, dismiss, or replace primary findings.
                 const heldResult: typeof result = {
                   ...result,
@@ -823,6 +829,7 @@ export function createValidationTriggerWorkflow(
                   reviewSkipReason: reviewOnly.reviewSkipReason,
                   reviewSkipKind: reviewOnly.reviewSkipKind,
                   infrastructureFailure: reviewOnly.infrastructureFailure,
+                  operationDiagnostic: reviewRefusal.diagnostic,
                   reviewTokenUsage: addTokenUsage(
                     result.reviewTokenUsage ?? result.taskReview?.tokenUsage,
                     reviewOnly.reviewTokenUsage,

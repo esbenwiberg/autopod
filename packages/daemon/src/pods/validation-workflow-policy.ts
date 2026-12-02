@@ -14,7 +14,12 @@ export function summarizeValidationPhases(result: ValidationResult): string {
   const lintStatus = result.lint?.status ?? 'skip';
   const sastStatus = result.sast?.status ?? 'skip';
   const buildStatus = setupStatus === 'fail' ? 'skip' : result.smoke.build.status;
-  const infrastructurePhase = result.infrastructureFailure?.phase;
+  if (result.operationDiagnostic?.operation === 'workspace_source_probe')
+    return 'workspace source not verified; checks not started';
+  const infrastructurePhase =
+    result.operationDiagnostic?.operation === 'validation_engine'
+      ? result.operationDiagnostic.phase
+      : result.infrastructureFailure?.phase;
   const setupDisplay = infrastructurePhase === 'setup' ? 'infrastructure_error' : setupStatus;
   const lintDisplay = infrastructurePhase === 'lint' ? 'infrastructure_error' : lintStatus;
   const sastDisplay = infrastructurePhase === 'sast' ? 'infrastructure_error' : sastStatus;
@@ -36,7 +41,10 @@ export function summarizeValidationPhases(result: ValidationResult): string {
     infrastructurePhase === 'facts'
       ? 'infrastructure_error'
       : (result.factValidation?.status ?? 'skip');
-  const reviewStatus = result.taskReview?.status ?? 'skip';
+  const reviewStatus =
+    result.operationDiagnostic?.operation === 'reviewer_budget'
+      ? 'reservation_refused'
+      : (result.taskReview?.status ?? 'skip');
   return (
     `setup: ${setupDisplay}, lint: ${lintDisplay}, sast: ${sastDisplay}, ${auditDisplay}build: ${buildDisplay}, ` +
     `tests: ${testStatus}, health: ${healthStatus}, pages: ${pagesStatus}, ` +
@@ -167,16 +175,8 @@ export function assertProtectedOperationalPathsInScope(pod: Pod, changedPaths: s
 export function makeUnexpectedValidationFailureResult(
   podId: string,
   attempt: number,
-  validateErr: unknown,
+  _validateErr: unknown,
 ): ValidationResult {
-  const isContainerStopped =
-    validateErr instanceof Error &&
-    (validateErr.message.includes('container stopped/paused') ||
-      (validateErr as NodeJS.ErrnoException & { statusCode?: number }).statusCode === 409);
-  const buildOutput = isContainerStopped
-    ? 'Container exited before validation could run — check agent logs for errors'
-    : String(validateErr);
-
   return {
     podId,
     attempt,
@@ -184,8 +184,8 @@ export function makeUnexpectedValidationFailureResult(
     overall: 'fail',
     smoke: {
       status: 'fail',
-      build: { status: 'fail', output: buildOutput, duration: 0 },
-      health: { status: 'fail', url: '', responseCode: null, duration: 0 },
+      build: { status: 'skip', output: '', duration: 0 },
+      health: { status: 'skip', url: '', responseCode: null, duration: 0 },
       pages: [],
     },
     taskReview: null,

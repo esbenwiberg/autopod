@@ -16,6 +16,7 @@ import type {
   ReviewProgressSnapshot,
   TaskReviewResult,
   ValidationInfrastructureFailure,
+  ValidationOperationDiagnostic,
   ValidationOverride,
   ValidationResult,
 } from '@autopod/shared';
@@ -59,6 +60,7 @@ import {
   npmAuditOutputLimit,
   parseNpmDependencyAudit,
 } from './npm-dependency-audit.js';
+import { safeValidationCause } from './operation-diagnostic.js';
 import { getPreSubmitCacheDecision, hashDiff } from './pre-submit-review.js';
 import { runAgenticReview } from './review-agentic-runner.js';
 import { createFrozenReviewPacket, REVIEW_AXES, runReviewBatch } from './review-batch-runner.js';
@@ -394,7 +396,13 @@ async function resetWorktreeToHead(
       );
     }
   } catch (err) {
-    if (containerCmd !== cmd) throw err;
+    if (
+      containerCmd !== cmd ||
+      (config.executionTarget === 'sandbox' &&
+        (err instanceof ExecNotDispatchedError ||
+          (err instanceof AutopodError && err.code === 'EXEC_EXIT_UNVERIFIED')))
+    )
+      throw err;
     log?.warn({ err }, 'pre-validation worktree reset failed in container — continuing');
   }
 
@@ -438,9 +446,14 @@ export function createLocalValidationEngine(
       signal?: AbortSignal,
       callbacks?: ValidationPhaseCallbacks,
     ): Promise<ValidationResult> {
-      const boundary = config.artifactSource
-        ? createArtifactExecutionBoundary(baseContainerManager, config.artifactSource.assertCurrent)
-        : undefined;
+      const boundary =
+        config.artifactSource || config.executionTarget === 'sandbox'
+          ? createArtifactExecutionBoundary(
+              baseContainerManager,
+              config.artifactSource?.assertCurrent,
+              config.executionTarget === 'sandbox',
+            )
+          : undefined;
       const containerManager = boundary?.manager ?? baseContainerManager;
       const startTime = Date.now();
 
@@ -658,6 +671,7 @@ export function createLocalValidationEngine(
 
         // ── Phase 3: Build ─────────────────────────────────────────────
         checkAbort();
+        const buildBlocked = !!infrastructureFailure;
         let buildResult: Awaited<ReturnType<typeof runBuild>>;
         if (skipPhases.includes('build') || infrastructureFailure) {
           buildResult = {
@@ -674,8 +688,17 @@ export function createLocalValidationEngine(
         }
         const { infrastructureFailure: _interruptedBuildFailure, ...completedBuild } = buildResult;
         completed.smoke = {
-          status: buildResult.status,
-          build: completedBuild,
+          status:
+            infrastructureFailure || buildResult.infrastructureFailure
+              ? 'fail'
+              : buildResult.status,
+          build:
+            buildBlocked ||
+            ['EXEC_EXIT_UNVERIFIED', 'EXEC_NOT_DISPATCHED'].includes(
+              buildResult.infrastructureFailure?.code ?? '',
+            )
+              ? { ...completedBuild, status: 'skip' }
+              : completedBuild,
           health: { status: 'skip', url: '', responseCode: null, duration: 0 },
           pages: [],
         };
@@ -868,6 +891,12 @@ export function createLocalValidationEngine(
         let reviewTokenUsage: TaskReviewResult['tokenUsage'];
         let reviewSkipReason: string | undefined;
         let reviewSkipKind: ValidationResult['reviewSkipKind'];
+        let reviewOperationDiagnostic: ValidationOperationDiagnostic | undefined;
+        const runBoundReviewer = (input: Parameters<typeof runContainerReviewer>[0]) =>
+          runContainerReviewer(input).catch((error: unknown) => {
+            reviewOperationDiagnostic ??= isolatedReviewerDiagnostic(error);
+            throw error;
+          });
         if (skipPhases.includes('review')) {
           taskReview = null;
           reviewSkipReason = 'Skipped by profile configuration';
@@ -981,7 +1010,7 @@ export function createLocalValidationEngine(
             if (reviewRun.skipReason)
               reviewRun = {
                 ...reviewRun,
-                skipReason: `${reviewRun.skipReason} — ${REVIEW_RETRY_BLOCKED}: ${retryBlocker}. Reconcile with \`ap reviewer-runs ${config.podId}\`.`,
+                skipReason: `${reviewRun.skipReason} — ${REVIEW_RETRY_BLOCKED}: ${retryBlocker}. Inspect \`ap reviewer-runs ${config.podId}\`.`,
               };
           } else if (
             !config.verifyFreshSavedSource &&
@@ -1012,6 +1041,7 @@ export function createLocalValidationEngine(
               ),
             };
           }
+          reviewOperationDiagnostic = reviewRun.operationDiagnostic;
           taskReview = reviewRun.result;
           reviewTokenUsage = reviewRun.tokenUsage;
           reviewSkipReason = reviewRun.skipReason;
@@ -1149,7 +1179,7 @@ export function createLocalValidationEngine(
                 );
               },
               execute: async (prompt, _label, timeoutMs, outputContract) =>
-                runContainerReviewer({
+                runBoundReviewer({
                   executor: config.reviewerExecutor,
                   beforeLaunch: config.beforeReviewerLaunch,
                   podId: config.podId,
@@ -1167,7 +1197,7 @@ export function createLocalValidationEngine(
                   outputContract,
                 }),
               synthesize: async (prompt, _label, timeoutMs, outputContract) =>
-                runContainerReviewer({
+                runBoundReviewer({
                   executor: config.reviewerExecutor,
                   beforeLaunch: config.beforeReviewerLaunch,
                   podId: config.podId,
@@ -1224,7 +1254,7 @@ export function createLocalValidationEngine(
                           'frozen review council deadline exceeded before closure verification',
                         );
                       }
-                      const response = await runContainerReviewer({
+                      const response = await runBoundReviewer({
                         executor: config.reviewerExecutor,
                         beforeLaunch: config.beforeReviewerLaunch,
                         podId: config.podId,
@@ -1439,7 +1469,11 @@ export function createLocalValidationEngine(
         const pagesPass = pages.length === 0 || pages.every((p) => p.status === 'pass');
         const healthOk = healthResult.status === 'pass' || healthResult.status === 'skip';
         const smokeStatus =
-          buildResult.status === 'pass' && healthOk && pagesPass
+          !buildBlocked &&
+          !buildResult.infrastructureFailure &&
+          buildResult.status === 'pass' &&
+          healthOk &&
+          pagesPass
             ? ('pass' as const)
             : ('fail' as const);
 
@@ -1481,7 +1515,12 @@ export function createLocalValidationEngine(
           setup: setupResult,
           smoke: {
             status: smokeStatus,
-            build: storedBuildResult,
+            build:
+              buildBlocked ||
+              buildResult.infrastructureFailure?.code === 'EXEC_EXIT_UNVERIFIED' ||
+              buildResult.infrastructureFailure?.code === 'EXEC_NOT_DISPATCHED'
+                ? { ...storedBuildResult, status: 'skip' }
+                : storedBuildResult,
             health: storedHealthResult,
             pages,
           },
@@ -1496,6 +1535,10 @@ export function createLocalValidationEngine(
           reviewSkipReason,
           reviewSkipKind,
           ...(infrastructureFailure && { infrastructureFailure }),
+          ...(overall === 'fail' &&
+            reviewOperationDiagnostic && {
+              operationDiagnostic: reviewOperationDiagnostic,
+            }),
           overall,
           duration,
         };
@@ -2148,7 +2191,12 @@ class ValidationCommandInfrastructureError extends Error {
   }
 }
 
+function describeTargetNonDispatch(error: ExecNotDispatchedError): string {
+  return `Sandbox target command was not dispatched (${error.nonDispatch.boundary}).`;
+}
+
 function validationInfrastructureOutput(error: unknown, partial = ''): string {
+  if (error instanceof ExecNotDispatchedError) return describeTargetNonDispatch(error);
   const message = error instanceof Error ? error.message : String(error);
   return interruptedOutput(`Validation infrastructure failure: ${message}`, partial);
 }
@@ -2171,7 +2219,7 @@ function classifyValidationInfrastructureFailure(
       phase,
       code: error.code,
       statusCode: error.statusCode,
-      message: error.message,
+      message: describeTargetNonDispatch(error),
       retryable: error.nonDispatch.causeCode === 'AZURE_SANDBOX_TRANSIENT_FORBIDDEN',
       nonDispatch: error.nonDispatch,
     };
@@ -2183,6 +2231,7 @@ function classifyValidationInfrastructureFailure(
       error.code === 'EXEC_INTERRUPTED' ||
       error.code === 'AZURE_SANDBOX_EXEC_INVALID_RESPONSE')
   ) {
+    const command = (error as { command?: ValidationInfrastructureFailure['command'] }).command;
     return {
       phase,
       code: error.code,
@@ -2192,6 +2241,9 @@ function classifyValidationInfrastructureFailure(
       ...(error instanceof ExecInterruptedError && error.execution
         ? { execution: error.execution }
         : {}),
+      ...(command && {
+        command: { dispatch: command.dispatch, cause: safeValidationCause(error) },
+      }),
     };
   }
 
@@ -2204,21 +2256,14 @@ function classifyValidationInfrastructureFailure(
   }
 
   if (!(error instanceof AutopodError) || !error.code.startsWith('AZURE_SANDBOX_')) return null;
-
-  const emptyForbidden =
-    error.statusCode === 403 &&
-    /failed with 403(?:\s*$|:\s*(?:diagnostics=\{|$))/i.test(error.message);
+  // HTTP status alone cannot prove the target never started. Preserve the
+  // typed pre-start case above; all unqualified execution rejections stay held.
   return {
     phase,
-    code: error.code,
-    statusCode: error.statusCode,
-    message: error.message,
-    retryable:
-      emptyForbidden ||
-      error.statusCode === 429 ||
-      error.statusCode === 502 ||
-      error.statusCode === 503 ||
-      error.statusCode === 504,
+    code: 'EXEC_EXIT_UNVERIFIED',
+    message: 'Sandbox command dispatch and exit were not verified.',
+    retryable: false,
+    command: { dispatch: 'unknown', cause: safeValidationCause(error) },
   };
 }
 
@@ -4086,6 +4131,7 @@ async function runTaskReview(
   /** A required review path could not run; a retry or council must not erase this failure. */
   requiredReviewUnavailable?: true;
   budgetRefusal?: ReviewerBudgetAdmissionError;
+  operationDiagnostic?: ValidationOperationDiagnostic;
   tokenUsage?: {
     inputTokens: number;
     outputTokens: number;
@@ -4567,6 +4613,22 @@ async function runTaskReview(
         skipReason: `Review failed: ${err.message}`,
         budgetRefusal: err,
       };
+    const operationDiagnostic = isolatedReviewerDiagnostic(err);
+    if (
+      operationDiagnostic &&
+      (operationDiagnostic.operation === 'reviewer_allocate' ||
+        operationDiagnostic.operation === 'reviewer_execution')
+    )
+      return {
+        result: null,
+        skipReason:
+          'Review failed: isolated reviewer did not produce a verdict. Inspect the exact reviewer run.',
+        operationDiagnostic,
+        tokenUsage:
+          err instanceof CodexReviewError || err instanceof ContainerReviewerUnavailableError
+            ? err.tokenUsage
+            : undefined,
+      };
     if (err instanceof ReviewerApiDeadlineError)
       return requiredReviewUnavailable(null, undefined, err.message);
     if (
@@ -4599,6 +4661,12 @@ async function runTaskReview(
     log?.warn({ err }, 'task review failed, continuing without review');
     return { result: null, skipReason: `Review failed: ${message}` };
   }
+}
+
+function isolatedReviewerDiagnostic(error: unknown): ValidationOperationDiagnostic | undefined {
+  return error instanceof Error
+    ? (error as { operationDiagnostic?: ValidationOperationDiagnostic }).operationDiagnostic
+    : undefined;
 }
 
 function isReviewInfrastructureFailure(

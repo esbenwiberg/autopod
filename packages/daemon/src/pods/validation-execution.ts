@@ -5,6 +5,8 @@ import {
   type ExecutionTarget,
   type Pod,
   type TaskRetryIdentity,
+  type ValidationOperationDiagnostic,
+  type ValidationPhase,
   type ValidationResult,
 } from '@autopod/shared';
 import type { Logger } from 'pino';
@@ -18,6 +20,10 @@ import type {
   ValidationEngineConfig,
   ValidationPhaseCallbacks,
 } from '../interfaces/validation-engine.js';
+import {
+  reviewerBudgetDiagnostic,
+  safeValidationCause,
+} from '../validation/operation-diagnostic.js';
 import { captureValidationRetryIdentity } from '../validation/retry-identity.js';
 import { prepareTestMemory, requireMemoryImprovement } from '../validation/test-process-memory.js';
 import { createValidationIdentityCollector } from '../validation/validation-identity-collector.js';
@@ -45,18 +51,51 @@ function requireReviewSource(
   observation: ValidationSourceObservation | null,
   expected: CheckedSource,
   mismatch: string,
-  stage: 'before validation admission' | 'after repository preparation',
+  stage: 'before_admission' | 'after_preparation',
+  pod: Pod,
 ): void {
   const actual = observation?.source;
   if (!actual || actual.head !== expected.head || actual.tree !== expected.tree) {
     const detail = observation?.refusal
       ? validationSourceRefusals[observation.refusal]
       : 'Workspace source observation was not collected.';
+    const unavailable = observation?.source === null ? observation : undefined;
+    const when =
+      stage === 'before_admission' ? 'before validation admission' : 'after repository preparation';
+    const facts = [
+      unavailable?.gitOperation,
+      unavailable?.cause?.statusCode && `HTTP ${unavailable.cause.statusCode}`,
+    ]
+      .filter(Boolean)
+      .join(', ');
+    const operation = facts ? ` (${facts})` : '';
     throw new TaskRetryBlockedError(
       actual
         ? mismatch
-        : `Autopod could not verify the workspace source ${stage}. ${detail} Inspect workspace and checkpoint status before retrying; no checks ran.`,
+        : `Autopod could not verify the workspace source ${when}. ${detail.replace(/\.$/, '')}${operation}. No checks ran. Inspect workspace/checkpoint and the owning recovery or validation retry state.`,
       'REVIEW_SOURCE_UNAVAILABLE',
+      false,
+      {
+        version: 1,
+        operation: 'workspace_source_probe',
+        podId: pod.id,
+        generation: pod.lifecycleGeneration,
+        stage,
+        ...(pod.containerId &&
+          /^(?:[a-f0-9-]{36}|[a-f0-9]{64})$/i.test(pod.containerId) && {
+            resourceId: pod.containerId,
+          }),
+        refusal: actual ? 'identity_mismatch' : (unavailable?.refusal ?? 'unclassified'),
+        gitOperation: unavailable?.gitOperation,
+        cause: unavailable?.cause,
+        probeDispatch:
+          actual || unavailable?.observedExitCode !== undefined
+            ? 'attempted'
+            : unavailable?.refusal === 'resource_unrecorded'
+              ? 'not_attempted_proven'
+              : (unavailable?.probeDispatch ?? 'unknown'),
+        observedExitCode: unavailable?.observedExitCode,
+      },
     );
   }
 }
@@ -189,7 +228,8 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
             source,
             validationConfig.reviewSource,
             'Workspace HEAD or tree differs from the captured review input. Reconcile the workspace and review source before retrying; no checks ran.',
-            'before validation admission',
+            'before_admission',
+            pod,
           );
         }
         const retainedBudget = podRepo.retainedCheckpoints?.testBudget(pod, originalTestTimeout);
@@ -362,7 +402,9 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
                 ...infrastructureBackoffs,
               ])
             : null;
-        if ((bindDocker || savedHostChecks) && !admission)
+        const bindSandbox =
+          dispatchPod.executionTarget === 'sandbox' && Boolean(cm.executionResourceScope);
+        if ((bindDocker || bindSandbox || savedHostChecks) && !admission)
           throw new TaskRetryBlockedError('Checks require a durable validation admission');
         let dispatchId: string | null | undefined = null;
         if (admission && retryLedger) {
@@ -420,7 +462,7 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
                 attempt,
                 bindDocker ? resourceScope : cm.executionResourceScope,
               );
-              if ((bindDocker || savedHostChecks) && !dispatchId)
+              if ((bindDocker || bindSandbox || savedHostChecks) && !dispatchId)
                 throw new TaskRetryBlockedError('Exact validation dispatch is unavailable');
               if (recoveryBudget) {
                 if (!dispatchId)
@@ -451,7 +493,13 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
           throw error;
         }
         const started = performance.now();
-        let result: ValidationResult;
+        let result: ValidationResult | undefined;
+        let witnessedPhase: ValidationPhase | undefined;
+        const earlier: Partial<ValidationResult> = {};
+        let pages: ValidationResult['smoke']['pages'] | undefined;
+        let build: ValidationResult['smoke']['build'] | undefined;
+        let health: ValidationResult['smoke']['health'] | undefined;
+        let operationDiagnostic: ValidationOperationDiagnostic | undefined;
         let engineStarted = false;
         let engineSettled = false;
         let sourceAdmission: string | undefined;
@@ -471,7 +519,8 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
               observation,
               validationConfig.reviewSource,
               'Repository preparation changed source after review input capture; no checks ran.',
-              'after repository preparation',
+              'after_preparation',
+              sourcePod,
             );
           const checkedSource = observation?.source;
           if (!savedHostChecks && checkedSource && admission && validationConfig.reviewSource)
@@ -511,8 +560,66 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
             validationController.signal,
             ownedValidationCallbacks(ownership, {
               ...callbacks,
+              onPhaseStarted: (phase) => {
+                witnessedPhase = phase;
+                callbacks?.onPhaseStarted?.(phase);
+              },
+              onPhaseCompleted: (phase, status, value) => {
+                witnessedPhase = phase;
+                if (
+                  phase === 'pages' &&
+                  Array.isArray(value) &&
+                  (status === 'pass' || status === 'fail')
+                )
+                  pages = value;
+                if (
+                  phase === 'facts' &&
+                  status === 'pending_human' &&
+                  typeof value === 'object' &&
+                  value !== null &&
+                  'status' in value &&
+                  value.status === status
+                )
+                  earlier.factValidation = value as ValidationResult['factValidation'];
+                // Preserve supported completed phase payloads, not an inference
+                // from progress/phase entry and not compatibility skip objects.
+                if (
+                  typeof value === 'object' &&
+                  value !== null &&
+                  'status' in value &&
+                  value.status === status &&
+                  (status === 'pass' || status === 'fail') &&
+                  !('infrastructureFailure' in value && value.infrastructureFailure)
+                ) {
+                  switch (phase) {
+                    case 'setup':
+                      earlier.setup = value as ValidationResult['setup'];
+                      break;
+                    case 'lint':
+                      earlier.lint = value as ValidationResult['lint'];
+                      break;
+                    case 'sast':
+                      earlier.sast = value as ValidationResult['sast'];
+                      break;
+                    case 'build':
+                      build = value as ValidationResult['smoke']['build'];
+                      break;
+                    case 'test':
+                      earlier.test = value as ValidationResult['test'];
+                      break;
+                    case 'health':
+                      health = value as ValidationResult['smoke']['health'];
+                      break;
+                    case 'facts':
+                      earlier.factValidation = value as ValidationResult['factValidation'];
+                      break;
+                  }
+                }
+                callbacks?.onPhaseCompleted?.(phase, status, value);
+              },
               onReviewerBudgetRefused: (error) => {
                 reviewerBudgetRefused = true;
+                operationDiagnostic ??= reviewerBudgetDiagnostic(sourcePod, error);
                 callbacks?.onReviewerBudgetRefused?.(error);
               },
             }),
@@ -524,32 +631,37 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
           const preparationFailure =
             validateErr instanceof AutopodError &&
             validateErr.code === 'REPOSITORY_PREPARATION_FAILED';
-          const sourceUnavailable =
-            !engineStarted &&
-            validateErr instanceof TaskRetryBlockedError &&
-            validateErr.code === 'REVIEW_SOURCE_UNAVAILABLE';
-          result = makeUnexpectedValidationFailureResult(
-            podId,
-            attempt,
-            preparationFailure ? new Error(validateErr.message) : validateErr,
-          );
-          if (sourceUnavailable) {
-            result.smoke.build = {
-              status: 'skip',
-              output: 'Not run: review source changed or could not be verified',
-              duration: 0,
-            };
-            result.smoke.health = { status: 'skip', url: '', responseCode: null, duration: 0 };
+          const sourceRefusal =
+            !engineStarted && validateErr instanceof TaskRetryBlockedError
+              ? validateErr.diagnostic
+              : undefined;
+          if (!result) {
+            result = makeUnexpectedValidationFailureResult(
+              podId,
+              attempt,
+              preparationFailure ? new Error(validateErr.message) : validateErr,
+            );
+            Object.assign(result, earlier);
+            if (build) result.smoke.build = build;
+            if (health) result.smoke.health = health;
+            if (pages) result.smoke.pages = pages;
           }
-          // A thrown engine has not supplied termination evidence. Keep the
-          // synthetic failure distinct from a completed engine outcome.
+          if (sourceRefusal) operationDiagnostic = sourceRefusal;
+          if (engineStarted && !engineSettled)
+            operationDiagnostic = {
+              version: 1,
+              operation: 'validation_engine',
+              podId,
+              generation: pod.lifecycleGeneration,
+              phase: witnessedPhase,
+              commandDispatch: 'unknown',
+              cause: safeValidationCause(validateErr),
+            };
+          result.overall = 'fail';
+          // Engine entry and a phase callback are not process receipts.
           result.infrastructureFailure = {
-            phase: sourceUnavailable
-              ? 'review'
-              : engineStarted && !engineSettled
-                ? 'build'
-                : 'setup',
-            code: sourceUnavailable
+            phase: witnessedPhase ?? 'setup',
+            code: sourceRefusal
               ? 'REVIEW_SOURCE_UNAVAILABLE'
               : !engineStarted &&
                   validateErr instanceof RepositoryPreparationError &&
@@ -564,11 +676,12 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
                       validateErr.code === 'REPOSITORY_PREPARATION_FAILED'
                     ? validateErr.code
                     : 'VALIDATION_ENGINE_TERMINATION_UNVERIFIED',
-            message: sourceUnavailable
-              ? validateErr.message
-              : !engineStarted || engineSettled
-                ? 'Repository preparation did not qualify this validation candidate; inspect preparation provenance before retrying.'
-                : 'Validation engine threw without verified execution termination.',
+            message:
+              sourceRefusal && validateErr instanceof TaskRetryBlockedError
+                ? validateErr.message
+                : !engineStarted || engineSettled
+                  ? 'Repository preparation did not qualify this validation candidate; inspect preparation provenance before retrying.'
+                  : 'Validation interrupted; command exit unverified.',
             retryable: false,
             ...(!engineStarted &&
             validateErr instanceof RepositoryPreparationError &&
@@ -578,6 +691,39 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
           };
         }
         if (dispatchId) result.executionDispatchId = dispatchId;
+        const failure = result.infrastructureFailure;
+        if (
+          !operationDiagnostic &&
+          failure &&
+          (failure.command ||
+            failure.nonDispatch ||
+            failure.execution ||
+            requiresValidationSettlement({ lastValidationResult: result }))
+        ) {
+          operationDiagnostic = {
+            version: 1,
+            operation: 'validation_engine',
+            podId,
+            generation: pod.lifecycleGeneration,
+            phase: failure.phase,
+            commandDispatch: failure.nonDispatch
+              ? 'not_attempted_proven'
+              : (failure.command?.dispatch ??
+                (failure.execution?.observedExitCode !== undefined ? 'attempted' : 'unknown')),
+            observedExitCode: failure.execution?.observedExitCode,
+            cause: failure.command?.cause ?? {
+              code: failure.nonDispatch?.causeCode ?? failure.code,
+              ...(failure.nonDispatch && { statusCode: failure.statusCode }),
+            },
+          };
+        }
+        const diagnostic = operationDiagnostic ?? result.operationDiagnostic;
+        if (diagnostic)
+          result.operationDiagnostic = {
+            ...diagnostic,
+            ...(admission && { admissionId: admission.id }),
+            ...(result.executionDispatchId && { dispatchId: result.executionDispatchId }),
+          };
         if (memoryRecovery && result.overall === 'pass') {
           await validationConfig.assertTestMemoryCurrent?.();
           const actual = result.test?.memoryEvidence;
@@ -687,11 +833,19 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
     try {
       let result = await runValidation();
       for (const [index, waitMs] of infrastructureBackoffs.entries()) {
+        const failedCommand = result.infrastructureFailure;
         if (
           savedHostChecks ||
           retainedBudgetWasSelected ||
+          // A proven non-start for one command cannot authorize replay of
+          // preparation or other mutable steps already run by this admission.
+          (validationConfig.executionTarget ?? podRepo.getOrThrow(podId).executionTarget) ===
+            'sandbox' ||
           requiresValidationSettlement({ lastValidationResult: result }) ||
-          !result.infrastructureFailure?.retryable ||
+          failedCommand?.command ||
+          failedCommand?.execution ||
+          failedCommand?.nonDispatch ||
+          !failedCommand?.retryable ||
           validationController.signal.aborted
         )
           break;
@@ -709,7 +863,7 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
         try {
           result = await runValidation();
         } catch (err) {
-          if (!(err instanceof TaskRetryBlockedError)) throw err;
+          if (!(err instanceof TaskRetryBlockedError) || err.diagnostic) throw err;
           // Preserve the result of work that actually executed before the next
           // admission was denied. The caller still records and parks that failure.
           emitActivityStatus(podId, err.message);

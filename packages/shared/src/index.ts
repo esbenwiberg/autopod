@@ -742,8 +742,10 @@ export type {
   TestProcessMemoryEvidence,
   ValidationFinding,
   ValidationInfrastructureFailure,
+  ValidationOperationDiagnostic,
   ValidationOverride,
   ValidationResult,
+  ValidationSafeCause,
 } from './types/validation.js';
 export type {
   ReusedValidationEvidence,

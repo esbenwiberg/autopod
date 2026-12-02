@@ -4080,9 +4080,12 @@ human_review: []
 
       expect(result.infrastructureFailure).toMatchObject({
         phase: testCase.phase,
-        code: 'AZURE_SANDBOX_HTTP_ERROR',
-        statusCode: 403,
-        retryable: true,
+        code: 'EXEC_EXIT_UNVERIFIED',
+        command: {
+          dispatch: 'unknown',
+          cause: { code: 'AZURE_SANDBOX_HTTP_ERROR', statusCode: 403 },
+        },
+        retryable: false,
       });
       expect(result.overall).toBe('fail');
       expect(result.reviewSkipReason).toMatch(/validation infrastructure failed/i);
@@ -4134,7 +4137,11 @@ human_review: []
       }),
     );
 
-    expect(factResult.infrastructureFailure).toMatchObject({ phase: 'facts', retryable: true });
+    expect(factResult.infrastructureFailure).toMatchObject({
+      phase: 'facts',
+      code: 'EXEC_EXIT_UNVERIFIED',
+      retryable: false,
+    });
     expect(factResult.factValidation).toEqual({ status: 'skip', results: [] });
     expect(factResult.overall).toBe('fail');
 
@@ -4163,7 +4170,11 @@ human_review: []
       }),
     );
 
-    expect(healthResult.infrastructureFailure).toMatchObject({ phase: 'health', retryable: true });
+    expect(healthResult.infrastructureFailure).toMatchObject({
+      phase: 'health',
+      code: 'EXEC_EXIT_UNVERIFIED',
+      retryable: false,
+    });
     expect(healthResult.smoke.health.status).toBe('skip');
     expect(healthResult.overall).toBe('fail');
 
@@ -4196,7 +4207,11 @@ human_review: []
       }),
     );
 
-    expect(pagesResult.infrastructureFailure).toMatchObject({ phase: 'pages', retryable: true });
+    expect(pagesResult.infrastructureFailure).toMatchObject({
+      phase: 'pages',
+      code: 'EXEC_EXIT_UNVERIFIED',
+      retryable: false,
+    });
     expect(pagesResult.smoke.pages).toEqual([]);
     expect(pagesResult.overall).toBe('fail');
   });

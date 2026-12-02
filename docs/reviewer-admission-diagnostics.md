@@ -27,8 +27,14 @@ remove the reviewer cap, or treat reconciliation as acceptance of the applicatio
 
 Use `ap reviewer-runs POD` to see the action for each blocked reviewer. Wait if
 it is still active or its cleanup is in progress. For a terminal run with
-unconfirmed cleanup, reconciliation first attempts cleanup of that reviewer
-resource. For an uncertain run, use its exact run ID and give both token counts
+unconfirmed cleanup and an exact resource ID, reconciliation first attempts
+cleanup of that reviewer resource. If allocation may have been attempted but
+the resource ID is missing, neither startup recovery nor reconciliation can
+confirm cleanup on the current adapter. Retain the run; an absent ID is not a
+negative inventory. The optional operation diagnostic records the failing
+stage and model-dispatch evidence for that run, not the current cleanup state.
+
+For an uncertain run with supported cleanup reconciliation, use its exact run ID and give both token counts
 if independently known; supplying only a reason explicitly accepts unknown
 usage. Reconciliation never starts or replays inference. If its response is
 lost, inspect the run again rather than repeating the write.

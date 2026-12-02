@@ -1,4 +1,10 @@
-import type { AgentRoute, EffectiveLaunchConfig, Pod, TaskExecutionSummary } from '@autopod/shared';
+import type {
+  AgentRoute,
+  EffectiveLaunchConfig,
+  Pod,
+  TaskExecutionSummary,
+  ValidationOperationDiagnostic,
+} from '@autopod/shared';
 import { budgetCountedTaskTokens } from '@autopod/shared';
 import type Database from 'better-sqlite3';
 import { configurationError } from '../configuration/configuration-store.js';
@@ -14,6 +20,7 @@ export interface ReviewerRunRow {
   pod_id: string;
   execution_target: 'local' | 'sandbox';
   container_id: string | null;
+  allocation_attempted: number | null;
 }
 
 export interface ReviewerInputEvidence {
@@ -31,6 +38,8 @@ export interface ReviewerRunRecord {
   state: 'preparing' | 'running' | 'completed' | 'failed' | 'uncertain';
   cleanup: 'pending' | 'clean' | 'uncertain';
   failureKind: string | null;
+  allocationAttempted: boolean | null;
+  operationDiagnostic: ValidationOperationDiagnostic | null;
   /** Submitted native content; not proof that the model interpreted it correctly. */
   inputEvidence: ReviewerInputEvidence | null;
   inputTokens: number | null;
@@ -47,8 +56,13 @@ export interface ReviewerRunRecord {
   requiresReconciliation: boolean;
 }
 
-type ReviewerRunSqlRecord = Omit<ReviewerRunRecord, 'requiresReconciliation' | 'inputEvidence'> & {
+type ReviewerRunSqlRecord = Omit<
+  ReviewerRunRecord,
+  'requiresReconciliation' | 'inputEvidence' | 'operationDiagnostic' | 'allocationAttempted'
+> & {
   inputEvidence: string | null;
+  allocationAttempted: number | null;
+  operationDiagnostic: string | null;
   requiresReconciliation: number;
 };
 
@@ -59,6 +73,7 @@ const RECORD_COLUMNS = `id, pod_id AS podId, execution_target AS executionTarget
   reconciled_at AS reconciledAt, reconciled_by AS reconciledBy,
   reconciliation_note AS reconciliationNote, usage_basis AS usageBasis,
   reviewer_budget_revision_id AS reviewerBudgetRevisionId,
+  allocation_attempted AS allocationAttempted, operation_diagnostic AS operationDiagnostic,
   ${UNRECONCILED_REVIEWER_RUN} AS requiresReconciliation`;
 
 function decodeReviewerRun(row: ReviewerRunSqlRecord): ReviewerRunRecord {
@@ -66,6 +81,10 @@ function decodeReviewerRun(row: ReviewerRunSqlRecord): ReviewerRunRecord {
     ...row,
     inputEvidence: row.inputEvidence
       ? (JSON.parse(row.inputEvidence) as ReviewerInputEvidence)
+      : null,
+    allocationAttempted: row.allocationAttempted === null ? null : row.allocationAttempted === 1,
+    operationDiagnostic: row.operationDiagnostic
+      ? (JSON.parse(row.operationDiagnostic) as ValidationOperationDiagnostic)
       : null,
     requiresReconciliation: !!row.requiresReconciliation,
   };
@@ -167,8 +186,8 @@ export class ReviewerRunRepository {
       const now = new Date().toISOString();
       this.db
         .prepare(`INSERT INTO isolated_reviewer_runs
-        (id,pod_id,lifecycle_generation,configuration_digest,account_id,runtime,model,execution_target,state,cleanup,created_at,updated_at,request_id,ordinal,input_evidence,reviewer_budget_revision_id)
-        VALUES(?,?,?,?,?,?,?,?,'preparing','pending',?,?,?,?,?,?)`)
+        (id,pod_id,lifecycle_generation,configuration_digest,account_id,runtime,model,execution_target,state,cleanup,created_at,updated_at,request_id,ordinal,input_evidence,reviewer_budget_revision_id,allocation_attempted)
+        VALUES(?,?,?,?,?,?,?,?,'preparing','pending',?,?,?,?,?,?,0)`)
         .run(
           id,
           pod.id,
@@ -186,6 +205,29 @@ export class ReviewerRunRepository {
           reviewerAllowance.revision?.id ?? null,
         );
     })();
+  }
+
+  beginAllocation(id: string): void {
+    if (
+      this.db
+        .prepare(
+          "UPDATE isolated_reviewer_runs SET allocation_attempted=1 WHERE id=? AND state='preparing' AND allocation_attempted=0",
+        )
+        .run(id).changes !== 1
+    )
+      configurationError(
+        'Reviewer allocation no longer owns this run',
+        'REVIEWER_RUN_CHANGED',
+        409,
+      );
+  }
+
+  recordFailure(id: string, diagnostic: ValidationOperationDiagnostic): void {
+    this.db
+      .prepare(
+        'UPDATE isolated_reviewer_runs SET operation_diagnostic=? WHERE id=? AND operation_diagnostic IS NULL',
+      )
+      .run(JSON.stringify(diagnostic), id);
   }
 
   attach(id: string, containerId: string): void {
@@ -246,7 +288,7 @@ export class ReviewerRunRepository {
   pending(): ReviewerRunRow[] {
     return this.db
       .prepare(
-        "SELECT id,pod_id,execution_target,container_id FROM isolated_reviewer_runs WHERE cleanup!='clean'",
+        "SELECT id,pod_id,execution_target,container_id,allocation_attempted FROM isolated_reviewer_runs WHERE cleanup!='clean'",
       )
       .all() as ReviewerRunRow[];
   }

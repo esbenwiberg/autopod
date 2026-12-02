@@ -1632,6 +1632,7 @@ function toSandboxExecOptions(options?: ExecOptions): SandboxExecOptions | undef
   if (!options) return undefined;
   return {
     beforeSend: options.assertCurrent,
+    ...(options.fenceBufferedReplay && { fenceBufferedReplay: true, rejectRedirect: true }),
     cwd: options.cwd,
     timeoutMs: options.timeout,
     user: options.user,

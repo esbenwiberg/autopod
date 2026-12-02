@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { PassThrough, Readable } from 'node:stream';
-import type { Pod } from '@autopod/shared';
+import { AutopodError, type Pod } from '@autopod/shared';
+import Database from 'better-sqlite3';
 import pino from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveLaunchAgentRoute } from '../configuration/agent-route-resolution.js';
@@ -132,7 +133,7 @@ async function fixture(
   };
   const runs = new ReviewerRunRepository(db);
   const assertAllowed = vi.fn(async () => {});
-  const service = new IsolatedReviewer({
+  const options: IsolatedReviewerOptions = {
     runs,
     accounts,
     manager: () => manager,
@@ -147,7 +148,8 @@ async function fixture(
         launch.work.inputBundle
           ? inputs.reviewInputs(launch.work.inputBundle, target.userId)
           : { context: '', images: [] }),
-  });
+  };
+  const service = new IsolatedReviewer(options);
   const selection = advisor ? config.ai.advisor : config.ai.reviewer;
   if (selection?.mode !== 'independent') throw new Error('fixture inference route');
   return {
@@ -158,6 +160,7 @@ async function fixture(
     network,
     runs,
     service,
+    options,
     pod: () => pod,
     assertAllowed,
     execute: service.executor(pod, config, selection.route, advisor ? 'advisor' : 'review'),
@@ -588,6 +591,94 @@ describe('isolated reviewer execution', () => {
     expect(f.manager.spawn).toHaveBeenCalledOnce();
     expect(f.manager.execStreaming).toHaveBeenCalledOnce();
     expect(f.runs.list('pod')).toEqual(before);
+  });
+
+  it('preserves the first allocation failure through masking, restart and unsupported reconcile', async () => {
+    const f = await fixture();
+    f.config.execution.target = 'sandbox';
+    vi.mocked(f.manager.spawn).mockRejectedValueOnce(
+      new AutopodError(
+        'transport pending: https://provider.example/?token=do-not-store',
+        'AZURE_SANDBOX_HTTP_ERROR',
+        403,
+      ),
+    );
+    const inspect = await f
+      .execute({ prompt: 'Review', timeout: 5000 })
+      .catch((error: unknown) => error);
+    const evidence = {
+      operation: 'reviewer_allocate',
+      version: 1,
+      reviewerRunId: expect.any(String),
+      stage: 'sandbox allocation',
+      allocation: 'attempted',
+      modelDispatch: 'not_attempted_proven',
+      cause: { code: 'AZURE_SANDBOX_HTTP_ERROR', statusCode: 403 },
+    };
+    expect(inspect).toMatchObject({
+      code: 'REVIEWER_CLEANUP_UNCONFIRMED',
+      operationDiagnostic: evidence,
+    });
+    const reopened = new Database(f.db.serialize());
+    databases.push(reopened);
+    const runs = new ReviewerRunRepository(reopened);
+    const service = new IsolatedReviewer({ ...f.options, runs });
+    const [run] = runs.list('pod');
+    if (!run) throw new Error('Expected reviewer receipt');
+    expect(run).toMatchObject({
+      allocationAttempted: true,
+      containerId: null,
+      cleanup: 'uncertain',
+      state: 'failed',
+      inputTokens: null,
+      outputTokens: null,
+      operationDiagnostic: { ...evidence, reviewerRunId: run.id },
+    });
+    expect(JSON.stringify(run)).not.toContain('do-not-store');
+    await service.recover();
+    await expect(
+      service.reconcile('pod', run.id, 'operator', 'No evidence available'),
+    ).rejects.toMatchObject({ code: 'REVIEWER_CLEANUP_UNCONFIRMED' });
+    const next = service.executor(f.pod(), f.config, f.config.ai.main, 'review');
+    await expect(next({ prompt: 'Do not replay', timeout: 5000 })).rejects.toMatchObject({
+      code: 'REVIEWER_RECONCILIATION_REQUIRED',
+    });
+    expect(runs.get('pod', run.id)).toMatchObject({
+      cleanup: 'uncertain',
+      operationDiagnostic: run.operationDiagnostic,
+    });
+    expect(f.manager.kill).not.toHaveBeenCalled();
+    expect(f.manager.spawn).toHaveBeenCalledOnce();
+    expect(f.manager.execStreaming).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    null,
+    0,
+    1,
+  ])('does not infer absence on restart from no resource ID (allocation intent %s)', async (intent) => {
+    const f = await fixture();
+    f.config.execution.target = 'sandbox';
+    const id = 'review-crash';
+    f.runs.reserve(id, f.pod(), f.config, f.config.ai.main);
+    if (intent === 1) f.runs.beginAllocation(id);
+    if (intent === null)
+      f.db
+        .prepare('UPDATE isolated_reviewer_runs SET allocation_attempted=NULL WHERE id=?')
+        .run(id);
+    const reopened = new Database(f.db.serialize());
+    databases.push(reopened);
+    const runs = new ReviewerRunRepository(reopened);
+    await new IsolatedReviewer({ ...f.options, runs }).recover();
+    expect(runs.get('pod', id)).toMatchObject({
+      cleanup: intent === 0 ? 'clean' : 'uncertain',
+      containerId: null,
+      state: 'failed',
+      inputTokens: null,
+      outputTokens: null,
+    });
+    expect(f.manager.spawn).not.toHaveBeenCalled();
+    expect(f.manager.kill).not.toHaveBeenCalled();
   });
 
   it('retains cleanup failure and requires confirmed reaping before another invocation', async () => {

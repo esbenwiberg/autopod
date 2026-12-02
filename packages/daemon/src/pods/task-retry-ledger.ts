@@ -9,6 +9,7 @@ import {
   type TaskRetryOutcome,
   type TaskRetryStage,
   type TaskRetryState,
+  type ValidationOperationDiagnostic,
 } from '@autopod/shared';
 import type Database from 'better-sqlite3';
 import { hasUnansweredDecision } from './decision-admission.js';
@@ -27,6 +28,11 @@ export class TaskRetryBlockedError extends AutopodError {
     message: string,
     code = 'TASK_RETRY_RECONCILIATION_REQUIRED',
     public readonly authorizationNeeded = false,
+    /** Optional observation on a refused invocation, not admission authority. */
+    readonly diagnostic?: Extract<
+      ValidationOperationDiagnostic,
+      { operation: 'workspace_source_probe' }
+    >,
   ) {
     super(message, code, 409);
   }
