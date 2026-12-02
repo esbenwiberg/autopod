@@ -192,7 +192,7 @@ export function createEscalationMcpServer(deps: EscalationMcpDeps): {
       summary: z
         .string()
         .describe(
-          'A concrete one-line UI tagline for this pod: what it will change or investigate',
+          'Desktop Task brief: one plain-language sentence based only on what the original task requested (at most 200 user-visible characters). Do not summarize steps, progress, or results.',
         ),
       steps: z.array(z.string()).describe('Numbered steps you plan to take'),
       memoryIntents: z

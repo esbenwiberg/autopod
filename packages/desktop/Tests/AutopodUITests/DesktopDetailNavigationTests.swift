@@ -385,6 +385,27 @@ import Testing
         #expect(host.contains("Fixture summary for perf-0999"))
     }
 
+    @Test(arguments: [420.0, 900.0])
+    func overviewTaskBriefOpensTaskInsteadOfCompletedSummary(width: Double) async throws {
+        let inputs = DetailNavigationInputs()
+        inputs.pod.status = .complete
+        inputs.pod.task = "Original editor import instructions"
+        inputs.pod.plan = nil
+        let host = LaunchComposerHost(DetailNavigationFixtureView(inputs: inputs), width: width, height: 850)
+        defer { host.close() }
+
+        try await host.wait { host.has("overview-task-brief") }
+        try host.press("overview-task-brief")
+        try await host.wait {
+            inputs.navigation.selectedTab == .work && host.containsText("Original editor import instructions")
+        }
+        #expect(!host.containsText("Fixture summary for perf-0000"))
+        try host.press("detail-tab-validation")
+        try await host.wait { inputs.navigation.selectedTab == .validation }
+        try host.press("detail-tab-work")
+        try await host.wait { host.containsText("Fixture summary for perf-0000") }
+    }
+
     @Test func mountedTabRequestsAndPodChangesRetainValidSelection() async throws {
         let inputs = DetailNavigationInputs()
         let host = LaunchComposerHost(DetailNavigationFixtureView(inputs: inputs), width: 1_200)

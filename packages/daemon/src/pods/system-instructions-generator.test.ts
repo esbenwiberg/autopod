@@ -84,6 +84,19 @@ function makeSession(overrides?: Partial<Pod>): Pod {
 }
 
 describe('generateSystemInstructions', () => {
+  it('uses the initial plan to write a bounded brief of the original request before coding', () => {
+    const md = generateSystemInstructions(
+      makeProfile(),
+      makeSession(),
+      'http://localhost:8080/mcp/x',
+    );
+    const plan = md.split('\n').find((line) => line.startsWith('1. **Plan first**'));
+    expect(plan).toContain('Before writing any code');
+    expect(plan).toContain('Then call `report_plan` with numbered steps');
+    expect(plan).toContain('one plain-language sentence based only on the original task');
+    expect(plan).toContain('what was requested, not your planned steps, progress, or results');
+    expect(plan).toContain('200 user-visible characters or fewer');
+  });
   it.each([
     ['claude', 'Prefer built-in `Edit`'],
     ['codex', 'native `apply_patch`'],

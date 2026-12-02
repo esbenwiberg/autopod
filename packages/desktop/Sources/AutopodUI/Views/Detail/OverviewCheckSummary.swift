@@ -25,38 +25,6 @@ enum OverviewPanel: String, CaseIterable, Identifiable {
     }
 }
 
-struct OverviewValidationSummary {
-    let hasCompletedResult: Bool
-    let caption: String
-    let message: String
-
-    init(pod: Pod, lastCompleted: StoredValidationResponse?) {
-        hasCompletedResult = lastCompleted != nil || pod.validationChecks != nil
-        if let progress = pod.validationProgress, let phase = progress.activePhase,
-           progress.state(for: phase).status == .running {
-            caption = "Being checked"
-            message = "\(phase.displayName) · Attempt \(progress.attempt) in progress."
-        } else if pod.status == .validating {
-            caption = "Being checked"
-            message = "Validation is running. No active phase reported."
-        } else if let lastCompleted {
-            caption = "Last validation"
-            let verdict = OverviewCheck("", status: lastCompleted.result.overall).status ?? "Unknown result"
-            message = "Attempt \(lastCompleted.attempt) · \(verdict)"
-        } else {
-            caption = "Validation"
-            if let checks = pod.validationChecks {
-                let outcomes = [checks.setup, checks.build, checks.tests, checks.lint, checks.sast, checks.smoke, checks.review,
-                                checks.factValidation, OverviewCheck.auditPassed(checks.dependencyAudit, checks.infrastructureFailure)].compactMap { $0 }
-                message = outcomes.isEmpty ? "No individual check outcomes reported."
-                    : "\(outcomes.filter { $0 }.count) passed · \(outcomes.filter { !$0 }.count) failed"
-            } else {
-                message = "No validation results reported."
-            }
-        }
-    }
-}
-
 struct OverviewCheck {
     let name: String
     let status: String?

@@ -34,6 +34,7 @@ struct OverviewTab: View {
     var onReviewRecovery: (() -> Void)?
     var onOpenLogs: () -> Void = {}
     var onOpenDeviations: () -> Void = {}
+    var onOpenTask: () -> Void = {}
     var onOpenReadiness: () -> Void = {}
     var onOpenResearchReports: (() -> Void)? = nil
     var onOpenValidation: () -> Void = {}
@@ -521,8 +522,8 @@ struct OverviewTab: View {
             let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 12))
                 : AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
             layout {
+                taskBriefInset(minHeight: wide ? 90 : 68, expanded: expanded)
                 monitorInset("Latest change", latestChange, minHeight: wide ? 90 : 68, expanded: expanded)
-                monitorInset(validationCaption, validationMessage, minHeight: wide ? 90 : 68, expanded: expanded)
             }
         }.padding(.horizontal, wide ? 30 : 16).padding(.vertical, 16)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -561,6 +562,37 @@ struct OverviewTab: View {
             ?? "No changes reported."
     }
 
+    private func taskBriefInset(minHeight: CGFloat, expanded: Bool) -> some View {
+        let brief = OverviewTaskBrief.text(task: pod.task, planSummary: pod.plan?.summary)
+        return Button {
+            overviewSheet = nil
+            onOpenTask()
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    monitorCaption("TASK BRIEF")
+                    Spacer(minLength: 8)
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.accent)
+                        .accessibilityHidden(true)
+                }
+                Text(verbatim: brief).lineLimit(expanded ? nil : 2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.system(size: 14))
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .topLeading)
+            .background(monitorInsetSurface)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Open Work → Task")
+        .accessibilityLabel("Task brief: \(brief)")
+        .accessibilityHint("Opens Work, Task")
+        .accessibilityIdentifier("overview-task-brief")
+    }
+
     private func monitorInset(_ title: String, _ text: String, minHeight: CGFloat, expanded: Bool) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             monitorCaption(title.uppercased())
@@ -571,7 +603,7 @@ struct OverviewTab: View {
                     Text(verbatim: text).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }.buttonStyle(.plain).help("Read \(title.lowercased())")
-                    .accessibilityIdentifier(title == "Latest change" ? "overview-latest-change" : "overview-check-status")
+                    .accessibilityIdentifier("overview-latest-change")
             }
         }
         .font(.system(size: 14))
@@ -649,13 +681,7 @@ struct OverviewTab: View {
         completedValidation?.podId == pod.id ? completedValidation : nil
     }
 
-    private var validationOverview: OverviewValidationSummary {
-        OverviewValidationSummary(pod: pod, lastCompleted: lastCompleted)
-    }
-
-    private var hasValidationDetail: Bool { validationOverview.hasCompletedResult }
-    private var validationCaption: String { validationOverview.caption }
-    private var validationMessage: String { validationOverview.message }
+    private var hasValidationDetail: Bool { lastCompleted != nil || pod.validationChecks != nil }
 
     private func monitorValidation(wide: Bool, expanded: Bool) -> some View {
         VStack(alignment: .leading, spacing: 12) {
