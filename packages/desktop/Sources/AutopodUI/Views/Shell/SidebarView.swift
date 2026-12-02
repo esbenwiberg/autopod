@@ -28,7 +28,7 @@ public struct SidebarView: View {
         managedPodCount: Int = 0,
         onShowSettings: (() -> Void)? = nil
     ) {
-        self.pods = pods.filter { $0.fleetArchivedAt == nil && $0.operatorDisposal == nil }
+        self.pods = pods.filter { $0.hasPendingAzureKill || ($0.fleetArchivedAt == nil && $0.operatorDisposal == nil) }
         self._selection = selection
         self._showCreateSheet = showCreateSheet
         self._showCreateSeriesSheet = showCreateSeriesSheet
@@ -43,9 +43,9 @@ public struct SidebarView: View {
 
     private var attentionCount: Int { pods.filter { $0.needsAttention }.count }
     private var activeCount: Int { pods.filter { ($0.status.isActive || $0.needsAttention) && !$0.isWorkspace }.count }
-    private var runningCount: Int { pods.filter { $0.status.isActive && !$0.isWorkspace }.count }
+    private var runningCount: Int { pods.filter { $0.status.isActive && !$0.isWorkspace && !$0.hasPendingAzureKill }.count }
     private var workspaceCount: Int { pods.filter { $0.isWorkspace }.count }
-    private var completedCount: Int { pods.filter { $0.isInCompletedFleet && !$0.isWorkspace }.count }
+    private var completedCount: Int { pods.filter { $0.isInCompletedFleet && !$0.isWorkspace && !$0.hasPendingAzureKill }.count }
     /// Count of series that have at least one non-terminal pod.
     private var activeSeriesCount: Int {
         let terminalStatuses: Set<PodStatus> = [.complete, .killed, .failed]

@@ -71,6 +71,7 @@ public struct PodActions: Sendable {
   public var pendingControl: @MainActor @Sendable (String) -> PendingPodControl?
   public var killAndDelete: @MainActor @Sendable (String) async -> Void
   public var kill: @MainActor @Sendable (String) async -> Void
+  public var observeDisposal: @MainActor @Sendable (String, String) async -> Void = { _, _ in }
   public var complete: @MainActor @Sendable (String) async -> Void
   public var pause: @MainActor @Sendable (String) async -> Void
   public var rework: @MainActor @Sendable (String) async -> Void

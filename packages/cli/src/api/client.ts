@@ -1,5 +1,6 @@
 import type {
   AgentEvent,
+  AzureSandboxKillPreview,
   BudgetContinuationResponse,
   CompactPod,
   ConfigurationEntity,
@@ -989,7 +990,20 @@ export class AutopodClient {
     id: string,
     request: OperatorDisposalRequest,
   ): Promise<OperatorDisposalReceipt> {
-    return this.request('POST', `/pods/${encodeURIComponent(id)}/operator-disposal`, request);
+    const path = `/pods/${encodeURIComponent(id)}/operator-disposal`;
+    return request.intent === 'azure-sandbox-kill'
+      ? this.request('POST', path, request, false, 'error')
+      : this.request('POST', path, request);
+  }
+
+  previewAzureSandboxKill(id: string): Promise<AzureSandboxKillPreview> {
+    return this.request(
+      'GET',
+      `/pods/${encodeURIComponent(id)}/operator-disposal/azure-kill/preview`,
+      undefined,
+      true,
+      'error',
+    );
   }
 
   async getOperatorDisposal(id: string): Promise<{ receipt: OperatorDisposalReceipt | null }> {

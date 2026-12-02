@@ -371,7 +371,10 @@ public struct SessionCardFinal: View {
             .allowsHitTesting(false)
             Group {
                 if let receipt = pod.operatorDisposal {
-                    Text("\(receipt.intent.capitalized) · \(receipt.state)").font(.caption).foregroundStyle(.secondary)
+                    Text(receipt.intent == "azure-sandbox-kill"
+                         ? (pod.hasPendingAzureKill ? "Azure Kill · Needs attention" : "Azure sandboxes deleted")
+                         : "\(receipt.intent.capitalized) · \(receipt.state)")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 if let pendingControl { PendingControlNotice(kind: pendingControl, podId: pod.id) }
                 if pod.queueLength > 0 { Text("Queue \(pod.queueLength)").font(.caption).foregroundStyle(.secondary) }

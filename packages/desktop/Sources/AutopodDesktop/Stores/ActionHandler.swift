@@ -28,6 +28,7 @@ public final class ActionHandler {
   @ObservationIgnored private var controls: [String: OwnedControl] = [:]
   @ObservationIgnored private var deletionWorkflows: [String: OwnedControl] = [:]
   @ObservationIgnored private var cleanupInFlight: Set<String> = []
+  @ObservationIgnored private var azureKillInFlight: Set<String> = []
   private var pendingControls: [String: PendingPodControl] = [:]
 
   public func pendingControl(_ podId: String) -> PendingPodControl? {
@@ -602,6 +603,7 @@ public final class ActionHandler {
         }
       }
     )
+    result.observeDisposal = { [weak self] id, key in await self?.observeDisposal(id, requestKey: key) }
     return result
   }
 
@@ -694,6 +696,15 @@ public final class ActionHandler {
     do {
       try requireCurrent()
       let pod = try await perform { try await api.getPod(podId) }
+      if intent == "kill" && pod.executionTarget == "sandbox" {
+        do {
+          guard pod.id == podId else { throw DaemonError.badRequest("Use the exact full pod ID.") }
+          try await confirmAzureKill(podId, generation: pod.lifecycleGeneration)
+        } catch {
+          lastError = "Azure Kill preview unavailable for \(podId). \(error.localizedDescription)"
+        }
+        return
+      }
       if let existing = pod.operatorDisposal, existing.intent == intent || existing.intent == "delete" {
         podStore.recordOperatorDisposal(existing)
         await podStore.refreshSession(podId)
@@ -717,6 +728,76 @@ public final class ActionHandler {
       }
     } catch {
       lastError = "Disposal reply unknown or rejected for \(podId): \(error.localizedDescription). Read History/Recovery before retrying; retain the same request key."
+    }
+  }
+
+  private func confirmAzureKill(_ podId: String, generation: Int?) async throws {
+    guard azureKillInFlight.insert(podId).inserted else { return }
+    defer { azureKillInFlight.remove(podId) }
+    let preview = try await perform { try await api.previewAzureSandboxKill(podId) }
+    guard preview.intent == "azure-sandbox-kill", preview.podId == podId,
+      preview.generation == generation, !preview.scope.isEmpty, !preview.sandboxIds.isEmpty,
+      UUID(uuidString: preview.previewToken) != nil
+    else { throw DaemonError.badRequest("The daemon did not return an exact Azure Kill preview.") }
+    guard let window = NSApp.keyWindow, window.attachedSheet == nil else {
+      throw DaemonError.badRequest("Open the pod in a window to confirm Azure Kill.")
+    }
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = "Delete Azure sandboxes for \(podId)?"
+    alert.informativeText = "Files and reports stored only in these sandboxes will be permanently lost. Pod history, host checkouts, stored artifacts, pushed branches, and PRs will be retained."
+    let details = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 145))
+    details.hasVerticalScroller = true
+    let selection = NSTextView(frame: details.bounds)
+    selection.isEditable = false
+    selection.isVerticallyResizable = true
+    selection.textContainer?.widthTracksTextView = true
+    selection.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+    selection.autoresizingMask = [.width]
+    selection.string = """
+      Generation \(preview.generation)
+      Azure namespace \(preview.scope)
+      Sandbox IDs
+      \(preview.sandboxIds.joined(separator: "\n"))
+      """
+    details.documentView = selection
+    alert.accessoryView = details
+    let cancel = alert.addButton(withTitle: "Cancel")
+    cancel.keyEquivalent = "\r"
+    let confirm = alert.addButton(withTitle: "Acknowledge loss and delete sandboxes")
+    confirm.keyEquivalent = ""
+    confirm.hasDestructiveAction = true
+    let response: NSApplication.ModalResponse = await withCheckedContinuation { continuation in
+      alert.beginSheetModal(for: window) { continuation.resume(returning: $0) }
+    }
+    guard response == .alertSecondButtonReturn else { return }
+    let key = UUID().uuidString
+    do {
+      let receipt = try await perform {
+        try await api.requestOperatorDisposal(podId, generation: preview.generation,
+          intent: preview.intent, requestKey: key, previewToken: preview.previewToken,
+          beforeSend: { try self.requireCurrent() })
+      }
+      guard receipt.contract == "azure-sandbox-kill-v1", receipt.intent == preview.intent,
+        receipt.podId == podId, receipt.generation == preview.generation, receipt.requestKey == key
+      else { throw DaemonError.badRequest("The daemon did not confirm the exact Azure Kill receipt.") }
+      podStore.recordOperatorDisposal(receipt)
+      await podStore.refreshSession(podId)
+    } catch {
+      lastError = "Azure Kill reply unknown or rejected for \(podId). Request \(key). Read History/Recovery. \(error.localizedDescription)"
+    }
+  }
+
+  private func observeDisposal(_ podId: String, requestKey: String) async {
+    do {
+      let receipt = try await perform { try await api.observeOperatorDisposal(podId, requestKey: requestKey) }
+      guard receipt.podId == podId, receipt.requestKey == requestKey else { return }
+      if podStore.pods.first(where: { $0.id == podId })?.operatorDisposal?.requestKey == requestKey {
+        podStore.recordOperatorDisposal(receipt)
+      }
+      await podStore.refreshSession(podId)
+    } catch {
+      lastError = error.localizedDescription
     }
   }
 

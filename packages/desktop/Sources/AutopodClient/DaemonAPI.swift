@@ -689,16 +689,31 @@ public actor DaemonAPI {
     let _: OkResponse = try await request("POST", "/pods/\(id)/kill")
   }
 
-  public func requestOperatorDisposal(_ id: String, generation: Int, intent: String, requestKey: String) async throws -> OperatorDisposalReceipt {
+  public func previewAzureSandboxKill(_ id: String) async throws -> AzureSandboxKillPreview {
+    try await request("GET", "/pods/\(id)/operator-disposal/azure-kill/preview",
+      delegate: RefuseDaemonRedirect())
+  }
+
+  public func observeOperatorDisposal(_ id: String, requestKey: String) async throws -> OperatorDisposalReceipt {
+    try await request("POST", "/pods/\(id)/operator-disposal/\(requestKey)/observe",
+      delegate: RefuseDaemonRedirect())
+  }
+
+  public func requestOperatorDisposal(_ id: String, generation: Int, intent: String, requestKey: String,
+    previewToken: String? = nil, beforeSend: (@MainActor @Sendable () throws -> Void)? = nil
+  ) async throws -> OperatorDisposalReceipt {
     struct Body: Encodable {
       let expectedGeneration: Int
       let intent: String
       let requestKey: String
       let acknowledgeDataLoss: Bool?
+      let previewToken: String?
     }
     return try await request("POST", "/pods/\(id)/operator-disposal", body: try encode(Body(
       expectedGeneration: generation, intent: intent, requestKey: requestKey,
-      acknowledgeDataLoss: intent == "delete" ? true : nil)))
+      acknowledgeDataLoss: intent == "delete" || previewToken != nil ? true : nil,
+      previewToken: previewToken)),
+      delegate: previewToken == nil ? nil : RetainedCleanupTransportDelegate(), beforeSend: beforeSend)
   }
 
   /// Commit + push a running workspace's branch without changing pod state.

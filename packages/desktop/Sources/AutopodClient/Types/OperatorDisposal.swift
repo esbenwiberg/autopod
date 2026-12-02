@@ -1,5 +1,14 @@
 import Foundation
 
+public struct AzureSandboxKillPreview: Codable, Sendable {
+  public let intent: String
+  public let podId: String
+  public let generation: Int
+  public let scope: String
+  public let sandboxIds: [String]
+  public let previewToken: String
+}
+
 public struct OperatorDisposalReceipt: Codable, Sendable {
   public let contract: String
   public let podId: String

@@ -54,6 +54,7 @@ function createMockClient() {
     getSession: vi.fn().mockResolvedValue({
       id: 'abcd1234',
       lifecycleGeneration: 1,
+      executionTarget: 'local',
       profileName: 'test',
       task: 'do things',
       status: 'running',

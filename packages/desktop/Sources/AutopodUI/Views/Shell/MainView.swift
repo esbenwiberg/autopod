@@ -442,7 +442,7 @@ public struct MainView: View {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard scope == .recent && trimmed.isEmpty else { return pods }
 
-        let fleet = pods.filter { $0.fleetArchivedAt == nil && $0.operatorDisposal == nil }
+        let fleet = pods.filter { $0.hasPendingAzureKill || ($0.fleetArchivedAt == nil && $0.operatorDisposal == nil) }
         var result = recentBrowsePods(fleet, limit: limit)
         if let selectedPodId,
            !result.contains(where: { $0.id == selectedPodId }),
@@ -478,7 +478,7 @@ public struct MainView: View {
                 selectedPodId: selectedPodId,
                 limit: limit
             )
-            : filterPods(scoped.filter { $0.fleetArchivedAt == nil && $0.operatorDisposal == nil }, for: selection)
+            : filterPods(scoped.filter { $0.hasPendingAzureKill || ($0.fleetArchivedAt == nil && $0.operatorDisposal == nil) }, for: selection)
         return sortPods(searchPods(base, query: query, profiles: profiles, repositoryIndex: repositoryIndex), by: sortOrder)
     }
 
@@ -516,9 +516,9 @@ public struct MainView: View {
         switch selection {
         case .attention:             pods.filter { $0.needsAttention }
         case .active:                pods.filter { ($0.status.isActive || $0.needsAttention) && !$0.isWorkspace }
-        case .running:               pods.filter { $0.status.isActive && !$0.isWorkspace }
+        case .running:               pods.filter { $0.status.isActive && !$0.isWorkspace && !$0.hasPendingAzureKill }
         case .workspaces:            pods.filter { $0.isWorkspace }
-        case .completed:             pods.filter { $0.isInCompletedFleet && !$0.isWorkspace }
+        case .completed:             pods.filter { $0.isInCompletedFleet && !$0.isWorkspace && !$0.hasPendingAzureKill }
         case .all:                   pods
         case .managedPods, .village, .profilesWorkspace, .settingsWorkspace: []
         case .analytics:             []

@@ -1395,18 +1395,79 @@ export function registerPodCommands(program: Command, getClient: () => AutopodCl
     });
 
   // ap kill
-  async function killAction(id: string, opts?: { requestKey?: string }): Promise<void> {
-    const client = getClient();
-    await disposalAction(client, id, 'kill', opts?.requestKey);
-  }
+  type KillOptions = {
+    allFailed?: boolean;
+    requestKey?: string;
+    previewToken?: string;
+    acknowledgeDataLoss?: boolean;
+  };
   async function disposalAction(
     client: AutopodClient,
     id: string,
     intent: 'kill' | 'delete',
     requestKey: string = randomUUID(),
+    kill?: KillOptions,
   ): Promise<void> {
     const pod = await client.getSession(id);
     if (pod.id !== id) throw new Error('Use the exact full pod ID.');
+    if (intent === 'kill' && pod.executionTarget === 'sandbox') {
+      if (!kill?.previewToken && !kill?.acknowledgeDataLoss) {
+        const preview = await client.previewAzureSandboxKill(id);
+        if (
+          preview?.intent !== 'azure-sandbox-kill' ||
+          preview.podId !== id ||
+          preview.generation !== pod.lifecycleGeneration ||
+          !preview.scope ||
+          !preview.previewToken ||
+          !Array.isArray(preview.sandboxIds) ||
+          !preview.sandboxIds.length
+        )
+          throw new Error('The daemon did not return an exact Azure Kill preview.');
+        console.log(
+          `Pod ${id} · generation ${preview.generation}\nAzure namespace ${preview.scope}\nSandboxes ${preview.sandboxIds.join(', ')}`,
+        );
+        console.log(
+          'Kill permanently deletes sandbox-only files and reports. Pod history, host checkouts, stored artifacts, pushed branches and PRs are retained.',
+        );
+        console.log(
+          `To confirm this selection within two minutes: ap kill ${id} --preview-token ${preview.previewToken} --acknowledge-data-loss`,
+        );
+        return;
+      }
+      if (!kill.previewToken || !kill.acknowledgeDataLoss)
+        throw new Error(
+          'Azure Kill requires both --preview-token and --acknowledge-data-loss. Run Kill without flags to preview.',
+        );
+      console.log(
+        `Request ${requestKey} for exact pod ${id}. If the reply is lost, read ap disposal ${id}.`,
+      );
+      const receipt = await client.requestOperatorDisposal(id, {
+        intent: 'azure-sandbox-kill',
+        acknowledgeDataLoss: true,
+        previewToken: kill.previewToken,
+        expectedGeneration: pod.lifecycleGeneration,
+        requestKey,
+      });
+      if (
+        receipt?.contract !== 'azure-sandbox-kill-v1' ||
+        receipt.intent !== 'azure-sandbox-kill' ||
+        receipt.podId !== id ||
+        receipt.generation !== pod.lifecycleGeneration ||
+        receipt.requestKey !== requestKey ||
+        receipt.scope !== 'azure-sandboxes-only'
+      )
+        throw new Error(
+          `The daemon did not confirm the exact Azure Kill receipt. Read ap disposal ${id}.`,
+        );
+      console.log(
+        `Azure Kill accepted for ${id} (${receipt.state}). Check ap disposal ${id} --observe.`,
+      );
+      return;
+    }
+    if (intent === 'kill' && pod.executionTarget !== 'local')
+      throw new Error('The pod execution target is unknown. Refresh or upgrade the daemon.');
+    if (kill?.previewToken || kill?.acknowledgeDataLoss)
+      throw new Error('Azure Kill confirmation flags require an Azure sandbox pod.');
     console.log(
       `Request ${requestKey} for exact pod ${id}. If the reply is lost, read ap disposal ${id}; do not invent another request.`,
     );
@@ -1444,25 +1505,32 @@ export function registerPodCommands(program: Command, getClient: () => AutopodCl
           : receipt;
       console.log(JSON.stringify(result, null, 2));
     });
-  program
-    .command('kill [id]')
-    .description('Request stop for any exact pod; preserve files, observe cleanup separately')
-    .option('--all-failed', 'Kill all failed pods')
-    .option('--request-key <key>', 'Idempotency key; retain it across lost replies')
-    .action(async (id: string | undefined, opts: { allFailed?: boolean; requestKey?: string }) => {
-      if (opts.allFailed) {
-        throw new Error(
-          'Operator disposal requires an exact full pod ID. Scope-wide Kill is unavailable.',
-        );
-      }
+  function registerKill(command: Command) {
+    command
+      .description('Stop an exact Docker pod or preview and confirm Azure sandbox deletion')
+      .option('--all-failed', 'Kill all failed pods')
+      .option('--request-key <key>', 'Idempotency key; retain it across lost replies')
+      .option('--preview-token <token>', 'Confirm the exact Azure Kill preview')
+      .option(
+        '--acknowledge-data-loss',
+        'Permanently lose files and reports stored only in Azure sandboxes',
+      )
+      .action(async (id: string | undefined, opts: KillOptions) => {
+        if (opts.allFailed) {
+          throw new Error(
+            'Operator disposal requires an exact full pod ID. Scope-wide Kill is unavailable.',
+          );
+        }
 
-      if (!id) {
-        console.error(chalk.red('Provide an exact full pod ID'));
-        process.exit(1);
-      }
+        if (!id) {
+          console.error(chalk.red('Provide an exact full pod ID'));
+          process.exit(1);
+        }
 
-      await killAction(id, opts);
-    });
+        await disposalAction(getClient(), id, 'kill', opts.requestKey, opts);
+      });
+  }
+  registerKill(program.command('kill [id]'));
 
   // ap update-from-base
   program
@@ -1510,7 +1578,7 @@ export function registerPodCommands(program: Command, getClient: () => AutopodCl
     .description('Show detailed pod status')
     .option('--json', 'Output as JSON')
     .action(statusAction);
-  podGroup.command('kill <id>').description('Kill a running pod').action(killAction);
+  registerKill(podGroup.command('kill <id>'));
 
   registerLaunchCommand(podGroup, getClient, undefined, { name: 'create' });
 }

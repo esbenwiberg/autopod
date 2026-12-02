@@ -922,7 +922,12 @@ public struct Pod: Identifiable, Sendable {
     // The original daemon string is used for the compare-and-set request.
     public var failureRevision: String? = nil
     public var isClosedFailure: Bool { status == .failed && failureClosedAt != nil }
-    public var needsAttention: Bool { status.needsAttention && !isClosedFailure && operatorDisposal == nil }
+    public var hasPendingAzureKill: Bool {
+        operatorDisposal?.intent == "azure-sandbox-kill" && operatorDisposal?.state == "cleanup_pending"
+    }
+    public var needsAttention: Bool {
+        hasPendingAzureKill || (status.needsAttention && !isClosedFailure && operatorDisposal == nil)
+    }
     public var isInCompletedFleet: Bool { status == .complete || status == .killed || isClosedFailure }
     public let id: String
     /// Visibility only. Does not certify termination or release retained resources.

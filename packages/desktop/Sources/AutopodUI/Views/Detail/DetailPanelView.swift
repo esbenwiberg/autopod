@@ -620,9 +620,9 @@ public struct DetailPanelView: View {
         Button {
             Task { await actions.kill(pod.id) }
         } label: {
-            Label(pendingControl?.isKill == true ? "Killing…" : "Kill", systemImage: "xmark.circle")
+            Label(pendingControl?.isKill == true ? "Killing…" : pod.executionTarget == "sandbox" ? "Kill…" : "Kill", systemImage: "xmark.circle")
         }
-        .disabled(pendingControl != nil)
+        .disabled(pendingControl != nil || pod.operatorDisposal?.intent == "azure-sandbox-kill")
         .accessibilityIdentifier("pod-control-kill-\(pod.id)")
         .buttonStyle(.bordered)
         .controlSize(.small)
