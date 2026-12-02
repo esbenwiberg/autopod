@@ -117,6 +117,7 @@ export function createAgentEventConsumption(
       try {
         const current = podRepo.getOrThrow(podId);
         return (
+          current.operatorDisposal?.intent !== 'azure-sandbox-kill' &&
           current.lifecycleGeneration === expected.generation &&
           current.containerId === expected.containerId &&
           current.runtime === initialPod.runtime &&

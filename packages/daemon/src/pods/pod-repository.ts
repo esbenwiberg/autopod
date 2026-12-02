@@ -343,6 +343,7 @@ import {
 } from './external-delivery-repository.js';
 import { createMergeJournal, type MergeJournal } from './merge-journal.js';
 import {
+  assertNoAzureDisposalResource,
   createOperatorDisposalRepository,
   type OperatorDisposalRepository,
 } from './operator-disposal-repository.js';
@@ -428,7 +429,10 @@ export interface PodRepository extends Partial<UnitOfWork> {
   listNonTerminal(): Pod[];
   /** Read-only custody/settlement checks for an explicitly distinct human rerun. */
   assertRerunSourceAvailable(podId: string): void;
-  assertFailureCloseoutSettled(podId: string): void;
+  assertFailureCloseoutSettled(
+    podId: string,
+    confined?: { id: string; providerOrdinal?: number },
+  ): void;
   countByStatusAndProfile(status: PodStatus, profileName: string): number;
   getStats(filters?: { profileName?: string }): PodStats;
   getPodsDependingOn(podId: string): Pod[];
@@ -901,7 +905,14 @@ export function createPodRepository(db: Database.Database): PodRepository {
     }
     if (filters?.archive === 'exclude')
       whereClauses.push(
-        `NOT EXISTS (SELECT 1 FROM operator_disposal_intents d WHERE d.pod_id=${table}.id)`,
+        `NOT EXISTS (
+          SELECT 1 FROM operator_disposal_intents d WHERE d.pod_id=${table}.id
+            AND d.rowid=(SELECT max(latest.rowid) FROM operator_disposal_intents latest WHERE latest.pod_id=d.pod_id)
+            AND (json_extract(d.request,'$.intent')<>'azure-sandbox-kill' OR EXISTS (
+              SELECT 1 FROM operator_disposal_events v WHERE v.pod_id=d.pod_id
+                AND v.request_key=d.request_key AND v.kind='azure-sandbox-deletion-verified'
+            ))
+        )`,
       );
     if (filters?.repositoryId !== undefined) {
       whereClauses.push(`EXISTS (SELECT 1 FROM retained_pod_launch_snapshots launch
@@ -1162,6 +1173,7 @@ export function createPodRepository(db: Database.Database): PodRepository {
       assertStalledRecoveryAvailable(db, id);
       createRetainedFinalizationRepository(db).assertAvailable(id);
       if (changes.containerId) {
+        assertNoAzureDisposalResource(db, changes.containerId);
         deliveryCleanupHolds.assertResourceAvailable(changes.containerId, changes.executionTarget);
         assertStalledRecoveryResourceAvailable(db, changes.containerId);
         assertFinalizationResourceAvailable(db, changes.containerId);
@@ -1833,7 +1845,9 @@ export function createPodRepository(db: Database.Database): PodRepository {
            UNION SELECT container_id FROM retained_checkpoint_recoveries
            UNION SELECT json_extract(evidence,'$.containerId') FROM retained_coding_facts WHERE kind='candidate'
            UNION SELECT container_id FROM artifact_checks_recoveries
-           UNION SELECT json_extract(evidence,'$.containerId') FROM artifact_checks_recovery_events WHERE kind='allocated'`,
+           UNION SELECT json_extract(evidence,'$.containerId') FROM artifact_checks_recovery_events WHERE kind='allocated'
+           UNION SELECT s.value FROM operator_disposal_events e,json_each(e.evidence,'$.sandboxIds') s
+             WHERE e.kind='azure-selection-v1'`,
         )
         .all() as { container_id: string }[];
       return [
@@ -1861,12 +1875,14 @@ export function createPodRepository(db: Database.Database): PodRepository {
       return rows.map((r) => r.id);
     },
 
-    assertFailureCloseoutSettled(podId: string): void {
+    assertFailureCloseoutSettled(podId, confined) {
       createReworkRequestRepository(db).assertIdle(podId);
       if (
         db
           .prepare(`SELECT 1 FROM provider_attempts WHERE pod_id=@podId AND ended_at IS NULL
+            AND ordinal IS NOT @providerOrdinal
           UNION ALL SELECT 1 FROM task_retry_attempts WHERE pod_id=@podId AND ended_at IS NULL
+            AND NOT (stage='worker' AND id IS @runId)
           UNION ALL SELECT 1 FROM isolated_reviewer_runs WHERE pod_id=@podId
             AND (state IN ('preparing','running','uncertain') OR cleanup<>'clean')
           UNION ALL SELECT 1 FROM podsitter_action_audit WHERE pod_id=@podId AND dispatch_state='dispatching'
@@ -1874,7 +1890,11 @@ export function createPodRepository(db: Database.Database): PodRepository {
             WHERE a.task_id=(SELECT task_id FROM task_executions WHERE pod_id=@podId)
               AND a.role='container' AND NOT EXISTS (
                 SELECT 1 FROM retained_allocation_facts f WHERE f.attempt_id=a.id AND f.kind='owned')`)
-          .get({ podId })
+          .get({
+            podId,
+            runId: confined?.id ?? null,
+            providerOrdinal: confined?.providerOrdinal ?? null,
+          })
       )
         throw new AutopodError(
           'An execution or operation has no settled outcome. Inspect Recovery before closing the failure.',
@@ -1964,7 +1984,8 @@ export function createPodRepository(db: Database.Database): PodRepository {
             JOIN operator_disposal_intents i ON i.pod_id=e.pod_id AND i.request_key=e.request_key
             WHERE i.pod_id=p.id AND i.generation=p.lifecycle_generation
               AND i.rowid=(SELECT max(latest.rowid) FROM operator_disposal_intents latest WHERE latest.pod_id=p.id)
-              AND e.kind='sandbox-execution-closed'
+              AND e.kind=CASE WHEN json_extract(i.request,'$.intent')='azure-sandbox-kill'
+                THEN 'azure-sandbox-deletion-verified' ELSE 'sandbox-execution-closed' END
           ) THEN 'execution_closed' ELSE p.status END AS bucket, COUNT(*) AS count
         FROM pods p ${where} GROUP BY bucket
       `)

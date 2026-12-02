@@ -1,5 +1,6 @@
 import {
   AutopodError,
+  type AzureSandboxKillPreview,
   type OperatorDisposalReceipt,
   type OperatorDisposalRequest,
   operatorDisposalRequestSchema,
@@ -31,6 +32,23 @@ const SANDBOX_CLEANUP_UNSUPPORTED =
 const LEGACY_UNSUPPORTED =
   'Backend lacks independently verified exact cleanup support. Intent is durable; cleanup remains pending.';
 
+type AzureSelection = Omit<AzureSandboxKillPreview, 'intent' | 'previewToken'> & {
+  liveIds: string[];
+  bindingHash: string;
+};
+
+export function assertNoAzureDisposalResource(db: Database.Database, sandboxId: string): void {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='operator_disposal_events'").get())
+    return;
+  if (
+    db
+      .prepare(`SELECT 1 FROM operator_disposal_events e, json_each(e.evidence,'$.sandboxIds') s
+      WHERE e.kind='azure-selection-v1' AND s.value=?`)
+      .get(sandboxId)
+  )
+    conflict('Confirmed Azure Kill owns this sandbox. Inspect the disposal receipt.');
+}
+
 export function createOperatorDisposalRepository(db: Database.Database) {
   type Row = {
     pod_id: string;
@@ -61,9 +79,13 @@ export function createOperatorDisposalRepository(db: Database.Database) {
       .all(id, r.request_key) as { kind: string; evidence: string }[];
     const complete = [...events].reverse().find((e) => e.kind === 'complete');
     const selected = events.find((e) => e.kind === 'targets');
-    const selectedTargets = selected
-      ? (JSON.parse(selected.evidence) as { kind: string; id: string; namespace: string }[])
-      : [];
+    const azureSelection = events.find((e) => e.kind === 'azure-selection-v1');
+    const azure = azureSelection && (JSON.parse(azureSelection.evidence) as AzureSelection);
+    const selectedTargets = azure
+      ? azure.sandboxIds.map((id) => ({ kind: 'azure_sandbox', id, namespace: azure.scope }))
+      : selected
+        ? (JSON.parse(selected.evidence) as { kind: string; id: string; namespace: string }[])
+        : [];
     const stopTargets = events
       .filter((e) => e.kind.startsWith('stop:') || e.kind.startsWith('stopped:'))
       .map((e) => JSON.parse(e.evidence).target)
@@ -74,22 +96,29 @@ export function createOperatorDisposalRepository(db: Database.Database) {
     const targets = [...selectedTargets, ...stopTargets].filter(
       (t, i, all) => all.findIndex((q) => q.kind === t.kind && q.id === t.id) === i,
     );
-    const closure = events.find((e) => e.kind === 'sandbox-execution-closed');
+    const closure = events.find(
+      (e) => e.kind === (azure ? 'azure-sandbox-deletion-verified' : 'sandbox-execution-closed'),
+    );
     const sandboxUnsupported =
-      !complete && !closure && JSON.parse(r.subject).execution_target === 'sandbox';
+      !azure && !complete && !closure && JSON.parse(r.subject).execution_target === 'sandbox';
     const diagnostics = events
       .filter((e) => e.kind === 'diagnostic')
       .map((e) => JSON.parse(e.evidence).message);
     return {
-      contract: 'operator-disposal-v1',
+      contract: azure ? 'azure-sandbox-kill-v1' : 'operator-disposal-v1',
       podId: id,
       generation: r.generation,
       requestKey: r.request_key,
       intent: JSON.parse(r.request).intent,
       actor: JSON.parse(r.actor),
       acceptedAt: r.accepted_at,
-      scope: 'exact-pod-unpublished-resources',
-      state: complete ? JSON.parse(complete.evidence).state : 'cleanup_pending',
+      scope: azure ? 'azure-sandboxes-only' : 'exact-pod-unpublished-resources',
+      state:
+        azure && closure
+          ? 'sandbox_deleted'
+          : complete
+            ? JSON.parse(complete.evidence).state
+            : 'cleanup_pending',
       ...(sandboxUnsupported && { cleanupBlocker: 'sandbox_unsupported' as const }),
       ...(closure && { executionClosure: JSON.parse(closure.evidence) }),
       diagnostics: sandboxUnsupported
@@ -100,7 +129,9 @@ export function createOperatorDisposalRepository(db: Database.Database) {
         id: t.id,
         namespace: t.namespace,
         stopDispatched: events.some((e) => e.kind === 'stop:' + t.id),
-        discardDispatched: events.some((e) => e.kind === 'remove:' + t.id),
+        discardDispatched: events.some(
+          (e) => e.kind === 'remove:' + t.id || e.kind === 'azure-delete:' + t.id,
+        ),
         observedStopped: events.some((e) => e.kind === 'stopped:' + t.id),
         observedAbsent: events.some((e) => e.kind === 'absent:' + t.id),
       })),
@@ -114,6 +145,66 @@ export function createOperatorDisposalRepository(db: Database.Database) {
   return {
     receipt,
     event,
+    azureSelection(id: string, key: string): AzureSelection | null {
+      const e = db
+        .prepare(`SELECT evidence FROM operator_disposal_events
+        WHERE pod_id=? AND request_key=? AND kind='azure-selection-v1'`)
+        .get(id, key) as { evidence: string } | undefined;
+      return e ? JSON.parse(e.evidence) : null;
+    },
+    azureClaims(id: string) {
+      const membership = db
+        .prepare(`SELECT e.task_id, e.parent_pod_id, t.root_pod_id,
+        (SELECT count(*) FROM retained_task_executions WHERE task_id=e.task_id) AS members
+        FROM task_executions e JOIN logical_tasks t ON t.id=e.task_id WHERE e.pod_id=?`)
+        .get(id) as
+        | { members: number; parent_pod_id: string | null; root_pod_id: string }
+        | undefined;
+      if (
+        !membership ||
+        membership.members !== 1 ||
+        membership.parent_pod_id ||
+        membership.root_pod_id !== id
+      )
+        conflict('Azure Kill requires an independently recorded standalone task.');
+      if (
+        db
+          .prepare(`SELECT 1 FROM pods p WHERE p.id<>@id AND
+          (p.linked_pod_id=@id OR p.fix_pod_id=@id OR p.depends_on_pod_id=@id OR EXISTS
+            (SELECT 1 FROM json_each(p.depends_on_pod_ids) WHERE value=@id))
+          UNION ALL SELECT 1 FROM managed_sandbox_allocations WHERE pod_id=@id
+          UNION ALL SELECT 1 FROM pod_goals WHERE pod_id=@id
+          UNION ALL SELECT 1 FROM pod_goal_processes WHERE pod_id=@id
+          UNION ALL SELECT 1 FROM deletion_cleanup_intents WHERE pod_id=@id AND completed_at IS NULL
+          UNION ALL SELECT 1 FROM recovery_forks WHERE parent_pod_id=@id
+          UNION ALL SELECT 1 FROM retained_coding_continuations WHERE pod_id=@id
+          UNION ALL SELECT 1 FROM artifact_checks_recoveries WHERE pod_id=@id
+          UNION ALL SELECT 1 FROM stalled_worker_recoveries WHERE pod_id=@id
+          UNION ALL SELECT 1 FROM retained_cleanup_requests WHERE pod_id=@id
+          UNION ALL SELECT 1 FROM retained_finalizations WHERE pod_id=@id
+          UNION ALL SELECT 1 FROM saved_work_draft_pr_operations WHERE pod_id=@id
+            AND json_extract(body,'$.state') NOT IN ('published','cancelled')`)
+          .get({ id })
+      )
+        conflict(
+          'A linked pod, managed allocation, Goal, or competing cleanup/recovery owns this task.',
+        );
+      const workers = db
+        .prepare(`SELECT id,generation,binding,ended_at,failure_category FROM task_agent_runs
+        WHERE pod_id=? ORDER BY generation,cycle LIMIT 33`)
+        .all(id) as Array<{
+        id: string;
+        generation: number;
+        binding: string;
+        ended_at: string | null;
+        failure_category: string | null;
+      }>;
+      const validations = db
+        .prepare(`SELECT binding,generation FROM validation_dispatches
+        WHERE pod_id=? ORDER BY id LIMIT 33`)
+        .all(id) as Array<{ binding: string; generation: number }>;
+      return { workers, validations };
+    },
     sandboxCandidates(id: string) {
       // Compute history discovers previously label-bound IDs, including a create
       // not reflected in pods.container_id. Its accounting state is not closure proof.
@@ -146,6 +237,25 @@ export function createOperatorDisposalRepository(db: Database.Database) {
         conflict('Another pod claims this sandbox.');
       this.assertStopUnshared(id, sandboxId);
     },
+    assertAzureUnshared(id: string, sandboxId: string) {
+      this.assertSandboxUnshared(id, sandboxId);
+      if (
+        db
+          .prepare(`
+        SELECT 1 FROM retained_pods WHERE id<>@id AND container_id=@sandboxId
+        UNION ALL SELECT 1 FROM retained_task_agent_runs WHERE pod_id<>@id
+          AND json_extract(binding,'$.resource.containerId')=@sandboxId
+        UNION ALL SELECT 1 FROM retained_finalization_resources WHERE pod_id<>@id AND container_id=@sandboxId
+        UNION ALL SELECT 1 FROM retained_checkpoint_recoveries WHERE pod_id<>@id AND container_id=@sandboxId
+        UNION ALL SELECT 1 FROM artifact_checks_recoveries WHERE pod_id<>@id AND container_id=@sandboxId
+        UNION ALL SELECT 1 FROM sandbox_recovery_requests WHERE pod_id<>@id AND sandbox_id=@sandboxId
+        UNION ALL SELECT 1 FROM operator_disposal_events e,json_each(e.evidence,'$.sandboxIds') s
+          WHERE e.pod_id<>@id AND e.kind='azure-selection-v1' AND s.value=@sandboxId
+      `)
+          .get({ id, sandboxId })
+      )
+        conflict('Another pod or recovery operation claims this sandbox.');
+    },
     assertStopUnshared(id: string, containerId: string) {
       if (
         db
@@ -167,9 +277,16 @@ export function createOperatorDisposalRepository(db: Database.Database) {
           'An already admitted publication remains unconfirmed. Reconcile its original outcome; disposal cannot replay it or classify its resources unpublished.',
         );
     },
-    admitEffect(id: string, key: string, kind: string, evidence: unknown): boolean {
+    admitEffect(
+      id: string,
+      key: string,
+      kind: string,
+      evidence: unknown,
+      assertCurrent?: () => void,
+    ): boolean {
       return db
         .transaction(() => {
+          assertCurrent?.();
           const intent = row(id, key);
           if (!intent) throw new PodNotFoundError(id);
           if (
@@ -212,56 +329,73 @@ export function createOperatorDisposalRepository(db: Database.Database) {
       id: string,
       input: OperatorDisposalRequest,
       actor: { type: 'human'; userId: string },
+      azureAuthority?: { selection: AzureSelection; assertCurrent: () => void },
     ): OperatorDisposalReceipt {
       if (db.inTransaction)
         conflict('Disposal acceptance must commit independently before effects.');
-      return db.transaction(() => {
-        const request = operatorDisposalRequestSchema.parse(input);
-        if (!actor.userId.trim() || actor.type !== 'human')
-          throw new AutopodError('Authenticated human required', 'UNAUTHORIZED', 401);
-        const prior = row(id, request.requestKey);
-        if (prior) {
-          if (prior.request !== JSON.stringify(request) || prior.actor !== JSON.stringify(actor))
-            conflict('Idempotency key belongs to another request or actor.');
-          return receipt(id, request.requestKey)!;
-        }
-        const pod = db.prepare('SELECT * FROM pods WHERE id=?').get(id) as
-          | Record<string, unknown>
-          | undefined;
-        if (!pod) throw new PodNotFoundError(id);
-        if (pod.lifecycle_generation !== request.expectedGeneration)
-          conflict('Stale generation; refresh the exact pod.');
-        const latest = receipt(id);
-        if (latest && !(latest.intent === 'kill' && request.intent === 'delete'))
-          conflict(
-            'Read the existing receipt; only an explicit Kill to Delete upgrade creates another intent.',
-          );
-        const task = db.prepare('SELECT task_id FROM task_executions WHERE pod_id=?').get(id) as
-          | { task_id: string }
-          | undefined;
-        db.prepare(
-          'INSERT INTO operator_disposal_intents(pod_id,request_key,generation,task_id,request,actor,subject,accepted_at) VALUES (?,?,?,?,?,?,?,?)',
-        ).run(
-          id,
-          request.requestKey,
-          request.expectedGeneration,
-          task?.task_id ?? null,
-          JSON.stringify(request),
-          JSON.stringify(actor),
-          JSON.stringify({
+      return db
+        .transaction(() => {
+          const request = operatorDisposalRequestSchema.parse(input);
+          if (azureAuthority && request.intent !== 'azure-sandbox-kill')
+            conflict('Azure DELETE authority cannot be attached to a legacy request.');
+          if (!actor.userId.trim() || actor.type !== 'human')
+            throw new AutopodError('Authenticated human required', 'UNAUTHORIZED', 401);
+          const prior = row(id, request.requestKey);
+          if (prior) {
+            if (prior.request !== JSON.stringify(request) || prior.actor !== JSON.stringify(actor))
+              conflict('Idempotency key belongs to another request or actor.');
+            return receipt(id, request.requestKey)!;
+          }
+          const pod = db.prepare('SELECT * FROM pods WHERE id=?').get(id) as
+            | Record<string, unknown>
+            | undefined;
+          if (!pod) throw new PodNotFoundError(id);
+          if (pod.lifecycle_generation !== request.expectedGeneration)
+            conflict('Stale generation; refresh the exact pod.');
+          const latest = receipt(id);
+          if (request.intent === 'azure-sandbox-kill') {
+            if (!azureAuthority) return conflict('Fresh exact Azure confirmation is required.');
+            if (
+              pod.execution_target !== 'sandbox' ||
+              azureAuthority.selection.podId !== id ||
+              azureAuthority.selection.generation !== request.expectedGeneration ||
+              latest?.intent === 'azure-sandbox-kill'
+            )
+              conflict('Fresh exact Azure confirmation is required. Read any existing receipt.');
+            azureAuthority.assertCurrent();
+          } else if (latest && !(latest.intent === 'kill' && request.intent === 'delete'))
+            conflict(
+              'Read the existing receipt; only an explicit Kill to Delete upgrade creates another intent.',
+            );
+          const task = db.prepare('SELECT task_id FROM task_executions WHERE pod_id=?').get(id) as
+            | { task_id: string }
+            | undefined;
+          db.prepare(
+            'INSERT INTO operator_disposal_intents(pod_id,request_key,generation,task_id,request,actor,subject,accepted_at) VALUES (?,?,?,?,?,?,?,?)',
+          ).run(
             id,
-            lifecycle_generation: pod.lifecycle_generation,
-            status: pod.status,
-            container_id: pod.container_id,
-            worktree_path: pod.worktree_path,
-            branch: pod.branch,
-            execution_target: pod.execution_target,
-            scope: 'exact-pod-unpublished-resources',
-          }),
-          new Date().toISOString(),
-        );
-        return receipt(id, request.requestKey)!;
-      })();
+            request.requestKey,
+            request.expectedGeneration,
+            task?.task_id ?? null,
+            JSON.stringify(request),
+            JSON.stringify(actor),
+            JSON.stringify({
+              id,
+              lifecycle_generation: pod.lifecycle_generation,
+              status: pod.status,
+              container_id: pod.container_id,
+              worktree_path: pod.worktree_path,
+              branch: pod.branch,
+              execution_target: pod.execution_target,
+              scope: 'exact-pod-unpublished-resources',
+            }),
+            new Date().toISOString(),
+          );
+          if (azureAuthority)
+            event(id, request.requestKey, 'azure-selection-v1', azureAuthority.selection);
+          return receipt(id, request.requestKey)!;
+        })
+        .immediate();
     },
   };
 }

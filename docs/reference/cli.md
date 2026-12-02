@@ -180,7 +180,8 @@ ap approve <id>                             # Create PR and merge
 ap approve <id> --squash                    # Squash merge
 ap approve <id> --reason "reviewed risk"    # Required for risky/waived readiness approvals
 ap reject <id> "<feedback>"                 # Reject — agent retries with your feedback
-ap kill <exact-id>                          # Request stop; retain files
+ap kill <exact-id>                          # Stop Docker or preview Azure sandbox deletion
+ap kill <exact-id> --preview-token <token> --acknowledge-data-loss
 ap delete <exact-id> --acknowledge-data-loss # Request permanent discard
 ap disposal <exact-id>                      # Read History/Recovery receipt
 
@@ -191,6 +192,11 @@ ap disposal <exact-id> --observe            # Reconcile physical cleanup; no rep
 # Stats
 ap stats                                    # Aggregate counts by status, avg duration, total cost
 ```
+
+For Azure Kill, review the exact selection printed by the first command before
+passing the preview token and data-loss acknowledgement. This deletes sandbox-only
+files and reports. Use `ap disposal <exact-id> --observe` to check the receipt.
+See [Operator Kill and Delete](../operator-disposal.md).
 
 `ap diff` reads the daemon’s current diff endpoint. If that request fails, it falls
 back to the stored task-review diff when available. `--json` prints the full endpoint

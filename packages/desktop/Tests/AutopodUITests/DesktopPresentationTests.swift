@@ -110,6 +110,25 @@ private func presentationPod(_ id: String, status: PodStatus = .complete,
     #expect(closed.status == .failed)
 }
 
+@MainActor @Test func pendingAzureKillRemainsInAttentionUntilVerified() throws {
+    var pod = presentationPod("azure-fixture", status: .running)
+    func receipt(_ state: String) throws -> OperatorDisposalReceipt {
+        try JSONDecoder().decode(OperatorDisposalReceipt.self, from: Data("""
+        {"contract":"azure-sandbox-kill-v1","podId":"azure-fixture","generation":1,
+         "requestKey":"decision","intent":"azure-sandbox-kill","acceptedAt":"2026-01-01",
+         "state":"\(state)","diagnostics":[]}
+        """.utf8))
+    }
+    pod.operatorDisposal = try receipt("cleanup_pending")
+    #expect(MainView.visiblePods([pod], selection: .attention).map(\.id) == [pod.id])
+    #expect(MainView.visiblePods([pod], selection: .running).isEmpty)
+
+    pod.operatorDisposal = try receipt("sandbox_deleted")
+    #expect(MainView.visiblePods([pod], selection: .attention).isEmpty)
+    #expect(MainView.visiblePods([pod], selection: .all).isEmpty)
+    #expect(pod.status == .running)
+}
+
 @Test func researchReadyRemainsInAttentionWithoutMergeStages() {
     #expect(PodStatus(rawValue: "research_ready") == .researchReady)
     #expect(PodStatus.researchReady.needsAttention)

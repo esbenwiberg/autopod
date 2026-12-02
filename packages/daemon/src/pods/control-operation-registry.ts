@@ -6,7 +6,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 export function createControlOperationRegistry(
   assertMutationAllowed: (podId: string, operation: string) => void = () => {},
 ) {
-  const active = new Map<string, Set<symbol>>();
+  const active = new Map<string, Map<symbol, string>>();
   const invocation = new AsyncLocalStorage<{ podId: string; token: symbol; operation: string }>();
   function wrap<T extends object>(target: T): T {
     const cache = new Map<PropertyKey, { original: unknown; wrapped: unknown }>();
@@ -27,6 +27,8 @@ export function createControlOperationRegistry(
           typeof value !== 'function' ||
           key === 'submitOperatorDisposal' ||
           key === 'observeOperatorDisposal' ||
+          key === 'previewAzureSandboxKill' ||
+          key === 'confirmAzureSandboxKill' ||
           key === 'isHostedRestartIdle' ||
           key === 'recoverStalledWorker' ||
           key === 'prepareSavedWorkDraft' ||
@@ -78,8 +80,8 @@ export function createControlOperationRegistry(
             return Promise.reject(error);
           }
           const token = Symbol(String(key));
-          const claims = active.get(id) ?? new Set<symbol>();
-          claims.add(token);
+          const claims = active.get(id) ?? new Map<symbol, string>();
+          claims.set(token, String(key));
           active.set(id, claims);
           const release = () => {
             claims.delete(token);
@@ -108,12 +110,21 @@ export function createControlOperationRegistry(
   }
   return {
     wrap,
+    hasControlsBeyondBoundWorker(podId: string): boolean {
+      const operations = [...(active.get(podId)?.values() ?? [])];
+      // These two nested calls are the ordinary queue run and its event
+      // consumer. The disposal caller independently verifies the live run ID.
+      return (
+        operations.some((op) => op !== 'processPod' && op !== 'consumeAgentEvents') ||
+        new Set(operations).size !== operations.length
+      );
+    },
     isActive(
       podId: string,
       exceptCurrent?: 'authorizeValidationRecoveryBudget' | 'closeFailure',
     ): boolean {
       const current = invocation.getStore();
-      return [...(active.get(podId) ?? [])].some(
+      return [...(active.get(podId)?.keys() ?? [])].some(
         (token) =>
           !exceptCurrent ||
           current?.podId !== podId ||

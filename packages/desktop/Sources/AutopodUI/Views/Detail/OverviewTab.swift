@@ -955,7 +955,7 @@ struct OverviewTab: View {
             monitorReadinessFindings
             parentFamilyCard
             if !pendingMemories.isEmpty { memorySuggestionsSection }
-            if pod.operatorDisposal != nil { OperatorDisposalReceiptView(pod: pod) }
+            if pod.operatorDisposal != nil { OperatorDisposalReceiptView(pod: pod, actions: actions) }
             resourceCards
             if pod.linkedSessionId != nil { chainSection }
         }
