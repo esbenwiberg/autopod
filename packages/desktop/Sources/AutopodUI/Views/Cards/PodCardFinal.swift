@@ -49,6 +49,7 @@ public struct SessionCardFinal: View {
     var copyPasteboard: NSPasteboard { suppliedPasteboard ?? .general }
     var suppliedPasteboard: NSPasteboard?
     @Environment(\.daemonBaseURL) private var daemonURL
+    @Environment(\.loadFleetActionDetail) private var loadFleetDetail
     @State private var copied = false
     public let pod: Pod
     public var actions: PodActions
@@ -431,6 +432,12 @@ public struct SessionCardFinal: View {
         .padding(16).frame(minHeight: density == .compact ? 152 : 184, alignment: .top)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("fleet-card-\(pod.id)")
+        // Compact discovery deliberately omits validation results. Read detail
+        // only for visible blocked cards without a recorded reason.
+        .task(id: pod.needsFleetBlockerDetails ? pod.updatedAt : nil) {
+            guard pod.needsFleetBlockerDetails else { return }
+            await loadFleetDetail?(pod.id)
+        }
     }
 
     @State private var retainedRoute: RecoveryRoute?
@@ -449,6 +456,15 @@ public struct SessionCardFinal: View {
         if let note = pod.desktopMilestoneNote {
             Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(2).help(note)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("fleet-note-\(pod.id)")
+        }
+        if let context = pod.desktopBlockerContext {
+            Text(context).font(.caption2).foregroundStyle(.secondary).lineLimit(1).help(context)
+                .accessibilityIdentifier("fleet-blocker-context-\(pod.id)")
+        }
+        if let evidence = pod.desktopBlockerEvidence {
+            Text(evidence).font(.caption2).foregroundStyle(.secondary).lineLimit(2).help(evidence)
+                .accessibilityIdentifier("fleet-blocker-evidence-\(pod.id)")
         }
     }
 

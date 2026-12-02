@@ -205,6 +205,8 @@ public final class PodStore {
       merged.questionActivity = old
     }
     if preserveCurrentStatus || current.updatedAt > incoming.updatedAt {
+      merged.fleetBlocker = current.fleetBlocker
+      merged.latestActivity = current.latestActivity
       merged.failureClosedAt = current.failureClosedAt
       merged.failureRevision = current.failureRevision
     }
@@ -272,6 +274,7 @@ public final class PodStore {
     var merged = hydrated
     if !preserveCurrentStatus {
       merged.status = incoming.status
+      merged.fleetBlocker = incoming.fleetBlocker
       merged.failureClosedAt = incoming.failureClosedAt
       merged.failureRevision = incoming.failureRevision
     }
@@ -292,7 +295,7 @@ public final class PodStore {
     copyDecision(from: preserveCurrentDecision ? hydrated : incoming, to: &merged)
     merged.containerUrl = incoming.containerUrl
     merged.hasWebUi = incoming.hasWebUi
-    merged.latestActivity = incoming.latestActivity
+    if !preserveCurrentStatus { merged.latestActivity = incoming.latestActivity }
     merged.errorSummary = incoming.errorSummary
     merged.failureDetail = nil
     merged.briefTitle = incoming.briefTitle
@@ -451,6 +454,7 @@ public final class PodStore {
       )
       if failureDetailRevisions[id, default: 0] != failureDetailRevision {
         updated.failureDetail = pods[index].currentFailureDetail
+        updated.fleetBlocker = pods[index].fleetBlocker
       }
       if updated.validationProgress == nil && updated.status == .validating {
         updated.validationProgress = ValidationProgress.initial(attempt: updated.attempts?.current ?? 1)
@@ -459,6 +463,7 @@ public final class PodStore {
     } else {
       if failureDetailRevisions[id, default: 0] != failureDetailRevision {
         updated.failureDetail = nil
+        updated.fleetBlocker = nil
       }
       recordInsertion(id)
       pods.append(updated)
@@ -535,6 +540,10 @@ public final class PodStore {
     if pods[index].status != status {
       failureDetailRevisions[podId, default: 0] += 1
       pods[index].failureDetail = nil
+      if pods[index].fleetBlocker != nil {
+        pods[index].latestActivity = nil
+      }
+      pods[index].fleetBlocker = nil
       pods[index].failureClosedAt = nil
       pods[index].failureRevision = nil
     }

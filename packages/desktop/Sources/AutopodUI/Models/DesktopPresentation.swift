@@ -98,10 +98,35 @@ enum FleetExecutionHost: String {
 }
 
 extension Pod {
+    private var showsFleetBlocker: Bool { status == .reviewRequired || status == .failed }
+
+    var needsFleetBlockerDetails: Bool {
+        guard showsFleetBlocker, needsAttention, fleetArchivedAt == nil, let fleetBlocker else { return false }
+        return fleetBlocker.title == nil && currentFailureDetail == nil
+    }
+
     var desktopMilestoneNote: String? {
-        [status == .failed ? errorSummary : nil, latestActivity, phase?.description]
+        if showsFleetBlocker {
+            if let fleetBlocker { return fleetBlocker.title ?? "Open pod to inspect the blocker." }
+            if status == .reviewRequired { return "Open pod to inspect the blocker." }
+        }
+        return [status == .failed ? errorSummary : nil, latestActivity, phase?.description]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty }
+    }
+
+    var desktopBlockerContext: String? {
+        showsFleetBlocker ? fleetBlocker?.context : nil
+    }
+
+    var desktopBlockerEvidence: String? {
+        guard showsFleetBlocker else { return nil }
+        let source = fleetBlocker?.sourcePreservationRecorded.map {
+            $0 ? "Source preservation recorded" : "Source preservation not verified"
+        }
+        let custody = retainedDockerCustody == true ? "Docker custody retained" : nil
+        let evidence = [source, custody].compactMap { $0 }
+        return evidence.isEmpty ? nil : evidence.joined(separator: " · ")
     }
 
     var desktopCardMetadata: String {

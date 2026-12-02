@@ -915,6 +915,19 @@ public struct TaskSummary: Sendable {
 
 // MARK: - Pod
 
+/// Fleet-only copy, separate from the recorded failure reason and live activity.
+public struct FleetBlocker: Sendable {
+    public let title: String?
+    public let context: String?
+    public let sourcePreservationRecorded: Bool?
+
+    public init(title: String?, context: String? = nil, sourcePreservationRecorded: Bool? = nil) {
+        self.title = title
+        self.context = context
+        self.sourcePreservationRecorded = sourcePreservationRecorded
+    }
+}
+
 public struct Pod: Identifiable, Sendable {
     public var completionPolicy: String? = nil
     public var researchFindings: ResearchFindingsResponse? = nil
@@ -986,6 +999,7 @@ public struct Pod: Identifiable, Sendable {
     public var phase: PhaseProgress?
     public var latestActivity: String?
     public var errorSummary: String?
+    public var fleetBlocker: FleetBlocker? = nil
     /// Daemon pause reason ("budget" | "manual" | "provider_limit") from full REST
     /// detail; nil for compact snapshots and older daemons.
     public var pauseReason: String? = nil
