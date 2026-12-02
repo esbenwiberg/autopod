@@ -263,6 +263,7 @@ public struct LogStreamView: View {
                                             Label("Copy", systemImage: "doc.on.doc")
                                         }
                                     }
+                                    .accessibilityIdentifier("log-event-\(event.id)")
                                     .id(event.id)
 
                                     if event.id != visibleEvents.last?.id {
