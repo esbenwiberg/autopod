@@ -24,6 +24,11 @@ import { buildValidationContextEnv } from '../validation/validation-context-env.
 import { gitWorktreeIdentity } from '../worktrees/allocation-identity.js';
 import { AgentContinuationSupersededError } from './continuation-preflight.js';
 import { dockerNetworkCapacityWait } from './execution-capacity-retry.js';
+import {
+  assertIndependentGuestStorage,
+  independentRecoveryResource,
+} from './independent-recovery-guest.js';
+import { launchBlocked } from './independent-recovery-launch.js';
 import { mergeMcpServers } from './injection-merger.js';
 import { resolvePodSpawnImage, verifySandboxWarmImageAccess } from './provisioning-image-policy.js';
 import {
@@ -94,12 +99,15 @@ export function createProvisioningContainer(
     const checkpointRepo = podRepo.retainedCheckpoints;
     const checkpoint = checkpointRepo?.latest(podId);
     const savedHost = checkpoint?.savedHost;
+    const independent = podRepo.independentRecoveryBinding?.(podId);
     const resourceIdentity =
       pod.executionTarget === 'local'
         ? (podRepo.retainedCheckpoints?.providerIdentity?.(podId, pod.lifecycleGeneration) ?? podId)
         : podId;
     // Select container manager based on execution target
     const containerManager = containerManagerFactory.get(pod.executionTarget);
+    if (independent && !containerManager.getExecutionMetadata)
+      throw launchBlocked('This runner cannot attest a private workspace for an independent task.');
     // Fail before allocating network/sidecars if retained reference bytes are unavailable.
     const inputBundle = launchConfig ? launchConfig.work.inputBundle : pod.inputBundle;
     let inputsHostPath: string | null = null;
@@ -481,6 +489,10 @@ export function createProvisioningContainer(
     const seriesArtifactsHostPath = await ensureSeriesArtifactsDir(pod, logger);
 
     const recoveryFork = podRepo.recoveryForks?.child(podId);
+    if (independent && !/^sha256:[a-f0-9]{64}$/.test(spawnImage))
+      throw launchBlocked(
+        'Independent tasks require a qualified immutable image with an empty workspace.',
+      );
     if (
       (recoveryFork || podRepo.retainedCoding?.isOwner(podId)) &&
       !/^sha256:[a-f0-9]{64}$/.test(spawnImage)
@@ -512,7 +524,11 @@ export function createProvisioningContainer(
         image: spawnImage,
         ...(allocation ? { allocation } : {}),
         podId,
-        ...(resourceIdentity !== podId ? { resourceIdentity } : {}),
+        ...(independent
+          ? { resourceIdentity: independentRecoveryResource(independent) }
+          : resourceIdentity !== podId
+            ? { resourceIdentity }
+            : {}),
         env: containerEnv,
         ports: [{ container: CONTAINER_APP_PORT, host: hostPort }],
         volumes: [
@@ -598,6 +614,10 @@ export function createProvisioningContainer(
       } else {
         containerId = await containerManager.spawn(spawnConfig);
       }
+      if (independent) {
+        await assertIndependentGuestStorage(containerManager, containerId, independent, spawnImage);
+        podRepo.update(podId, { containerId, worktreePath });
+      }
       const coding = podRepo.retainedCoding?.latest(podId);
       if (recoveryFork) {
         podRepo.recoveryForks!.append(recoveryFork.id, 'candidate', {
@@ -677,6 +697,7 @@ export function createProvisioningContainer(
       launchRegistry,
       effectiveRegistryPat,
       ...(assertSavedHostCandidate ? { assertSavedHostCandidate } : {}),
+      ...(independent && { independentImage: spawnImage }),
     };
   }
   return { prepareContainer };

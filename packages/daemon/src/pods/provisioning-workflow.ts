@@ -1,4 +1,5 @@
 import { AgentContinuationSupersededError } from './continuation-preflight.js';
+import { verifyIndependentGuest } from './independent-recovery-guest.js';
 import { createProvisioningAgentMaterials } from './provisioning-agent-materials.js';
 import { createProvisioningContainer } from './provisioning-container.js';
 import type {
@@ -212,6 +213,16 @@ export function createProvisioningWorkflow(deps: ProvisioningLiveDependencies, c
     // runtime has been selected or its lazy iterator pulled at this boundary.
     await qualifyCodingCandidate?.(prepared);
     assertCurrent();
+    const independent = podRepo.independentRecoveryBinding?.(input.podId);
+    if (independent) {
+      await verifyIndependentGuest(
+        prepared.containerManager,
+        prepared.containerId,
+        independent,
+        containerResult.independentImage,
+      );
+      assertCurrent();
+    }
     return { kind: 'ready', prepared };
   }
   return { preparePodExecution };

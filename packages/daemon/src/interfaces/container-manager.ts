@@ -177,6 +177,8 @@ export interface TerminalSession {
 }
 
 export interface ContainerExecutionMetadata {
+  /** Exact provider-returned ID, not a lookup name. */
+  containerId?: string;
   /** Original artifact recovery requires private container-layer workspace storage. */
   workspaceStorage?: 'container' | 'mounted' | 'unknown';
   /** Immutable Docker creation labels; absence is not proof of retained execution ownership. */

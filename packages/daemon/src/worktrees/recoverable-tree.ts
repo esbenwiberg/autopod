@@ -15,7 +15,7 @@ export const recoveryHash = (bytes: Buffer | string) =>
 export const objectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const exec = promisify(execFile);
 const refuse = () => new Error('Unsupported or unverifiable saved Git source');
-const env = {
+export const isolatedRecoveryGitEnv = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_CONFIG_GLOBAL: '/dev/null',
@@ -24,7 +24,7 @@ const env = {
   GIT_TERMINAL_PROMPT: '0',
   GIT_OPTIONAL_LOCKS: '0',
 };
-const prefix = [
+export const isolatedRecoveryGitPrefix = [
   '--no-replace-objects',
   '-c',
   'core.hooksPath=/dev/null',
@@ -124,6 +124,14 @@ function derivedTree(files: TreeFile[], width: number): string {
   return nodeHash(root);
 }
 
+export class RecoveryTreeLimit extends Error {
+  constructor(count: number) {
+    super(
+      `The exact tree has ${count} files; the recovery limit is ${RECOVERY_FILES}. No files were truncated.`,
+    );
+  }
+}
+
 export interface RecoverySource {
   physical: PhysicalIdentity;
   head: string;
@@ -144,7 +152,11 @@ type Git = (args: string[]) => Promise<Buffer>;
 
 // Bare stores only. No linked checkout, alternate object database, symlink, hard-linked
 // object, graft, promisor, included config, filter or graft can contribute bytes.
-async function openStore(identity: PhysicalIdentity, roots: readonly string[], until: number) {
+export async function openRecoveryStore(
+  identity: PhysicalIdentity,
+  roots: readonly string[],
+  until: number,
+) {
   const store = identity.path;
   if (
     store !== identity.realpath ||
@@ -200,9 +212,9 @@ async function openStore(identity: PhysicalIdentity, roots: readonly string[], u
     const timeout = Math.min(5_000, until - Date.now());
     if (timeout <= 0) throw refuse();
     return (
-      await exec('git', [...prefix, ...args], {
+      await exec('git', [...isolatedRecoveryGitPrefix, ...args], {
         cwd: store,
-        env,
+        env: isolatedRecoveryGitEnv,
         timeout,
         maxBuffer: RECOVERY_BYTES + 512_000,
         encoding: 'buffer',
@@ -245,9 +257,9 @@ async function blobs(store: string, files: TreeFile[], until: number): Promise<R
   const result = await new Promise<Buffer>((resolve, reject) => {
     const timeout = Math.min(until - Date.now(), 8_000);
     if (timeout <= 0) return reject(refuse());
-    const proc = spawn('git', [...prefix, 'cat-file', '--batch'], {
+    const proc = spawn('git', [...isolatedRecoveryGitPrefix, 'cat-file', '--batch'], {
       cwd: store,
-      env,
+      env: isolatedRecoveryGitEnv,
       stdio: ['pipe', 'pipe', 'ignore'],
     });
     const timer = setTimeout(() => proc.kill('SIGKILL'), timeout);
@@ -362,7 +374,8 @@ async function verifyAncestors(
 async function readTree(git: Git, tree: string) {
   const listing = await git(['ls-tree', '--full-tree', '-r', '-z', tree]);
   const lines = new TextDecoder('utf-8', { fatal: true }).decode(listing).split('\0');
-  if (lines.pop() !== '' || lines.length > RECOVERY_FILES) throw refuse();
+  if (lines.pop() !== '') throw refuse();
+  if (lines.length > RECOVERY_FILES) throw new RecoveryTreeLimit(lines.length);
   const files = lines.map((line): TreeFile => {
     const match = /^(100644|100755) blob ([a-f0-9]+)\t([^\r\n]+)$/.exec(line);
     const [, mode, oid, name] = match ?? [];
@@ -389,7 +402,7 @@ export async function readRecoverableTree(
     throw refuse();
   if (source.ref && !/^refs\/autopod-quarantine\/[\w-]+\/\d+-committed$/.test(source.ref))
     throw refuse();
-  const git = await openStore(source.physical, roots, until);
+  const git = await openRecoveryStore(source.physical, roots, until);
   const verifyRef = async () => {
     if (
       source.ref &&

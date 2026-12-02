@@ -1,6 +1,10 @@
 import { AutopodError, type JwtPayload } from '@autopod/shared';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import {
+  confirmRecoveryLaunch,
+  reviewRecoveryLaunch,
+} from '../../pods/independent-recovery-launch.js';
 import type { RecoverableWork } from '../../pods/recoverable-work.js';
 
 const path = '/pods/:podId/recoverable-work';
@@ -47,5 +51,39 @@ export function recoverableWorkRoutes(app: FastifyInstance, service?: Recoverabl
     const { actor, service } = enabled(request.user);
     const params = pod.extend({ id }).parse(request.params);
     return service.export(params.podId, actor, params.id);
+  });
+  const launch = (actor?: JwtPayload | null) => {
+    const access = enabled(actor);
+    if (!access.service.launch)
+      throw new AutopodError(
+        'Independent paid launch is not qualified on this daemon.',
+        'INDEPENDENT_LAUNCH_UNAVAILABLE',
+        503,
+      );
+    return { actor: access.actor, service: access.service.launch };
+  };
+  app.post(`${path}/new-task/review`, { bodyLimit: 96_000 }, async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const { actor, service } = launch(request.user);
+    return service.review(
+      pod.parse(request.params).podId,
+      actor,
+      reviewRecoveryLaunch.parse(request.body),
+    );
+  });
+  app.post(`${path}/new-task/confirm`, { bodyLimit: 4096 }, async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const { actor, service } = launch(request.user);
+    return service.confirm(
+      pod.parse(request.params).podId,
+      actor,
+      confirmRecoveryLaunch.parse(request.body),
+    );
+  });
+  app.get(`${path}/new-task/requests/:id`, async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const { actor, service } = launch(request.user);
+    const params = pod.extend({ id }).parse(request.params);
+    return service.observe(params.podId, actor, params.id);
   });
 }

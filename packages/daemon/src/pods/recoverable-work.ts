@@ -16,9 +16,11 @@ import {
   RECOVERY_FILE_BYTES,
   type RecoveryFile,
   type RecoverySource,
+  RecoveryTreeLimit,
   readRecoverableTree,
   recoveryHash,
 } from '../worktrees/recoverable-tree.js';
+import { createIndependentRecoveryLaunch, launchBlocked } from './independent-recovery-launch.js';
 import type { PodRepository } from './pod-repository.js';
 import type { GitWorktreeIdentity, PhysicalIdentity } from './retained-allocation-inventory.js';
 import { isOrdinaryRetainedContinuation } from './retained-checkpoint-repository.js';
@@ -168,6 +170,10 @@ export function createRecoverableWork(deps: {
   inputs?: Pick<InputBundleStore, 'assert' | 'read'>;
   roots: readonly string[];
   policy?: RecoveryExportPolicy;
+  independentLaunch?: Omit<
+    Parameters<typeof createIndependentRecoveryLaunch>[0],
+    'db' | 'select' | 'roots'
+  >;
 }) {
   const { policy } = deps;
   const sealed = new Map<string, Sealed>();
@@ -500,7 +506,130 @@ export function createRecoverableWork(deps: {
     )
       throw blocked();
   }
+  const launch =
+    deps.independentLaunch &&
+    policy &&
+    createIndependentRecoveryLaunch({
+      ...deps.independentLaunch,
+      db: deps.db,
+      roots: deps.roots,
+      select: (podId, principal, draft, until) =>
+        exclusive(async () => {
+          const ctx = await authorized(podId, principal, until);
+          const choice = candidates(ctx).find(
+            (c) => c.id === draft.candidateId && c.digest === draft.expectedDigest,
+          );
+          if (!choice || (choice.kind === 'brief') !== (draft.mode === 'brief')) throw stale();
+          if (choice.blocker) throw launchBlocked(choice.blocker);
+          const { config, pod: original } = ctx;
+          if (
+            original.launchConfigDigest !== config.digest ||
+            configurationDigest(original.contract ?? null) !==
+              configurationDigest(config.work.contract ?? null)
+          )
+            throw launchBlocked(
+              'The original task’s current contract differs from the frozen brief. No held fact can be dropped.',
+              'INDEPENDENT_LAUNCH_INPUTS',
+            );
+          if (
+            config.references.length ||
+            config.work.specFiles?.length ||
+            config.work.handoffInstructions
+          )
+            throw launchBlocked(
+              'Required external references or source-writing spec files need independent reattachment. Nothing was silently dropped.',
+              'INDEPENDENT_LAUNCH_INPUTS',
+            );
+          const packet = Buffer.from(
+            JSON.stringify({
+              task: config.task,
+              scope: draft.scope,
+              contract: config.work.contract ?? null,
+              specContextFiles: config.work.specContextFiles ?? [],
+            }),
+          );
+          const files: Array<{ path: string; bytes: Buffer }> = [
+            { path: 'brief.json', bytes: packet },
+          ];
+          const bundle = config.work.inputBundle;
+          if (bundle) {
+            let total = packet.length;
+            try {
+              if (!deps.inputs) throw unavailable();
+              deps.inputs.assert(bundle, principal.oid);
+              for (const [index, file] of bundle.files.entries()) {
+                const ref = { bundleId: bundle.id, path: file.path, sha256: file.sha256 };
+                if (
+                  !(await bounded(
+                    (signal) =>
+                      policy.authorizeInput?.(ctx.subject, ref, signal) ?? Promise.resolve(false),
+                    until,
+                  ))
+                )
+                  throw denied();
+                const bytes = deps.inputs.read(bundle.id, principal.oid, index);
+                total += bytes?.length ?? 0;
+                if (
+                  !bytes ||
+                  bytes.length !== file.byteLength ||
+                  recoveryHash(bytes) !== file.sha256 ||
+                  total > RECOVERY_BYTES
+                )
+                  throw unavailable();
+                files.push({ path: `inputs/${file.path}`, bytes });
+              }
+              assertInertPaths(files.map((file) => file.path));
+            } catch {
+              throw launchBlocked(
+                'A required sealed attachment or its reuse grant is missing or exceeds the supported bounds. No new task was admitted.',
+                'INDEPENDENT_LAUNCH_INPUTS',
+              );
+            }
+          }
+          if (choice.source) {
+            const snapshot = await readRecoverableTree(choice.source, deps.roots, until).catch(
+              (error: unknown) => {
+                throw launchBlocked(
+                  error instanceof RecoveryTreeLimit
+                    ? error.message
+                    : 'The selected code is unavailable or not independently provable. No other source was selected.',
+                );
+              },
+            );
+            if (
+              snapshot.files.reduce((sum, file) => sum + file.bytes.length, 0) +
+                files.reduce((sum, file) => sum + file.bytes.length, 0) >
+              RECOVERY_BYTES
+            )
+              throw launchBlocked('The selected source and inputs exceed the recovery byte bound.');
+            files.push(
+              ...snapshot.files.map((file) => ({ path: `source/${file.path}`, bytes: file.bytes })),
+            );
+          }
+          await requireContentPass(
+            ctx,
+            files.map(({ path, bytes }) => ({ path, bytes: Buffer.from(bytes) })),
+            until,
+          );
+          const assertCurrent = () => {
+            const fresh = readContext(podId, principal);
+            if (!candidates(fresh).some((c) => c.id === choice.id && c.digest === choice.digest))
+              throw stale();
+            if (bundle) deps.inputs?.assert(bundle, principal.oid);
+          };
+          assertCurrent();
+          return {
+            subject: ctx.subject,
+            original: config,
+            generation: ctx.pod.lifecycleGeneration,
+            candidate: choice,
+            packetHash: recoveryHash(packet),
+            assertCurrent,
+          };
+        }),
+    });
   return {
+    launch,
     discover(podId: string, principal: JwtPayload) {
       return exclusive(async () => {
         const until = Date.now() + INSPECTION_MS;
@@ -509,13 +638,19 @@ export function createRecoverableWork(deps: {
         const summaries = [];
         for (const c of choices) {
           const meta = metadata(c);
+          let treeLimit: string | null = null;
           const evidence =
-            c.source && (await readRecoverableTree(c.source, deps.roots, until).catch(() => null));
+            c.source &&
+            (await readRecoverableTree(c.source, deps.roots, until).catch((error: unknown) => {
+              if (error instanceof RecoveryTreeLimit) treeLimit = error.message;
+              return null;
+            }));
           summaries.push({
             ...meta,
             changedCount: evidence ? evidence.changes.length : null,
             blocker:
               meta.blocker ??
+              treeLimit ??
               (c.source && !evidence
                 ? 'Saved objects, ancestry or inert-tree bounds could not be verified.'
                 : null),
@@ -541,8 +676,10 @@ export function createRecoverableWork(deps: {
           candidates: summaries,
           inputCount: ctx.config.work.inputBundle?.files.length ?? 0,
           externalReferenceCount: ctx.config.references.length,
-          launchBlocker:
-            'No independent runner and launch authority are qualified on this daemon. Export does not allocate compute or release any hold.',
+          launchAvailable: !!launch,
+          launchBlocker: launch
+            ? ''
+            : 'No independent runner and launch authority are qualified on this daemon. Export does not allocate compute or release any hold.',
         };
       });
     },

@@ -17,6 +17,8 @@ export async function admitLaunch(input: {
   request: unknown;
   actorId: string;
   origin?: LaunchOrigin;
+  /** Trusted idempotency namespace, never accepted from a launch payload. */
+  requestBinding?: string;
   services: LaunchResolutionServices;
   snapshots: LaunchSnapshotRepository;
   /** Synchronous DB insertion only; dispatch follows the committed result. */
@@ -45,6 +47,7 @@ export async function admitLaunch(input: {
     actorId: input.actorId,
     request,
     ...(input.origin ? { origin: input.origin } : {}),
+    ...(input.requestBinding ? { binding: input.requestBinding } : {}),
   });
   if (request.requestId) {
     const podId = input.snapshots.findRequest(request.requestId, requestDigest);

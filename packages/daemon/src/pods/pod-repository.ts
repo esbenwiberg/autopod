@@ -76,6 +76,7 @@ import {
   createFleetArchiveRepository,
   type FleetArchiveRepository,
 } from './fleet-archive-repository.js';
+import { readIndependentRecoveryBinding } from './independent-recovery-launch.js';
 import { displayProfile, profileDisplayColumns } from './pod-display-profile.js';
 import { displayRepository, repositoryDisplayColumns } from './pod-display-repository.js';
 import { type ProviderUsageProjection, readProviderUsage } from './provider-usage-projection.js';
@@ -377,6 +378,7 @@ export interface PodRepository extends Partial<UnitOfWork> {
   workerRetries?: TaskRetryLedger;
   dispatchPreflight?: DispatchPreflightLedger;
   executionProvenance?: ExecutionProvenanceLedger;
+  independentRecoveryBinding?(id: string): ReturnType<typeof readIndependentRecoveryBinding>;
   /** Defer external publication while an enclosing SQLite transaction is pending. */
   afterInsertCommitted?(id: string, effect: () => void): void;
   deliveryLedger?: DeliveryLedger;
@@ -942,6 +944,7 @@ export function createPodRepository(db: Database.Database): PodRepository {
 
   return {
     operatorDisposals,
+    independentRecoveryBinding: (id) => readIndependentRecoveryBinding(db, id),
     ...createUnitOfWork(db),
     inputBundles,
     fleetArchives,

@@ -169,6 +169,7 @@ export interface PodManagerDependencies {
    * authenticate calls to the /mcp/:podId endpoint. Optional for backwards compat. */
   sessionTokenIssuer?: PodTokenIssuer;
   provisionParentSession?: (podId: string) => Promise<string | undefined>;
+  independentRecoveryWorkspace?: import('./independent-recovery-launch.js').PrepareIndependentRecovery;
   savedDelegationWorkspace?: (
     podId: string,
     generation: number,

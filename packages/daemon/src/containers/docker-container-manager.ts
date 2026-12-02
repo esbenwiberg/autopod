@@ -1193,6 +1193,7 @@ export class DockerContainerManager implements ContainerManager {
       containerId,
     });
     return {
+      ...(typeof info.Id === 'string' ? { containerId: info.Id } : {}),
       workspaceStorage: !Array.isArray(info.Mounts)
         ? 'unknown'
         : info.Mounts.some((mount) => {
