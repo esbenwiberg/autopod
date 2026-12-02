@@ -62,6 +62,7 @@ import {
   createDeletionOwnership,
   type DeletionOwnership,
 } from './deletion-ownership.js';
+import { createDeliveryCleanupHolds, type DeliveryCleanupHolds } from './delivery-cleanup-holds.js';
 import { deliveryReadinessBlock, withDeliveryReadiness } from './delivery-readiness.js';
 import {
   createDispatchPreflightLedger,
@@ -387,6 +388,7 @@ export interface PodRepository extends Partial<UnitOfWork> {
   sourcePublications?: SourcePublicationLedger;
   validationSources?: ValidationSourceEvidence;
   externalDeliveries?: ExternalDeliveryRepository;
+  deliveryCleanupHolds?: DeliveryCleanupHolds;
   sandboxWakeups?: SandboxWakeupJournal;
   sourceAdoptions?: SourceAdoptionRepository;
   mergeJournal?: MergeJournal;
@@ -842,6 +844,7 @@ export function createPodRepository(db: Database.Database): PodRepository {
   const inputBundles = new InputBundleStore(db);
   const completionJournal = createCompletionJournal(db);
   const externalDeliveries = createExternalDeliveryRepository(db);
+  const deliveryCleanupHolds = createDeliveryCleanupHolds(db);
   const sandboxWakeups = createSandboxWakeupJournal(db);
   const sourceAdoptions = createSourceAdoptionRepository(db);
   const mergeJournal = createMergeJournal(db);
@@ -1000,6 +1003,7 @@ export function createPodRepository(db: Database.Database): PodRepository {
     sourcePublications: createSourcePublicationLedger(db),
     validationSources: createValidationSourceEvidence(db),
     externalDeliveries,
+    deliveryCleanupHolds,
     sandboxWakeups,
     sourceAdoptions,
     mergeJournal,
@@ -1153,6 +1157,7 @@ export function createPodRepository(db: Database.Database): PodRepository {
       assertStalledRecoveryAvailable(db, id);
       createRetainedFinalizationRepository(db).assertAvailable(id);
       if (changes.containerId) {
+        deliveryCleanupHolds.assertResourceAvailable(changes.containerId, changes.executionTarget);
         assertStalledRecoveryResourceAvailable(db, changes.containerId);
         assertFinalizationResourceAvailable(db, changes.containerId);
       }
@@ -1885,6 +1890,7 @@ export function createPodRepository(db: Database.Database): PodRepository {
     },
 
     delete: db.transaction((id: string): void => {
+      deliveryCleanupHolds.assertPodAvailable(id);
       operatorDisposals.assertAvailable(id);
       createSavedWorkDraftRepository(db).assertAvailable(id);
       createRecoveryForkRepository(db).assertOriginalAvailable(id);
@@ -2020,6 +2026,7 @@ export function createPodRepository(db: Database.Database): PodRepository {
              AND completed_at IS NOT NULL
              AND completed_at <= @cutoffIso
              AND NOT EXISTS (SELECT 1 FROM retained_finalizations f WHERE f.pod_id = pods.id)
+             AND NOT EXISTS (SELECT 1 FROM delivery_cleanup_holds h WHERE h.pod_id = pods.id)
            ORDER BY completed_at ASC`,
         )
         .all({ cutoffIso }) as Record<string, unknown>[];

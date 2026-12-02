@@ -24,6 +24,7 @@ import {
 } from '../managed/user-auth.js';
 import type { NamedRunnerRegistry } from '../named-runners/registry.js';
 import { type OperatorRunsConfig, registerOperatorRuns } from '../orchestration/operator-runs.js';
+import { createDeliveryDisposition } from '../pods/delivery-disposition.js';
 import type {
   ContainerManagerFactory,
   EscalationRepository,
@@ -70,6 +71,7 @@ import {
   type ConfigurationRouteDependencies,
   configurationRoutes,
 } from './routes/configuration.js';
+import { deliveryDispositionRoutes } from './routes/delivery-disposition.js';
 import { diffRoutes } from './routes/diff.js';
 import { fileRecoveryRoutes } from './routes/file-recovery.js';
 import { filesRoutes } from './routes/files.js';
@@ -260,7 +262,10 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     processHealth: deps.processHealth,
   });
   cliAuthBrokerRoutes(app);
-  recoverableWorkRoutes(app, deps.recoverableWork);
+  const disposition =
+    deps.db && deps.podRepo ? createDeliveryDisposition(deps.db, deps.podRepo) : undefined;
+  if (disposition) deliveryDispositionRoutes(app, disposition);
+  recoverableWorkRoutes(app, deps.recoverableWork, disposition);
   podRoutes(
     app,
     deps.podManager,

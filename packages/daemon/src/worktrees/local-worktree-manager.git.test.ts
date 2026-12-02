@@ -184,9 +184,7 @@ describe('LocalWorktreeManager real Git regressions', () => {
       treeSha,
       worktreeClean: false,
     });
-    await expect(manager.inspectSource(worktree, 'wrong-branch')).rejects.toThrow(
-      'identity changed',
-    );
+    await expect(manager.inspectSource(worktree, 'wrong-branch')).rejects.toThrow('wrong_branch');
     expect(await git(remote, ['rev-parse', 'refs/heads/feature'])).toBe(remoteBefore);
   });
 

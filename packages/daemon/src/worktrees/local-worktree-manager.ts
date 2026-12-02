@@ -62,6 +62,7 @@ import {
   PORTABLE_GIT_EXCLUDES,
   preparePinnedAdoption,
 } from './source-adoption-git.js';
+import { diagnoseGitInspectionFailure, inspectionError } from './source-inspection-diagnostic.js';
 
 const execFileAsync = promisify(execFile);
 const AUTOPOD_SYNC_STAGING_PREFIXES = ['.autopod-sync-', '.autopod-extract-'] as const;
@@ -160,6 +161,7 @@ function git(
     maxBuffer?: number;
     credential?: GitCredential;
     credentialUrl?: string;
+    inspectionStep?: string;
     /**
      * Extra env for this invocation (e.g. `GIT_INDEX_FILE`, author identity).
      * Must not set `GIT_CONFIG_*` — those slots are owned by the ambient-credential
@@ -168,7 +170,7 @@ function git(
     env?: Record<string, string>;
   } = {},
 ) {
-  const { credential, credentialUrl, env: extraEnv, ...execOptions } = options;
+  const { credential, credentialUrl, env: extraEnv, inspectionStep, ...execOptions } = options;
   let env: NodeJS.ProcessEnv = { ...GIT_ENV, ...extraEnv, ...GIT_NO_AMBIENT_CREDS_ENV };
   if (credential) {
     if (!credentialUrl) {
@@ -196,9 +198,11 @@ function git(
     env[`GIT_CONFIG_VALUE_${slot}`] = GRAFT_ADVICE_CONFIG_VALUE;
     env.GIT_CONFIG_COUNT = String(slot + 1);
   }
-  return execFileAsync('git', args, {
-    ...execOptions,
-    env,
+  const child = execFileAsync('git', args, { ...execOptions, env });
+  const cwd = execOptions.cwd;
+  if (!inspectionStep || !cwd) return child;
+  return child.catch(async (error: unknown) => {
+    throw await diagnoseGitInspectionFailure(error, inspectionStep, cwd, env);
   });
 }
 
@@ -652,7 +656,13 @@ export class LocalWorktreeManager implements WorktreeManager {
       ? inspectSupplementalAdoptionGit
       : inspectAdoptionGit;
     const source = await inspect(
-      (args) => git(args, { cwd: worktreePath, timeout: 30_000, env: SOURCE_GIT_ENV }),
+      (args) =>
+        git(args, {
+          cwd: worktreePath,
+          timeout: 30_000,
+          env: SOURCE_GIT_ENV,
+          inspectionStep: 'strict_adoption',
+        }),
       branch,
     );
     return { branch, commitSha: source.head, treeSha: source.tree, worktreeClean: true };
@@ -707,24 +717,26 @@ export class LocalWorktreeManager implements WorktreeManager {
   }
 
   async inspectSource(worktreePath: string, expectedBranch: string) {
-    const branch = (
-      await git(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: worktreePath })
-    ).stdout.trim();
-    const commitSha = (await git(['rev-parse', 'HEAD'], { cwd: worktreePath })).stdout.trim();
-    const treeSha = (
-      await git(['rev-parse', `${commitSha}^{tree}`], { cwd: worktreePath })
-    ).stdout.trim();
-    const status = await git(['status', '--porcelain=v1', '-z', '--untracked-files=normal'], {
-      cwd: worktreePath,
-    });
-    const after = (await git(['rev-parse', 'HEAD'], { cwd: worktreePath })).stdout.trim();
+    const run = (inspectionStep: string, ...args: string[]) =>
+      git(args, { cwd: worktreePath, timeout: 30_000, env: SOURCE_GIT_ENV, inspectionStep });
+    const branch = (await run('branch', 'rev-parse', '--abbrev-ref', 'HEAD')).stdout.trim();
+    const commitSha = (await run('head', 'rev-parse', 'HEAD')).stdout.trim();
+    const treeSha = (await run('tree', 'rev-parse', `${commitSha}^{tree}`)).stdout.trim();
+    const status = await run(
+      'status',
+      'status',
+      '--porcelain=v1',
+      '-z',
+      '--untracked-files=normal',
+    );
+    const after = (await run('head_recheck', 'rev-parse', 'HEAD')).stdout.trim();
     const branchAfter = (
-      await git(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: worktreePath })
+      await run('branch_recheck', 'rev-parse', '--abbrev-ref', 'HEAD')
     ).stdout.trim();
+    if (branch !== expectedBranch || branchAfter !== branch)
+      throw inspectionError('wrong_branch', 'branch_recheck');
+    if (after !== commitSha) throw inspectionError('head_changed', 'head_recheck');
     if (
-      branch !== expectedBranch ||
-      branchAfter !== branch ||
-      after !== commitSha ||
       !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commitSha) ||
       !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(treeSha)
     )

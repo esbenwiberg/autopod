@@ -33,6 +33,7 @@ export function createResourceNetwork(
 
   async function destroyPodNetwork(podId: string, strict = false): Promise<void> {
     if (!networkManager?.destroyNetworkForPod) return;
+    podRepo.deliveryCleanupHolds?.assertPodAvailable(podId);
     try {
       const pod = podRepo.getOrThrow(podId);
       const identity =

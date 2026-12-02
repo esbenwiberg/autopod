@@ -13,6 +13,10 @@ import {
   assertMergeTarget,
   mergeReconciliation,
 } from '../worktrees/merge-source-identity.js';
+import {
+  inspectionError,
+  RetainedSourceInspectionError,
+} from '../worktrees/source-inspection-diagnostic.js';
 import type { DeliveryPollingCaptured } from './delivery-contracts.js';
 import { hasActionablePrFailures } from './fix-policy.js';
 import type { MergeJournalEntry } from './merge-journal.js';
@@ -232,6 +236,19 @@ export function createDeliveryPolling(captured: DeliveryPollingCaptured) {
           }
         } catch (error) {
           assertCurrent();
+          if (error instanceof RetainedSourceInspectionError) {
+            logger.debug(
+              {
+                podId,
+                generation,
+                intentId: entry.id,
+                publicationId: entry.publicationId,
+                phase: 'open_retry',
+                diagnostic: error.diagnostic,
+              },
+              'Retained merge source inspection failed',
+            );
+          }
           const detail = error instanceof Error ? error.message : String(error);
           const reason = `${status.merged ? 'PR merged; delivery' : 'Merge'} reconciliation required. ${detail}`;
           if (pod.mergeBlockReason !== reason) {
@@ -250,7 +267,7 @@ export function createDeliveryPolling(captured: DeliveryPollingCaptured) {
           );
           // Provider evidence establishes delivery, not the continued existence
           // of a local checkout. A missing/changed checkout only prevents cleanup.
-          let canCleanup = false;
+          let inspectionFailure: RetainedSourceInspectionError | undefined;
           try {
             await pollOperation(() =>
               inspectRetainedMergeSource(
@@ -261,23 +278,72 @@ export function createDeliveryPolling(captured: DeliveryPollingCaptured) {
                 worktreeManager,
               ),
             );
-            canCleanup = true;
           } catch (error) {
             assertCurrent();
+            inspectionFailure =
+              error instanceof RetainedSourceInspectionError
+                ? error
+                : inspectionError('inspection_unavailable', 'snapshot');
+          }
+          const complete = () =>
+            transition(pod, 'complete', {
+              completedAt: new Date().toISOString(),
+              mergeBlockReason: null,
+            });
+          let mergedPod: ReturnType<typeof complete>;
+          if (inspectionFailure) {
+            // No injectable fallback: a failed cleanup inspection must not
+            // produce a completed row without its durable resource fence.
+            if (!podRepo.atomically || !podRepo.deliveryCleanupHolds)
+              throw new Error('Durable delivery cleanup retention unavailable');
+            const diagnostic = {
+              ...inspectionFailure.diagnostic,
+              phase: 'post_merge_cleanup' as const,
+            };
+            const holds = podRepo.deliveryCleanupHolds;
+            mergedPod = podRepo.atomically(() => {
+              assertCurrent();
+              podRepo.deletionOwnership?.assertTaskAvailable(podId);
+              const current = podRepo.getOrThrow(podId);
+              if (
+                JSON.stringify(current.sidecarContainerIds) !==
+                JSON.stringify(pod.sidecarContainerIds)
+              )
+                return mergeReconciliation(
+                  'Sidecar bindings changed before delivery cleanup settlement.',
+                );
+              const confirmed = journal.find(pod);
+              if (
+                !confirmed ||
+                confirmed.id !== entry.id ||
+                confirmed.publicationId !== entry.publicationId ||
+                confirmed.result?.source?.headSha !== status.headSha
+              )
+                return mergeReconciliation('Confirmed merge binding changed before settlement.');
+              holds.retain(pod, confirmed, diagnostic);
+              return complete();
+            });
+            logger.warn(
+              {
+                podId,
+                generation,
+                intentId: entry.id,
+                publicationId: entry.publicationId,
+                diagnostic,
+              },
+              'Post-merge cleanup fenced by retained source inspection',
+            );
             emitActivityStatus(
               podId,
-              `PR delivery confirmed; local resources retained because cleanup safety could not be verified: ${error instanceof Error ? error.message : String(error)}`,
+              `PR delivery confirmed; cleanup is held (${diagnostic.code}). Original resource presence and costs are unverified.`,
             );
-          }
-          if (canCleanup)
+          } else {
             await cleanupContainer(pod, 'pr-merged-complete', 'kill', () =>
               assertCurrent({ allowRemovedContainer: true }),
             );
-          assertCurrent({ allowRemovedContainer: true });
-          const mergedPod = transition(pod, 'complete', {
-            completedAt: new Date().toISOString(),
-            mergeBlockReason: null,
-          });
+            assertCurrent({ allowRemovedContainer: true });
+            mergedPod = complete();
+          }
 
           assertCurrent({ allowRemovedContainer: true, status: 'complete' });
           eventBus.emit({

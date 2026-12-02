@@ -10,6 +10,10 @@ import type Database from 'better-sqlite3';
 import type Dockerode from 'dockerode';
 import type { Logger } from 'pino';
 import {
+  assertDeliveryCleanupResourceAvailable,
+  createDeliveryCleanupHolds,
+} from '../pods/delivery-cleanup-holds.js';
+import {
   type AllocationScope,
   createRetainedAllocationInventory,
   isDockerNativeId,
@@ -232,13 +236,19 @@ export class DockerNetworkManager {
   private assertNetworkMutable(name: string, containerIds: string[] = []) {
     if (!this.managedDatabase) return;
     assertRetainedCleanupBridgeAvailable(this.managedDatabase, name);
+    createDeliveryCleanupHolds(this.managedDatabase).assertPodAvailable(
+      name.replace(/^autopod-/, ''),
+    );
     const held = retainedCheckpointNetworkIdentities(this.managedDatabase);
     if ([...held].some((id) => networkNameForPod(id) === name))
       checkpointError(
         'Retained source owns this Docker network; no teardown is authorized',
         'CHECKPOINT_NETWORK_RETAINED',
       );
-    for (const id of containerIds) assertCheckpointResourceNotRetained(this.managedDatabase, id);
+    for (const id of containerIds) {
+      assertDeliveryCleanupResourceAvailable(this.managedDatabase, id, 'local');
+      assertCheckpointResourceNotRetained(this.managedDatabase, id);
+    }
   }
 
   /** Automatic GC is not the exact owner's teardown authority. */

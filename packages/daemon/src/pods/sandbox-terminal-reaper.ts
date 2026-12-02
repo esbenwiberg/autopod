@@ -54,6 +54,7 @@ export class SandboxTerminalReaper {
       return;
     }
     const containerId = pod.containerId;
+    if (this.deps.podRepo.deliveryCleanupHolds?.retains(containerId, 'sandbox')) return;
     if (this.deps.podRepo.retainedFinalizations?.retains(containerId)) return;
     if (this.deps.podRepo.approvalRewrites?.retains(containerId)) return;
     if (
@@ -82,6 +83,7 @@ export class SandboxTerminalReaper {
       beforeDelete.executionTarget !== 'sandbox' ||
       beforeDelete.status !== status ||
       beforeDelete.pendingEscalation ||
+      this.deps.podRepo.deliveryCleanupHolds?.retains(containerId, 'sandbox') ||
       this.deps.podRepo.retainedFinalizations?.retains(containerId) ||
       this.deps.podRepo.approvalRewrites?.retains(containerId) ||
       this.deps.podRepo.externalDeliveries?.retains(containerId) ||

@@ -14,6 +14,7 @@ import {
   assertMergeSource,
   assertMergeTarget,
   mergeReconciliation,
+  sourceCommit,
 } from '../worktrees/merge-source-identity.js';
 import { ensureMergeIdentityProjection } from './merge-identity-projection.js';
 import { assertNoOperatorDisposal } from './operator-disposal-repository.js';
@@ -49,6 +50,13 @@ export interface MergeJournal {
     config: MergePrConfig,
   ): MergeJournalEntry;
   find(pod: Pod): MergeJournalEntry | null;
+  /** Historical display only; never checks or conveys authority to mutate source or release resources. */
+  listObserved?(podId: string): Array<{
+    generation: number;
+    entry: MergeJournalEntry;
+    treeSha: string | null;
+    relation: 'exact_source' | 'includes_source' | 'unknown';
+  }>;
   check(pod: Pod, entry: MergeJournalEntry): void;
   claim(pod: Pod, publicationPod: Pod, publicationId: string, config: MergePrConfig): string;
   observeDisposition(intentId: string, result: MergePrResult): void;
@@ -293,6 +301,48 @@ export function createMergeJournal(db: Database.Database): MergeJournal {
       if (!row) return null;
       verify(pod, row);
       return entry(row);
+    },
+    listObserved(podId) {
+      const rows = db
+        .prepare(`SELECT ${columns}, generation FROM canonical_merge_intents i
+        WHERE pod_id=? AND (
+          EXISTS(SELECT 1 FROM merge_external_observations e WHERE e.intent_id=i.id)
+          OR EXISTS(SELECT 1 FROM merge_observations o WHERE o.intent_id=i.id AND o.disposition='merged')
+          OR EXISTS(SELECT 1 FROM merge_disposition_observations o WHERE o.intent_id=i.id AND o.disposition='merged')
+        ) ORDER BY generation,i.rowid`)
+        .all(podId) as (IntentRow & { generation: number })[];
+      return rows.flatMap((row) => {
+        const bound = entry(row);
+        const merged = bound.result?.source;
+        if (bound.state !== 'merged' || !bound.result?.merged || !merged) return [];
+        const expected = bound.request.config;
+        assertMergeTarget(expected.expectedTarget, merged.target);
+        const publication = publications.get(row.publicationId)?.receipt;
+        if (!publication || publication.branch !== expected.expectedTarget.branch)
+          return mergeReconciliation('Historical source receipt is unavailable.');
+        assertMergeSource(publication.commitSha, expected.expectedHeadSha);
+        assertMergeRepository(expected.expectedTarget, publication.repository);
+        const evidence = db
+          .prepare('SELECT ancestry FROM merge_external_observations WHERE intent_id=?')
+          .get(bound.id) as { ancestry: string } | undefined;
+        let relation: 'exact_source' | 'includes_source' | 'unknown' = 'unknown';
+        if (sourceCommit(merged.headSha) === expected.expectedHeadSha) relation = 'exact_source';
+        else if (evidence) {
+          const ancestry = JSON.parse(evidence.ancestry) as MergeAncestryProof;
+          assertMergeSource(expected.expectedHeadSha, ancestry.publishedHeadSha);
+          assertMergeSource(merged.headSha, ancestry.mergedHeadSha);
+          assertMergeTarget(expected.expectedTarget, ancestry.target);
+          if (Number.isFinite(Date.parse(ancestry.observedAt))) relation = 'includes_source';
+        }
+        return [
+          {
+            entry: bound,
+            generation: row.generation,
+            treeSha: sourceCommit(publication.treeSha) ?? null,
+            relation,
+          },
+        ];
+      });
     },
     check(pod, value) {
       const row = db

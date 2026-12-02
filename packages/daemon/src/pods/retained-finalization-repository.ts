@@ -9,6 +9,7 @@ import {
   assertArtifactChecksAvailable,
   assertArtifactChecksPathAvailable,
 } from './artifact-checks-recovery-repository.js';
+import { assertDeliveryCleanupPathAvailable } from './delivery-cleanup-holds.js';
 import {
   assertRecoveryForkPathAvailable,
   assertRecoveryForkResourceAvailable,
@@ -124,6 +125,7 @@ export function finalizationSourceLocations(locations: string[]): string[] {
   return [...held].sort();
 }
 export function assertFinalizationPathAvailable(db: Database.Database, location: string): void {
+  assertDeliveryCleanupPathAvailable(db, location);
   assertRetainedCleanupPathAvailable(db, location);
   assertRewriteAbandonmentPathAvailable(db, location);
   assertSavedDraftPathAvailable(db, location);

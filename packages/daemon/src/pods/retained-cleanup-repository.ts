@@ -9,6 +9,10 @@ import {
   type RetainedCleanupResource,
 } from '@autopod/shared';
 import type Database from 'better-sqlite3';
+import {
+  assertDeliveryCleanupPathAvailable,
+  assertDeliveryCleanupResourceAvailable,
+} from './delivery-cleanup-holds.js';
 import { assertNoOperatorDisposal } from './operator-disposal-repository.js';
 import type { GitWorktreeIdentity, PhysicalIdentity } from './retained-allocation-inventory.js';
 import { retainedPathIdentity } from './retained-path-identity.js';
@@ -289,6 +293,8 @@ export function createRetainedCleanupRepository(db: Database.Database) {
       return { members, dispatches, extra, allocations, workers, admissions };
     },
     assertForeignClaims(podId: string, containers: string[], locations: string[]) {
+      for (const id of containers) assertDeliveryCleanupResourceAvailable(db, id, 'local');
+      for (const location of locations) assertDeliveryCleanupPathAvailable(db, location);
       const ids = JSON.stringify(containers);
       const foreign = db
         .prepare(`SELECT 1 FROM retained_checkpoint_recoveries WHERE pod_id<>? AND container_id IN (SELECT value FROM json_each(?))

@@ -21,6 +21,7 @@ export function createResourceAuxiliary(
     retainMetadata = false,
   ): Promise<void> {
     assertCurrent?.();
+    podRepo.deliveryCleanupHolds?.assertPodAvailable(podId);
     if (!sidecarManager) {
       if (strict && Object.keys(podRepo.getOrThrow(podId).sidecarContainerIds ?? {}).length > 0)
         throw new Error('Sidecar cleanup capability unavailable');
@@ -60,6 +61,7 @@ export function createResourceAuxiliary(
     options?: { strict: boolean; assertCurrent: () => void; retainMetadata?: boolean },
   ): Promise<void> {
     options?.assertCurrent();
+    podRepo.deliveryCleanupHolds?.assertPodAvailable(podId);
     let current: Pod;
     try {
       current = podRepo.getOrThrow(podId);
@@ -88,6 +90,7 @@ export function createResourceAuxiliary(
       branches.map(async (branch) => {
         try {
           options?.assertCurrent();
+          podRepo.deliveryCleanupHolds?.assertPodAvailable(podId);
           await execFileAsync(
             'git',
             ['-C', current.worktreePath as string, 'push', cfg.testRepo, '--delete', branch],

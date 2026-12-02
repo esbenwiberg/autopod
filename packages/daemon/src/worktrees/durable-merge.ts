@@ -15,6 +15,7 @@ import {
   assertMergeTarget,
   mergeReconciliation,
 } from './merge-source-identity.js';
+import { inspectionError, RetainedSourceInspectionError } from './source-inspection-diagnostic.js';
 
 export function closedPrRecoveryReason(
   entry: MergeJournalEntry,
@@ -195,12 +196,27 @@ export async function inspectRetainedMergeSource(
   entry: MergeJournalEntry,
   manager: WorktreeManager,
 ): Promise<ConfirmedSourcePublication> {
+  if (!pod.worktreePath) throw inspectionError('path_not_bound', 'binding');
+  if (!manager.inspectSource) throw inspectionError('inspection_unavailable', 'snapshot');
   const source = confirmedMergeSource(journal, publications, pod, entry);
-  if (!pod.worktreePath || !manager.inspectSource)
-    return mergeReconciliation('Retained local source cannot be verified before delivery.');
-  const snapshot = await manager.inspectSource(pod.worktreePath, pod.branch);
+  const snapshot = await manager
+    .inspectSource(pod.worktreePath, pod.branch)
+    .catch((error: unknown) => {
+      if (error instanceof RetainedSourceInspectionError) throw error;
+      throw inspectionError('inspection_unavailable', 'snapshot');
+    });
+  journal.check(pod, entry);
+  if (!snapshot.worktreeClean) throw inspectionError('dirty_worktree', 'snapshot');
+  if (snapshot.branch !== source.branch) throw inspectionError('wrong_branch', 'snapshot');
+  if (snapshot.commitSha !== source.commitSha) throw inspectionError('head_changed', 'snapshot');
+  if (snapshot.treeSha !== source.treeSha) throw inspectionError('tree_changed', 'snapshot');
   if (manager.inspectSourceAdoption) {
-    const strict = await manager.inspectSourceAdoption(pod.worktreePath, pod.branch);
+    const strict = await manager
+      .inspectSourceAdoption(pod.worktreePath, pod.branch)
+      .catch((error: unknown) => {
+        if (error instanceof RetainedSourceInspectionError) throw error;
+        throw inspectionError('strict_identity_unverified', 'strict_adoption');
+      });
     journal.check(pod, entry);
     if (
       !strict.worktreeClean ||
@@ -208,17 +224,8 @@ export async function inspectRetainedMergeSource(
       strict.treeSha !== snapshot.treeSha ||
       strict.branch !== snapshot.branch
     )
-      return mergeReconciliation(
-        'Retained source is not a complete clean identity before delivery.',
-      );
+      throw inspectionError('strict_identity_unverified', 'strict_adoption');
   }
   journal.check(pod, entry);
-  if (
-    !snapshot.worktreeClean ||
-    snapshot.branch !== source.branch ||
-    snapshot.commitSha !== source.commitSha ||
-    snapshot.treeSha !== source.treeSha
-  )
-    return mergeReconciliation('Retained local source changed after the admitted publication.');
   return { ...source, publicationId: entry.publicationId };
 }

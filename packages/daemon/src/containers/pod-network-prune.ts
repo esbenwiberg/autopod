@@ -3,6 +3,10 @@ import type Database from 'better-sqlite3';
 import type Dockerode from 'dockerode';
 import type { Logger } from 'pino';
 import {
+  assertDeliveryCleanupResourceAvailable,
+  createDeliveryCleanupHolds,
+} from '../pods/delivery-cleanup-holds.js';
+import {
   assertCheckpointResourceNotRetained,
   retainedCheckpointNetworkIdentities,
 } from '../pods/retained-checkpoint-repository.js';
@@ -97,7 +101,9 @@ export async function inspectPodNetworkPrune(
     throw new Error('Docker network identity changed during prune inspection');
   }
   const podId = podNetworkIdentity(net.Name);
-  const isHeld = () => retainedCheckpointNetworkIdentities(db).has(podId);
+  const isHeld = () =>
+    createDeliveryCleanupHolds(db).hasPod(podId) ||
+    retainedCheckpointNetworkIdentities(db).has(podId);
   if (isHeld()) return { kind: 'retained' };
   if (Object.keys(live.Containers ?? {}).length > 0) return { kind: 'attached' };
   const owner = podNetworkPruneOwner(db, net.Name);
@@ -105,6 +111,7 @@ export async function inspectPodNetworkPrune(
 
   const resourceHeld = (containerId: string) => {
     try {
+      assertDeliveryCleanupResourceAvailable(db, containerId, 'local');
       assertCheckpointResourceNotRetained(db, containerId);
       return false;
     } catch (error) {

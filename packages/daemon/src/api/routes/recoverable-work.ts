@@ -1,6 +1,7 @@
 import { AutopodError, type JwtPayload } from '@autopod/shared';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import type { DeliveryDispositionService } from '../../pods/delivery-disposition.js';
 import {
   confirmRecoveryLaunch,
   reviewRecoveryLaunch,
@@ -20,7 +21,11 @@ const prepare = z
   .strict();
 
 /** Absence of policy does not even permit reading candidate metadata. No pod-token mode. */
-export function recoverableWorkRoutes(app: FastifyInstance, service?: RecoverableWork) {
+export function recoverableWorkRoutes(
+  app: FastifyInstance,
+  service?: RecoverableWork,
+  disposition?: Pick<DeliveryDispositionService, 'read'>,
+) {
   const enabled = (actor?: JwtPayload | null) => {
     if (actor?.operatorPrincipal !== 'delegated-user')
       throw new AutopodError(
@@ -39,7 +44,18 @@ export function recoverableWorkRoutes(app: FastifyInstance, service?: Recoverabl
   app.get(path, async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
     const { actor, service } = enabled(request.user);
-    return service.discover(pod.parse(request.params).podId, actor);
+    const { podId } = pod.parse(request.params);
+    const discovery = await service.discover(podId, actor);
+    // Report-only metadata never grants export authority or makes a qualified
+    // discovery dependent on the delivery evidence store.
+    try {
+      const deliveryDisposition = disposition?.read(podId, actor);
+      if (deliveryDisposition?.generation === discovery.generation)
+        return { ...discovery, deliveryDisposition };
+    } catch {
+      /* Optional, independently authorized projection. */
+    }
+    return discovery;
   });
   app.post(`${path}/prepare`, { bodyLimit: 4096 }, async (request, reply) => {
     reply.header('Cache-Control', 'no-store');

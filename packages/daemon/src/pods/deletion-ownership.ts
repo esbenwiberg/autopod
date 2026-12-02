@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { AutopodError } from '@autopod/shared';
 import type Database from 'better-sqlite3';
+import { createDeliveryCleanupHolds } from './delivery-cleanup-holds.js';
 import { assertNoOperatorDisposal } from './operator-disposal-repository.js';
 import { assertRetainedCleanupAvailable } from './retained-cleanup-repository.js';
 import { assertSavedDraftAvailable } from './saved-work-draft-repository.js';
@@ -41,6 +42,7 @@ export function assertNoValidationRecovery(db: Database.Database, podId: string)
 /** Durable resource intent with non-expiring exclusive attempts and immutable step receipts. */
 export function createDeletionOwnership(db: Database.Database): DeletionOwnership {
   const resourceIdentity = (podId: string, configuration: string) => {
+    createDeliveryCleanupHolds(db).assertPodAvailable(podId);
     const pod = db
       .prepare(`SELECT id, lifecycle_generation, status, container_id, execution_target,
       worktree_path, runtime, profile_name, sidecar_container_ids, test_run_branches

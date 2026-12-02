@@ -48,6 +48,7 @@ import {
   extractManagedSandboxOutput,
   SANDBOX_OUTPUT_INVENTORY,
 } from '../managed/output-extraction.js';
+import { assertDeliveryCleanupResourceAvailable } from '../pods/delivery-cleanup-holds.js';
 import {
   assertFinalizationResourceAvailable,
   ownsRetainedFinalizationStop,
@@ -349,6 +350,8 @@ export class SandboxContainerManager implements ContainerManager {
           if (options.managedDatabase) assertValidationResourceSettled(options.managedDatabase, id);
         },
         assertStopAllowed: (id) => {
+          if (options.managedDatabase)
+            assertDeliveryCleanupResourceAvailable(options.managedDatabase, id, 'sandbox');
           if (
             options.managedDatabase &&
             !ownsRetainedFinalizationStop(options.managedDatabase, id, 'sandbox')
@@ -356,6 +359,8 @@ export class SandboxContainerManager implements ContainerManager {
             assertSourceResourceReleasable(options.managedDatabase, id);
         },
         assertReleaseAllowed: (id) => {
+          if (options.managedDatabase)
+            assertDeliveryCleanupResourceAvailable(options.managedDatabase, id, 'sandbox');
           if (options.managedDatabase) assertSourceResourceReleasable(options.managedDatabase, id);
         },
       },
@@ -695,7 +700,10 @@ for root in sys.argv[1:]:
   }
 
   async kill(containerId: string): Promise<void> {
-    if (this.managedDatabase) assertSourceResourceReleasable(this.managedDatabase, containerId);
+    if (this.managedDatabase) {
+      assertDeliveryCleanupResourceAvailable(this.managedDatabase, containerId, 'sandbox');
+      assertSourceResourceReleasable(this.managedDatabase, containerId);
+    }
     try {
       await this.client.destroy(containerId);
     } catch (error) {
@@ -726,6 +734,8 @@ for root in sys.argv[1:]:
   }
 
   async stop(containerId: string): Promise<void> {
+    if (this.managedDatabase)
+      assertDeliveryCleanupResourceAvailable(this.managedDatabase, containerId, 'sandbox');
     if (
       this.managedDatabase &&
       !ownsRetainedFinalizationStop(this.managedDatabase, containerId, 'sandbox')
