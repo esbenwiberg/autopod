@@ -6,7 +6,8 @@ import type { PodRepository } from '../../pods/pod-repository.js';
 
 export function operatorDisposalRoutes(
   app: FastifyInstance,
-  manager: Pick<PodManager, 'submitOperatorDisposal' | 'observeOperatorDisposal'>,
+  manager: Pick<PodManager, 'submitOperatorDisposal' | 'observeOperatorDisposal'> &
+    Partial<Pick<PodManager, 'previewAzureSandboxKill' | 'confirmAzureSandboxKill'>>,
   pods?: PodRepository,
 ) {
   const params = z.strictObject({ podId: z.string().min(1).max(128) });
@@ -23,12 +24,22 @@ export function operatorDisposalRoutes(
   app.post('/pods/:podId/operator-disposal', async (req, reply) => {
     const human = actor(req);
     reply.header('Cache-Control', 'no-store');
-    const r = manager.submitOperatorDisposal(
-      params.parse(req.params).podId,
-      operatorDisposalRequestSchema.parse(req.body),
-      human,
-    );
+    const id = params.parse(req.params).podId;
+    const request = operatorDisposalRequestSchema.parse(req.body);
+    if (request.intent === 'azure-sandbox-kill') {
+      if (!manager.confirmAzureSandboxKill)
+        throw new AutopodError('Azure Kill unavailable', 'AZURE_KILL_UNAVAILABLE', 409);
+      return reply.code(202).send(await manager.confirmAzureSandboxKill(id, request, human));
+    }
+    const r = manager.submitOperatorDisposal(id, request, human);
     return reply.code(202).send(r);
+  });
+  app.get('/pods/:podId/operator-disposal/azure-kill/preview', async (req, reply) => {
+    const human = actor(req);
+    reply.header('Cache-Control', 'no-store');
+    if (!manager.previewAzureSandboxKill)
+      throw new AutopodError('Azure Kill unavailable', 'AZURE_KILL_UNAVAILABLE', 409);
+    return manager.previewAzureSandboxKill(params.parse(req.params).podId, human);
   });
   app.get('/pods/:podId/operator-disposal', async (req, reply) => {
     actor(req);

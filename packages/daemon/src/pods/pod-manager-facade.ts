@@ -97,6 +97,8 @@ export function createPodManagerFacade(captured: PodFacadeOwners) {
     observeOperatorDisposal(podId: string, key: string, actor: OperatorActor) {
       return captured.operatorDisposal.observe(podId, key, actor);
     },
+    previewAzureSandboxKill: captured.operatorDisposal.previewAzureSandboxKill,
+    confirmAzureSandboxKill: captured.operatorDisposal.confirmAzureSandboxKill,
     async cancelSavedWorkDraftPreparation(
       podId: string,
       request: import('@autopod/shared').SavedWorkDraftPrepare,

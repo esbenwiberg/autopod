@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { request as httpsRequest } from 'node:https';
 import {
   AutopodError,
   CONTAINER_HOME_DIR,
@@ -153,6 +154,7 @@ export interface AzureSandboxApiClientConfig {
   assertStopAllowed?: (sandboxId: string) => void;
   assertWakeAllowed?: (sandboxId: string) => void;
   assertCreateAllowed?: (podId: string) => void;
+  assertExecutionAllowed?: (sandboxId: string) => void;
   /**
    * Retry/backoff for the Azure Sandboxes data-plane rate limiter (HTTP 429,
    * 600 req/min). The platform returns `retryAfterSeconds`; we honor it (clamped
@@ -305,7 +307,10 @@ export class AzureSandboxApiClient implements SandboxApiClient {
   private readonly assertStopAllowed?: (sandboxId: string) => void;
   private readonly assertWakeAllowed?: (sandboxId: string) => void;
   private readonly assertCreateAllowed?: (podId: string) => void;
+  private readonly assertExecutionAllowed?: (sandboxId: string) => void;
+  private readonly injectedFetch?: FetchLike;
   private readonly creating = new Map<string, number>();
+  private readonly disposalConflicts = new Map<string, number>();
   private readonly retryMaxAttempts: number;
   private readonly retryMaxDelayMs: number;
   private readonly retryBaseDelayMs: number;
@@ -346,6 +351,8 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     this.logger = logger.child({ component: 'azure-sandbox-api-client' });
     this.credential = config.credential ?? new DefaultAzureCredential();
     this.fetchFn = config.fetch ?? globalThis.fetch.bind(globalThis);
+    this.injectedFetch = config.fetch;
+    this.assertExecutionAllowed = config.assertExecutionAllowed;
     this.webSocketFactory = config.webSocket ?? defaultWebSocketFactory;
     this.resolveImageDigest = config.resolveImageDigest;
     this.pollIntervalMs = config.pollIntervalMs ?? 3000;
@@ -517,11 +524,28 @@ export class AzureSandboxApiClient implements SandboxApiClient {
   }
 
   async destroy(sandboxId: string): Promise<void> {
+    return this.trackRelease(sandboxId, () => this.destroyAndPoll(sandboxId));
+  }
+
+  private async trackRelease(sandboxId: string, operation: () => Promise<void>): Promise<void> {
+    this.assertExecutionAllowed?.(sandboxId);
+    this.disposalConflicts.set(sandboxId, (this.disposalConflicts.get(sandboxId) ?? 0) + 1);
+    try {
+      await operation();
+    } finally {
+      const remaining = (this.disposalConflicts.get(sandboxId) ?? 1) - 1;
+      if (remaining) this.disposalConflicts.set(sandboxId, remaining);
+      else this.disposalConflicts.delete(sandboxId);
+    }
+  }
+
+  private async destroyAndPoll(sandboxId: string): Promise<void> {
     this.wakeupJournal?.recovery.checkReleaseScope(sandboxId, this.wakeupKey(sandboxId));
     this.wakeupJournal?.assertReleasable(sandboxId);
     await this.requestData('DELETE', `${this.sandboxPath(sandboxId)}`, {
       okStatuses: [200, 202, 204, 404],
       beforeSend: () => {
+        this.assertExecutionAllowed?.(sandboxId);
         this.wakeupJournal?.recovery.checkReleaseScope(sandboxId, this.wakeupKey(sandboxId));
         this.assertReleaseAllowed?.(sandboxId);
         this.wakeupJournal?.assertReleasable(sandboxId);
@@ -684,6 +708,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
               }
             : {}),
           beforeSend: () => {
+            this.assertExecutionAllowed?.(sandboxId);
             options?.beforeSend?.();
             dispatchAttempted = true;
           },
@@ -903,6 +928,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       sandboxId,
     )}/exec/stream`;
     try {
+      this.assertExecutionAllowed?.(sandboxId);
       options?.beforeSend?.();
     } catch (error) {
       throw new ExecNotDispatchedError('before-start', error);
@@ -1004,6 +1030,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     const onOpen = () => {
       if (closed || failure || startSent) return;
       try {
+        this.assertExecutionAllowed?.(sandboxId);
         options?.beforeSend?.();
         if (identity) assertObservedOwner?.(identity);
       } catch (error) {
@@ -1102,6 +1129,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
           reconnect = null;
           if (failure || closed) return;
           try {
+            this.assertExecutionAllowed?.(sandboxId);
             options?.beforeSend?.();
             socket = connect();
             bindSocket(socket);
@@ -1449,6 +1477,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     const wsUrl = `${this.dataEndpoint.replace(/^https:/, 'wss:')}${this.sandboxPath(
       sandboxId,
     )}/exec/stream`;
+    this.assertExecutionAllowed?.(sandboxId);
     options.assertCurrent?.();
     const socket = this.webSocketFactory(wsUrl, { Authorization: `Bearer ${token.token}` });
 
@@ -1469,6 +1498,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
 
     socket.onopen = () => {
       try {
+        this.assertExecutionAllowed?.(sandboxId);
         options.assertCurrent?.();
       } catch (error) {
         closed = true;
@@ -1538,6 +1568,12 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       onError: (listener) => errorListeners.push(listener),
       write: (data) => {
         if (closed) return;
+        try {
+          this.assertExecutionAllowed?.(sandboxId);
+        } catch {
+          socket.close();
+          return;
+        }
         socket.send(JSON.stringify({ type: 'stdin', data: Buffer.from(data).toString('base64') }));
       },
       resize: (cols, rows) => {
@@ -1566,7 +1602,10 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       timeoutMs: options?.timeoutMs,
       singleAttempt: options?.singleAttempt,
       rejectRedirect: options?.rejectRedirect,
-      beforeSend: options?.beforeSend,
+      beforeSend: () => {
+        this.assertExecutionAllowed?.(sandboxId);
+        options?.beforeSend?.();
+      },
     });
   }
 
@@ -1674,12 +1713,17 @@ export class AzureSandboxApiClient implements SandboxApiClient {
   }
 
   async suspend(sandboxId: string, _mode: 'memory' | 'disk' = 'memory'): Promise<void> {
+    return this.trackRelease(sandboxId, () => this.suspendAndPoll(sandboxId));
+  }
+
+  private async suspendAndPoll(sandboxId: string): Promise<void> {
     const current = await this.getSandbox(sandboxId).catch(() => null);
     if (current && stoppedStates.has(current.state ?? '')) return;
     this.wakeupJournal?.assertReleasable(sandboxId);
     await this.requestData('POST', `${this.sandboxPath(sandboxId)}/stop`, {
       okStatuses: [200, 202, 204],
       beforeSend: () => {
+        this.assertExecutionAllowed?.(sandboxId);
         this.assertStopAllowed?.(sandboxId);
         this.wakeupJournal?.assertReleasable(sandboxId);
       },
@@ -1695,6 +1739,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
   private readonly ownedResumes = new Map<string, number>();
 
   async resume(sandboxId: string, options: ContainerStartOptions = {}): Promise<void> {
+    this.assertExecutionAllowed?.(sandboxId);
     // Ownership-specific callers must not inherit a different lifecycle's cancellation.
     // The durable claim, not this optimization, coalesces their actual mutations.
     if (options.assertCurrent) {
@@ -1901,7 +1946,60 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     return isExactSandboxNotFound(await readJsonOrEmpty(response));
   }
 
+  async dispatchDisposalDelete(
+    sandboxId: string,
+    validate: () => Promise<void>,
+    admit: () => void,
+  ): Promise<void> {
+    const url = withQuery(`${this.dataEndpoint}${this.sandboxPath(sandboxId)}`, {
+      'api-version': API_VERSION,
+    });
+    const token = await this.getAzureToken(DATA_SCOPE, 'data access token', 'AZURE_AUTH');
+    await validate();
+    this.wakeupJournal?.recovery.checkReleaseScope(sandboxId, this.wakeupKey(sandboxId));
+    this.assertReleaseAllowed?.(sandboxId);
+    this.wakeupJournal?.assertReleasable(sandboxId);
+    const headers = { Authorization: `Bearer ${token.token}` };
+    const signal = AbortSignal.timeout(15_000);
+    admit();
+    const status = this.injectedFetch
+      ? await this.injectedFetch(url, {
+          method: 'DELETE',
+          headers,
+          signal,
+          redirect: 'error',
+        }).then((response) => {
+          void response.body?.cancel().catch(() => {});
+          return response.status;
+        })
+      : await new Promise<number | undefined>((resolve, reject) => {
+          // A fresh native request has no redirects, response-based retry, or
+          // Fetch's HTTP 421 replay. Receipt observation owns all uncertainty.
+          const request = httpsRequest(
+            url,
+            { method: 'DELETE', headers, signal, agent: false },
+            (response) => {
+              resolve(response.statusCode);
+              response.destroy();
+            },
+          );
+          request.once('error', reject);
+          request.end();
+        });
+    if (status === undefined || ![200, 202, 204, 404].includes(status))
+      throw new AutopodError(
+        'Azure DELETE outcome is unconfirmed.',
+        'AZURE_DELETE_UNCONFIRMED',
+        502,
+      );
+  }
+
   async observeRestartSandbox(id: string, podId: string, signal: AbortSignal) {
+    const state = await this.observeDisposalSandbox(id, podId, signal);
+    return state === 'deleting' ? 'unknown' : state;
+  }
+
+  async observeDisposalSandbox(id: string, podId: string, signal: AbortSignal) {
     // Bypass getSandbox, readStatus and all accounting and wake observations.
     const response = await this.request(
       'data',
@@ -1930,13 +2028,16 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     )
       return 'unknown';
     if (state === 'Stopped' || state === 'Suspended') return 'stopped';
+    if (state === 'Deleting') return 'deleting';
     return state === 'Running' ? 'running' : 'unknown';
   }
 
   hasRestartMutation(podId: string, ids: string[]): boolean {
     return (
       this.creating.has(podId) ||
-      ids.some((id) => this.resumes.has(id) || this.ownedResumes.has(id))
+      ids.some(
+        (id) => this.resumes.has(id) || this.ownedResumes.has(id) || this.disposalConflicts.has(id),
+      )
     );
   }
 

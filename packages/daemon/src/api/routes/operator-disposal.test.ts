@@ -44,6 +44,27 @@ async function fixture() {
 const url = '/pods/exact-pod/operator-disposal';
 const input = { requestKey: 'request', expectedGeneration: 1, intent: 'kill' };
 const headers = { authorization: 'Bearer human-token' };
+it('keeps Azure preview and confirmation unavailable without the new daemon capabilities', async () => {
+  const { app, manager } = await fixture();
+  const confirm = { ...input, intent: 'azure-sandbox-kill', acknowledgeDataLoss: true };
+  const previewUrl = `${url}/azure-kill/preview`;
+  expect((await app.inject({ url: previewUrl })).statusCode).toBe(401);
+  expect((await app.inject({ url: previewUrl, headers })).statusCode).toBe(409);
+  expect((await app.inject({ method: 'POST', url, headers, payload: confirm })).statusCode).toBe(
+    400,
+  );
+  expect(
+    (
+      await app.inject({
+        method: 'POST',
+        url,
+        headers,
+        payload: { ...confirm, previewToken: '69bb9522-c724-435e-9447-3943524d41c5' },
+      })
+    ).statusCode,
+  ).toBe(409);
+  expect(manager.submitOperatorDisposal).not.toHaveBeenCalled();
+});
 it('requires authenticated operator rather than worker/app credentials', async () => {
   const { app, manager } = await fixture();
   for (const token of [undefined, 'pod-token', 'app-only']) {

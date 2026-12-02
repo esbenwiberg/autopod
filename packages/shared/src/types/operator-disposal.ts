@@ -4,28 +4,43 @@ export const operatorDisposalRequestSchema = z
   .strictObject({
     requestKey: z.string().regex(/^[a-zA-Z0-9-]{1,64}$/),
     expectedGeneration: z.number().int().nonnegative(),
-    intent: z.enum(['kill', 'delete']),
+    intent: z.enum(['kill', 'delete', 'azure-sandbox-kill']),
     acknowledgeDataLoss: z.literal(true).optional(),
+    previewToken: z.uuid().optional(),
   })
   .superRefine((r, ctx) => {
-    if (r.intent === 'delete' && !r.acknowledgeDataLoss)
+    if (r.intent !== 'kill' && !r.acknowledgeDataLoss)
       ctx.addIssue({
         code: 'custom',
         path: ['acknowledgeDataLoss'],
-        message: 'Delete permanently discards unpublished resources; acknowledge data loss.',
+        message: 'Acknowledge permanent data loss for this disposal.',
+      });
+    if ((r.intent === 'azure-sandbox-kill') !== Boolean(r.previewToken))
+      ctx.addIssue({
+        code: 'custom',
+        path: ['previewToken'],
+        message: 'Azure Kill requires a fresh exact preview.',
       });
   });
 export type OperatorDisposalRequest = z.infer<typeof operatorDisposalRequestSchema>;
+export interface AzureSandboxKillPreview {
+  intent: 'azure-sandbox-kill';
+  podId: string;
+  generation: number;
+  scope: string;
+  sandboxIds: string[];
+  previewToken: string;
+}
 export interface OperatorDisposalReceipt {
-  contract: 'operator-disposal-v1';
+  contract: 'operator-disposal-v1' | 'azure-sandbox-kill-v1';
   podId: string;
   generation: number;
   requestKey: string;
-  intent: 'kill' | 'delete';
+  intent: OperatorDisposalRequest['intent'];
   actor: { type: 'human'; userId: string };
   acceptedAt: string;
-  scope: 'exact-pod-unpublished-resources';
-  state: 'cleanup_pending' | 'stopped' | 'discarded';
+  scope: 'exact-pod-unpublished-resources' | 'azure-sandboxes-only';
+  state: 'cleanup_pending' | 'stopped' | 'discarded' | 'sandbox_deleted';
   /** No automatic physical cleanup support; not evidence of stop or absence. */
   cleanupBlocker?: 'sandbox_unsupported';
   diagnostics: string[];

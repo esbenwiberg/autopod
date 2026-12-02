@@ -48,6 +48,7 @@ export class SandboxTerminalReaper {
     const pod = this.deps.podRepo.getOrThrow(podId);
     if (
       pod.executionTarget !== 'sandbox' ||
+      pod.operatorDisposal?.intent === 'azure-sandbox-kill' ||
       !pod.containerId ||
       (pod.status !== 'complete' && pod.status !== 'killed')
     ) {
@@ -79,6 +80,7 @@ export class SandboxTerminalReaper {
     const beforeDelete = this.deps.podRepo.getOrThrow(pod.id);
     if (
       beforeDelete.lifecycleGeneration !== generation ||
+      beforeDelete.operatorDisposal?.intent === 'azure-sandbox-kill' ||
       beforeDelete.containerId !== containerId ||
       beforeDelete.executionTarget !== 'sandbox' ||
       beforeDelete.status !== status ||

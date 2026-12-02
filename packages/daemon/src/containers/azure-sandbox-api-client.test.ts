@@ -3311,6 +3311,68 @@ describe('AzureSandboxApiClient', () => {
     expect(requests.map((request) => request.init?.method)).toEqual(['GET', 'GET', 'GET', 'GET']);
   });
 
+  it('cross-checks exact disposal GETs against a fresh complete group inventory', async () => {
+    const id = '10000000-0000-0000-0000-000000000001';
+    const podId = 'inventory-held';
+    const { client, requests } = makeClient([
+      { status: 404, body: { title: 'SandboxNotFound', status: 404 } },
+      { status: 200, body: { value: [] } },
+    ]);
+    await expect(
+      new SandboxContainerManager(client, logger).observeSandboxDisposalSet(
+        podId,
+        [id],
+        AbortSignal.timeout(1000),
+      ),
+    ).resolves.toEqual({ inventory: [], exact: [{ id, state: 'absent' }] });
+    expect(
+      requests.map(({ url, init }) => [new URL(url).pathname.split('/').at(-1), init?.method]),
+    ).toEqual([
+      [id, 'GET'],
+      ['sandboxes', 'GET'],
+    ]);
+  });
+
+  it.each([
+    202, 404, 421, 429, 503,
+  ])('admits one exact DELETE and never retries HTTP %s', async (status) => {
+    const id = '10000000-0000-0000-0000-000000000001';
+    const { client, requests } = makeClient([{ status }]);
+    const validate = vi.fn(async () => {
+      expect(requests).toHaveLength(0);
+    });
+    const admit = vi.fn(() => {
+      expect(validate).toHaveBeenCalledTimes(1);
+      expect(requests).toHaveLength(0);
+    });
+    const call = client.dispatchDisposalDelete(id, validate, admit);
+    if (status === 202 || status === 404) await expect(call).resolves.toBeUndefined();
+    else await expect(call).rejects.toThrow('unconfirmed');
+    expect(admit).toHaveBeenCalledTimes(1);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.init).toMatchObject({ method: 'DELETE', redirect: 'error' });
+    expect(new URL(requests[0]!.url).pathname).toMatch(new RegExp(`/sandboxes/${id}$`));
+  });
+
+  it('refuses DELETE dispatch when the final live check or durable admission fails', async () => {
+    const { client, requests } = makeClient([]);
+    const validate = vi.fn(async () => {
+      throw new Error('ownership changed');
+    });
+    const admit = vi.fn(() => {
+      throw new Error('ownership already claimed');
+    });
+    const id = '10000000-0000-0000-0000-000000000001';
+    await expect(client.dispatchDisposalDelete(id, validate, admit)).rejects.toThrow(
+      'ownership changed',
+    );
+    expect(admit).not.toHaveBeenCalled();
+    await expect(client.dispatchDisposalDelete(id, async () => {}, admit)).rejects.toThrow(
+      'ownership already claimed',
+    );
+    expect(requests).toHaveLength(0);
+  });
+
   it('reads restart inventory and exact targets without recording lifecycle evidence', async () => {
     const id = '10000000-0000-0000-0000-000000000001';
     const podId = 'inventory-held';

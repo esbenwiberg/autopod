@@ -42,6 +42,16 @@ screen.
 
 ## Choose an outcome
 
+### Kill an Azure sandbox
+
+Choose **Kill…** on the pod and review the pod ID, generation, Azure namespace
+and sandbox IDs. Confirm only if you accept losing files and reports stored only
+in those sandboxes. History, host checkouts, stored artifacts, pushed branches
+and PRs remain available. **Needs attention** retains the pending receipt until
+Azure confirms deletion of every selected sandbox. Use **Check Azure deletion**
+to refresh the receipt without retrying deletion. Recovery and Suspend remain
+separate actions.
+
 ### Continue work
 
 Review separate controls for checks-only retries or validation repair, qualified

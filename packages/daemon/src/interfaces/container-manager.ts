@@ -229,6 +229,24 @@ export interface ContainerManager {
   /** Complete Azure group inventory; errors and partial lists must not prove absence. */
   listSandboxDisposalInventory?(): Promise<Array<{ id: string; labels: Record<string, string> }>>;
   observeSandboxDisposalAbsence?(sandboxId: string): Promise<boolean>;
+  observeSandboxDisposalSet?(
+    podId: string,
+    ids: string[],
+    signal: AbortSignal,
+  ): Promise<{
+    inventory: Array<{
+      id: string;
+      owner: string | null;
+      managedBy: string | null;
+      state: string | null;
+    }>;
+    exact: Array<{ id: string; state: 'running' | 'stopped' | 'absent' | 'deleting' | 'unknown' }>;
+  } | null>;
+  dispatchSandboxDisposalDelete?(
+    sandboxId: string,
+    validate: () => Promise<void>,
+    admit: () => void,
+  ): Promise<void>;
   /**
    * Stream the Docker-style tar archive of `containerPath` to `hostFile` (#644 prepared
    * dependency snapshots). Rejects, leaving a partial file for the caller to remove, when

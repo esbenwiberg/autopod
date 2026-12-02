@@ -305,11 +305,21 @@ export interface SandboxApiClient {
   resume(sandboxId: string, options?: ContainerStartOptions): Promise<void>;
   getStatus(sandboxId: string): Promise<SandboxStatus>;
   observeDisposalAbsence?(sandboxId: string): Promise<boolean>;
+  dispatchDisposalDelete?(
+    sandboxId: string,
+    validate: () => Promise<void>,
+    admit: () => void,
+  ): Promise<void>;
   observeRestartSandbox?(
     id: string,
     podId: string,
     signal: AbortSignal,
   ): Promise<'stopped' | 'absent' | 'running' | 'unknown'>;
+  observeDisposalSandbox?(
+    id: string,
+    podId: string,
+    signal: AbortSignal,
+  ): Promise<'stopped' | 'absent' | 'running' | 'deleting' | 'unknown'>;
   hasRestartMutation?(podId: string, ids: string[]): boolean;
   /** Configured provider namespace including endpoint, subscription, group and exact resource ID. */
   getResourceKey?(sandboxId: string): string;
