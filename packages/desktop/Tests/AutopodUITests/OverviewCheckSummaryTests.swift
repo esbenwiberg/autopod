@@ -111,6 +111,7 @@ import Testing
         let compact = viewport.name == "390x740" || (viewport.name == "1100x768" && scenario.validation)
         #expect(host.has("overview-panel-position") == compact)
         #expect(host.containsText(scenario.milestones ? "Milestone 3 / 3" : "No milestones reported"))
+        #expect(host.has("overview-milestone-plan") == scenario.milestones)
         #expect(host.containsText("Restore the original import path and cover it"))
         #expect(!host.has("overview-check-status"))
 
@@ -267,6 +268,101 @@ import Testing
         setActiveTime(nil)
         try await host.wait { host.containsText("Not recorded") }
         #expect(!host.containsText("53m"))
+    }
+
+    @Test(arguments: [388.0, 850.0])
+    func milestoneOpensPlanAndKeepsTheReportedPhaseSeparate(width: Double) async throws {
+        let fixture = try OverviewFixture(milestones: true, validation: false)
+        fixture.pod.plan = SessionPlan(
+            summary: "**Restore editor imports.**\n\nValidate both entry points.",
+            steps: ["Inspect `ImportController.swift`.", "Bring the original path back.", "Exercise the regression suite."]
+        )
+        let host = LaunchComposerHost(OverviewFixtureView(fixture: fixture), width: width, height: 750)
+        defer { host.close() }
+        try await host.wait { host.enabled("overview-milestone-plan") }
+        let milestone = try #require(host.accessibilityFrame("overview-milestone-plan"))
+        #expect(milestone.width > 180)  // The button includes the progress rail, not just its label.
+        try host.press("overview-milestone-plan")
+        try await host.wait { milestonePopover(in: host) != nil }
+        let popover = try #require(milestonePopover(in: host))
+        #expect(host.window.attachedSheet == nil)
+        #expect(host.containsText("Reported milestone", in: popover))
+        #expect(host.containsText(OverviewFixture.milestone.description, in: popover))
+        #expect(host.containsText("Restore editor imports.", in: popover))
+        #expect(!host.containsText("**Restore editor imports.**", in: popover))
+        #expect(host.containsText("ImportController.swift", in: popover))
+        #expect(host.containsText("Exercise the regression suite.", in: popover))
+        #expect(host.accessibilityFrame("overview-milestone-plan") == milestone)
+        if width == 850, let dir = ProcessInfo.processInfo.environment["AUTOPOD_OVERVIEW_RENDER_DIR"] {
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            let bitmap = try #require(popover.bitmapImageRepForCachingDisplay(in: popover.bounds))
+            popover.cacheDisplay(in: popover.bounds, to: bitmap)
+            try #require(bitmap.representation(using: .png, properties: [:]))
+                .write(to: URL(fileURLWithPath: "\(dir)/milestone-plan.png"))
+        }
+        try host.press("overview-close-milestone-plan", in: popover)
+        try await host.wait { milestonePopover(in: host) == nil }
+    }
+
+    @Test func milestonePreviewUpdatesWhenTheSamePodReportsAPlan() async throws {
+        let fixture = try OverviewFixture(milestones: true, validation: false)
+        let host = LaunchComposerHost(OverviewFixtureView(fixture: fixture), width: 850, height: 750)
+        defer { host.close() }
+        try await host.wait { host.enabled("overview-milestone-plan") }
+        try host.press("overview-milestone-plan")
+        try await host.wait {
+            milestonePopover(in: host).map { host.containsText("No plan reported yet.", in: $0) } ?? false
+        }
+        fixture.pod.plan = SessionPlan(summary: "", steps: ["Publish the local proof."])
+        try await host.wait {
+            milestonePopover(in: host).map { host.containsText("Publish the local proof.", in: $0) } ?? false
+        }
+
+        var otherPod = MockData.running
+        #expect(otherPod.id != fixture.pod.id)
+        otherPod.phase = OverviewFixture.milestone
+        otherPod.plan = nil
+        fixture.pod = otherPod
+        try await host.wait { milestonePopover(in: host) == nil && host.enabled("overview-milestone-plan") }
+        try host.press("overview-milestone-plan")
+        try await host.wait {
+            milestonePopover(in: host).map { host.containsText("No plan reported yet.", in: $0) } ?? false
+        }
+        fixture.pod.phase = nil
+        try await host.wait { milestonePopover(in: host) == nil && host.containsText("No milestones reported") }
+        #expect(!host.has("overview-milestone-plan"))
+    }
+
+    @Test func longMilestonePlanScrollsInABoundedPopoverFromTheExpandedSummary() async throws {
+        let fixture = try OverviewFixture(milestones: true, validation: false)
+        fixture.pod.plan = SessionPlan(summary: "", steps: (1...30).map { "Plan step \($0)" })
+        let host = LaunchComposerHost(OverviewFixtureView(fixture: fixture), width: 388, height: 150)
+        defer { host.close() }
+        try await host.wait { host.has("overview-open-panel") }
+        try host.press("overview-open-panel")
+        try await host.wait {
+            guard let sheet = host.window.attachedSheet?.contentView else { return false }
+            return !host.matches("overview-milestone-plan", in: sheet).isEmpty
+        }
+        let sheet = try #require(host.window.attachedSheet)
+        let content = try #require(sheet.contentView)
+        try host.press("overview-milestone-plan", in: content)
+        try await host.wait { milestonePopover(in: host, attachedTo: sheet) != nil }
+        let popover = try #require(milestonePopover(in: host, attachedTo: sheet))
+        func scrollViews(in view: NSView) -> [NSScrollView] {
+            (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap { scrollViews(in: $0) }
+        }
+        #expect(scrollViews(in: popover).contains {
+            $0.contentSize.height <= 340 && ($0.documentView?.frame.height ?? 0) > $0.contentSize.height
+        })
+        try host.press("overview-close-milestone-plan", in: popover)
+        try await host.wait { milestonePopover(in: host, attachedTo: sheet) == nil }
+    }
+
+    private func milestonePopover(in host: LaunchComposerHost, attachedTo window: NSWindow? = nil) -> NSView? {
+        (window ?? host.window).childWindows?.compactMap(\.contentView).first {
+            !host.matches("overview-close-milestone-plan", in: $0).isEmpty
+        }
     }
 
     @Test func failingFactsStayInLowerValidationDetailWithoutStoredHistory() async throws {
