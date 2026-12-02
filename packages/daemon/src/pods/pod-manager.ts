@@ -216,7 +216,9 @@ const execFileAsync = promisify(execFile);
 
 export type { AgentRunOutcome } from './agent-execution-contracts.js';
 
-export function createPodManager(deps: PodManagerDependencies): PodManager {
+export function createPodManager(
+  deps: PodManagerDependencies,
+): PodManager & { isHostedRestartIdle(podId: string): boolean } {
   const {
     podRepo,
     escalationRepo,
@@ -2092,6 +2094,7 @@ export function createPodManager(deps: PodManagerDependencies): PodManager {
           !attemptExtensionRuns.has(id) &&
           !mergePolling.isActive(id) &&
           !checkpointRecovery?.isActive(id) &&
+          !stalledWorkerRecovery?.isActive(id) &&
           !retainedFinalization?.isActive(id),
         eventBus,
       }),

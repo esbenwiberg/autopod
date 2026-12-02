@@ -228,14 +228,14 @@ start_gate_fixture() {
     wait "$fixture_pid" 2>/dev/null || true
     fixture_pid=""
   fi
-  rm -f "$fixture_db" "$fixture_socket"
+  rm -f "$fixture_db" "$fixture_socket" "$fixture_state.gets"
   printf 'idle\n' >"$fixture_state"
   python3 "$gate_fixture" seed "$fixture_db" "$mode"
   (
     cd /
     settings=(PATH="$PATH" DB_PATH="$fixture_db")
     if [ "$mode" = remote-host ]; then settings+=(DOCKER_HOST=tcp://remote.example:2376); fi
-    exec env -i "${settings[@]}" python3 "$gate_fixture" serve "$fixture_db" "$fixture_socket" "$fixture_state"
+    exec env -i "${settings[@]}" python3 "$gate_fixture" serve "$fixture_db" "$fixture_socket" "$fixture_state" "$mode"
   ) &
   fixture_pid=$!
   for ((i=0; i<100; i++)); do
@@ -334,6 +334,42 @@ grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
 refused_gate 'inventory-held: restart blocker outside approved held-pod scope' --force --force-only another-pod
 start_gate_fixture archived-ordinary
 refused_gate 'ordinary-archive: restart blocker outside approved held-pod scope' --force --force-only ordinary-archive
+
+# Compatible schema and an older daemon process without the observer stay blocking.
+start_gate_fixture azure-old
+refused_gate 'Restart blocker: inventory-held (review_required, sandbox)'
+[ ! -e "$fixture_state.gets" ]
+
+start_gate_fixture azure-eligible
+fixture_digest="$(sha256sum "$fixture_db" "$fixture_db-wal")"
+for observation in azure-omitted-stopped azure-exact-404; do
+  printf '%s\n' "$observation" >"$fixture_state"
+  reset_fixture
+  : >"$fixture_state.gets"
+  run_real_gate >"$tmp/real-gate-out" 2>&1 || { cat "$tmp/real-gate-out" >&2; exit 1; }
+  grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
+  [ "$(grep -cF '10000000-0000-0000-0000-000000000001' "$fixture_state.gets")" -eq 3 ]
+  [ "$(grep -cFx '2099-01-01T00:00:00.000Z 10000000-0000-0000-0000-000000000001' "$fixture_state.gets")" -eq 2 ]
+  [ "$(sha256sum "$fixture_db" "$fixture_db-wal")" = "$fixture_digest" ]
+done
+for observation in azure-extra azure-generic-404 azure-foreign azure-transitional azure-running \
+    azure-list-foreign azure-list-running azure-unavailable; do
+  printf '%s\n' "$observation" >"$fixture_state"
+  refused_gate 'Restart blocker: inventory-held (review_required, sandbox)'
+done
+printf 'azure-omitted-stopped\n' >"$fixture_state"
+DEPLOY_TEST_FINAL_DOCKER=azure-running refused_gate 'final gate refused before the release switch'
+printf 'azure-omitted-stopped\n' >"$fixture_state"
+DEPLOY_TEST_FINAL_DOCKER=azure-running refused_gate 'exact Azure execution is running' --force --force-only inventory-held
+printf 'azure-omitted-stopped\n' >"$fixture_state"
+DEPLOY_TEST_FINAL_DRAIN_CHANGED=1 refused_gate 'final gate refused before the release switch'
+for mode in azure-scope azure-fence azure-unbound azure-startup azure-worker azure-worker-admission azure-admission \
+    azure-open-validation azure-no-result azure-wake azure-extra-claim azure-foreign-claim; do
+  start_gate_fixture "$mode"
+  refused_gate 'Restart blocker: inventory-held (review_required, sandbox)'
+done
+start_gate_fixture azure-eligible
+DEPLOY_TEST_FINAL_DOCKER=azure-db-drift refused_gate 'database changed during qualification'
 echo 'Disposal-fenced restart safety checks passed.'
 
 # The release switch and restart can succeed while the proxy serves an error.

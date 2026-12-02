@@ -84,6 +84,9 @@ export function createPodManagerFacade(captured: PodFacadeOwners) {
     terminationReconciliation,
   } = captured;
   return {
+    isHostedRestartIdle(podId: string): boolean {
+      return captured.operatorDisposal.isRestartIdle(podId);
+    },
     submitOperatorDisposal(
       podId: string,
       request: import('@autopod/shared').OperatorDisposalRequest,

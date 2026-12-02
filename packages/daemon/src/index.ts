@@ -1691,6 +1691,26 @@ try {
   process.exit(1);
 }
 
+const hostedSandboxManager = sandboxContainerManager;
+const hostedRestartObserver =
+  !candidate &&
+  hostedSandboxManager &&
+  process.platform === 'linux' &&
+  process.env.AUTOPOD_HOSTED_RESTART_AZURE === '1'
+    ? await import('./pods/hosted-restart-observer.js')
+        .then(({ startHostedRestartObserver }) =>
+          startHostedRestartObserver(DB_PATH, db, hostedSandboxManager, (id) => {
+            podRepo.assertFailureCloseoutSettled(id);
+            podRepo.validationExecutions?.assertTaskSettled(id);
+            return podManager.isHostedRestartIdle(id);
+          }),
+        )
+        .catch(() => {
+          logger.warn('Hosted Azure restart observer unavailable');
+          return undefined;
+        })
+    : undefined;
+
 // Explicit owner-only one-shot. No HTTP trigger, profile workflow, startup retry or live DB fixture rows.
 if (process.env.AUTOPOD_REPOFIT_WAVE_CANARY === '1') {
   void (async () => {
@@ -1856,6 +1876,7 @@ async function shutdown(signal: string) {
   daemonRun.markStopRequested();
 
   // Stop accepting new requests
+  hostedRestartObserver?.close();
   await app.close();
 
   // Stop notifications, quality recorder, memory recorder, issue watcher, and screenshot retention

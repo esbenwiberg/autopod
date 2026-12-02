@@ -49,6 +49,7 @@ import {
   SANDBOX_OUTPUT_INVENTORY,
 } from '../managed/output-extraction.js';
 import { assertDeliveryCleanupResourceAvailable } from '../pods/delivery-cleanup-holds.js';
+import { assertNoOperatorDisposal } from '../pods/operator-disposal-repository.js';
 import {
   assertFinalizationResourceAvailable,
   ownsRetainedFinalizationStop,
@@ -346,8 +347,17 @@ export class SandboxContainerManager implements ContainerManager {
         registryCredentials: config.registryCredentials,
         resolveImageDigest: config.resolveImageDigest,
         wakeupJournal: options.wakeupJournal,
+        assertCreateAllowed: (podId) => {
+          if (db) assertNoOperatorDisposal(db, podId);
+        },
         assertWakeAllowed: (id) => {
-          if (options.managedDatabase) assertValidationResourceSettled(options.managedDatabase, id);
+          if (!db) return;
+          assertValidationResourceSettled(db, id);
+          const owners = db
+            .prepare(`SELECT id FROM pods WHERE execution_target='sandbox' AND container_id=?
+              UNION SELECT pod_id AS id FROM sandbox_compute_cost WHERE resource_key=?`)
+            .all(id, JSON.stringify([client.executionResourceScope, id])) as { id: string }[];
+          for (const owner of owners) assertNoOperatorDisposal(db, owner.id);
         },
         assertStopAllowed: (id) => {
           if (options.managedDatabase)
@@ -691,6 +701,36 @@ for root in sys.argv[1:]:
   async listSandboxDisposalInventory(): Promise<SandboxDescriptor[]> {
     if (!this.client.listSandboxes) throw new Error('Sandbox inventory unavailable');
     return this.client.listSandboxes({ requireComplete: true });
+  }
+
+  async observeHostedRestart(podId: string, ids: string[], signal: AbortSignal) {
+    const client = this.client;
+    const observe = client.observeRestartSandbox?.bind(client);
+    if (!client.listSandboxes || !observe || !client.hasRestartMutation) return null;
+    if (client.hasRestartMutation(podId, ids)) return null;
+    const inventory = await client.listSandboxes({ requireComplete: true, signal });
+    if (inventory.length > 4096) return null;
+    const exact: Array<{ id: string; state: Awaited<ReturnType<typeof observe>> }> = [];
+    for (let offset = 0; offset < ids.length; offset += 4) {
+      exact.push(
+        ...(await Promise.all(
+          ids.slice(offset, offset + 4).map(async (id) => {
+            return { id, state: await observe(id, podId, signal) };
+          }),
+        )),
+      );
+    }
+    signal.throwIfAborted();
+    if (client.hasRestartMutation(podId, ids)) return null;
+    return {
+      inventory: inventory.map(({ id, labels, state }) => ({
+        id,
+        owner: labels.podId ?? null,
+        managedBy: labels.managedBy ?? null,
+        state: state ?? null,
+      })),
+      exact,
+    };
   }
 
   /** Enumerate the configured group for the orphan reaper. */

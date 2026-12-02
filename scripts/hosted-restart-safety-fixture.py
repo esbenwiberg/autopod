@@ -2,16 +2,104 @@
 
 from http.server import BaseHTTPRequestHandler
 import json
+import os
 from pathlib import Path
 import socketserver
 import sqlite3
 import sys
+from threading import Thread
 
 
 ENGINE = "fixture-engine"
 NOW = "2026-01-01T00:00:00.000Z"
 EXPIRY = "2099-01-01T00:00:00.000Z"
 PODS = {"inventory-held": "a" * 64, "legacy-replaced-one": "b" * 64, "legacy-replaced-two": "c" * 64}
+AZURE_CURRENT = "10000000-0000-0000-0000-000000000001"
+AZURE_PRIOR = "10000000-0000-0000-0000-000000000002"
+AZURE_EXTRA = "10000000-0000-0000-0000-000000000003"
+
+
+def compact(value):
+    return json.dumps(value, separators=(",", ":"))
+
+
+AZURE_SCOPE = compact(["https://example.invalid", "subscription", "resource", "sandbox-group"])
+
+
+def seed_azure(db, mode, pid, path):
+    task, execution = "task:" + pid, "execution:" + pid
+    generation, request_key = 2, "kill"
+    scope = AZURE_SCOPE if mode != "azure-scope" else AZURE_SCOPE.replace("sandbox-group", "other-group")
+    db.execute("""INSERT INTO pods(id,profile_name,task,model,branch,user_id,status,
+        container_id,worktree_path,execution_target,lifecycle_generation,profile_snapshot)
+        VALUES (?,'fixture','synthetic work','fixture-model','fixture-branch','fixture-user',
+        'review_required',?,?,'sandbox',?,'{"name":"fixture","executionTarget":"sandbox","testPipeline":null}')""",
+               (pid, AZURE_CURRENT, path, generation))
+    db.execute("INSERT INTO logical_tasks VALUES (?,?,?)", (task, pid, NOW))
+    db.execute("INSERT INTO task_executions VALUES (?,?,?,NULL,?)", (pid, execution, task, NOW))
+    request = {"requestKey": request_key, "expectedGeneration": generation, "intent": "kill"}
+    subject = {"id": pid, "status": "review_required", "lifecycle_generation": generation,
+               "container_id": AZURE_CURRENT, "execution_target": "sandbox", "worktree_path": path,
+               "branch": "fixture-branch", "scope": "exact-pod-unpublished-resources"}
+    if mode == "azure-fence":
+        subject["lifecycle_generation"] -= 1
+    db.execute("INSERT INTO operator_disposal_intents VALUES (?,?,?,?,?,?,?,?)",
+               (pid, request_key, generation, task, compact(request),
+                '{"type":"human","userId":"fixture-operator"}', compact(subject), NOW))
+    db.execute("""INSERT INTO operator_disposal_events(pod_id, request_key, kind, evidence, recorded_at)
+        VALUES (?,?,'sandbox-execution-closed',?,?)""",
+               (pid, request_key, compact({"proof": "azure-sandboxes-absent", "scope": scope,
+                                           "sandboxIds": [AZURE_CURRENT, AZURE_PRIOR]}), NOW))
+
+    def admission(admission_id, stage, attempt_generation, outcome="pass"):
+        db.execute("""INSERT INTO task_retry_attempts
+            (id,task_id,pod_id,execution_id,generation,stage,identity,binding_hash,
+             admitted_at,not_before,started_at,ended_at,outcome)
+            VALUES (?,?,?,?,?,?,'{}','binding',?,?,?,?,?)""",
+                   (admission_id, task, pid, execution, attempt_generation, stage,
+                    NOW, NOW, NOW, NOW if outcome else None, outcome))
+
+    for sid, attempt_generation in ((AZURE_CURRENT, 2), (AZURE_PRIOR, 1)):
+        if mode != "azure-unbound" or sid != AZURE_PRIOR:
+            db.execute("INSERT INTO sandbox_compute_cost VALUES (?,?,?,'{}',0)",
+                       (compact([scope, sid]), sid, pid))
+        admission("startup-" + str(attempt_generation), "sandbox_startup", attempt_generation,
+                  "unknown" if mode == "azure-startup" and attempt_generation == 2 else "pass")
+        marker = "allocation-" + str(attempt_generation)
+        db.execute("""INSERT INTO retained_allocation_attempts
+            (id,version,task_id,execution_id,pod_id,generation,role,locator)
+            VALUES (?,1,?,?,?,?,'unsupported','provisioning')""",
+                   (marker, task, execution, pid, attempt_generation))
+        db.execute("INSERT INTO retained_allocation_facts VALUES (?,'unverified',?)",
+                   (marker, '{"detail":"unsupported-provisioning-topology"}'))
+    if mode == "azure-extra-claim":
+        db.execute("INSERT INTO sandbox_compute_cost VALUES (?,?,?,'{}',0)",
+                   (compact([scope, AZURE_EXTRA]), AZURE_EXTRA, pid))
+    if mode == "azure-foreign-claim":
+        db.execute("INSERT INTO sandbox_compute_cost VALUES (?,?,?,'{}',0)",
+                   (compact([scope.replace("sandbox-group", "foreign-group"), AZURE_PRIOR]),
+                    AZURE_PRIOR, "foreign-owner"))
+    db.execute("""INSERT INTO task_agent_runs(id,pod_id,generation,cycle,binding,started_at,ended_at,outcome)
+        VALUES ('azure-run',?,1,1,?,?,?,'failed')""",
+               (pid, compact({"resource": {"executionTarget": "sandbox", "containerId": AZURE_PRIOR}}),
+                NOW, None if mode == "azure-worker" else NOW))
+    if mode != "azure-worker-admission":
+        admission("azure-run", "worker", 1, "nonretryable")
+    if mode != "azure-admission":
+        admission("azure-validation", "validation", 1, None if mode == "azure-open-validation" else "pass")
+    dispatch = {"podId": pid, "taskId": task, "generation": 1, "cycle": 1,
+                "admissionId": "azure-validation", "executionTarget": "sandbox", "worktreePath": path,
+                "containerId": AZURE_PRIOR, "resourceScope": scope}
+    db.execute("INSERT INTO validation_dispatches VALUES ('azure-dispatch',?,?,1,1,'azure-validation',?,?)",
+               (pid, task, compact(dispatch), NOW))
+    if mode != "azure-no-result":
+        db.execute("INSERT INTO validation_dispatch_results VALUES ('azure-dispatch','fixture',?)",
+                   (compact({"podId": pid, "overall": "pass", "timestamp": NOW}),))
+    if mode == "azure-wake":
+        resource = compact([scope, AZURE_CURRENT])
+        db.execute("INSERT INTO sandbox_wakeup_baselines VALUES (?,?,?)", (resource, AZURE_CURRENT, NOW))
+        db.execute("""INSERT INTO sandbox_wakeup_intents(id,resource_key,sandbox_id,pod_id,started_at)
+            VALUES ('wake',?,?,?,?)""", (resource, AZURE_CURRENT, pid, NOW))
 
 
 def seed(database, mode):
@@ -47,6 +135,9 @@ def seed(database, mode):
         for index, (pid, cid) in enumerate(PODS.items()):
             task, generation = "task:" + pid, 1
             path = "/example/worktrees/" + pid
+            if mode.startswith("azure-") and index == 0:
+                seed_azure(db, mode, pid, path)
+                continue
             target = "sandbox" if mode == "sandbox" and index == 0 else "local"
             db.execute("""INSERT INTO pods(id,profile_name,task,model,branch,user_id,status,
                 container_id,worktree_path,execution_target,profile_snapshot,require_sidecars)
@@ -112,7 +203,7 @@ def seed(database, mode):
             db.execute("INSERT INTO action_audit(pod_id,action_name) VALUES ('inventory-held','ado_run_test_pipeline')")
 
 
-def serve(database, socket_path, state_path):
+def serve(database, socket_path, state_path, mode):
     # Stand in for MainPID with a real open DB descriptor. The production gate
     # still reads /proc and verifies that the socket and DB belong to this host.
     with sqlite3.connect(database) as db:
@@ -163,6 +254,57 @@ def serve(database, socket_path, state_path):
                 self.end_headers()
                 self.wfile.write(encoded)
 
+        if mode.startswith("azure-") and mode != "azure-old":
+            directory = Path(database).parent / ".hosted-restart"
+            directory.mkdir(mode=0o700, exist_ok=True)
+            address = directory / (str(os.getpid()) + ".sock")
+
+            class Observer(socketserver.StreamRequestHandler):
+                def handle(self):
+                    raw = self.rfile.readline(8192)
+                    if not raw:
+                        return
+                    request = json.loads(raw)
+                    state = Path(state_path).read_text().strip()
+                    if request["scope"] != AZURE_SCOPE:
+                        self.wfile.write(b"null\n")
+                        return
+                    assert request["podId"] == "inventory-held" and request["generation"] == 2
+                    assert request["drain"] in ("", EXPIRY)
+                    assert request["ids"] == [AZURE_CURRENT, AZURE_PRIOR]
+                    # The group list omits the current sandbox even with HTTP 200
+                    # and no continuation. Exact results model the real observer wire.
+                    def sandbox(sid):
+                        return {"id": sid, "owner": "inventory-held", "managedBy": "autopod", "state": "Stopped"}
+
+                    inventory = [sandbox(AZURE_PRIOR)]
+                    if state == "azure-extra":
+                        inventory.append(sandbox(AZURE_EXTRA))
+                    if state == "azure-list-foreign":
+                        inventory[0]["owner"] = "foreign-owner"
+                    if state == "azure-list-running":
+                        inventory[0]["state"] = "Running"
+                    if state == "azure-unavailable":
+                        self.wfile.write(b"null\n")
+                        return
+                    if state == "azure-db-drift":
+                        with sqlite3.connect(database) as writer:
+                            writer.execute("""INSERT INTO task_agent_runs
+                                (id,pod_id,generation,cycle,binding,started_at)
+                                VALUES ('late-run','inventory-held',2,1,'{}',?)""", (NOW,))
+                    current = {"azure-exact-404": "absent", "azure-generic-404": "unknown",
+                               "azure-running": "running", "azure-transitional": "unknown",
+                               "azure-foreign": "unknown"}.get(state, "stopped")
+                    with Path(state_path + ".gets").open("a") as log:
+                        for sid in request["ids"]:
+                            print(request["drain"] or "preflight", sid, file=log)
+                    evidence = {"version": 1, "inventory": inventory,
+                                "exact": [{"id": AZURE_CURRENT, "state": current},
+                                          {"id": AZURE_PRIOR, "state": "stopped"}]}
+                    self.wfile.write(compact(evidence).encode() + b"\n")
+
+            observer = socketserver.UnixStreamServer(str(address), Observer)
+            Thread(target=observer.serve_forever, daemon=True).start()
         with socketserver.UnixStreamServer(socket_path, Handler) as server:
             server.serve_forever()
 
