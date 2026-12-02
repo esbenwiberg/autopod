@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
+import { deferred } from '../test-utils/resource-helpers.js';
 import { structuredFindingSourceId } from './finding-fingerprint.js';
 import { createFrozenReviewPacket, runReviewBatch } from './review-batch-runner.js';
 import { CodexReviewError } from './review-codex-runner.js';
+import { ReviewerBudgetAdmissionError } from './reviewer-budget-admission.js';
 
 const packet = () =>
   createFrozenReviewPacket({
@@ -122,6 +124,88 @@ describe('runReviewBatch', () => {
     });
 
     expect(started.slice(0, 3).some((label) => label.includes('tests_integration'))).toBe(true);
+  });
+
+  it('lets an in-flight axis settle but fences axes queued or awaiting HEAD after refusal', async () => {
+    const active = deferred<{
+      stdout: string;
+      tokenUsage: { inputTokens: number; outputTokens: number };
+    }>();
+    const pendingReservation = deferred<never>();
+    const blockedHeadCheck = deferred<string>();
+    const bothInvoked = deferred();
+    const refusalObserved = deferred();
+    const refusal = new ReviewerBudgetAdmissionError('reviewer', 80_000, 87_472);
+    const execute = vi.fn(async (_prompt: string, label: string) => {
+      if (label.endsWith('tests_integration-1')) return active.promise;
+      if (label.endsWith('contract_completeness-1')) {
+        bothInvoked.resolve();
+        return pendingReservation.promise;
+      }
+      throw new Error('Reviewer called after the budget refusal');
+    });
+    const synthesize = vi.fn();
+    const onBudgetRefused = vi.fn(() => refusalObserved.resolve());
+    const onProgress = vi.fn();
+    let sourceReads = 0;
+    const pending = runReviewBatch({
+      packet: packet(),
+      model: 'test',
+      execute,
+      synthesize,
+      onBudgetRefused,
+      onProgress,
+      readHead: async () => (++sourceReads === 3 ? blockedHeadCheck.promise : 'abc'),
+    });
+    await bothInvoked.promise;
+    pendingReservation.reject(refusal);
+    await refusalObserved.promise;
+    blockedHeadCheck.resolve('abc');
+    active.resolve({ stdout: response, tokenUsage: { inputTokens: 11, outputTokens: 3 } });
+    const batch = await pending;
+
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(synthesize).not.toHaveBeenCalled();
+    expect(onBudgetRefused).toHaveBeenCalledExactlyOnceWith(
+      refusal,
+      'contract_completeness axis (attempt 1)',
+    );
+    expect(batch.tokenUsage).toMatchObject({ inputTokens: 11, outputTokens: 3 });
+    expect(batch.accepted).toEqual([
+      expect.objectContaining({ claim: 'missing authorization', axis: 'tests_integration' }),
+    ]);
+    expect(batch.axes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ axis: 'tests_integration', status: 'completed', attempts: 1 }),
+        expect.objectContaining({
+          axis: 'contract_completeness',
+          status: 'unavailable',
+          attempts: 1,
+          failure: {
+            kind: 'runner-failed',
+            code: refusal.code,
+            message: refusal.message,
+            retryable: false,
+          },
+        }),
+      ]),
+    );
+    for (const axis of [
+      'lifecycle_reliability',
+      'security_authority',
+      'persistence_reproducibility',
+    ]) {
+      expect(batch.axes.find((run) => run.axis === axis)).toMatchObject({
+        status: 'unavailable',
+        attempts: 0,
+      });
+      expect(onProgress).toHaveBeenCalledWith(
+        expect.objectContaining({ axis, attempt: 0, status: 'skipped' }),
+      );
+      expect(onProgress).not.toHaveBeenCalledWith(
+        expect.objectContaining({ axis, status: 'started' }),
+      );
+    }
   });
 
   it('retries one failed axis and fails closed when it remains unavailable', async () => {

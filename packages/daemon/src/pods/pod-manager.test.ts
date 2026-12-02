@@ -45,6 +45,10 @@ import {
 } from '../test-utils/mock-helpers.js';
 import { seedCheckedValidationSource } from '../test-utils/validation-source-helpers.js';
 import { runToolUseReview } from '../validation/review-tool-runner.js';
+import {
+  councilBudgetRefusal,
+  ReviewerBudgetAdmissionError,
+} from '../validation/reviewer-budget-admission.js';
 import { createNudgeRepository } from './nudge-repository.js';
 import { createSessionBridge } from './pod-bridge-impl.js';
 import { createReworkRequestRepository } from './rework-request-repository.js';
@@ -18514,6 +18518,83 @@ describe('PodManager', () => {
         candidateFindingIds: ['review:stale-finding'],
         confirmedFindingIds: [],
       });
+    });
+
+    it('preserves primary findings when the independent retry-finding council reaches a cap', async () => {
+      const ctx = createTestContext();
+      try {
+        const manager = createPodManager(ctx.deps);
+        const pod = manager.createSession(
+          { profileName: 'test-profile', task: 'Preserve the reviewed findings' },
+          'user-1',
+        );
+        const issue = 'A previously recorded finding';
+        const semanticId = 'review:earlier-finding';
+        ctx.validationRepo.insert(
+          pod.id,
+          1,
+          makeCouncilReviewFailure(pod.id, 1, 'prior-batch', issue, semanticId, true),
+        );
+        ctx.podRepo.update(pod.id, {
+          status: 'running',
+          containerId: 'ctr-1',
+          worktreePath: '/tmp/worktree/abc',
+          validationAttempts: 1,
+        });
+        const primary = makeCouncilReviewFailure(
+          pod.id,
+          2,
+          'current-batch',
+          issue,
+          semanticId,
+          true,
+        );
+        primary.reviewTokenUsage = { inputTokens: 10, outputTokens: 4 };
+        const refusal = new ReviewerBudgetAdmissionError('reviewer', 80_000, 87_472);
+        const message = councilBudgetRefusal('synthesis (attempt 1)', refusal);
+        vi.mocked(ctx.validationEngine.validate)
+          .mockResolvedValueOnce(primary)
+          .mockImplementationOnce(async (_config, _progress, _signal, callbacks) => {
+            callbacks?.onReviewerBudgetRefused?.(refusal);
+            return makeValidationResult({
+              podId: pod.id,
+              attempt: 2,
+              overall: 'fail',
+              taskReview: null,
+              reviewSkipKind: 'review-failed',
+              reviewSkipReason: message,
+              infrastructureFailure: {
+                phase: 'review',
+                code: 'REVIEW_UNAVAILABLE',
+                message,
+                retryable: false,
+              },
+              reviewTokenUsage: { inputTokens: 7, outputTokens: 3 },
+            });
+          });
+        await manager.triggerValidation(pod.id);
+        const parked = manager.getSession(pod.id);
+        expect(parked.status).toBe('review_required');
+        expect(parked.pendingEscalation).toBeNull();
+        expect(parked.lastValidationResult).toMatchObject({
+          overall: 'fail',
+          taskReview: primary.taskReview,
+          reviewSkipReason: message,
+          reviewTokenUsage: { inputTokens: 17, outputTokens: 7 },
+          infrastructureFailure: {
+            phase: 'review',
+            code: 'REVIEW_UNAVAILABLE',
+            message,
+            retryable: false,
+          },
+        });
+        expect(ctx.validationRepo.getLatest(pod.id)?.result).toEqual(parked.lastValidationResult);
+        expect(ctx.validationEngine.validate).toHaveBeenCalledTimes(2);
+        expect(ctx.runtime.resume).not.toHaveBeenCalled();
+        expect(ctx.worktreeManager.pushBranch).not.toHaveBeenCalled();
+      } finally {
+        ctx.db.close();
+      }
     });
 
     it('escalates only recurring findings independently confirmed by deep review', async () => {

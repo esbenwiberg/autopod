@@ -21,6 +21,7 @@ import {
   reviewSynthesisOutputContract,
 } from './review-structured-output.js';
 import { parseSynthesis, reviewSynthesisPrompt } from './review-synthesizer.js';
+import { ReviewerBudgetAdmissionError } from './reviewer-budget-admission.js';
 
 export const REVIEW_AXES: ReviewAxis[] = [
   'contract_completeness',
@@ -80,11 +81,13 @@ export interface ReviewBatchRunnerOptions {
     stage: 'axes' | 'synthesis';
     axis?: ReviewAxis;
     attempt: number;
-    status: 'started' | 'completed' | 'unavailable';
+    status: 'started' | 'completed' | 'unavailable' | 'skipped';
     elapsedMs: number;
     durationMs?: number;
     failureKind?: ReviewFailure['kind'];
   }) => void;
+  /** First actual reservation refusal in this batch (not the subsequently skipped calls). */
+  onBudgetRefused?: (error: ReviewerBudgetAdmissionError, operation: string) => void;
   /** Read HEAD immediately before each call; prevents a batch from mixing commits. */
   readHead?: () => Promise<string>;
 }
@@ -141,6 +144,8 @@ function parseCandidates(
 }
 
 function failureFor(error: unknown): ReviewFailure {
+  if (error instanceof ReviewerBudgetAdmissionError)
+    return { kind: 'runner-failed', code: error.code, message: error.message, retryable: false };
   if (error instanceof ReviewStructuredOutputError)
     return {
       kind: 'invalid-response',
@@ -241,7 +246,7 @@ function usage(usages: Array<TaskReviewResult['tokenUsage']>): TaskReviewResult[
   };
 }
 
-/** Runs exactly five isolated reviews, at most three at a time, retrying each unavailable axis once. */
+/** Runs the five required axes, with one retry for transient failures unless admission was refused. */
 export async function runReviewBatch(
   options: ReviewBatchRunnerOptions,
 ): Promise<ReviewBatchResult> {
@@ -252,15 +257,61 @@ export async function runReviewBatch(
   const deadline = started + (options.timeoutMs ?? 300_000);
   const remaining = () => Math.max(0, deadline - Date.now());
   let next = 0;
+  let budgetRefused = false;
+  function recordBudgetRefusal(error: unknown, operation: string): void {
+    if (!budgetRefused && error instanceof ReviewerBudgetAdmissionError) {
+      budgetRefused = true;
+      options.onBudgetRefused?.(error, operation);
+    }
+  }
   const worker = async () => {
     while (next < REVIEW_EXECUTION_ORDER.length) {
       const axis = REVIEW_EXECUTION_ORDER[next++];
-      let lastError: string | undefined;
+      if (!axis) break;
       let failure: ReviewFailure | undefined;
       const axisStarted = Date.now();
+      const unavailable = (attempt: number, skipped = false) => {
+        const durationMs = Date.now() - axisStarted;
+        runs.push({
+          axis,
+          status: 'unavailable',
+          attempts: attempt,
+          durationMs,
+          error: failure?.message ?? 'Not attempted after another reviewer reservation was refused',
+          ...(failure && { failure }),
+        });
+        options.onProgress?.({
+          stage: 'axes',
+          axis,
+          attempt,
+          status: skipped ? 'skipped' : 'unavailable',
+          elapsedMs: Date.now() - started,
+          durationMs,
+          failureKind: failure?.kind,
+        });
+      };
       for (let attempt = 1; attempt <= 2; attempt++) {
+        let invoked = false;
         try {
+          if (budgetRefused) {
+            unavailable(attempt - 1, attempt === 1);
+            break;
+          }
           if (remaining() <= 0) throw new Error('frozen review council deadline exceeded');
+          if (options.readHead) {
+            const head = await options.readHead();
+            // Another axis may have been refused while this one awaited HEAD.
+            if (budgetRefused) {
+              unavailable(attempt - 1, attempt === 1);
+              break;
+            }
+            if (head !== options.packet.reviewedHead)
+              throw new Error('reviewed HEAD changed during frozen batch');
+          }
+          // Head validation can itself consume wall-clock budget. Recompute
+          // immediately before the remotely timed reviewer call.
+          const timeoutMs = remaining();
+          if (timeoutMs <= 0) throw new Error('frozen review council deadline exceeded');
           options.onProgress?.({
             stage: 'axes',
             axis,
@@ -268,12 +319,7 @@ export async function runReviewBatch(
             status: 'started',
             elapsedMs: Date.now() - started,
           });
-          if (options.readHead && (await options.readHead()) !== options.packet.reviewedHead)
-            throw new Error('reviewed HEAD changed during frozen batch');
-          // Head validation can itself consume wall-clock budget. Recompute
-          // immediately before the remotely timed reviewer call.
-          const timeoutMs = remaining();
-          if (timeoutMs <= 0) throw new Error('frozen review council deadline exceeded');
+          invoked = true;
           const result = await options.execute(
             axisPrompt(
               options.packet,
@@ -302,31 +348,15 @@ export async function runReviewBatch(
             elapsedMs: Date.now() - started,
             durationMs: Date.now() - axisStarted,
           });
-          lastError = undefined;
           break;
         } catch (error) {
+          recordBudgetRefusal(error, `${axis} axis (attempt ${attempt})`);
           failure = failureFor(error);
-          lastError = failure.message;
-          if (attempt === 2 || !failure.retryable)
-            runs.push({
-              axis,
-              status: 'unavailable',
-              attempts: attempt,
-              durationMs: Date.now() - axisStarted,
-              error: lastError,
-              failure,
-            });
-          if (attempt === 2 || !failure.retryable)
-            options.onProgress?.({
-              stage: 'axes',
-              axis,
-              attempt,
-              status: 'unavailable',
-              elapsedMs: Date.now() - started,
-              durationMs: Date.now() - axisStarted,
-              failureKind: failure.kind,
-            });
-          if (!failure.retryable) break;
+          if (attempt === 2 || !failure.retryable || budgetRefused) {
+            if (budgetRefused && !invoked) unavailable(attempt - 1, attempt === 1);
+            else unavailable(attempt);
+            break;
+          }
         }
       }
     }
@@ -387,9 +417,10 @@ export async function runReviewBatch(
           });
           break;
         } catch (error) {
+          recordBudgetRefusal(error, `synthesis (attempt ${attempt})`);
           const failure = failureFor(error);
           synthesisHeadChanged ||= failure.kind === 'head-changed';
-          synthesisInvalid ||= !synthesisHeadChanged;
+          synthesisInvalid ||= !synthesisHeadChanged && !budgetRefused;
           if (attempt === 2 || synthesisHeadChanged || !failure.retryable) {
             options.onProgress?.({
               stage: 'synthesis',
@@ -404,6 +435,7 @@ export async function runReviewBatch(
       }
     } else synthesisInvalid = true;
   }
+  if (budgetRefused) synthesis = 'unavailable';
   const canonicalAccepted = dedupe(
     synthesized.accepted.filter((finding) => !('source' in finding)),
   );
@@ -418,7 +450,10 @@ export async function runReviewBatch(
   if (runs.some((run) => run.status === 'unavailable'))
     degradationReasons.push('REQUIRED_AXIS_UNAVAILABLE');
   if (synthesis !== 'model')
-    degradationReasons.push(synthesisInvalid ? 'SYNTHESIS_INVALID' : 'SYNTHESIS_UNAVAILABLE');
+    degradationReasons.push(
+      synthesisInvalid && !budgetRefused ? 'SYNTHESIS_INVALID' : 'SYNTHESIS_UNAVAILABLE',
+    );
+  if (budgetRefused) degradationReasons.push('REVIEWER_BUDGET_EXHAUSTED');
   if (synthesisHeadChanged) degradationReasons.push('REVIEWED_HEAD_CHANGED');
   if (options.packet.initialFindings.some((finding) => !canonicalInitialIds.has(finding.id)))
     degradationReasons.push('INITIAL_FINDING_UNMATCHED');
@@ -438,7 +473,7 @@ export async function runReviewBatch(
     merged: synthesized.merged,
     synthesis,
     durationMs: Date.now() - started,
-    infrastructureUnavailable: runs.some((r) => r.status === 'unavailable'),
+    infrastructureUnavailable: budgetRefused || runs.some((r) => r.status === 'unavailable'),
     quality,
     ...(degradationReasons.length ? { degradationReasons } : {}),
     tokenUsage: usage(tokenUsage),

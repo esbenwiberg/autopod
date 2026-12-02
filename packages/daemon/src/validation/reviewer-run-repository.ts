@@ -3,6 +3,7 @@ import { budgetCountedTaskTokens } from '@autopod/shared';
 import type Database from 'better-sqlite3';
 import { configurationError } from '../configuration/configuration-store.js';
 import type { CodexReviewTokenUsage } from './review-codex-runner.js';
+import { ReviewerBudgetAdmissionError } from './reviewer-budget-admission.js';
 import { effectiveReviewerBudget } from './reviewer-budget-revisions.js';
 import { UNRECONCILED_REVIEWER_RUN } from './reviewer-run-policy.js';
 
@@ -155,17 +156,14 @@ export class ReviewerRunRepository {
           409,
         );
       if (reviewerAllowance.limit !== null && totals.tokens >= reviewerAllowance.limit)
-        configurationError(
-          `Reviewer token limit ${reviewerAllowance.limit} exhausted (${totals.tokens} recorded tokens). Reviewer not started; inspect reviewer usage and explicitly revise the reviewer budget before retrying.`,
-          'REVIEWER_BUDGET_EXHAUSTED',
-          409,
+        throw new ReviewerBudgetAdmissionError(
+          'reviewer',
+          reviewerAllowance.limit,
+          totals.tokens,
+          attempt,
         );
       if (budget.tokenBudgetPolicy === 'hard' && wholeBudget !== null && total >= wholeBudget)
-        configurationError(
-          `Hard task token limit ${wholeBudget} exhausted (${total} recorded tokens). Reviewer not started; inspect task usage and explicitly raise the task limit before retrying.`,
-          'REVIEWER_BUDGET_EXHAUSTED',
-          409,
-        );
+        throw new ReviewerBudgetAdmissionError('task', wholeBudget, total, attempt);
       const now = new Date().toISOString();
       this.db
         .prepare(`INSERT INTO isolated_reviewer_runs

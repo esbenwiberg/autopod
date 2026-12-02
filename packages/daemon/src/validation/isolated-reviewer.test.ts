@@ -18,6 +18,7 @@ import { deferred } from '../test-utils/resource-helpers.js';
 import { INTEGRATION_TEST_TIMEOUT_MS } from '../test-utils/test-budgets.js';
 import { ContainerReviewerUnavailableError } from './container-reviewer-runner.js';
 import { IsolatedReviewer, type IsolatedReviewerOptions } from './isolated-reviewer.js';
+import { ReviewerBudgetAdmissionError } from './reviewer-budget-admission.js';
 import { ReviewerRunRepository } from './reviewer-run-repository.js';
 
 const databases: ReturnType<typeof createTestDb>[] = [];
@@ -455,12 +456,40 @@ describe('isolated reviewer execution', () => {
     expect(f.manager.spawn).toHaveBeenCalledOnce();
   });
 
-  it('charges failed attempt usage before admitting its alternate', async () => {
+  it('keeps charged prior usage when an alternate is refused before reservation', async () => {
     const f = await fixture(true);
     f.config.workflow.reviewerTokenBudget = 2;
     providerFailure(f, { input_tokens: 2, output_tokens: 0 });
-    await expect(f.execute({ prompt: 'Review', timeout: 5000 })).rejects.toThrow('budget');
+    const refusal: unknown = await f
+      .execute({ prompt: 'Review', timeout: 5000 })
+      .catch((error) => error);
+    if (!(refusal instanceof ReviewerBudgetAdmissionError) || !refusal.reservation)
+      throw new Error('Expected typed reservation refusal');
+    expect(refusal).toMatchObject({
+      code: 'REVIEWER_BUDGET_EXHAUSTED',
+      statusCode: 409,
+      scope: 'reviewer',
+      limit: 2,
+      recordedTokens: 2,
+      reservation: { requestId: expect.any(String), ordinal: 1 },
+    });
     expect(f.manager.spawn).toHaveBeenCalledOnce();
+    expect(f.manager.execStreaming).toHaveBeenCalledOnce();
+    expect(
+      f.db
+        .prepare(
+          'SELECT request_id, ordinal, input_tokens, output_tokens, cleanup FROM isolated_reviewer_runs',
+        )
+        .all(),
+    ).toEqual([
+      {
+        request_id: refusal.reservation.requestId,
+        ordinal: 0,
+        input_tokens: 2,
+        output_tokens: 0,
+        cleanup: 'clean',
+      },
+    ]);
   });
 
   it('uses only the selected reviewer account in a disposable container and records measured usage', async () => {
@@ -544,11 +573,21 @@ describe('isolated reviewer execution', () => {
   });
 
   it('refuses another invocation once the reviewer sub-budget is spent', async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     f.config.workflow.reviewerTokenBudget = 10;
     await f.execute({ prompt: 'Review', timeout: 5000 });
-    await expect(f.execute({ prompt: 'Second review', timeout: 5000 })).rejects.toThrow('budget');
+    const before = f.runs.list('pod');
+    await expect(f.execute({ prompt: 'Second review', timeout: 5000 })).rejects.toMatchObject({
+      code: 'REVIEWER_BUDGET_EXHAUSTED',
+      statusCode: 409,
+      scope: 'reviewer',
+      limit: 10,
+      recordedTokens: 10,
+      reservation: { requestId: expect.any(String), ordinal: 0 },
+    });
     expect(f.manager.spawn).toHaveBeenCalledOnce();
+    expect(f.manager.execStreaming).toHaveBeenCalledOnce();
+    expect(f.runs.list('pod')).toEqual(before);
   });
 
   it('retains cleanup failure and requires confirmed reaping before another invocation', async () => {

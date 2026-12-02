@@ -44,6 +44,43 @@ refusal does not instruct the operator to reconcile a previous reviewer. Reviewe
 reconciliation only applies to an actual reviewer record, and never proves an
 unsettled coding/runtime invocation exited.
 
+## Validation operation evidence
+
+`ReviewerRunRepository.reserve()` raises `ReviewerBudgetAdmissionError` only at the
+two measured-cap checks inside the reservation transaction, before `INSERT`, any
+reviewer allocation, or model dispatch. The error carries `scope` (`reviewer` or
+`task`), `limit`, `recordedTokens` and, when supplied by the isolated executor, the
+exact reservation `requestId` and `ordinal`. This pair identifies a candidate within
+one reviewer request, not a reviewer-run ID. Never synthesize missing identity or
+create a reviewer run to record a refused reservation. If both ceilings bind, the
+reviewer-cap check comes first; it does not certify task headroom. Unknown usage,
+active reviewers, provider allocation failures and matching provider text are not
+this evidence.
+
+The local engine's internal `onReviewerBudgetRefused` callback forwards the typed
+cause for the current review invocation. A council forwards its first observed
+refusal only; a skipped sibling never supplies proof of a separate reservation.
+This proves non-admission for that reservation, not the whole review phase or the
+cleanup, usage or termination of any other process. For example, an earlier route
+in the same request may already have incurred measured spend. Operation evidence
+and current custody must stay separate; the callback grants no replay permission.
+
+A broad refusal keeps the exact historical Review message consumed by the existing
+Desktop allowance UI and stores a failed gate with no verdict. In a council, the
+report names the blocked operation; completed axes, prior findings and measured
+usage remain evidence, never a pass or grounds for automatic correction. Unstarted
+axes are unavailable with zero attempts and skipped progress. Already invoked axes
+settle normally, but queued work and later synthesis/closure do not dispatch after
+a known refusal. A refused independent second opinion leaves the primary finding
+ledger intact and records why adjudication is incomplete.
+
+The validation result uses nonretryable `REVIEW_UNAVAILABLE`, not an automatic
+review or full-check replay. The existing task-wide retry ledger may still record
+a review-only infrastructure hold as `transient` for normal **explicit** checks
+admission and backoff. That label is not replay authority. Neither the recorded
+refusal nor an allowance increase authorizes Resume, a correction turn, or a
+validation waiver; source, settlement and the existing retry guards still apply.
+
 ## Explicit finite reviewer allowance increases
 
 For an ordinary settled native task, open **Pod Detail → Validation → Current** in a

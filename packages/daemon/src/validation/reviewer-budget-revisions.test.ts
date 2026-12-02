@@ -7,11 +7,13 @@ import { configurationDigest } from '../configuration/configuration-digest.js';
 import { resolveLaunch } from '../configuration/launch-resolver.js';
 import { createLaunchSnapshotRepository } from '../configuration/launch-snapshot.js';
 import { createPodRepository } from '../pods/pod-repository.js';
+import { createValidationRepository } from '../pods/validation-repository.js';
 import {
   createTestConfiguration,
   insertConfigurationTestPod,
 } from '../test-utils/configuration-helpers.js';
-import { createTestDb } from '../test-utils/mock-helpers.js';
+import { createMockContainerManager, createTestDb } from '../test-utils/mock-helpers.js';
+import { createLocalValidationEngine } from './local-validation-engine.js';
 import { effectiveReviewerBudget, ReviewerBudgetRevisions } from './reviewer-budget-revisions.js';
 import { ReviewerRunRepository } from './reviewer-run-repository.js';
 
@@ -20,7 +22,7 @@ afterEach(() => {
   for (const db of databases.splice(0)) db.close();
 });
 const actor = { type: 'human' as const, userId: 'operator' };
-async function fixture(seed = true) {
+async function fixture(seed = true, incident = false) {
   const db = createTestDb();
   databases.push(db);
   const { services, store } = createTestConfiguration(db);
@@ -29,7 +31,11 @@ async function fixture(seed = true) {
       repositoryId: 'repo-a',
       task: 'Review saved work',
       overrides: {
-        workflow: { tokenBudget: null, tokenBudgetPolicy: 'hard', reviewerTokenBudget: 100000 },
+        workflow: {
+          tokenBudget: null,
+          tokenBudgetPolicy: 'hard',
+          reviewerTokenBudget: incident ? 80_000 : 100_000,
+        },
       },
     },
     services,
@@ -51,7 +57,7 @@ async function fixture(seed = true) {
       [30326, 457],
       [31022, 442],
       [12212, 168],
-      [31724, 608],
+      incident ? [12_237, 608] : [31724, 608],
     ].entries()) {
       const id = `review-00000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`;
       runs.reserve(id, pods.getOrThrow('subject'), config, config.ai.main);
@@ -129,6 +135,73 @@ it('raises only the finite admission ceiling, retains all four reviews and binds
       .prepare('UPDATE isolated_reviewer_runs SET reviewer_budget_revision_id=NULL WHERE id=?')
       .run('fresh-review'),
   ).toThrow('immutable');
+});
+
+it('keeps the original 80k refusal after applying an allowance without starting checks', async () => {
+  const f = await fixture(true, true);
+  const engine = createLocalValidationEngine(createMockContainerManager());
+  const history = createValidationRepository(f.db);
+  const dispatch = vi.fn(() => ({
+    stdout: JSON.stringify({ status: 'pass', reasoning: 'Checked source', issues: [] }),
+    tokenUsage: { inputTokens: 10, outputTokens: 2 },
+  }));
+  const executor = vi.fn(async () => {
+    const id = 'next-review';
+    f.runs.reserve(id, f.pods.getOrThrow('subject'), f.config, f.route);
+    f.runs.attach(id, 'synthetic-isolated');
+    f.runs.running(id);
+    const observation = dispatch();
+    f.runs.finish(id, true, true, observation.tokenUsage);
+    f.runs.cleaned(id, true);
+    return observation;
+  });
+  const checks = (attempt: number) =>
+    engine.validate({
+      podId: 'subject',
+      attempt,
+      containerId: 'checks',
+      previewUrl: '',
+      task: 'Review saved work',
+      diff: '+const changed = true;',
+      buildCommand: '',
+      startCommand: '',
+      healthPath: '/',
+      healthTimeout: 1,
+      smokePages: [],
+      hasWebUi: false,
+      validationSuite: 'deterministic',
+      reviewerModel: 'claude-sonnet-4-6',
+      reviewerExecutor: executor,
+      artifactSource: { sha256: 'a'.repeat(64), verify: async () => {} },
+    });
+  const hold = await checks(1);
+  const stored = history.insert('subject', 1, hold);
+  expect(hold).toMatchObject({
+    overall: 'fail',
+    taskReview: null,
+    reviewSkipReason: expect.stringContaining(
+      'Reviewer token limit 80000 exhausted (87472 recorded tokens)',
+    ),
+  });
+  const priorRuns = f.runs.list('subject');
+  expect(priorRuns).toHaveLength(4);
+  expect(executor).toHaveBeenCalledOnce();
+  expect(dispatch).not.toHaveBeenCalled();
+  const revision = f.budgets.revise('subject', { ...f.request(), limit: 180_000 }, actor);
+  expect(f.budgets.inspect('subject')).toMatchObject({
+    recordedTokens: 87_472,
+    effectiveLimit: 180_000,
+  });
+  expect(dispatch).not.toHaveBeenCalled();
+  expect(executor).toHaveBeenCalledOnce();
+  expect(f.runs.list('subject')).toEqual(priorRuns);
+  expect(history.getLatest('subject')).toEqual(stored);
+
+  const reviewed = await checks(2); // A separate checks invocation, not an effect of applying the revision.
+  expect(reviewed).toMatchObject({ overall: 'pass', taskReview: { status: 'pass' } });
+  expect(dispatch).toHaveBeenCalledOnce();
+  expect(f.runs.get('subject', 'next-review')?.reviewerBudgetRevisionId).toBe(revision.id);
+  expect(history.getLatest('subject')).toEqual(stored);
 });
 
 it('retains the exact approved reviewer evidence independently of later native accounting updates', async () => {
@@ -385,12 +458,32 @@ it('keeps active worker and reviewer holds, and validates evidence again at appl
 
 it('retains whole-task hard budgets and does not transfer approval to another reviewer policy', async () => {
   const f = await fixture();
-  f.budgets.revise('subject', f.request(), actor);
   const pod = f.pods.getOrThrow('subject');
   const summary = f.pods.taskExecutions!.snapshot('subject');
-  const hard = new ReviewerRunRepository(f.db, () => ({ ...summary, tokenBudget: 1 }));
-  expect(() => hard.reserve('hard-blocked', pod, f.config, f.config.ai.main)).toThrow(
-    'Hard task token limit',
+  const hard = new ReviewerRunRepository(f.db, () => ({ ...summary, tokenBudget: 106959 }));
+  const reserve = () => hard.reserve('hard-blocked', pod, f.config, f.route);
+  const before = f.runs.list('subject');
+  // When both ceilings bind, report the reviewer cap first without claiming task headroom.
+  expect(reserve).toThrow(
+    expect.objectContaining({
+      scope: 'reviewer',
+      limit: 100000,
+      recordedTokens: 106959,
+      code: 'REVIEWER_BUDGET_EXHAUSTED',
+      statusCode: 409,
+    }),
+  );
+  f.budgets.revise('subject', f.request(), actor);
+  expect(f.runs.list('subject')).toEqual(before);
+  expect(reserve).toThrow(
+    expect.objectContaining({
+      scope: 'task',
+      limit: 106959,
+      recordedTokens: 106959,
+      code: 'REVIEWER_BUDGET_EXHAUSTED',
+      statusCode: 409,
+      message: expect.stringContaining('explicitly raise the task limit'),
+    }),
   );
   const changed = structuredClone(f.config);
   changed.ai.reviewer = {

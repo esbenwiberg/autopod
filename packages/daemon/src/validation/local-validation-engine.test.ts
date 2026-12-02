@@ -40,6 +40,7 @@ import {
 import { runAgenticReview } from './review-agentic-runner.js';
 import { CodexReviewError, runCodexReview } from './review-codex-runner.js';
 import { runToolUseReview, ToolReviewError } from './review-tool-runner.js';
+import { ReviewerBudgetAdmissionError } from './reviewer-budget-admission.js';
 
 const containerReviewerDelegate = vi.hoisted(() => ({
   actual: undefined as typeof runContainerReviewer | undefined,
@@ -2220,7 +2221,12 @@ describe('validate() — hasWebUi gating', () => {
     expect(result.overall).toBe('fail');
   });
 
-  it('closes prior findings across verified sibling sandbox checkpoints', async () => {
+  it.each([
+    'none',
+    'synthesis',
+    'closure',
+  ])('preserves verified sibling checkpoint closure evidence (refusal stage: %s)', async (stage) => {
+    const blocked = stage !== 'none';
     const repoPath = await fs.mkdtemp(path.join(os.tmpdir(), 'autopod-review-checkpoints-'));
     const podId = 'sandbox-review-ledger';
     let reviewNow = 1_000_000;
@@ -2281,7 +2287,10 @@ describe('validate() — hasWebUi gating', () => {
             closureTimeout = timeout;
             closureAttempts++;
             closureContracts.push(outputContract?.name);
+            if (stage === 'closure' && closureAttempts === 2)
+              throw new ReviewerBudgetAdmissionError('reviewer', 84, 84);
           } else if (prompt.includes('synthesizer')) {
+            if (stage === 'synthesis') throw new ReviewerBudgetAdmissionError('reviewer', 60, 60);
             reviewNow += 60;
           } else {
             reviewNow += 10;
@@ -2346,20 +2355,45 @@ describe('validate() — hasWebUi gating', () => {
         result.taskReview?.reviewBatch?.repairDelta,
         result.taskReview?.reviewBatch?.repairDelta?.reason,
       ).toMatchObject({ status: 'available', fromHead: snapshotA, toHead: snapshotB });
-      expect(result.taskReview?.reviewBatch?.closureVerification?.status).toBe('completed');
-      expect(closureTimeout).toBe(100);
-      expect(closureAttempts).toBe(2);
-      expect(beforeReviewerLaunch).toHaveBeenCalledTimes(8);
-      expect(launchGuard).toHaveBeenCalledTimes(8);
-      expect(closureContracts).toEqual(['review-closure-v1', 'review-closure-v1']);
+      expect(result.taskReview?.reviewBatch?.closureVerification?.status).toBe(
+        blocked ? 'unavailable' : 'completed',
+      );
+      const synthesisBlocked = stage === 'synthesis';
+      expect(closureTimeout).toBe(synthesisBlocked ? undefined : 100);
+      expect(closureAttempts).toBe(synthesisBlocked ? 0 : 2);
+      expect(beforeReviewerLaunch).toHaveBeenCalledTimes(synthesisBlocked ? 6 : 8);
+      expect(launchGuard).toHaveBeenCalledTimes(synthesisBlocked ? 6 : 8);
+      expect(closureContracts).toEqual(
+        synthesisBlocked ? [] : ['review-closure-v1', 'review-closure-v1'],
+      );
       expect(result.taskReview?.reviewBatch?.ledger).toEqual([
         expect.objectContaining({
-          state: 'fixed',
+          state: blocked ? 'open' : 'fixed',
           finding: expect.objectContaining({ issue: 'A' }),
         }),
       ]);
-      expect(result.taskReview?.issues).toEqual([]);
-      expect(result.overall).toBe('pass');
+      expect(result.taskReview?.issues).toEqual(blocked ? ['A'] : []);
+      expect(result.overall).toBe(blocked ? 'fail' : 'pass');
+      if (blocked) {
+        expect(result.taskReview?.reviewBatch?.closureVerification?.decisions).toEqual([]);
+        expect(result.taskReview?.reviewBatch?.synthesis).toBe(
+          synthesisBlocked ? 'unavailable' : 'model',
+        );
+        expect(result.infrastructureFailure).toMatchObject({
+          code: 'REVIEW_UNAVAILABLE',
+          phase: 'review',
+          retryable: false,
+          message: expect.stringContaining(
+            synthesisBlocked
+              ? 'synthesis (attempt 1) reservation refused'
+              : 'closure chunk 1 (attempt 2) reservation refused',
+          ),
+        });
+        expect(result.reviewTokenUsage).toMatchObject({
+          inputTokens: synthesisBlocked ? 50 : 70,
+          outputTokens: synthesisBlocked ? 10 : 14,
+        });
+      }
     } finally {
       nowSpy.mockRestore();
       await fs.rm(repoPath, { recursive: true, force: true });
@@ -4294,6 +4328,94 @@ human_review: []
     } finally {
       await fs.rm(worktreePath, { recursive: true, force: true });
     }
+  });
+
+  it.each([
+    { scope: 'reviewer' as const, limit: 80_000, recorded: 87_472, councilOnly: false },
+    { scope: 'task' as const, limit: 350_000, recorded: 350_000, councilOnly: false },
+    { scope: 'task' as const, limit: 350_000, recorded: 350_000, councilOnly: true },
+  ])('does not replay a $scope cap refusal (canonical=$councilOnly)', async ({
+    scope,
+    limit,
+    recorded,
+    councilOnly,
+  }) => {
+    const refusal = new ReviewerBudgetAdmissionError(scope, limit, recorded);
+    const executor = Object.assign(vi.fn().mockRejectedValue(refusal), {
+      retryBlocker: vi.fn(() => null),
+    });
+    const progress = vi.fn();
+    const onReviewerBudgetRefused = vi.fn();
+    const onPhaseCompleted = vi.fn();
+    const result = await createLocalValidationEngine(sandboxMemoryContainer('', 0)).validate(
+      {
+        ...sandboxMemoryConfig('facts'),
+        startCommand: '',
+        smokePages: [],
+        buildCommand: 'fixture-build',
+        testCommand: 'fixture-test',
+        validationSuite: 'full',
+        councilOnly,
+        reviewerModel: 'claude-sonnet-4-6',
+        reviewerExecutor: executor,
+        // Exclusive canonical fixtures ensure exactly one admission call.
+        ...(councilOnly
+          ? { artifactSource: { sha256: 'a'.repeat(64), verify: vi.fn(async () => {}) } }
+          : {}),
+      },
+      progress,
+      undefined,
+      { onReviewerBudgetRefused, onPhaseCompleted },
+    );
+    expect(result).toMatchObject({
+      overall: 'fail',
+      taskReview: null,
+      reviewSkipKind: 'review-failed',
+      infrastructureFailure: { phase: 'review', code: 'REVIEW_UNAVAILABLE', retryable: false },
+      smoke: { build: { status: 'pass' } },
+      test: { status: 'pass' },
+      factValidation: { status: 'pass' },
+    });
+    if (!councilOnly) expect(result.reviewSkipReason).toBe(`Review failed: ${refusal.message}`);
+    else
+      expect(result.reviewSkipReason).toContain(
+        'tests_integration axis (attempt 1) reservation refused',
+      );
+    expect(result.reviewSkipReason).not.toContain('ap reviewer-runs');
+    expect(executor).toHaveBeenCalledOnce();
+    expect(executor.retryBlocker).not.toHaveBeenCalled();
+    expect(onReviewerBudgetRefused).toHaveBeenCalledExactlyOnceWith(refusal);
+    expect(onPhaseCompleted).toHaveBeenCalledWith('review', 'fail', null);
+    for (const phase of ['build', 'test', 'facts']) {
+      expect(onPhaseCompleted.mock.calls.filter(([name]) => name === phase)).toHaveLength(1);
+    }
+    expect(progress.mock.calls.flat().join(' ')).not.toContain('retrying Review');
+    expect(result.reviewTokenUsage).toBeUndefined();
+    expect(runToolUseReview).not.toHaveBeenCalled();
+    expect(runAgenticReview).not.toHaveBeenCalled();
+  });
+
+  it('does not infer an admission refusal from reviewer text', async () => {
+    const onReviewerBudgetRefused = vi.fn();
+    const executor = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new Error(new ReviewerBudgetAdmissionError('reviewer', 80_000, 87_472).message),
+      )
+      .mockResolvedValueOnce({ stdout: '{"status":"pass","reasoning":"ok","issues":[]}' });
+    const result = await createLocalValidationEngine(stubContainerManager()).validate(
+      baseConfig({
+        diff: '+const changed = true;',
+        reviewerModel: 'claude-sonnet-4-6',
+        reviewerExecutor: executor,
+      }),
+      undefined,
+      undefined,
+      { onReviewerBudgetRefused },
+    );
+    expect(executor).toHaveBeenCalledTimes(2);
+    expect(onReviewerBudgetRefused).not.toHaveBeenCalled();
+    expect(result.overall).toBe('pass');
   });
 
   it('retries only Review after reviewer infrastructure failure', async () => {

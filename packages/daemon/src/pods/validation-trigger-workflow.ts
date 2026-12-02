@@ -800,15 +800,40 @@ export function createValidationTriggerWorkflow(
                 ? await observeValidationSource(reviewCm, reviewPod)
                 : null;
               councilOwnership.assertCurrent();
+              let budgetRefused = false;
               const reviewOnly = await validationEngine.validate(
                 withReviewerLaunchPreflight(reviewConfig, councilOwnership),
                 (phase) => {
                   if (councilOwnership.isCurrent()) emitActivityStatus(podId, phase);
                 },
                 councilController.signal,
-                ownedValidationCallbacks(councilOwnership, buildPhaseEventCallbacks(podId)),
+                ownedValidationCallbacks(councilOwnership, {
+                  ...buildPhaseEventCallbacks(podId),
+                  onReviewerBudgetRefused: () => {
+                    budgetRefused = true;
+                  },
+                }),
               );
-              councilOwnership.assertCurrent();
+              const current = councilOwnership.assertCurrent();
+              if (budgetRefused && reviewOnly.infrastructureFailure?.phase === 'review') {
+                // A refused second opinion cannot accept, dismiss, or replace primary findings.
+                const heldResult: typeof result = {
+                  ...result,
+                  overall: 'fail',
+                  reviewSkipReason: reviewOnly.reviewSkipReason,
+                  reviewSkipKind: reviewOnly.reviewSkipKind,
+                  infrastructureFailure: reviewOnly.infrastructureFailure,
+                  reviewTokenUsage: addTokenUsage(
+                    result.reviewTokenUsage ?? result.taskReview?.tokenUsage,
+                    reviewOnly.reviewTokenUsage,
+                  ),
+                  duration: result.duration + reviewOnly.duration,
+                };
+                podRepo.update(podId, { lastValidationResult: heldResult });
+                if (validationRecord) validationRepo?.updateResult(validationRecord.id, heldResult);
+                await parkOnValidationInfrastructureFailure(current, heldResult);
+                return;
+              }
               if (
                 isReviewInfrastructureOnlyFailure(reviewOnly) ||
                 reviewOnly.taskReview?.reviewBatch?.quality !== 'healthy'

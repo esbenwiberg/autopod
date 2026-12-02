@@ -23,12 +23,14 @@ import {
 } from '../test-utils/mock-helpers.js';
 import { createLocalValidationEngine } from '../validation/local-validation-engine.js';
 import { captureValidationRetryIdentity } from '../validation/retry-identity.js';
+import { ReviewerBudgetAdmissionError } from '../validation/reviewer-budget-admission.js';
 import { createNudgeRepository } from './nudge-repository.js';
 import { createPodRepository } from './pod-repository.js';
 import { RepositoryPreparationError } from './repository-preparation.js';
 import { TaskRetryBlockedError } from './task-retry-ledger.js';
 import { createValidationExecution } from './validation-execution.js';
 import { createValidationExecutionRecovery } from './validation-execution-recovery.js';
+import { isReviewInfrastructureOnlyFailure } from './validation-infrastructure.js';
 import { captureValidationOwnership, ValidationSupersededError } from './validation-ownership.js';
 
 vi.mock('node:timers/promises', () => ({ setTimeout: vi.fn(() => Promise.resolve()) }));
@@ -181,6 +183,9 @@ function fixture(sandbox = false, exactDocker = false) {
     onReviewProgress: (...args) => {
       if (owner.isCurrent()) callbacks?.onReviewProgress?.(...args);
     },
+    onReviewerBudgetRefused: (...args) => {
+      if (owner.isCurrent()) callbacks?.onReviewerBudgetRefused?.(...args);
+    },
   }));
   const phase = vi.fn();
   const callbacks: ValidationPhaseCallbacks = {
@@ -234,7 +239,7 @@ function fixture(sandbox = false, exactDocker = false) {
     },
     makeUnexpectedValidationFailureResult: unexpected,
     validationInfrastructureFailureLabel: () => 'Infrastructure during test',
-    isReviewInfrastructureOnlyFailure: (r) => r.reviewSkipKind === 'review-timeout',
+    isReviewInfrastructureOnlyFailure,
     reviewInfrastructureFailureLabel: () => 'Review unavailable',
   };
   const module = createValidationExecution(dependencies);
@@ -1295,6 +1300,44 @@ describe('validation execution durable effects', () => {
       expect(f.provenance).not.toHaveBeenCalled();
       expect(f.engine).not.toHaveBeenCalled();
       expect(f.reopen().rows).toEqual([]);
+    } finally {
+      f.close();
+    }
+  });
+
+  it('records a typed reservation refusal without automatic replay or fictitious retry activity', async () => {
+    const f = fixture();
+    try {
+      const refusal = new ReviewerBudgetAdmissionError('reviewer', 80_000, 87_472);
+      const message = `Review failed: ${refusal.message}`;
+      const failed: ValidationResult = {
+        ...result('review'),
+        reviewSkipReason: message,
+        reviewSkipKind: 'review-failed',
+        infrastructureFailure: {
+          phase: 'review',
+          code: 'REVIEW_UNAVAILABLE',
+          message,
+          retryable: false,
+        },
+      };
+      f.engine.mockImplementationOnce(async (_cfg, _progress, _signal, callbacks) => {
+        callbacks?.onReviewerBudgetRefused?.(refusal);
+        return failed;
+      });
+      expect(await f.run()).toBe(failed);
+      expect(f.engine).toHaveBeenCalledOnce();
+      expect(f.activity).toHaveBeenCalledExactlyOnceWith(
+        'worker',
+        expect.stringContaining(message),
+      );
+      expect(f.activity.mock.calls[0]?.[1]).not.toContain('after one Review retry');
+      expect(f.reopen().state).toMatchObject({
+        admissionCount: 1,
+        executedCount: 1,
+        transientRetryCount: 0,
+        latest: { outcome: 'transient' },
+      });
     } finally {
       f.close();
     }

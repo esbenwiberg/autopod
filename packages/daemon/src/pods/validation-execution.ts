@@ -174,7 +174,9 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
     ];
     const retryLedger = podRepo.taskRetries;
     let retainedBudgetWasSelected = false;
+    let reviewerBudgetRefused = false;
     const runValidation = async (): Promise<ValidationResult> => {
+      reviewerBudgetRefused = false;
       try {
         const pod = ownership.assertCurrent();
         podRepo.validationExecutions?.assertTaskSettled(podId);
@@ -507,7 +509,13 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
               if (ownership.isCurrent()) emitActivityStatus(podId, phase);
             },
             validationController.signal,
-            ownedValidationCallbacks(ownership, callbacks),
+            ownedValidationCallbacks(ownership, {
+              ...callbacks,
+              onReviewerBudgetRefused: (error) => {
+                reviewerBudgetRefused = true;
+                callbacks?.onReviewerBudgetRefused?.(error);
+              },
+            }),
           );
           engineSettled = true;
           if (result.overall === 'pass') await assertPreparationCurrent?.();
@@ -710,7 +718,12 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
         }
       }
 
-      if (isReviewInfrastructureOnlyFailure(result)) {
+      if (reviewerBudgetRefused && result.infrastructureFailure?.code === 'REVIEW_UNAVAILABLE') {
+        emitActivityStatus(
+          podId,
+          `${result.infrastructureFailure.message} Automatic review replay is blocked; checks require a separate eligible request.`,
+        );
+      } else if (isReviewInfrastructureOnlyFailure(result)) {
         emitActivityStatus(
           podId,
           result.reviewSkipReason?.includes(REVIEW_RETRY_BLOCKED)

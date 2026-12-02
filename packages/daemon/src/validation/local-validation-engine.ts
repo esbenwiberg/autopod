@@ -81,6 +81,7 @@ import {
 } from './review-structured-output.js';
 import { runToolUseReview, ToolReviewError } from './review-tool-runner.js';
 import { ReviewerApiDeadlineError, reviewerApiBudget } from './reviewer-api-budget.js';
+import { councilBudgetRefusal, ReviewerBudgetAdmissionError } from './reviewer-budget-admission.js';
 import {
   hasTruncatedReviewDiff,
   MAX_ISOLATED_REVIEW_INPUT_BYTES,
@@ -1014,6 +1015,8 @@ export function createLocalValidationEngine(
           taskReview = reviewRun.result;
           reviewTokenUsage = reviewRun.tokenUsage;
           reviewSkipReason = reviewRun.skipReason;
+          if (reviewRun.budgetRefusal)
+            callbacks?.onReviewerBudgetRefused?.(reviewRun.budgetRefusal);
           // Every full-suite review ends with one canonical frozen council. On
           // retries this is the first and only stochastic review authority.
           if (
@@ -1086,7 +1089,16 @@ export function createLocalValidationEngine(
                 axes: reviewProgressAxes.map((axis) => ({ ...axis })),
               });
             };
+            let budgetRefusal: string | undefined;
+            const recordBudgetRefusal = (
+              error: ReviewerBudgetAdmissionError,
+              operation: string,
+            ) => {
+              budgetRefusal = councilBudgetRefusal(operation, error);
+              callbacks?.onReviewerBudgetRefused?.(error);
+            };
             const batch = await runReviewBatch({
+              onBudgetRefused: recordBudgetRefusal,
               packet,
               concurrency: config.artifactSource && config.reviewerExecutor ? 1 : 3,
               model: config.reviewerModel ?? 'auto',
@@ -1105,7 +1117,12 @@ export function createLocalValidationEngine(
                   const current = reviewProgressAxes.find((candidate) => candidate.axis === axis);
                   if (current) {
                     current.attempt = attempt;
-                    current.status = status === 'started' ? 'running' : status;
+                    current.status =
+                      status === 'started'
+                        ? 'running'
+                        : status === 'skipped'
+                          ? 'unavailable'
+                          : status;
                     if (durationMs !== undefined) current.durationMs = durationMs;
                     if (failureKind !== undefined) current.failureKind = failureKind;
                   }
@@ -1116,6 +1133,10 @@ export function createLocalValidationEngine(
                 if (status === 'started') {
                   onProgress?.(
                     `Frozen review council: ${progressSubject} attempt ${attempt} started (${elapsedSeconds}s elapsed)`,
+                  );
+                } else if (status === 'skipped') {
+                  onProgress?.(
+                    `Frozen review council: ${progressSubject} skipped after another reservation was refused`,
                   );
                 } else {
                   onProgress?.(
@@ -1164,7 +1185,7 @@ export function createLocalValidationEngine(
                   outputContract,
                 }),
             });
-            emitReviewProgress(priorActive.length > 0 ? 'closure' : 'finalizing');
+            emitReviewProgress(priorActive.length > 0 && !budgetRefusal ? 'closure' : 'finalizing');
             const repair = await readRepairDelta(
               config.worktreePath,
               config.podId,
@@ -1178,11 +1199,15 @@ export function createLocalValidationEngine(
                 closure = {
                   status: 'unavailable' as const,
                   decisions: [],
-                  reason: 'Skipped because a required frozen review axis was unavailable',
+                  reason:
+                    budgetRefusal ??
+                    'Skipped because a required frozen review axis was unavailable',
                 };
               } else if (repair.status !== 'available') {
                 closure = { status: 'unavailable' as const, decisions: [], reason: repair.reason };
               } else {
+                let closureChunk = 0;
+                let closureAttempt = 0;
                 try {
                   const decisions = [];
                   const frozenClosureDelta = boundedClosureRepairDelta(repair.diff ?? frozenDiff);
@@ -1191,7 +1216,8 @@ export function createLocalValidationEngine(
                   // deadline or repaired findings can remain open without adjudication.
                   const closureDeadline = Date.now() + councilTimeoutMs;
                   for (const chunk of closureVerificationChunks(priorActive)) {
-                    for (let closureAttempt = 1; closureAttempt <= 2; closureAttempt++) {
+                    closureChunk++;
+                    for (closureAttempt = 1; closureAttempt <= 2; closureAttempt++) {
                       const closureTimeout = closureDeadline - Date.now();
                       if (closureTimeout <= 0) {
                         throw new Error(
@@ -1241,13 +1267,23 @@ export function createLocalValidationEngine(
                   }
                   closure ??= { status: 'completed' as const, decisions };
                 } catch (error) {
+                  if (error instanceof ReviewerBudgetAdmissionError) {
+                    recordBudgetRefusal(
+                      error,
+                      `closure chunk ${closureChunk} (attempt ${closureAttempt})`,
+                    );
+                    batch.infrastructureUnavailable = true;
+                    batch.quality = 'degraded';
+                    batch.degradationReasons = [...(batch.degradationReasons ?? []), error.code];
+                  }
                   closure = {
                     status: 'unavailable' as const,
                     decisions: [],
                     reason:
-                      error instanceof Error
+                      budgetRefusal ??
+                      (error instanceof Error
                         ? error.message.slice(0, 500)
-                        : 'closure reviewer unavailable',
+                        : 'closure reviewer unavailable'),
                   };
                 }
               }
@@ -1259,7 +1295,7 @@ export function createLocalValidationEngine(
             // overflow. Any other result carries the bounded blocker forward.
             const firstGateOverflow =
               taskReview.firstGateOverflow ??
-              (taskReview.status === 'pass' && taskReview.issues.length === 0
+              (!budgetRefusal && taskReview.status === 'pass' && taskReview.issues.length === 0
                 ? undefined
                 : config.priorReviewBatch?.firstGateOverflow);
             const canonicalSources = new Map<string, string[]>();
@@ -1336,9 +1372,10 @@ export function createLocalValidationEngine(
                   ? 'fail'
                   : 'pass',
               reasoning:
-                batch.quality === 'degraded'
+                budgetRefusal ??
+                (batch.quality === 'degraded'
                   ? `Frozen review council degraded: ${(batch.degradationReasons ?? []).join(', ') || 'required validation failed'}.`
-                  : taskReview.reasoning,
+                  : taskReview.reasoning),
               issues,
               reviewBatch: batch,
               tokenUsage: combineReviewTokenUsage(
@@ -1348,7 +1385,20 @@ export function createLocalValidationEngine(
                 closureTokenUsage,
               ),
             };
-            reviewTokenUsage = taskReview?.tokenUsage;
+            reviewTokenUsage = taskReview.tokenUsage;
+            if (budgetRefusal) {
+              reviewSkipReason = budgetRefusal;
+              reviewSkipKind = 'review-failed';
+              // The canonical-only seed is not a verdict. Surface only a gate
+              // failure if no review completed and there is no ledger to retain.
+              if (
+                useCanonicalCouncil &&
+                !batch.axes.some((axis) => axis.status === 'completed') &&
+                !ledger.length &&
+                !firstGateOverflow
+              )
+                taskReview = null;
+            }
           }
           if (
             (taskReview === null || reviewRun.requiredReviewUnavailable) &&
@@ -4033,8 +4083,9 @@ async function runTaskReview(
 ): Promise<{
   result: TaskReviewResult | null;
   skipReason?: string;
-  /** A required provider-bound path could not run; a council must not erase this failure. */
+  /** A required review path could not run; a retry or council must not erase this failure. */
   requiredReviewUnavailable?: true;
+  budgetRefusal?: ReviewerBudgetAdmissionError;
   tokenUsage?: {
     inputTokens: number;
     outputTokens: number;
@@ -4509,6 +4560,13 @@ async function runTaskReview(
       };
     }
   } catch (err) {
+    if (err instanceof ReviewerBudgetAdmissionError)
+      return {
+        result: null,
+        requiredReviewUnavailable: true,
+        skipReason: `Review failed: ${err.message}`,
+        budgetRefusal: err,
+      };
     if (err instanceof ReviewerApiDeadlineError)
       return requiredReviewUnavailable(null, undefined, err.message);
     if (
