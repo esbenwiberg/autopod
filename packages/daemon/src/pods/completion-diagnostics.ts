@@ -1,5 +1,6 @@
 import type { ScanFinding } from '@autopod/shared';
 import { AutopodError, processContent } from '@autopod/shared';
+import { ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
 import type { CompletionDiagnosticsCaptured } from './completion-ports.js';
 
 const SECURITY_SCAN_FINDING_LOG_LIMIT = 20;
@@ -46,6 +47,8 @@ export function operatorErrorMessage(err: unknown, phase: OperatorFailurePhase):
   // generic setup prefix so operators free host capacity rather than debug the pod.
   if (err instanceof AutopodError && err.code === 'HOST_NETWORK_CAPACITY')
     return sanitizeFailureReason(err, 'Pod could not start (HOST_NETWORK_CAPACITY)');
+  if (phase === 'agent' && err instanceof ExecNotDispatchedError)
+    return sanitizeFailureReason(err, 'Could not start the agent command');
   const prefix =
     phase === 'setup'
       ? 'Pod setup failed before the agent could finish'

@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import type { RepositoryPreparationEvidence } from '@autopod/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveLaunch } from '../configuration/launch-resolver.js';
-import { ExecInterruptedError } from '../containers/exec-exit-evidence.js';
+import { ExecInterruptedError, ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
 import { RoutingContainerManager } from '../containers/routing-container-manager.js';
 import type { SandboxApiClient } from '../containers/sandbox-api-client.js';
 import { runSandboxObservedExec } from '../containers/sandbox-observed-exec.js';
@@ -59,6 +59,25 @@ async function fixture(command = 'pnpm install --frozen-lockfile') {
 }
 
 describe('repository preparation', () => {
+  it('records exhausted staging as not launched, not an unknown target exit', async () => {
+    const f = await fixture();
+    f.cm.execObserved = vi
+      .fn()
+      .mockRejectedValue(
+        new ExecNotDispatchedError('wrapper-staging', new Error('Supervisor staging HTTP 403')),
+      );
+    const record = vi.fn();
+    await expect(
+      prepareLaunchRepository(f.config, f.cm, 'candidate', {}, { record }),
+    ).rejects.toMatchObject({
+      terminationUnverified: false,
+      message: expect.stringContaining('target command was not dispatched'),
+    });
+    expect(record).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'unverified', exitCode: null }),
+    );
+  });
+
   it('keeps confirmed cleanup without an observed exit unsettled', async () => {
     const f = await fixture();
     const execution = { cause: 'cancelled' as const, cleanup: 'confirmed' as const };

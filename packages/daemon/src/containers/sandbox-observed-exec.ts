@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ExecOptions, ExecResult } from '../interfaces/container-manager.js';
-import { ExecInterruptedError } from './exec-exit-evidence.js';
+import { ExecInterruptedError, ExecNotDispatchedError } from './exec-exit-evidence.js';
 import type { SandboxApiClient } from './sandbox-api-client.js';
 import {
   SANDBOX_GOAL_SUPERVISOR_ENV,
@@ -26,11 +26,18 @@ pathlib.Path(sys.argv[1]).touch(mode=0o600)
 const POLL_MS = 250;
 const MAX_CONSECUTIVE_READ_FAILURES = 3;
 
-class SupervisorTransportError extends Error {}
+class SupervisorTransportError extends Error {
+  constructor(
+    message: string,
+    readonly responseStatus?: number,
+  ) {
+    super(message);
+  }
+}
 class SupervisorEvidenceError extends Error {}
 class SupervisorTimeoutError extends ExecInterruptedError {}
 
-function transportDiagnostic(error: unknown): string {
+function transportFailure(error: unknown): SupervisorTransportError {
   // Raw exceptions and unrecognized transport fields may include credentials.
   const transport = (
     error as {
@@ -54,7 +61,12 @@ function transportDiagnostic(error: unknown): string {
     /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(id)
       ? `, operation ${id}`
       : '';
-  return `${classification}${http}${correlation}`;
+  return new SupervisorTransportError(
+    `${classification}${http}${correlation}`,
+    typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599
+      ? status
+      : undefined,
+  );
 }
 
 /** The exact private receipt may settle a lost acknowledgement or read, but
@@ -81,8 +93,8 @@ export async function runSandboxObservedExec(
     options.onProcessStarted
   )
     throw new Error('Unsupported observed Sandbox execution options');
-  const identity = sandboxGoalProcess(containerId, randomUUID());
-  const root = sandboxGoalRoot(identity);
+  let identity = sandboxGoalProcess(containerId, randomUUID());
+  let root = sandboxGoalRoot(identity);
   const deadline = Date.now() + timeoutMs;
   const check = () => {
     options.assertCurrent?.();
@@ -124,9 +136,7 @@ export async function runSandboxObservedExec(
         }),
       ]);
     } catch (error) {
-      throw new SupervisorTransportError(
-        error instanceof SupervisorTransportError ? error.message : transportDiagnostic(error),
-      );
+      throw error instanceof SupervisorTransportError ? error : transportFailure(error);
     } finally {
       clearTimeout(timer);
     }
@@ -152,8 +162,8 @@ export async function runSandboxObservedExec(
   let launchIssue: string | undefined;
   let readIssue: string | undefined;
   let consecutiveReadFailures = 0;
-  try {
-    await rpc([
+  const stage = () =>
+    rpc([
       'python3',
       '-I',
       '-c',
@@ -164,6 +174,20 @@ export async function runSandboxObservedExec(
         deadlineMs: deadline,
       }),
     ]);
+  try {
+    try {
+      await stage();
+    } catch (error) {
+      if (!(error instanceof SupervisorTransportError) || error.responseStatus !== 403) throw error;
+      // Staging only writes a file; --detach has not been attempted. Don't reuse
+      // a partially staged path or replay a launch. Keep the original deadline.
+      if (deadline - Date.now() <= 1_000) throw error;
+      await pause(deadline, 1_000);
+      check();
+      identity = sandboxGoalProcess(containerId, randomUUID());
+      root = sandboxGoalRoot(identity);
+      await stage();
+    }
     check();
     // Never replay this request, including when its response is lost.
     launchAttempted = true;
@@ -221,6 +245,15 @@ export async function runSandboxObservedExec(
   } catch (error) {
     // The supervisor's own timeout receipt already establishes termination.
     if (error instanceof SupervisorTimeoutError) throw error;
+    if (
+      !launchAttempted &&
+      error instanceof SupervisorTransportError &&
+      error.responseStatus === 403
+    )
+      throw new ExecNotDispatchedError(
+        'wrapper-staging',
+        new Error(`Supervisor staging unavailable (${error.message})`),
+      );
     // Keep the original failure separate from the best-effort termination evidence.
     const diagnostic =
       [

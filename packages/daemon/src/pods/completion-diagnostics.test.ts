@@ -1,6 +1,7 @@
 import type { ScanFinding } from '@autopod/shared';
 import { describe, expect, it, vi } from 'vitest';
 import { hostNetworkCapacityError } from '../containers/docker-network-manager.js';
+import { ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
 import {
   createCompletionDiagnostics,
   describeSyncFailure,
@@ -23,6 +24,13 @@ describe('completion operator diagnostics', () => {
           ? 'while the agent'
           : 'while finalizing',
     );
+  });
+  it('does not report a non-dispatched agent command as running', () => {
+    const message = operatorErrorMessage(
+      new ExecNotDispatchedError('before-start', new Error('WebSocket failed')),
+      'agent',
+    );
+    expect(message).toMatch(/^Could not start the agent command:.*WebSocket failed/);
   });
   it('reports host network capacity with its own code instead of a generic setup failure', () => {
     const message = operatorErrorMessage(

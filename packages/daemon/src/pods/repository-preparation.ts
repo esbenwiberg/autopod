@@ -9,6 +9,7 @@ import { redactSecretText } from '../actions/action-diagnostics.js';
 import {
   ExecInterruptedError,
   type ExecInterruption,
+  ExecNotDispatchedError,
   isObservedExitCode,
 } from '../containers/exec-exit-evidence.js';
 import type { ContainerManager } from '../interfaces/container-manager.js';
@@ -618,6 +619,10 @@ export async function prepareLaunchRepository(
   } catch (error) {
     commandMs = Date.now() - commandStarted;
     assertCurrent();
+    if (error instanceof ExecNotDispatchedError)
+      return fail(
+        failureDetail(error.message, command, env, options.sensitiveValues ?? [], literals),
+      );
     await readStageTiming(null);
     assertCurrent();
     const execution = error instanceof ExecInterruptedError ? error.execution : undefined;

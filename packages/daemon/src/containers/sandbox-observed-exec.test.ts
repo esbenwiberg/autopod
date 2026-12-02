@@ -11,7 +11,9 @@ const output = {
 function fixture(options: {
   onRead(receipt: (fields?: object) => typeof ok): typeof ok | Promise<typeof ok>;
   onLaunch?: () => Promise<typeof ok>;
+  onStage?: () => typeof ok;
 }) {
+  const stagedRoots: string[] = [];
   let root = '';
   let stopped = false;
   let reads = 0;
@@ -20,7 +22,11 @@ function fixture(options: {
     expect(id).toBe('exact-sandbox');
     expect(rpc?.singleAttempt).toBe(true);
     rpc?.beforeSend?.();
-    if (argv[3]?.includes('os.mkdir')) root = argv[4] ?? '';
+    if (argv[3]?.includes('os.mkdir')) {
+      root = argv[4] ?? '';
+      stagedRoots.push(root);
+      return options.onStage?.() ?? ok;
+    }
     if (argv.at(-1) === '--detach') {
       launches++;
       expect(argv[2]).toBe(`${root}/supervisor.py`);
@@ -49,6 +55,7 @@ function fixture(options: {
   });
   return {
     client: { supportsBoundedExec: true, exec },
+    stagedRoots,
     get stopped() {
       return stopped;
     },
@@ -65,7 +72,65 @@ const never = () => new Promise<never>(() => {});
 const command = ['sh', '-c', 'printf fixture'];
 afterEach(() => vi.useRealTimers());
 
+const forbidden = () =>
+  Object.assign(new Error('untrusted response'), {
+    transport: { failure: 'unknown', responseStatus: 403 },
+  });
+
 describe('observed Sandbox exec', () => {
+  it('retries a staging 403 on a fresh path, then launches exactly once', async () => {
+    vi.useFakeTimers();
+    let stages = 0;
+    const f = fixture({
+      onStage: () => {
+        if (++stages === 1) throw forbidden();
+        return ok;
+      },
+      onRead: (receipt) => receipt(),
+    });
+    const result = runSandboxObservedExec(f.client, 'exact-sandbox', command, { timeout: 2000 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await result).toMatchObject({ exitCode: 0, stdout: 'three stages' });
+    expect(f.stagedRoots).toHaveLength(2);
+    expect(new Set(f.stagedRoots).size).toBe(2);
+    expect(f.launches).toBe(1);
+    expect(f.stopped).toBe(false);
+  });
+
+  it('returns non-dispatch when both staging attempts are refused', async () => {
+    vi.useFakeTimers();
+    const f = fixture({
+      onStage: () => {
+        throw forbidden();
+      },
+      onRead: (receipt) => receipt(),
+    });
+    const pending = runSandboxObservedExec(f.client, 'exact-sandbox', command, { timeout: 2000 });
+    const checked = expect(pending).rejects.toMatchObject({
+      code: 'EXEC_NOT_DISPATCHED',
+      nonDispatch: { boundary: 'wrapper-staging' },
+      message: expect.stringContaining('HTTP 403'),
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await checked;
+    expect(f.stagedRoots).toHaveLength(2);
+    expect(f.launches).toBe(0);
+    expect(f.stopped).toBe(false);
+  });
+
+  it('does not retry a 403 after the supervisor launch was attempted', async () => {
+    const f = fixture({
+      onLaunch: async () => {
+        throw forbidden();
+      },
+      onRead: (receipt) => receipt(),
+    });
+    await expect(
+      runSandboxObservedExec(f.client, 'exact-sandbox', command, {}),
+    ).resolves.toMatchObject({ exitCode: 0 });
+    expect(f.stagedRoots).toHaveLength(1);
+    expect(f.launches).toBe(1);
+  });
   it('reconciles a lost launch acknowledgement and read, including both output streams and a signal exit', async () => {
     vi.useFakeTimers();
     let reads = 0;
