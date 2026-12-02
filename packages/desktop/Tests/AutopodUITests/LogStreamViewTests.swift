@@ -3,6 +3,25 @@ import Testing
 @testable import AutopodUI
 
 @Suite(.serialized) @MainActor struct LogStreamViewTests {
+    @Test func activitySearchAndFilterKeepOutputWithTheCallUntilRawIsEnabled() async throws {
+        let events = try [
+            logTool(11, "Bash", #"{"call_id":"item_225","command":"git status"}"#),
+            logTool(12, "Bash", #"{"call_id":"item_225"}"#, output: "Distinct result content"),
+        ]
+        let host = LaunchComposerHost(LogStreamView(events: events, sessionBranch: "fixture"), width: 900)
+        defer { host.close() }
+        try await host.wait { host.containsText("1 events") && host.has("log-event-11") }
+        try host.pressLabel("Git")
+        try host.editField(placeholder: "Filter logs…", text: "Distinct result")
+        try await host.wait { host.has("log-event-11") && !host.has("log-event-12") }
+        try host.press("log-event-11")
+        try await host.wait { host.containsText("Distinct result content") && host.containsText("Result event 12") }
+        try host.pressLabel("Raw events")
+        try await host.wait { host.has("log-event-12") && !host.has("log-event-11") }
+        try host.press("log-event-12")
+        try await host.wait { host.containsText("Event ID: 12") && host.containsText("item_225") }
+    }
+
     @Test func startsAtNewestEventAndRetainsSearchFilteringAndExpansion() async throws {
         var events = DesktopPerformanceFixtures.events
         events[299] = AgentEvent(id: 300, timestamp: DesktopPerformanceFixtures.date,

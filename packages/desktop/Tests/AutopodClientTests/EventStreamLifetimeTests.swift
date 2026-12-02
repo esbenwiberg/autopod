@@ -17,6 +17,47 @@ private actor ControlledEventSocket: EventStreamSocket {
 
 @MainActor @Suite("EventStream lifetime")
 struct EventStreamLifetimeTests {
+  @Test func savedAndLiveToolEventsRetainTheSameEvidence() async throws {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [LogHistoryRESTProtocol.self]
+    let session = URLSession(configuration: configuration)
+    defer { session.invalidateAndCancel() }
+    let api = DaemonAPI(baseURL: URL(string: "https://log-fixture.invalid")!, token: "synthetic", session: session)
+    let historyStore = PodStore()
+    historyStore.configure(api: api)
+    historyStore.selectedSessionId = "logs-fixture"
+    let history = EventStream(podStore: historyStore)
+    await history.handleResyncRequired(api: api)
+
+    var socket: ControlledEventSocket?
+    let live = EventStream(podStore: PodStore(), socketFactory: { _, _, _, callbacks in
+      let controlled = ControlledEventSocket(callbacks)
+      socket = controlled
+      return controlled
+    })
+    defer { live.disconnect() }
+    live.connect(baseURL: api.baseURL, token: "synthetic", api: api)
+    let activeSocket = try #require(socket)
+    try await activeSocket.log.waitFor("connect")
+    let changes = SocketLifetimeLog()
+    withObservationTracking { _ = live.sessionEvents } onChange: { changes.add("logs") }
+    for event in LogHistoryRESTProtocol.events {
+      let envelope = """
+      {"type":"pod.agent_activity","timestamp":"2026-10-15T00:00:00Z","podId":"logs-fixture","event":\(event)}
+      """
+      activeSocket.callbacks.event(try JSONDecoder().decode(RawSystemEvent.self, from: Data(envelope.utf8)))
+    }
+    try await changes.waitFor("logs")
+
+    for stream in [history, live] {
+      let events = try #require(stream.sessionEvents["logs-fixture"])
+      try #require(events.map(\.id) == [71, 72, 73])
+      #expect(events.map { $0.toolInput?["call_id"]?.stringValue } == ["exact", "exact", "legacy"])
+      #expect(events[0].toolInput?["argv"]?.asArray?.compactMap(\.stringValue) == ["git", "status"])
+      #expect(events.map(\.toolOutput) == [nil, "", ""])
+    }
+  }
+
   @Test func replacementOwnsSocketAndRejectsOldCallbacks() async throws {
     let restLog = SocketLifetimeLog()
     let host = "socket-\(UUID().uuidString.lowercased()).invalid"
@@ -94,6 +135,27 @@ struct EventStreamLifetimeTests {
     #expect(!sockets[0].log.values.contains("connect"))
     #expect(sockets[0].log.values.contains("disconnect"))
   }
+}
+
+private final class LogHistoryRESTProtocol: URLProtocol, @unchecked Sendable {
+  static let events = [
+    #"{"type":"tool_use","eventId":71,"timestamp":"2026-10-15T00:00:00Z","tool":"Bash","input":{"call_id":"exact","argv":["git","status"]}}"#,
+    #"{"type":"tool_use","eventId":72,"timestamp":"2026-10-15T00:00:00Z","tool":"Bash","input":{"call_id":"exact"},"output":""}"#,
+    #"{"type":"tool_use","eventId":73,"timestamp":"2026-10-15T00:00:00Z","tool":"tool_result","input":{"call_id":"legacy"},"output":[]}"#,
+  ]
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func startLoading() {
+    let url = request.url!
+    let body = url.path == "/pods/logs-fixture/events" ? "[\(Self.events.joined(separator: ","))]" : "[]"
+    let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                  headerFields: ["Content-Type": "application/json"])!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: Data(body.utf8))
+    client?.urlProtocolDidFinishLoading(self)
+  }
+  override func stopLoading() {}
 }
 
 // This private ephemeral session intercepts REST only. Real websocket tests use Network.

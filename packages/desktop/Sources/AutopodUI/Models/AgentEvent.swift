@@ -1,3 +1,4 @@
+import AutopodClient
 import SwiftUI
 
 // MARK: - Event types (aligned with packages/shared/src/types/runtime.ts)
@@ -112,16 +113,21 @@ public struct AgentEvent: Identifiable, Sendable {
     public let detail: String?
     /// For tool_use: the tool name (bash, read, edit, etc.)
     public let toolName: String?
+    public let toolInput: AnyCodable?
+    /// An empty string is a recorded output. Nil means no output was supplied.
+    public let toolOutput: String?
     /// For error: is this fatal?
     public let isFatal: Bool
 
     public init(
         id: Int, timestamp: Date, type: AgentEventType, summary: String,
-        detail: String? = nil, toolName: String? = nil, isFatal: Bool = false
+        detail: String? = nil, toolName: String? = nil, isFatal: Bool = false,
+        toolInput: AnyCodable? = nil, toolOutput: String? = nil
     ) {
         self.id = id; self.timestamp = timestamp; self.type = type
         self.summary = summary; self.detail = detail
         self.toolName = toolName; self.isFatal = isFatal
+        self.toolInput = toolInput; self.toolOutput = toolOutput
     }
 
     public var timeString: String {
