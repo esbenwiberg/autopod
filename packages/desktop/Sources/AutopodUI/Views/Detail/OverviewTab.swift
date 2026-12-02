@@ -392,7 +392,7 @@ struct OverviewTab: View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 8)], spacing: 8) {
             profileSnapshotTile
             snapshotTile(icon: "arrow.triangle.branch", label: "Branch", value: pod.branch)
-            snapshotTile(icon: "clock", label: "Duration", value: pod.duration)
+            overviewActiveTime { snapshotTile(icon: "clock", label: "Active time", value: $0) }
             snapshotTile(icon: "dollarsign.circle", label: "Cost", value: String(format: "$%.3f", pod.costUsd))
             if let diff = pod.diffStats {
                 snapshotTile(icon: "doc.text", label: "Diff", value: "\(diff.files) files, +\(diff.added)/-\(diff.removed)")
@@ -933,7 +933,7 @@ struct OverviewTab: View {
                 }
             }.font(.system(size: 14))
             HStack(alignment: .top, spacing: 12) {
-                metric("Duration", pod.duration)
+                overviewActiveTime { metric("Active time", $0) }
                 metric("Cost", String(format: "$%.3f", pod.costUsd))
                 metric("Process grade", quality?.grade.capitalized ?? "Not reported",
                        color: quality.map { $0.grade.lowercased() == "green" ? DesktopTheme.success : qualityColor($0.grade) } ?? .primary)
@@ -990,6 +990,13 @@ struct OverviewTab: View {
     private var previewDetail: String {
         if poller.status == nil && poller.lastFetchError == nil { return "Status unavailable" }
         return compactPreviewSubtitle(running: poller.status?.running ?? false, reachable: poller.status?.reachable ?? false, urlString: poller.status?.previewUrl)
+    }
+
+    private func overviewActiveTime<Content: View>(_ content: @escaping (String) -> Content) -> some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            content(pod.desktopActiveDurationValue(at: context.date) ?? "Not recorded")
+        }
+        .help("Recorded time in running and validating states across attempts. Excludes provisioning, pauses, and waiting for input, approval, or merge.")
     }
 
     private func metric(_ label: String, _ value: String, color: Color = .primary) -> some View {
@@ -1737,7 +1744,7 @@ struct OverviewTab: View {
                     .foregroundStyle(.tertiary)
                     .tracking(0.5)
 
-                metricRow(icon: "clock", value: pod.duration, label: "Duration")
+                overviewActiveTime { metricRow(icon: "clock", value: $0, label: "Active time") }
 
                 if let diff = pod.diffStats {
                     metricRow(icon: "doc.text", value: "\(diff.files)", label: "Files")
