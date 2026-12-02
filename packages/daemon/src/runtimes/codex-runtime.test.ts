@@ -27,7 +27,9 @@ import { CodexRuntime } from './codex-runtime.js';
 
 const logger = pino({ level: 'silent' });
 
-function createMockHandle(options?: { exitCode?: number }): StreamingExecResult {
+function createMockHandle(options?: {
+  exitCode?: number;
+}): StreamingExecResult & { finish: (code?: number) => void } {
   const stdout = new PassThrough();
   const stderr = new PassThrough();
   let resolveExitCode: (code: number) => void;
@@ -35,7 +37,7 @@ function createMockHandle(options?: { exitCode?: number }): StreamingExecResult 
     resolveExitCode = resolve;
   });
 
-  const handle: StreamingExecResult = {
+  return {
     stdout,
     stderr,
     exitCode: exitCodePromise,
@@ -44,15 +46,11 @@ function createMockHandle(options?: { exitCode?: number }): StreamingExecResult 
       stderr.destroy();
       resolveExitCode?.(options?.exitCode ?? 137);
     }),
+    finish: (code?: number) => {
+      stdout.push(null);
+      resolveExitCode?.(code ?? options?.exitCode ?? 0);
+    },
   };
-
-  // Helper to finish the stream: push null on stdout and resolve exitCode
-  (handle as unknown as { finish: (code?: number) => void }).finish = (code?: number) => {
-    stdout.push(null);
-    resolveExitCode?.(code ?? options?.exitCode ?? 0);
-  };
-
-  return handle;
 }
 
 function createMockContainerManager(handle: StreamingExecResult): ContainerManager {
@@ -380,6 +378,67 @@ describe('CodexRuntime', () => {
         ],
         expect.objectContaining({ cwd: '/workspace' }),
       );
+    });
+
+    it.each([
+      {
+        name: 'same-invocation completion',
+        terminal: { type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 2 } },
+        expected: { type: 'complete', totalInputTokens: 10, totalOutputTokens: 2 },
+      },
+      {
+        name: 'explicit turn failure with reconnect wording',
+        terminal: { type: 'turn.failed', error: { message: 'Reconnecting... 1/5' } },
+        expected: { type: 'error', fatal: true, message: 'Reconnecting... 1/5' },
+      },
+      {
+        name: 'ordinary fatal error',
+        terminal: { type: 'error', message: 'Unexpected stream failure' },
+        expected: { type: 'error', fatal: true, message: 'Unexpected stream failure' },
+      },
+      {
+        name: 'clean exit without completion',
+        terminal: null,
+        expected: {
+          type: 'error',
+          fatal: true,
+          message: expect.stringContaining('without terminal completion'),
+        },
+      },
+    ])('lets Codex reconnect progress settle as $name', async ({ terminal, expected }) => {
+      const handle = createMockHandle();
+      const cm = createMockContainerManager(handle);
+      const runtime = new CodexRuntime(logger, cm, createMockPodRepo());
+      const events = runtime.spawn({
+        podId: 'reconnect-spawn',
+        task: 'Do the thing',
+        model: 'o3-mini',
+        reasoningEffort: 'auto',
+        workDir: '/workspace',
+        containerId: 'container-123',
+        env: {},
+      });
+
+      try {
+        (handle.stdout as PassThrough).write(
+          '{"type":"error","message":"Reconnecting... 1/5 (Selected model is at capacity. Please try a different model.)"}\n',
+        );
+        const notice = await events.next();
+        if (terminal) (handle.stdout as PassThrough).write(`${JSON.stringify(terminal)}\n`);
+        handle.finish();
+
+        expect(notice.value).toMatchObject({
+          type: 'status',
+          message: 'Reconnecting... 1/5',
+        });
+
+        const remaining: AgentEvent[] = [];
+        for await (const event of events) remaining.push(event);
+        expect(remaining).toEqual([expect.objectContaining(expected)]);
+        expect(cm.execStreaming).toHaveBeenCalledTimes(1);
+      } finally {
+        await events.return(undefined);
+      }
     });
 
     it('recovers an interrupted initial turn in the same Codex session', async () => {
