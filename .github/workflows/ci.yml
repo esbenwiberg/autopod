@@ -16,8 +16,8 @@ concurrency:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
-    # Cold builds plus the real Linux deploy-gate fixtures can exceed five minutes.
-    timeout-minutes: 7
+    # Cold builds, typecheck, and Linux deploy-gate fixtures can exceed seven minutes.
+    timeout-minutes: 12
 
     steps:
       - uses: actions/checkout@v4

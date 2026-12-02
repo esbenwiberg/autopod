@@ -24,7 +24,7 @@ test('routine CI preserves check identity and static gates, but runs only the PR
   assert.equal(ci.on.pull_request.paths, undefined, 'required CI must not be path-skipped');
   assert.equal(ci.concurrency['cancel-in-progress'], true);
   const job = ci.jobs['build-and-test'];
-  assert.equal(job['timeout-minutes'], 7);
+  assert.equal(job['timeout-minutes'], 12);
   const runs = commands(job).split('\n');
   for (const command of [
     'pnpm install --frozen-lockfile',
