@@ -393,6 +393,15 @@ export interface PodManager {
     request: import('@autopod/shared').OperatorDisposalRequest,
     actor: OperatorActor,
   ): import('@autopod/shared').OperatorDisposalReceipt;
+  previewAzureSandboxKill(
+    podId: string,
+    actor: OperatorActor,
+  ): Promise<import('@autopod/shared').AzureSandboxKillPreview>;
+  confirmAzureSandboxKill(
+    podId: string,
+    request: import('@autopod/shared').OperatorDisposalRequest,
+    actor: OperatorActor,
+  ): Promise<import('@autopod/shared').OperatorDisposalReceipt>;
   observeOperatorDisposal(
     podId: string,
     key: string,

@@ -13,6 +13,7 @@ import {
   type RetainedCleanupHost,
 } from '../worktrees/retained-cleanup-host.js';
 import type { EventBus } from './event-bus.js';
+import { createAzureSandboxKill } from './operator-disposal-azure.js';
 import type { PodRepository } from './pod-repository.js';
 import { overlaps, type Target } from './retained-cleanup-repository.js';
 
@@ -22,14 +23,22 @@ export function createOperatorDisposal(deps: {
   docker?: RetainedCleanupDocker;
   sandbox?: () => Pick<
     ContainerManager,
-    'executionResourceScope' | 'observeSandboxDisposalAbsence' | 'listSandboxDisposalInventory'
+    | 'executionResourceScope'
+    | 'observeSandboxDisposalAbsence'
+    | 'listSandboxDisposalInventory'
+    | 'observeSandboxDisposalSet'
+    | 'dispatchSandboxDisposalDelete'
   >;
   isSandboxIdle?: (id: string) => boolean;
+  areSandboxControlsIdle?: (id: string) => boolean;
+  activeSandboxWorker?: (id: string) => { id: string; providerOrdinal?: number } | null | undefined;
+  isGoal?: (id: string) => boolean;
   host?: RetainedCleanupHost;
   eventBus?: EventBus;
 }) {
   const { pods, docker } = deps;
   const store = pods.operatorDisposals!;
+  const azure = createAzureSandboxKill(deps);
   const host = deps.host ?? createRetainedCleanupHost();
   const flights = new Map<string, Promise<OperatorDisposalReceipt>>();
   function pending(message: string): never {
@@ -455,6 +464,8 @@ export function createOperatorDisposal(deps: {
     return store.receipt(id, key)!;
   }
   function observe(id: string, key: string, actor?: OperatorActor) {
+    if (store.receipt(id, key)?.intent === 'azure-sandbox-kill')
+      return azure.observe(id, key, actor);
     const token = id + ':' + key;
     const running = flights.get(token);
     if (running) return running;
@@ -466,9 +477,12 @@ export function createOperatorDisposal(deps: {
     isRestartIdle(id: string): boolean {
       return (
         deps.isSandboxIdle?.(id) === true &&
+        !azure.isActive(id) &&
         ![...flights.keys()].some((key) => key.startsWith(id + ':'))
       );
     },
+    previewAzureSandboxKill: azure.preview,
+    confirmAzureSandboxKill: azure.confirm,
     submit(id: string, request: OperatorDisposalRequest, actor: OperatorActor) {
       if (actor.type !== 'human')
         throw new AutopodError('Authenticated operator required', 'UNAUTHORIZED', 401);

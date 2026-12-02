@@ -2078,6 +2078,16 @@ export function createPodManager(
       !stalledWorkerRecovery?.isActive(id) &&
       !retainedFinalization?.isActive(id),
   });
+  const areSandboxDisposalControlsIdle = (id: string) =>
+    !validationAbortControllers.has(id) &&
+    !validationResumeRuns.has(id) &&
+    !artifactResumeRuns.has(id) &&
+    !artifactCompletionRuns.has(id) &&
+    !attemptExtensionRuns.has(id) &&
+    !mergePolling.isActive(id) &&
+    !checkpointRecovery?.isActive(id) &&
+    !stalledWorkerRecovery?.isActive(id) &&
+    !retainedFinalization?.isActive(id);
   return controlOperations.wrap(
     createPodManagerFacade({
       operatorDisposal: createOperatorDisposal({
@@ -2087,15 +2097,20 @@ export function createPodManager(
         isSandboxIdle: (id) =>
           !controlOperations.isActive(id) &&
           !activeAgentRuns.has(id) &&
-          !validationAbortControllers.has(id) &&
-          !validationResumeRuns.has(id) &&
-          !artifactResumeRuns.has(id) &&
-          !artifactCompletionRuns.has(id) &&
-          !attemptExtensionRuns.has(id) &&
-          !mergePolling.isActive(id) &&
-          !checkpointRecovery?.isActive(id) &&
-          !stalledWorkerRecovery?.isActive(id) &&
-          !retainedFinalization?.isActive(id),
+          areSandboxDisposalControlsIdle(id),
+        areSandboxControlsIdle: (id) =>
+          areSandboxDisposalControlsIdle(id) &&
+          (activeAgentRuns.get(id)?.taskRunId
+            ? !controlOperations.hasControlsBeyondBoundWorker(id)
+            : !controlOperations.isActive(id)),
+        activeSandboxWorker: (id) => {
+          const worker = activeAgentRuns.get(id);
+          if (!worker) return undefined;
+          return worker.taskRunId
+            ? { id: worker.taskRunId, providerOrdinal: worker.providerOrdinal }
+            : null;
+        },
+        isGoal: (id) => deps.launchConfiguration?.read(id)?.intent === 'goal',
         eventBus,
       }),
       closeFailure,

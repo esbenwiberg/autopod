@@ -9,6 +9,7 @@ import { createTestDb, insertTestProfile } from '../test-utils/mock-helpers.js';
 import { fixtureGit } from '../test-utils/retained-cleanup-fixture.js';
 import { createRetainedCleanupHost } from '../worktrees/retained-cleanup-host.js';
 import { createOperatorDisposal } from './operator-disposal.js';
+import { assertNoAzureDisposalResource } from './operator-disposal-repository.js';
 import { createPodRepository } from './pod-repository.js';
 import { assertSourceAvailable, assertSourceDeliveryAllowed } from './source-custody-guards.js';
 
@@ -185,6 +186,291 @@ async function fixture(podId = 'ordinary-fixture') {
 }
 
 describe('exact operator disposal', () => {
+  describe('confirmed Azure sandbox Kill', () => {
+    const sandboxId = '98569aa8-8588-4254-8cc4-fd91bed3bcc8';
+    const otherId = '247597ca-17d2-4e21-80bf-a6cca35ea05f';
+    const scope = JSON.stringify(['endpoint', 'subscription', 'group', 'sandbox-group']);
+    async function azureKillFixture(running = true) {
+      const f = await fixture();
+      const originalStatus = running ? 'running' : 'review_required';
+      f.db
+        .prepare("UPDATE pods SET execution_target='sandbox',status=?,container_id=? WHERE id=?")
+        .run(originalStatus, sandboxId, f.podId);
+      f.db
+        .prepare(
+          'INSERT INTO sandbox_compute_cost(resource_key,sandbox_id,pod_id,evidence) VALUES(?,?,?,?)',
+        )
+        .run(JSON.stringify([scope, sandboxId]), sandboxId, f.podId, '{}');
+      f.db
+        .prepare(
+          'INSERT INTO task_agent_runs(id,pod_id,generation,cycle,binding,started_at,ended_at) VALUES (?,?,1,1,?,?,?)',
+        )
+        .run(
+          'bound-worker',
+          f.podId,
+          JSON.stringify({
+            version: 2,
+            resource: { executionTarget: 'sandbox', containerId: sandboxId },
+          }),
+          '2026-01-01',
+          running ? null : '2026-01-02',
+        );
+      type State = 'running' | 'stopped' | 'absent' | 'deleting' | 'unknown';
+      const states = new Map<string, State>([[sandboxId, running ? 'running' : 'stopped']]);
+      let listed = [sandboxId];
+      let owner = f.podId;
+      const transport = vi.fn(async (_id: string) => {});
+      const backend = {
+        executionResourceScope: scope,
+        observeSandboxDisposalSet: vi.fn(
+          async (_podId: string, ids: string[], _signal: AbortSignal) => ({
+            inventory: listed.map((id) => ({ id, owner, managedBy: 'autopod', state: 'Running' })),
+            exact: ids.map((id) => ({ id, state: states.get(id) ?? ('unknown' as const) })),
+          }),
+        ),
+        dispatchSandboxDisposalDelete: vi.fn(
+          async (id: string, validate: () => Promise<void>, admit: () => void) => {
+            expect(() => assertSourceDeliveryAllowed(f.db, f.podId)).toThrow(/disposal/);
+            await validate();
+            admit();
+            expect(
+              f.pods.operatorDisposals!.receipt(f.podId)?.resources?.find((r) => r.id === id)
+                ?.discardDispatched,
+            ).toBe(true);
+            await transport(id);
+          },
+        ),
+      };
+      const service = (pods = f.pods) =>
+        createOperatorDisposal({
+          pods,
+          sandbox: () => backend,
+          isSandboxIdle: () => !running,
+          areSandboxControlsIdle: () => true,
+          activeSandboxWorker: () => (running ? { id: 'bound-worker' } : undefined),
+        });
+      function request(previewToken: string) {
+        return {
+          requestKey: 'azure-decision',
+          expectedGeneration: 1,
+          intent: 'azure-sandbox-kill',
+          acknowledgeDataLoss: true,
+          previewToken,
+        } as const;
+      }
+      return {
+        ...f,
+        backend,
+        transport,
+        service,
+        request,
+        originalStatus,
+        setState: (value: State, id = sandboxId) => {
+          states.set(id, value);
+        },
+        setListed: (ids: string[]) => {
+          listed = ids;
+        },
+        setOwner: (id: string) => {
+          owner = id;
+        },
+        addSettledPredecessor() {
+          f.db
+            .prepare(
+              'INSERT INTO sandbox_compute_cost(resource_key,sandbox_id,pod_id,evidence) VALUES(?,?,?,?)',
+            )
+            .run(JSON.stringify([scope, otherId]), otherId, f.podId, '{}');
+          f.db
+            .prepare(
+              'INSERT INTO task_agent_runs(id,pod_id,generation,cycle,binding,started_at,ended_at) VALUES (?,?,1,2,?,?,?)',
+            )
+            .run(
+              'bound-predecessor',
+              f.podId,
+              JSON.stringify({
+                version: 2,
+                resource: { executionTarget: 'sandbox', containerId: otherId },
+              }),
+              '2025-01-01',
+              '2025-01-02',
+            );
+          states.set(otherId, 'stopped');
+          listed.push(otherId);
+        },
+      };
+    }
+
+    it('fences and deletes a bound running worker before it exits while retaining its history and host source', async () => {
+      const f = await azureKillFixture();
+      const s = f.service();
+      const preview = await s.previewAzureSandboxKill(f.podId, actor);
+      expect(preview).toMatchObject({
+        podId: f.podId,
+        generation: 1,
+        scope,
+        sandboxIds: [sandboxId],
+      });
+      expect(f.pods.operatorDisposals!.receipt(f.podId)).toBeNull();
+      f.transport.mockImplementationOnce(async () => {
+        expect(() => assertNoAzureDisposalResource(f.db, sandboxId)).toThrow(/owns this sandbox/);
+        f.setState('absent');
+        f.setListed([]);
+      });
+      expect(
+        await s.confirmAzureSandboxKill(f.podId, f.request(preview.previewToken), actor),
+      ).toMatchObject({
+        contract: 'azure-sandbox-kill-v1',
+        scope: 'azure-sandboxes-only',
+        state: 'cleanup_pending',
+      });
+      const receipt = await s.observe(f.podId, 'azure-decision', actor);
+      expect(receipt).toMatchObject({
+        state: 'sandbox_deleted',
+        executionClosure: { scope, sandboxIds: [sandboxId] },
+        resources: [expect.objectContaining({ id: sandboxId, observedAbsent: true })],
+      });
+      expect(f.transport).toHaveBeenCalledExactlyOnceWith(sandboxId);
+      expect(f.backend.observeSandboxDisposalSet).toHaveBeenLastCalledWith(
+        f.podId,
+        [sandboxId],
+        expect.any(AbortSignal),
+      );
+      expect(f.pods.getOrThrow(f.podId).status).toBe(f.originalStatus);
+      expect(
+        f.db.prepare("SELECT ended_at FROM task_agent_runs WHERE id='bound-worker'").get(),
+      ).toEqual({ ended_at: null });
+      expect(await readFile(path.join(f.worktree, 'README'), 'utf8')).toBe('unpublished fixture');
+      expect(await fixtureGit(f.bare, 'show-ref', '--verify', 'refs/heads/' + f.podId)).toContain(
+        f.podId,
+      );
+    });
+
+    it('dispatches each exact sandbox once and records partial observed absence separately', async () => {
+      const f = await azureKillFixture(false);
+      f.addSettledPredecessor();
+      const s = f.service();
+      const preview = await s.previewAzureSandboxKill(f.podId, actor);
+      expect(preview.sandboxIds).toEqual([otherId, sandboxId]);
+      f.transport.mockImplementation(async (id) => {
+        f.setState(id === otherId ? 'deleting' : 'absent', id);
+        if (id === sandboxId) f.setListed([otherId]);
+      });
+      await s.confirmAzureSandboxKill(f.podId, f.request(preview.previewToken), actor);
+      const pending = await s.observe(f.podId, 'azure-decision', actor);
+      expect(pending.state).toBe('cleanup_pending');
+      expect(pending.resources).toEqual([
+        expect.objectContaining({ id: otherId, discardDispatched: true, observedAbsent: false }),
+        expect.objectContaining({ id: sandboxId, discardDispatched: true, observedAbsent: true }),
+      ]);
+      expect(f.transport.mock.calls).toEqual([[otherId], [sandboxId]]);
+      expect(f.pods.listReferencedContainerIds()).toEqual(
+        expect.arrayContaining([otherId, sandboxId]),
+      );
+    });
+
+    it('requires fresh actor-bound consent for historical receipts and refuses changes at final dispatch', async () => {
+      const f = await azureKillFixture(false);
+      const s = f.service();
+      const legacy = s.submit(
+        f.podId,
+        {
+          requestKey: 'legacy',
+          intent: 'kill',
+          expectedGeneration: 1,
+        },
+        actor,
+      );
+      expect(await s.observe(f.podId, legacy.requestKey, actor)).toMatchObject({
+        intent: 'kill',
+        cleanupBlocker: 'sandbox_unsupported',
+      });
+      expect(f.backend.dispatchSandboxDisposalDelete).not.toHaveBeenCalled();
+      const preview = await s.previewAzureSandboxKill(f.podId, actor);
+      const request = f.request(preview.previewToken);
+      await expect(
+        s.confirmAzureSandboxKill(f.podId, request, { ...actor, userId: 'other' }),
+      ).rejects.toThrow('fresh Azure Kill preview');
+      await expect(
+        s.confirmAzureSandboxKill(f.podId, { ...request, acknowledgeDataLoss: undefined }, actor),
+      ).rejects.toThrow('data loss');
+      f.backend.dispatchSandboxDisposalDelete.mockImplementationOnce(
+        async (id, validate, admit) => {
+          f.setListed([sandboxId, otherId]);
+          await validate();
+          admit();
+          await f.transport(id);
+        },
+      );
+      await s.confirmAzureSandboxKill(f.podId, request, actor);
+      const result = await s.observe(f.podId, request.requestKey, actor);
+      expect(result.state).toBe('cleanup_pending');
+      expect(result.diagnostics.join(' ')).toContain('unexpected');
+      expect(result.resources).toEqual([
+        expect.objectContaining({ id: sandboxId, discardDispatched: false }),
+      ]);
+      expect(f.transport).not.toHaveBeenCalled();
+      expect(f.pods.operatorDisposals!.receipt(f.podId, 'legacy')?.intent).toBe('kill');
+    });
+
+    it('refuses label-only, shared, or foreign live identity during preview', async () => {
+      const f = await azureKillFixture(false);
+      const s = f.service();
+      f.setOwner('foreign-owner');
+      await expect(s.previewAzureSandboxKill(f.podId, actor)).rejects.toThrow('ownership');
+      f.setOwner(f.podId);
+      f.db
+        .prepare(
+          'INSERT INTO sandbox_compute_cost(resource_key,sandbox_id,pod_id,evidence) VALUES(?,?,?,?)',
+        )
+        .run(JSON.stringify(['foreign-scope', sandboxId]), sandboxId, 'foreign-owner', '{}');
+      await expect(s.previewAzureSandboxKill(f.podId, actor)).rejects.toThrow('Another pod');
+      f.db.prepare("DELETE FROM sandbox_compute_cost WHERE pod_id='foreign-owner'").run();
+      f.db.prepare('DELETE FROM task_agent_runs WHERE pod_id=?').run(f.podId);
+      await expect(s.previewAzureSandboxKill(f.podId, actor)).rejects.toThrow('alone');
+      expect(f.backend.dispatchSandboxDisposalDelete).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      'accepted',
+      'timeout',
+    ])('keeps %s pending across database reopen until exact GET and inventory agree', async (outcome) => {
+      const f = await azureKillFixture(false);
+      const s = f.service();
+      const preview = await s.previewAzureSandboxKill(f.podId, actor);
+      f.transport.mockImplementationOnce(async () => {
+        f.setState('unknown');
+        f.setListed([]);
+        if (outcome === 'timeout') throw new Error('transport outcome unknown');
+      });
+      const input = f.request(preview.previewToken);
+      await s.confirmAzureSandboxKill(f.podId, input, actor);
+      expect((await s.observe(f.podId, input.requestKey, actor)).state).toBe('cleanup_pending');
+      expect(f.pods.list({ archive: 'exclude' })).toHaveLength(1);
+      const dbPath = path.join(path.dirname(f.worktree), 'azure-disposal.db');
+      await f.db.backup(dbPath);
+      const db = openTestDiskDatabase(dbPath);
+      closes.push(() => {
+        db.close();
+      });
+      const reopened = f.service(createPodRepository(db));
+      await expect(reopened.confirmAzureSandboxKill(f.podId, input, actor)).rejects.toThrow(
+        'fresh Azure Kill preview',
+      );
+      expect((await reopened.observe(f.podId, input.requestKey, actor)).state).toBe(
+        'cleanup_pending',
+      );
+      f.setState('absent');
+      f.setListed([sandboxId]);
+      expect((await reopened.observe(f.podId, input.requestKey, actor)).state).toBe(
+        'cleanup_pending',
+      );
+      f.setListed([]);
+      expect((await reopened.observe(f.podId, input.requestKey, actor)).state).toBe(
+        'sandbox_deleted',
+      );
+      expect(f.transport).toHaveBeenCalledExactlyOnceWith(sandboxId);
+    });
+  });
   it.each([
     'kill',
     'delete',

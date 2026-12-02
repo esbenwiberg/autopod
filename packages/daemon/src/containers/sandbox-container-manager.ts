@@ -49,7 +49,10 @@ import {
   SANDBOX_OUTPUT_INVENTORY,
 } from '../managed/output-extraction.js';
 import { assertDeliveryCleanupResourceAvailable } from '../pods/delivery-cleanup-holds.js';
-import { assertNoOperatorDisposal } from '../pods/operator-disposal-repository.js';
+import {
+  assertNoAzureDisposalResource,
+  assertNoOperatorDisposal,
+} from '../pods/operator-disposal-repository.js';
 import {
   assertFinalizationResourceAvailable,
   ownsRetainedFinalizationStop,
@@ -350,8 +353,12 @@ export class SandboxContainerManager implements ContainerManager {
         assertCreateAllowed: (podId) => {
           if (db) assertNoOperatorDisposal(db, podId);
         },
+        assertExecutionAllowed: (sandboxId) => {
+          if (db) assertNoAzureDisposalResource(db, sandboxId);
+        },
         assertWakeAllowed: (id) => {
           if (!db) return;
+          assertNoAzureDisposalResource(db, id);
           assertValidationResourceSettled(db, id);
           const owners = db
             .prepare(`SELECT id FROM pods WHERE execution_target='sandbox' AND container_id=?
@@ -703,14 +710,48 @@ for root in sys.argv[1:]:
     return this.client.listSandboxes({ requireComplete: true });
   }
 
-  async observeHostedRestart(podId: string, ids: string[], signal: AbortSignal) {
+  async dispatchSandboxDisposalDelete(
+    sandboxId: string,
+    validate: () => Promise<void>,
+    admit: () => void,
+  ): Promise<void> {
+    if (!this.client.dispatchDisposalDelete) throw new Error('Exact Azure DELETE unavailable');
+    await this.client.dispatchDisposalDelete(sandboxId, validate, admit);
+  }
+
+  observeHostedRestart(podId: string, ids: string[], signal: AbortSignal) {
+    return this.observeExactSandboxSet(
+      podId,
+      ids,
+      signal,
+      this.client.observeRestartSandbox?.bind(this.client),
+      false,
+    );
+  }
+
+  observeSandboxDisposalSet(podId: string, ids: string[], signal: AbortSignal) {
+    return this.observeExactSandboxSet(
+      podId,
+      ids,
+      signal,
+      this.client.observeDisposalSandbox?.bind(this.client),
+      true,
+    );
+  }
+
+  private async observeExactSandboxSet<State extends string>(
+    podId: string,
+    ids: string[],
+    signal: AbortSignal,
+    observe: ((id: string, podId: string, signal: AbortSignal) => Promise<State>) | undefined,
+    inventoryLast: boolean,
+  ) {
     const client = this.client;
-    const observe = client.observeRestartSandbox?.bind(client);
     if (!client.listSandboxes || !observe || !client.hasRestartMutation) return null;
     if (client.hasRestartMutation(podId, ids)) return null;
-    const inventory = await client.listSandboxes({ requireComplete: true, signal });
-    if (inventory.length > 4096) return null;
-    const exact: Array<{ id: string; state: Awaited<ReturnType<typeof observe>> }> = [];
+    const inventoryOptions = { requireComplete: true, signal };
+    const before = inventoryLast ? undefined : await client.listSandboxes(inventoryOptions);
+    const exact: Array<{ id: string; state: State }> = [];
     for (let offset = 0; offset < ids.length; offset += 4) {
       exact.push(
         ...(await Promise.all(
@@ -720,6 +761,8 @@ for root in sys.argv[1:]:
         )),
       );
     }
+    const inventory = before ?? (await client.listSandboxes(inventoryOptions));
+    if (inventory.length > 4096) return null;
     signal.throwIfAborted();
     if (client.hasRestartMutation(podId, ids)) return null;
     return {
