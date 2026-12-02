@@ -55,6 +55,7 @@ struct OverviewTab: View {
     @State private var completedValidation: StoredValidationResponse?
     @State private var showingReason = false
     @State private var reviewingQuestion = false
+    @State private var reviewingOtherInput = false
     @State private var selectedOption: String?
     @State private var customReply = false
     @State private var replySurface = DecisionReplySurface()
@@ -121,9 +122,10 @@ struct OverviewTab: View {
         }) {
             monitorSheet("Run actions & resources") { monitorActions }
                 .sheet(isPresented: $showingReason) { reasonSheet }
-                .sheet(isPresented: $reviewingQuestion) { monitorReplySheet }
+                .sheet(isPresented: $reviewingOtherInput) { monitorReplySheet($reviewingOtherInput) }
                 .sheet(item: $parentReviewSheet) { parentBundleSheet($0) }
         }
+        .sheet(isPresented: $reviewingQuestion) { monitorReplySheet($reviewingQuestion) }
         .sheet(item: $reading) { item in
             monitorSheet(item.title) { Text(verbatim: item.text).textSelection(.enabled) }
         }
@@ -140,7 +142,16 @@ struct OverviewTab: View {
             guard let history = try? await loadValidationHistory(id), !Task.isCancelled else { return }
             completedValidation = sortedValidationHistory(history).first { $0.podId == id }
         }
-        .onChange(of: replyContext) { _, _ in reviewingQuestion = false; selectedOption = nil; customReply = false }
+        .onChange(of: replyContext) { _, _ in
+            reviewingQuestion = false
+            reviewingOtherInput = false
+            selectedOption = nil
+            customReply = false
+        }
+        .onChange(of: showsMonitorQuestion) { _, _ in
+            reviewingQuestion = false
+            reviewingOtherInput = false
+        }
         .onChange(of: parentBundleTarget) { _, target in
             if parentReviewSheet != target { parentReviewSheet = nil }
         }
@@ -406,6 +417,26 @@ struct OverviewTab: View {
     }
 
     private var monitorCanvas: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if showsMonitorQuestion {
+                VStack(alignment: .leading, spacing: 8) {
+                    monitorStatus
+                    Button {
+                        prepareMonitorReply()
+                        reviewingQuestion = true
+                    } label: { Text("Review question & reply  →") }
+                        .buttonStyle(MonitorActionStyle())
+                        .accessibilityIdentifier("monitor-review-question")
+                }
+                .padding(.horizontal, 16).padding(.vertical, 12)
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
+            }
+            monitorPanels
+        }.tint(DesktopTheme.accent)
+    }
+
+    private var monitorPanels: some View {
         GeometryReader { pane in
             let wide = OverviewPanel.isWide(pane.size.width)
             let panels = OverviewPanel.available(hasValidation: hasValidationDetail)
@@ -445,7 +476,7 @@ struct OverviewTab: View {
             } else {
                 monitorCompact(panels, wide: false)
             }
-        }.tint(DesktopTheme.accent)
+        }
     }
 
     private func monitorCompact(_ panels: [OverviewPanel], wide: Bool) -> some View {
@@ -505,7 +536,9 @@ struct OverviewTab: View {
 
     private func monitorSummary(wide: Bool, expanded: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            if wide {
+            if showsMonitorQuestion {
+                lastEvent.frame(maxWidth: .infinity, alignment: .trailing)
+            } else if wide {
                 HStack(spacing: 12) { monitorStatus; Spacer(minLength: 8); lastEvent }
             } else {
                 monitorStatus
@@ -835,7 +868,8 @@ struct OverviewTab: View {
     private var hasMonitorActions: Bool {
         pod.completionPolicy == "accept-findings" || pod.needsExecutionInspection
             || pod.worktreeCompromised || pod.isFixDeliveryFailure
-            || [.awaitingInput, .failed, .killed, .reviewRequired, .validated].contains(pod.status)
+            || (pod.status == .awaitingInput && !showsMonitorQuestion)
+            || [.failed, .killed, .reviewRequired, .validated].contains(pod.status)
             || parentFamilyModel.family(for: parentFamilyScope) != nil || !pendingMemories.isEmpty
             || pod.operatorDisposal != nil || pod.linkedSessionId != nil
             || pod.artifactsPath?.isEmpty == false || hasInfrastructure
@@ -870,11 +904,17 @@ struct OverviewTab: View {
             if pod.status == .failed {
                 FailureCloseoutControl(pod: pod, close: actions.closeFailure).id(pod.id)
             }
-            if pod.status == .awaitingInput && !pod.isFixDeliveryFailure {
-                if pod.escalationType != "action_approval" {
-                    Text(pod.escalationQuestion ?? "Agent needs input").textSelection(.enabled)
+            if pod.status == .awaitingInput && !pod.isFixDeliveryFailure && !showsMonitorQuestion {
+                let prompt = pod.escalationQuestion ?? "Agent needs input"
+                if pod.escalationType == "action_approval" {
+                    actionApprovalCard(prompt)
+                } else {
+                    Text(prompt).textSelection(.enabled)
+                    Button("Review and respond…") {
+                        prepareMonitorReply()
+                        reviewingOtherInput = true
+                    }.buttonStyle(MonitorActionStyle())
                 }
-                monitorDecision
             }
             if pod.status == .reviewRequired { reviewRequiredSection }
             if pod.status == .validated || pod.status == .reviewRequired {
@@ -1010,54 +1050,26 @@ struct OverviewTab: View {
         GridRow { Text(label).foregroundStyle(.secondary); Text(value).textSelection(.enabled) }
     }
 
-    @ViewBuilder private var monitorDecision: some View {
-        let question = pod.escalationQuestion ?? "Agent needs input"
-        if pod.escalationType == "action_approval" { actionApprovalCard(question) }
-        else {
-            HStack(spacing: 12) {
-                Button {
-                    selectedOption = nil
-                    customReply = !replySnapshot.text.isEmpty || (pod.escalationOptions ?? []).isEmpty
-                    reviewingQuestion = true
-                } label: { Text("Review question & reply  →") }
-                    .buttonStyle(MonitorActionStyle()).accessibilityIdentifier("monitor-review-question")
-                if let time = events.last?.timestamp {
-                    HStack(spacing: 4) { Text("Last event"); Text(time, style: .time) }
-                        .font(.system(size: 13)).foregroundStyle(.secondary)
-                }
-            }
-        }
+    private var showsMonitorQuestion: Bool {
+        pod.status == .awaitingInput && !pod.isFixDeliveryFailure
+            && (pod.escalationType == "ask_human" || (pod.escalationType == nil && pod.escalationQuestion != nil))
     }
 
-    private var monitorReplySheet: some View {
+    private func prepareMonitorReply() {
+        selectedOption = nil
+        customReply = !replySnapshot.text.isEmpty || (pod.escalationOptions ?? []).isEmpty
+    }
+
+    private func monitorReplySheet(_ presented: Binding<Bool>) -> some View {
         VStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("AWAITING INPUT   /   \(pod.id)").font(.system(size: 12, weight: .semibold, design: .monospaced)).foregroundStyle(DesktopTheme.statusColor(.awaitingInput))
-                    Markdown(pod.escalationQuestion ?? "Agent needs input").markdownTheme(.autopod)
-                        .markdownTextStyle { FontSize(22); FontWeight(.semibold) }
-                        .textSelection(.enabled)
-                    let options = pod.escalationOptions ?? []
-                    Text(options.isEmpty ? "Your reply" : "Choose a reply").font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary).padding(.top, 4)
-                    ForEach(Array(options.enumerated()), id: \.offset) { _, option in
-                        replyChoice(option, selected: !customReply && selectedOption == option) {
-                            selectedOption = option; customReply = false
-                        }
-                    }
-                    if !options.isEmpty {
-                        replyChoice("Write a different reply…", selected: customReply) { customReply = true; selectedOption = nil }
-                    }
-                    if customReply || options.isEmpty {
-                        TextField("Your reply", text: replyText, axis: .vertical)
-                            .textFieldStyle(.roundedBorder).disabled(!replySnapshot.canEdit)
-                    }
-                    replyNotice
-                }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
+                monitorReplyContent
             }
+            .scrollBounceBehavior(.basedOnSize)
             DesktopTheme.line.frame(height: 1)
             HStack {
                 Spacer()
-                Button("Cancel") { reviewingQuestion = false }.buttonStyle(.plain).keyboardShortcut(.cancelAction)
+                Button("Cancel") { presented.wrappedValue = false }.buttonStyle(.plain).keyboardShortcut(.cancelAction)
                 Button("Send reply") {
                     guard replySurface.context == replyContext, replyContext.awaitingInput else { return }
                     if !customReply { guard let selectedOption, (pod.escalationOptions ?? []).contains(selectedOption) else { return } }
@@ -1069,16 +1081,47 @@ struct OverviewTab: View {
                     Task {
                         if await task.value == .acknowledged,
                            replySurface.canDismiss(context, lease: lease, actions: actions.decisionReply, record: record) {
-                            reviewingQuestion = false
+                            presented.wrappedValue = false
                         }
                     }
                 }.buttonStyle(MonitorActionStyle())
                     .disabled(!replySnapshot.canSubmit || (customReply ? replySnapshot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : selectedOption == nil))
             }.padding(.horizontal, 24).padding(.vertical, 14).background(DesktopTheme.line.opacity(0.18))
-        }.frame(minWidth: 450, idealWidth: 580, maxWidth: 600, minHeight: 300, idealHeight: 455, maxHeight: 600)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+            // A macOS sheet can size to the scroll view's narrower fitting width instead of its ideal width.
             .frame(width: 580)
+            .frame(minHeight: 240, idealHeight: 480, maxHeight: 480)
             .foregroundStyle(DesktopTheme.choice.adaptive(\.text)).tint(DesktopTheme.accent)
             .background(DesktopTheme.surface).presentationBackground(DesktopTheme.surface)
+    }
+
+    private var monitorReplyContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("AWAITING INPUT   /   \(pod.id)")
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundStyle(DesktopTheme.statusColor(.awaitingInput))
+            Markdown(pod.escalationQuestion ?? "Agent needs input")
+                .markdownTheme(.autopod)
+                .markdownTextStyle { FontSize(15) }
+                .textSelection(.enabled)
+            let options = pod.escalationOptions ?? []
+            Text(options.isEmpty ? "Your reply" : "Choose a reply")
+                .font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
+            ForEach(Array(options.enumerated()), id: \.offset) { _, option in
+                replyChoice(option, selected: !customReply && selectedOption == option) {
+                    selectedOption = option; customReply = false
+                }
+            }
+            if !options.isEmpty {
+                replyChoice("Write a different reply…", selected: customReply) { customReply = true; selectedOption = nil }
+            }
+            if customReply || options.isEmpty {
+                TextField("Your reply", text: replyText, axis: .vertical)
+                    .textFieldStyle(.roundedBorder).disabled(!replySnapshot.canEdit)
+            }
+            replyNotice
+        }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func replyChoice(_ text: String, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -1086,8 +1129,10 @@ struct OverviewTab: View {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: selected ? "largecircle.fill.circle" : "circle")
                 Text(verbatim: text).font(.system(size: 14)).fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
                 Spacer(minLength: 0)
-            }.padding(12).background(selected ? DesktopTheme.statusColor(.awaitingInput).opacity(0.12) : DesktopTheme.surface, in: RoundedRectangle(cornerRadius: 7))
+            }.padding(.horizontal, 12).padding(.vertical, 9)
+                .background(selected ? DesktopTheme.statusColor(.awaitingInput).opacity(0.12) : DesktopTheme.surface, in: RoundedRectangle(cornerRadius: 7))
                 .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(selected ? DesktopTheme.statusColor(.awaitingInput) : DesktopTheme.line) }
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(!replySnapshot.canEdit)
