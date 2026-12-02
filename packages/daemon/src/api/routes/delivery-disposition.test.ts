@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import type { JwtPayload } from '@autopod/shared';
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -64,12 +64,12 @@ function fixture(legacy = false) {
   if (!legacy) pods.update(id, { profileSnapshot: profile });
   if (legacy) {
     pods.update(id, { status: 'complete' });
-    db.exec(
-      readFileSync(
-        new URL('../../db/migrations/294_delivery_disposition.sql', import.meta.url),
-        'utf8',
-      ),
-    );
+    // Exercise a pre-hold row read by the current repository, after all upgrades.
+    const migrations = new URL('../../db/migrations/', import.meta.url);
+    for (const file of readdirSync(migrations)
+      .filter((f) => f.endsWith('.sql') && Number.parseInt(f, 10) > 293)
+      .sort())
+      db.exec(readFileSync(new URL(file, migrations), 'utf8'));
   }
   let actor: JwtPayload | undefined = owner;
   const app = Fastify({ logger: false });

@@ -1418,6 +1418,51 @@ describe('qualified infrastructure recovery from real incident shapes', () => {
     expect(f.cm.kill).not.toHaveBeenCalled();
   });
 
+  it.each([
+    'checks',
+    'rework',
+  ] as const)('owner hold refuses retained %s before custody', async (mode) => {
+    const f = await fixture(mode);
+    vi.spyOn(f.ctx.podRepo.completionJournal!, 'hasImplementationHold').mockReturnValue(true);
+    const before = f.pod();
+    await expect(
+      f.recovery.recoverInfrastructure(f.podId, f.request, f.actor),
+    ).rejects.toMatchObject({ code: 'IMPLEMENTATION_HELD' });
+    expect(f.recovery.list(f.podId)).toHaveLength(0);
+    expect(f.cm.stop).not.toHaveBeenCalled();
+    expect(f.deps.enqueue).not.toHaveBeenCalled();
+    expect(f.pod()).toEqual(before);
+  });
+
+  it('retains the original generation and failed result if a hold arrives during stop observation or before restart', async () => {
+    const f = await fixture();
+    const held = vi
+      .spyOn(f.ctx.podRepo.completionJournal!, 'hasImplementationHold')
+      .mockReturnValue(false);
+    const before = f.pod();
+    vi.mocked(f.cm.stop).mockImplementation(async () => {
+      throw new Error('Uncertain stop');
+    });
+    await f.recovery.recoverInfrastructure(f.podId, f.request, f.actor);
+    await f.recovery.wait(f.input.id);
+    const reopened = createRetainedCheckpointRecovery(f.deps);
+    vi.mocked(f.cm.getStatus).mockImplementationOnce(async () => {
+      held.mockReturnValue(true);
+      return 'stopped';
+    });
+    for (const controller of [reopened, createRetainedCheckpointRecovery(f.deps)]) {
+      await expect(
+        controller.reconcileInfrastructure(f.podId, f.request, f.actor),
+      ).rejects.toMatchObject({ code: 'IMPLEMENTATION_HELD' });
+      expect(controller.list(f.podId)[0]?.activated).toBeNull();
+      expect(f.pod().lifecycleGeneration).toBe(before.lifecycleGeneration);
+      expect(f.pod().containerId).toBe(before.containerId);
+      expect(f.pod().lastValidationResult).toEqual(before.lastValidationResult);
+    }
+    expect(f.cm.stop).toHaveBeenCalledTimes(1);
+    expect(f.deps.enqueue).not.toHaveBeenCalled();
+  });
+
   it('does not replay an uncertain stop, including through a reconstructed controller', async () => {
     const f = await fixture();
     vi.mocked(f.cm.stop).mockImplementation(async () => {

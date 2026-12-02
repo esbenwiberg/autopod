@@ -71,6 +71,9 @@ import Testing
     #expect(!sendEnabled() && chosen.isEmpty && ordinary == 0)
     try host.press("monitor-hold-fact-overnight-api", in: sheet)
     #expect(!sendEnabled())
+    try await host.wait {
+      host.matches("monitor-hold-confirm", in: sheet).contains { hubValue($0, "accessibilityEnabled") as? Bool == true }
+    }
     try host.press("monitor-hold-confirm", in: sheet)
     try await host.wait { sendEnabled() }
     _ = hubValue(try #require(hubButton(label, in: sheet)), "accessibilityPerformPress")
