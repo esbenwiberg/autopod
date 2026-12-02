@@ -622,7 +622,9 @@ public final class EventStream {
       summary: summary,
       detail: EventStream.detailForEvent(response),
       toolName: response.tool,
-      isFatal: response.fatal ?? false
+      isFatal: response.fatal ?? false,
+      toolInput: type == .toolUse || type == .toolResult ? response.input : nil,
+      toolOutput: type == .toolUse || type == .toolResult ? response.output : nil
     )
   }
 

@@ -346,6 +346,7 @@ public struct AgentEventResponse: Codable, Sendable {
     input = try c.decodeIfPresent(AnyCodable.self, forKey: .input)
     // `output` can be a String or a legacy array of content blocks — normalize to String.
     output = try decodeStringOrArray(c, key: .output)
+      ?? ((try? c.nestedUnkeyedContainer(forKey: .output)) == nil ? nil : "")
     path = try c.decodeIfPresent(String.self, forKey: .path)
     action = try c.decodeIfPresent(String.self, forKey: .action)
     diff = try c.decodeIfPresent(String.self, forKey: .diff)
