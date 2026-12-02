@@ -106,6 +106,29 @@ it('shows allocation separately from unknown cleanup and does not offer unsuppor
   expect(client.reconcileReviewerRun).not.toHaveBeenCalled();
 });
 
+it.each([
+  'outstanding',
+  null,
+  undefined,
+] as const)('does not offer reconciliation without local bridge settlement (%s)', async (bridgeCreateState) => {
+  const { client, log, parse } = setup();
+  client.listReviewerRuns.mockResolvedValueOnce([
+    {
+      ...run,
+      executionTarget: 'local',
+      state: 'failed',
+      cleanup: 'uncertain',
+      containerId: null,
+      allocationAttempted: false,
+      bridgeCreateState,
+    },
+  ]);
+  await parse();
+  const output = log.mock.calls.flat().join('\n');
+  expect(output).toContain('Docker bridge creation is not confirmed settled');
+  expect(output).not.toContain('--reconcile');
+});
+
 it('does not let a newer active row obscure an older actionable accounting hold', async () => {
   const { client, log, parse } = setup();
   const active: ReviewerRun = {

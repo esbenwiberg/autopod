@@ -39,6 +39,7 @@ export interface ReviewerRunRecord {
   cleanup: 'pending' | 'clean' | 'uncertain';
   failureKind: string | null;
   allocationAttempted: boolean | null;
+  bridgeCreateState?: 'not_started' | 'outstanding' | 'returned' | 'refused' | null;
   operationDiagnostic: ValidationOperationDiagnostic | null;
   /** Submitted native content; not proof that the model interpreted it correctly. */
   inputEvidence: ReviewerInputEvidence | null;
@@ -73,7 +74,8 @@ const RECORD_COLUMNS = `id, pod_id AS podId, execution_target AS executionTarget
   reconciled_at AS reconciledAt, reconciled_by AS reconciledBy,
   reconciliation_note AS reconciliationNote, usage_basis AS usageBasis,
   reviewer_budget_revision_id AS reviewerBudgetRevisionId,
-  allocation_attempted AS allocationAttempted, operation_diagnostic AS operationDiagnostic,
+  allocation_attempted AS allocationAttempted, bridge_create_state AS bridgeCreateState,
+  operation_diagnostic AS operationDiagnostic,
   ${UNRECONCILED_REVIEWER_RUN} AS requiresReconciliation`;
 
 function decodeReviewerRun(row: ReviewerRunSqlRecord): ReviewerRunRecord {

@@ -38,6 +38,13 @@ function describeBlocker(run: ReviewerRun, id: string): string {
   if (run.cleanup === 'uncertain' && !run.containerId && run.allocationAttempted !== false)
     return `${run.id}: resource cleanup unknown; no resource ID or authoritative allocation settlement. Supported reconciliation cannot confirm cleanup for this run.`;
 
+  if (
+    run.executionTarget === 'local' &&
+    run.cleanup === 'uncertain' &&
+    (run.bridgeCreateState == null || run.bridgeCreateState === 'outstanding')
+  )
+    return `${run.id}: Docker bridge creation is not confirmed settled. A missing network does not prove cleanup; inspect ${inspect} before taking further action.`;
+
   const action = `${inspect} --reconcile ${run.id} --note "<reason>"`;
   const cleanup = run.cleanup === 'uncertain' ? 'Reviewer cleanup is unconfirmed. ' : '';
   const usage =

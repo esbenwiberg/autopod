@@ -34,6 +34,8 @@ confirm cleanup on the current adapter. Retain the run; an absent ID is not a
 negative inventory. The optional operation diagnostic records the failing
 stage and model-dispatch evidence for that run, not the current cleanup state.
 
+For local Docker reviews, bridge creation precedes container allocation. A missing network while its create is outstanding (or its settlement is unknown) is not proof of cleanup. Inspect the run again; do not reconcile on the strength of a 404. A definitive subnet refusal with verified absence is a capacity failure, not a cleanup or review verdict.
+
 For an uncertain run with supported cleanup reconciliation, use its exact run ID and give both token counts
 if independently known; supplying only a reason explicitly accepts unknown
 usage. Reconciliation never starts or replays inference. If its response is

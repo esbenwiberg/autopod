@@ -122,6 +122,7 @@ export interface ReviewerRun {
   cleanup: 'pending' | 'clean' | 'uncertain';
   failureKind: string | null;
   allocationAttempted?: boolean | null;
+  bridgeCreateState?: 'not_started' | 'outstanding' | 'returned' | 'refused' | null;
   operationDiagnostic?: ValidationOperationDiagnostic | null;
   inputTokens: number | null;
   outputTokens: number | null;
