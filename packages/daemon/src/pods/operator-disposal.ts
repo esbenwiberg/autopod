@@ -149,6 +149,7 @@ export function createOperatorDisposal(deps: {
       const p = pods.getOrThrow(id);
       if (
         p.lifecycleGeneration !== receipt.generation ||
+        p.executionTarget !== subject.execution_target ||
         p.containerId !== subject.container_id ||
         p.worktreePath !== subject.worktree_path
       )

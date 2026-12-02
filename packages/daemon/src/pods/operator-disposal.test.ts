@@ -279,6 +279,15 @@ describe('exact operator disposal', () => {
       expect(f.backend.observeSandboxDisposalAbsence).toHaveBeenCalledTimes(1);
     });
 
+    it('refuses a changed execution backend even when generation and pointers are unchanged', async () => {
+      const f = await azureFixture(true);
+      f.db.prepare("UPDATE pods SET execution_target='local' WHERE id=?").run(f.podId);
+      const receipt = await f.service.observe(f.podId, f.receipt.requestKey);
+      expect(receipt.executionClosure).toBeUndefined();
+      expect(receipt.diagnostics.join(' ')).toContain('Exact subject identity changed');
+      expect(f.backend.observeSandboxDisposalAbsence).not.toHaveBeenCalled();
+    });
+
     it('never queries a different provider namespace', async () => {
       const f = await azureFixture(false, 'different namespace');
       const receipt = await f.service.observe(f.podId, f.receipt.requestKey);
