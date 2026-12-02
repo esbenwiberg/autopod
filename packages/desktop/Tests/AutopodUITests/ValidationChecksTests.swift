@@ -129,7 +129,7 @@ import Testing
   )
   let findings = reviewPhasePresentation(
     progress: nil,
-    checks: ValidationChecks(smoke: true, review: false),
+    checks: ValidationChecks(smoke: true, review: false, reviewIssues: ["Missing assertion"]),
     council: nil
   )
 
@@ -141,6 +141,32 @@ import Testing
   #expect(timeoutSummary?.title == "Review infrastructure needs attention")
   #expect(timeoutSummary?.subtitle == "The reviewer timed out before producing a verdict.")
   #expect(reviewInfrastructureSummaryCopy(for: nil) == nil)
+}
+
+@Test func reviewerCapRefusalIsNotAReviewFinding() {
+  let reason = "Review failed: Reviewer token limit 80000 exhausted (87472 recorded tokens). Reviewer not started; revise the budget."
+  let checks = ValidationChecks(
+    smoke: true, reviewSkipReason: reason, reviewSkipKind: "review-failed",
+    infrastructureFailure: ValidationInfrastructureFailureResponse(
+      phase: "review", code: "REVIEW_UNAVAILABLE", statusCode: nil, message: reason, retryable: false))
+  let saved = reviewPhasePresentation(progress: nil, checks: checks, council: nil)
+  #expect(saved.status == .failed)
+  #expect(saved.failureLabel.hasPrefix("Reviewer didn’t start: token limit reached"))
+  #expect(saved.failureLabel.contains(reason))
+  #expect(reviewerCapFailureReason(progress: nil, checks: checks) == reason)
+
+  // The streamed result can fail before the persisted report arrives; no old reason or findings leak in.
+  var live = ValidationProgress.initial(attempt: 2)
+  live.review = ValidationPhaseState(status: .failed)
+  let unfinished = reviewPhasePresentation(progress: live, checks: checks, council: nil)
+  #expect(unfinished.failureLabel == "Review failed")
+  #expect(reviewerCapFailureReason(progress: live, checks: checks) == nil)
+
+  let taskCap = ValidationChecks(
+    smoke: true,
+    reviewSkipReason: "Task token limit 80000 exhausted (87472 recorded tokens). Reviewer not started.",
+    reviewSkipKind: "review-failed")
+  #expect(reviewerCapFailureReason(progress: nil, checks: taskCap) == nil)
 }
 
 @Test func reviewFailureRetainsActionableReasonAlongsideFindings() {

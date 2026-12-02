@@ -474,6 +474,20 @@ public final class ActionHandler {
       try? await self.perform { await self.podStore.refreshSession(id) }
       return result
     })
+    result.reviewerBudget = ReviewerBudgetActions(scope: replyContextID, load: { [weak self] id in
+      guard let self else { throw CancellationError() }
+      return try await self.perform { try await self.api.getReviewerBudget(id) }
+    }, increase: { [weak self] id, input in
+      guard let self else { throw CancellationError() }
+      return try await self.perform {
+        try await self.api.increaseReviewerBudget(id, decision: input, beforeSend: {
+          try self.requireCurrent()
+          guard self.podStore.selectedSessionId == id else {
+            throw DaemonError.badRequest("The selected pod changed. Reopen Validation to confirm again.")
+          }
+        })
+      }
+    })
     result.loadFindingsContent = { [weak self] id, findings, path in
       guard let self else { throw DaemonError.badRequest("Connection unavailable") }
       return try await self.perform {

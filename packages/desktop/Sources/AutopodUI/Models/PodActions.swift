@@ -50,6 +50,7 @@ public struct PodActions: Sendable {
   public var approvalPending: @MainActor @Sendable (String) -> Bool = { _ in false }
   public var repair: PodRepairActions = .unavailable
   public var taskBudget: TaskBudgetActions = .unavailable
+  public var reviewerBudget: ReviewerBudgetActions? = nil
   public var stalledWorkerRecovery: StalledWorkerRecoveryActions = .unavailable
   public var retainedFinalization: RetainedFinalizationActions = .unavailable
   public var retainedCleanup: RetainedCleanupActions = .unavailable

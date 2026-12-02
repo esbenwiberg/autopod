@@ -46,7 +46,18 @@ unsettled coding/runtime invocation exited.
 
 ## Explicit finite reviewer allowance increases
 
-For an ordinary settled native task, inspect its separate reviewer allowance:
+For an ordinary settled native task, open **Pod Detail → Validation → Current** in a
+compatible desktop app. The reviewer token limit shows recorded usage and the
+effective cap, separate from the task token limit under Work. The current allowance
+is not shown on historical attempts; their Review detail retains the recorded reason
+if the reviewer could not start.
+
+Choose **Increase reviewer limit…**, enter a finite ceiling above both the
+current cap and recorded usage, give a reason, and acknowledge retained usage.
+Confirming the increase does not restart validation. Check the refreshed allowance
+and use the separate retry control if eligible. If the desktop or daemon does not
+support the control, inspect or revise the allowance using the CLI against a
+supporting daemon:
 
 ```sh
 ap reviewer-budget POD --json
