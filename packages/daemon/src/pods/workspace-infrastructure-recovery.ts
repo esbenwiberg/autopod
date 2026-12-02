@@ -27,7 +27,7 @@ export function sandboxInfrastructureFailure(
 }
 
 import { hasLatestPersistedAgentTerminalEventComplete } from './agent-execution-policy.js';
-import type { OperatorFailurePhase } from './completion-diagnostics.js';
+import { type OperatorFailurePhase, operatorErrorMessage } from './completion-diagnostics.js';
 import { sandboxStartupRetryInput } from './sandbox-startup-admission.js';
 import { TaskRetryBlockedError } from './task-retry-ledger.js';
 import type {
@@ -218,6 +218,9 @@ export function createWorkspaceInfrastructureRecovery(
     });
     const queued = podRepo.getOrThrow(podId);
     if (queued.status !== 'queued') podRepo.update(podId, { status: 'queued' });
+    if (error instanceof CodexSandboxStartRefusal && error.boundary === 'runtime-config') {
+      emitActivityStatus(podId, operatorErrorMessage(error, phase));
+    }
     emitActivityStatus(
       podId,
       'Azure sandbox was unavailable before agent execution; retrying within the task startup budget.',

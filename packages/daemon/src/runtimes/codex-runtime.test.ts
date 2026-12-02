@@ -17,6 +17,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
 import { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
 import type { ContainerManager, StreamingExecResult } from '../interfaces/container-manager.js';
+import { operatorErrorMessage } from '../pods/completion-diagnostics.js';
 import type { EventBus } from '../pods/event-bus.js';
 import type { PodRepository } from '../pods/pod-repository.js';
 import { createPodRepository } from '../pods/pod-repository.js';
@@ -1650,6 +1651,83 @@ describe('CodexRuntime', () => {
         );
         expect(cm.execStreaming).toHaveBeenCalledTimes(boundary === 'runtime-config' ? 0 : 1);
         expect(handle.kill).not.toHaveBeenCalled();
+      } finally {
+        handle.stdout.destroy();
+        handle.stderr.destroy();
+      }
+    });
+
+    it.each([
+      'upload',
+      'install',
+      'readability',
+    ] as const)('reports the first failed sandbox config operation (%s) without dispatching Codex', async (operation) => {
+      const handle = createMockHandle();
+      const cm = createMockContainerManager(handle);
+      const runtime = new CodexRuntime(logger, cm, createMockPodRepo());
+      const cause = new SandboxInfrastructureError(403, { 'x-ms-request-id': 'config-request' });
+      const operations: string[] = [];
+      vi.mocked(cm.writeFile).mockImplementationOnce(async () => {
+        operations.push('upload');
+        if (operation === 'upload') throw cause;
+      });
+      vi.mocked(cm.execInContainer).mockImplementation(async (_id, argv) => {
+        const kind = argv[0] === 'rm' ? 'cleanup' : argv[0] === 'test' ? 'readability' : 'install';
+        operations.push(kind);
+        if (kind === operation) throw cause;
+        if (kind === 'cleanup') throw new Error('synthetic-cleanup-error');
+        return { exitCode: 0, stdout: '', stderr: '' };
+      });
+      try {
+        const configSecret = 'synthetic-toml-header-value';
+        const result = await runtime
+          .spawn({
+            podId: 'pod-1',
+            containerId: 'container-123',
+            task: 'Finish',
+            model: 'gpt-6.1-sol',
+            workDir: '/workspace',
+            executionTarget: 'sandbox',
+            env: {},
+            reasoningEffort: 'auto',
+            mcpServers: [
+              {
+                name: 'fixture',
+                url: 'https://fixture.invalid',
+                headers: { Authorization: configSecret },
+              },
+            ],
+          })
+          [Symbol.asyncIterator]()
+          .next()
+          .catch((error: unknown) => error);
+        expect(cm.execStreaming).not.toHaveBeenCalled();
+        expect(handle.kill).not.toHaveBeenCalled();
+        expect(cm.writeFile).toHaveBeenCalledExactlyOnceWith(
+          'container-123',
+          expect.stringContaining('.pending-'),
+          expect.stringContaining(configSecret),
+        );
+        expect(operations).toEqual(
+          {
+            upload: ['upload'],
+            install: ['upload', 'install', 'cleanup'],
+            readability: ['upload', 'install', 'readability', 'cleanup'],
+          }[operation],
+        );
+        expect(result).toMatchObject({
+          name: 'CodexSandboxStartRefusal',
+          boundary: 'runtime-config',
+          statusCode: 403,
+          diagnostics: cause.diagnostics,
+          configOperation: operation,
+        });
+        expect(operatorErrorMessage(result, 'agent')).toBe(
+          `Could not start this Codex invocation: runtime config ${operation === 'readability' ? 'readability check' : operation} failed (HTTP 403).`,
+        );
+        expect(JSON.stringify(result)).not.toMatch(
+          /synthetic-toml-header-value|synthetic-cleanup-error/,
+        );
       } finally {
         handle.stdout.destroy();
         handle.stderr.destroy();

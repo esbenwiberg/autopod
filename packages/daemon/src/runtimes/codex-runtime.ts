@@ -18,7 +18,10 @@ import type {
 } from '@autopod/shared';
 import { AutopodError, CONTAINER_HOME_DIR } from '@autopod/shared';
 import type { Logger } from 'pino';
-import { CodexSandboxStartRefusal } from '../containers/codex-sandbox-start-refusal.js';
+import {
+  type CodexSandboxConfigOperation,
+  CodexSandboxStartRefusal,
+} from '../containers/codex-sandbox-start-refusal.js';
 import {
   ExecNotDispatchedError,
   isObservedExitCode,
@@ -313,6 +316,7 @@ export class CodexRuntime implements Runtime {
 
     // Write Codex's config.toml so the CLI picks up escalation + profile MCP servers
     // from disk. Codex reads `~/.codex/config.toml` automatically — no flag required.
+    let configOperation: CodexSandboxConfigOperation | undefined;
     try {
       await this.writeMcpConfig(
         config.containerId,
@@ -320,10 +324,13 @@ export class CodexRuntime implements Runtime {
         config.executionTarget,
         config.reasoningEffort,
         config.env,
+        (operation) => {
+          configOperation = operation;
+        },
       );
     } catch (error) {
       if (config.executionTarget === 'sandbox' && error instanceof SandboxInfrastructureError)
-        throw new CodexSandboxStartRefusal('runtime-config', error);
+        throw new CodexSandboxStartRefusal('runtime-config', error, configOperation);
       throw error;
     }
     this.mcpServersBySession.set(config.podId, config.mcpServers);
@@ -1946,6 +1953,7 @@ export class CodexRuntime implements Runtime {
     executionTarget?: ExecutionTarget,
     reasoningEffort?: ReasoningEffort,
     env?: Record<string, string>,
+    onSandboxConfigOperation?: (operation: CodexSandboxConfigOperation) => void,
   ): Promise<void> {
     const hasEffort = reasoningEffort !== undefined && reasoningEffort !== 'auto';
     const foundryProvider = foundryCodexProviderSettings(env);
@@ -2020,12 +2028,14 @@ export class CodexRuntime implements Runtime {
       return;
     }
     const uploadPath = `${MCP_CONFIG_PATH}.pending-${randomUUID()}`;
+    onSandboxConfigOperation?.('upload');
     await this.containerManager.writeFile(containerId, uploadPath, content);
     const secureCommand = runtimeConfigInstallCommand(uploadPath, MCP_CONFIG_PATH);
     const timeout = SANDBOX_CONFIG_COMMAND_TIMEOUT_MS;
     try {
       for (let attempt = 1; attempt <= SANDBOX_CONFIG_COMMAND_ATTEMPTS; attempt++) {
         try {
+          onSandboxConfigOperation?.('install');
           const secureConfig = await this.containerManager.execInContainer(
             containerId,
             secureCommand,
@@ -2039,6 +2049,7 @@ export class CodexRuntime implements Runtime {
               `Failed to secure Codex MCP config (exit ${secureConfig.exitCode}): the image must support readable uploads and atomic writes in the Codex config directory for its effective exec user`,
             );
           }
+          onSandboxConfigOperation?.('readability');
           const readable = await this.containerManager.execInContainer(
             containerId,
             ['test', '-r', MCP_CONFIG_PATH],

@@ -1,7 +1,9 @@
 import type { ScanFinding } from '@autopod/shared';
 import { describe, expect, it, vi } from 'vitest';
+import { CodexSandboxStartRefusal } from '../containers/codex-sandbox-start-refusal.js';
 import { hostNetworkCapacityError } from '../containers/docker-network-manager.js';
 import { ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
+import { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
 import {
   createCompletionDiagnostics,
   describeSyncFailure,
@@ -31,6 +33,12 @@ describe('completion operator diagnostics', () => {
       'agent',
     );
     expect(message).toMatch(/^Could not start the agent command:.*WebSocket failed/);
+  });
+  it('uses a fixed pre-start fallback when the config operation is unavailable', () => {
+    const cause = new SandboxInfrastructureError(403, {});
+    expect(
+      operatorErrorMessage(new CodexSandboxStartRefusal('runtime-config', cause), 'agent'),
+    ).toBe('Could not start this Codex invocation: runtime configuration failed (HTTP 403).');
   });
   it('reports host network capacity with its own code instead of a generic setup failure', () => {
     const message = operatorErrorMessage(
