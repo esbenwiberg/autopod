@@ -164,7 +164,7 @@ async function fixture(
     runs,
     service,
     options,
-    restarted: () => new IsolatedReviewer({...options, runs: new ReviewerRunRepository(db)}),
+    restarted: () => new IsolatedReviewer({ ...options, runs: new ReviewerRunRepository(db) }),
     pod: () => pod,
     assertAllowed,
     execute: service.executor(pod, config, selection.route, advisor ? 'advisor' : 'review'),
@@ -205,8 +205,12 @@ describe('reviewer network evidence', () => {
     return { ...f, docker, remove, exists: () => exists };
   }
 
-  it('keeps definitive Docker subnet refusal after exact removal observes 404', async () => {
+  it.each([
+    false,
+    true,
+  ])('keeps definitive Docker subnet refusal (exact cleanup fails: %s)', async (cleanupFails) => {
     const f = await bridgeFixture();
+    if (cleanupFails) f.remove.mockRejectedValueOnce(new Error('cleanup transport lost'));
     f.docker.createNetwork.mockRejectedValue(
       Object.assign(new Error('all predefined address pools have been fully subnetted'), {
         statusCode: 400,
@@ -217,12 +221,27 @@ describe('reviewer network evidence', () => {
     expect(f.docker.createNetwork).toHaveBeenCalledTimes(2);
     expect(f.remove).toHaveBeenCalledOnce();
     expect(f.manager.spawn).not.toHaveBeenCalled();
-    expect.soft(error).toMatchObject({ code: 'HOST_NETWORK_CAPACITY' });
-    expect(f.runs.list('pod')[0]).toMatchObject({
-      state: 'failed',
-      cleanup: 'clean',
-      containerId: null,
+    const diagnostic = {
+      stage: 'network setup',
+      allocation: 'not_attempted_proven',
+      modelDispatch: 'not_attempted_proven',
+      cause: { code: 'HOST_NETWORK_CAPACITY', statusCode: 503 },
+    };
+    expect(error).toMatchObject({
+      code: cleanupFails ? 'REVIEWER_CLEANUP_UNCONFIRMED' : 'HOST_NETWORK_CAPACITY',
+      operationDiagnostic: diagnostic,
     });
+    expect(f.runs.list('pod')).toMatchObject([
+      {
+        state: 'failed',
+        cleanup: cleanupFails ? 'uncertain' : 'clean',
+        operationDiagnostic: diagnostic,
+        containerId: null,
+        inputTokens: null,
+        outputTokens: null,
+      },
+    ]);
+    expect(f.manager.execStreaming).not.toHaveBeenCalled();
   });
 
   it('does not equate an inner timeout and early restart 404 with quiescence', async () => {
@@ -238,19 +257,38 @@ describe('reviewer network evidence', () => {
       await expect(f.execute({ prompt: 'Review', timeout: 5000 })).rejects.toMatchObject({
         code: 'REVIEWER_CLEANUP_UNCONFIRMED',
       });
-      await f.restarted().recover();
-      expect(f.execute.retryBlocker?.()).toBeTruthy();
+      const reopened = new Database(f.db.serialize());
+      databases.push(reopened);
+      const restartedRuns = new ReviewerRunRepository(reopened);
+      const restarted = new IsolatedReviewer({ ...f.options, runs: restartedRuns });
+      await restarted.recover();
+      expect(restartedRuns.retryBlocker('pod')).toBeTruthy();
       gate.resolve();
       await vi.waitFor(() => expect(f.exists()).toBe(true));
-      await f.restarted().recover();
+      await restarted.recover();
       // No callback can prove this timed-out Docker request settled.
-      expect(f.execute.retryBlocker?.()).toBeTruthy();
+      expect(restartedRuns.retryBlocker('pod')).toBeTruthy();
       expect(f.docker.createNetwork).toHaveBeenCalledOnce();
       expect(f.manager.spawn).not.toHaveBeenCalled();
     } finally {
       gate.resolve();
       vi.unstubAllEnvs();
     }
+  });
+
+  it('never promotes missing legacy bridge evidence to proven absence', async () => {
+    const f = await bridgeFixture();
+    f.remove.mockRejectedValueOnce(new Error('cleanup unavailable'));
+    await expect(f.execute({ prompt: 'Review', timeout: 5000 })).rejects.toMatchObject({
+      code: 'REVIEWER_CLEANUP_UNCONFIRMED',
+    });
+    const [run] = f.runs.list('pod');
+    if (!run) throw new Error('missing run');
+    f.db
+      .prepare('UPDATE isolated_reviewer_runs SET bridge_create_state=NULL WHERE id=?')
+      .run(run.id);
+    await f.restarted().recover();
+    expect(f.runs.get('pod', run.id)?.cleanup).toBe('uncertain');
   });
 
   it('does not certify a capacity-like error without Docker refusal evidence', async () => {
@@ -299,6 +337,14 @@ describe('reviewer network evidence', () => {
     gate.resolve();
     await vi.waitFor(() => expect(f.remove).toHaveBeenCalledTimes(removesBeforeCreate + 1));
     expect(f.exists()).toBe(false);
+    if (!run) throw new Error('missing run');
+    const closed = await f.restarted().reconcile('pod', run.id, 'operator', 'exact cleanup');
+    expect(closed).toMatchObject({
+      cleanup: 'clean',
+      state: 'failed',
+      inputTokens: null,
+      outputTokens: null,
+    });
     expect(f.docker.getNetwork.mock.calls.every(([name]) => name === `autopod-${run?.id}`)).toBe(
       true,
     );

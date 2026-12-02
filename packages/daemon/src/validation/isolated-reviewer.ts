@@ -12,7 +12,10 @@ import type { Logger } from 'pino';
 import { withAbort } from '../actions/handlers/handler.js';
 import { assertLaunchAgentAccount } from '../configuration/agent-route-resolution.js';
 import { configurationError } from '../configuration/configuration-store.js';
-import type { DockerNetworkManager } from '../containers/docker-network-manager.js';
+import {
+  type DockerNetworkManager,
+  isDefinitiveBridgeRefusal,
+} from '../containers/docker-network-manager.js';
 import {
   freezeReviewerImages,
   imageContextPrompt,
@@ -294,6 +297,7 @@ export class IsolatedReviewer {
     try {
       if (run.container_id) await this.options.manager(run.execution_target).kill(run.container_id);
       if (run.execution_target === 'local') {
+        if (!this.options.runs.bridgeQuiescent(run.id)) return false;
         if (!this.options.network) throw new Error('Reviewer network cleanup unavailable');
         await this.options.network.removeNetworkForPod(run.id);
       }
@@ -407,7 +411,6 @@ export class IsolatedReviewer {
       let dispatched = false;
       let completed = false;
       let allocationPending = false;
-      let networkPending = false;
       let result: Awaited<ReturnType<ReviewerExecutor>> | undefined;
       let failedUsage: CodexReviewTokenUsage | undefined;
       let failureKind: string | undefined;
@@ -460,8 +463,8 @@ export class IsolatedReviewer {
               'REVIEWER_NETWORK_UNAVAILABLE',
               503,
             );
-          networkPending = true;
           stage = 'network setup';
+          deps.runs.beginBridge(id);
           network = await bounded(
             deps.network
               .buildNetworkConfig(
@@ -481,11 +484,17 @@ export class IsolatedReviewer {
                 0,
                 false,
               )
-              .then(async (created) => {
-                networkPending = false;
-                if (expired) await deps.network?.removeNetworkForPod(id);
-                return created;
-              }),
+              .then(
+                async (created) => {
+                  deps.runs.settleBridge(id, 'returned');
+                  if (expired) await deps.network?.removeNetworkForPod(id);
+                  return created;
+                },
+                (error: unknown) => {
+                  if (isDefinitiveBridgeRefusal(error, id)) deps.runs.settleBridge(id, 'refused');
+                  throw error;
+                },
+              ),
           );
           if (!network)
             configurationError(
@@ -672,7 +681,9 @@ export class IsolatedReviewer {
         if (watch) clearInterval(watch);
         deps.runs.finish(id, dispatched, completed, result?.tokenUsage ?? failedUsage, failureKind);
         let clean =
-          !allocationPending && !networkPending && (!allocationAttempted || !!containerId);
+          !allocationPending &&
+          (!allocationAttempted || !!containerId) &&
+          (config.execution.target !== 'local' || deps.runs.bridgeQuiescent(id));
         try {
           if (containerId) await manager.kill(containerId);
         } catch {

@@ -186,8 +186,8 @@ export class ReviewerRunRepository {
       const now = new Date().toISOString();
       this.db
         .prepare(`INSERT INTO isolated_reviewer_runs
-        (id,pod_id,lifecycle_generation,configuration_digest,account_id,runtime,model,execution_target,state,cleanup,created_at,updated_at,request_id,ordinal,input_evidence,reviewer_budget_revision_id,allocation_attempted)
-        VALUES(?,?,?,?,?,?,?,?,'preparing','pending',?,?,?,?,?,?,0)`)
+        (id,pod_id,lifecycle_generation,configuration_digest,account_id,runtime,model,execution_target,state,cleanup,created_at,updated_at,request_id,ordinal,input_evidence,reviewer_budget_revision_id,allocation_attempted,bridge_create_state)
+        VALUES(?,?,?,?,?,?,?,?,'preparing','pending',?,?,?,?,?,?,0,'not_started')`)
         .run(
           id,
           pod.id,
@@ -205,6 +205,32 @@ export class ReviewerRunRepository {
           reviewerAllowance.revision?.id ?? null,
         );
     })();
+  }
+
+  beginBridge(id: string): void {
+    const changed = this.db
+      .prepare(`UPDATE isolated_reviewer_runs SET bridge_create_state='outstanding'
+      WHERE id=? AND execution_target='local' AND state='preparing' AND bridge_create_state='not_started'`)
+      .run(id).changes;
+    if (changed !== 1)
+      configurationError('Reviewer bridge no longer owns this run', 'REVIEWER_RUN_CHANGED', 409);
+  }
+
+  settleBridge(id: string, outcome: 'returned' | 'refused'): void {
+    const changed = this.db
+      .prepare(`UPDATE isolated_reviewer_runs SET bridge_create_state=?
+      WHERE id=? AND bridge_create_state='outstanding'`)
+      .run(outcome, id).changes;
+    if (changed !== 1)
+      configurationError('Reviewer bridge no longer owns this run', 'REVIEWER_RUN_CHANGED', 409);
+  }
+
+  // Check BEFORE exact cleanup: a 404 observed before settlement is not evidence.
+  bridgeQuiescent(id: string): boolean {
+    return !!this.db
+      .prepare(`SELECT 1 FROM isolated_reviewer_runs
+      WHERE id=? AND bridge_create_state IN ('not_started','refused','returned')`)
+      .get(id);
   }
 
   beginAllocation(id: string): void {
