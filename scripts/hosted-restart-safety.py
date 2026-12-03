@@ -1139,7 +1139,9 @@ def fresh_count(pid, db_name, socket_name, expected_reviews, drain, phase):
     return 0
 
 
-def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_holds=""):
+def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_holds="",
+             *, force_idle=False):
+    require(not force_idle or not forced_holds, "scoped force requires historical qualification")
     require(phase in ("preflight", "post-drain", "switch"), "unknown gate phase")
     if not drain and phase != "preflight":
         raise DrainRefusal("deployment drain is required for this gate")
@@ -1206,7 +1208,12 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_h
             identity, inventory = docker.identity(), docker.inventory()
             require(identity[1] == len(inventory), "Docker inventory count conflicts with engine info")
             claimed = set()
-            for pod in candidates:
+            # Unscoped force counts these subjects as blockers, not as closed
+            # work. Require exact inspection of the entire configured Engine
+            # instead of using stale history to qualify each disposal record.
+            if force_idle:
+                blockers.extend(candidates)
+            for pod in (() if force_idle else candidates):
                 try:
                     ids = execution_claims(db, pod, identity[0][2], ordinary)
                     require(not ids & claimed, "conflicting container claims across restart subjects")
@@ -1221,11 +1228,11 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_h
                 except (Refusal, KeyError, TypeError, ValueError) as error:
                     reason = str(error) if isinstance(error, Refusal) else "malformed execution evidence"
                     raise Refusal(f'{pod["id"]}: {reason}') from error
-            if identity[2]:
-                # A stale /info running count must not hide real work. The complete
-                # inventory must agree with exact inspect for every remaining ID.
+            if identity[2] or force_idle:
+                # Check every remaining ID when the running count disagrees or
+                # when force relies on engine-wide idleness rather than history.
                 # Claimed IDs already passed inspect and stronger ownership checks.
-                require(len(inventory) <= 128, "too many containers to verify a conflicting running count")
+                require(len(inventory) <= 128, "too many containers for exact idle verification")
                 for cid in sorted(inventory - claimed):
                     docker.inspect_exited(cid)
             require(docker.inventory() == inventory and docker.identity() == identity,
@@ -1244,6 +1251,8 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_h
                 "database changed during qualification")
         for pod_id in sorted(azure_verified):
             print(f"Azure qualification verified for {pod_id}", file=sys.stderr)
+        if force_idle and candidates:
+            print("FORCE: verified idle local Docker; disposal ledger not evaluated", file=sys.stderr)
         require(len(blockers) <= 64, "too many restart blockers for a bounded observation")
         for pod in sorted(blockers, key=lambda row: row["id"]):
             require(POD_ID.fullmatch(pod["id"]) and pod["execution_target"] in ("local", "sandbox"),
@@ -1272,6 +1281,9 @@ try:
     else:
         args = sys.argv[1:]
         mode = args.pop() if len(args) == 8 else "legacy"
+        force_idle = mode in ("force-legacy", "force-shadow")
+        if force_idle:
+            mode = mode.removeprefix("force-")
         if mode in ("shadow", "compare", "fresh"):
             try:
                 fresh_args = args[:6]
@@ -1291,10 +1303,10 @@ try:
             elif mode == "fresh":
                 print("RESTART_SAFETY=" + str(result))
             else:
-                print("RESTART_SAFETY=" + str(vm_count(*args)))
+                print("RESTART_SAFETY=" + str(vm_count(*args, force_idle=force_idle)))
         else:
             require(mode == "legacy", "unknown restart evidence mode")
-            print("RESTART_SAFETY=" + str(vm_count(*args)))
+            print("RESTART_SAFETY=" + str(vm_count(*args, force_idle=force_idle)))
 except (Refusal, OSError, sqlite3.Error, ValueError, KeyError, TypeError, http.client.HTTPException) as error:
     # Only controlled refusal text is printed. SQLite, Docker and config may contain secrets.
     reason = str(error) if isinstance(error, Refusal) else type(error).__name__

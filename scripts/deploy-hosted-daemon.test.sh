@@ -313,6 +313,34 @@ DEPLOY_TEST_DRAIN_FAIL=1 refused_gate 'cannot verify the hosted deployment drain
 DEPLOY_TEST_FINAL_DRAIN_CHANGED=1 refused_gate 'deployment drain changed or disappeared' --force
 [ ! -e "$tmp/drain-removed" ]
 
+# Unscoped force counts disposal subjects without relying on historical
+# qualification. It must still prove the configured Engine is idle.
+review_page='[{"id":"inventory-held","status":"running"}]'
+start_gate_fixture force-open-provider
+fixture_digest="$(sha256sum "$fixture_db" "$fixture_db-wal")"
+refused_gate 'inventory-held: open provider attempt'
+refused_gate 'restart blocker outside approved held-pod scope' --force --force-only inventory-held
+reset_fixture
+run_real_gate --force >"$tmp/real-gate-out" 2>&1 || { cat "$tmp/real-gate-out" >&2; exit 1; }
+grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
+grep -qF 'FORCE: restarting with 3 active pod(s) at final gate' "$tmp/real-gate-out"
+[ "$(grep -cF 'FORCE: verified idle local Docker; disposal ledger not evaluated' "$tmp/real-gate-out")" -eq 3 ]
+[ "$(sha256sum "$fixture_db" "$fixture_db-wal")" = "$fixture_digest" ]
+DEPLOY_TEST_POST_DRAIN_DOCKER=running refused_gate 'after drain activation' --force
+printf 'idle\n' >"$fixture_state"
+DEPLOY_TEST_FINAL_DOCKER=force-contradictory-inspect refused_gate 'does not confirm exited execution' --force
+printf 'idle\n' >"$fixture_state"
+DEPLOY_TEST_FINAL_DOCKER=truncated-inventory refused_gate 'Docker inventory count conflicts' --force
+printf 'idle\n' >"$fixture_state"
+DEPLOY_TEST_FINAL_DRAIN_CHANGED=1 refused_gate 'deployment drain changed or disappeared' --force
+start_gate_fixture force-open-provider-linked
+refused_gate 'task membership is missing or not a singleton'
+fixture_digest="$(sha256sum "$fixture_db" "$fixture_db-wal")"
+reset_fixture
+run_real_gate --force >"$tmp/real-gate-out" 2>&1 || { cat "$tmp/real-gate-out" >&2; exit 1; }
+grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
+[ "$(sha256sum "$fixture_db" "$fixture_db-wal")" = "$fixture_digest" ]
+
 # The fresh gate observes even when the API reports an empty queue. The
 # stale running label and incomplete cleanup stay intact after qualification.
 review_page='[]'
@@ -576,7 +604,7 @@ grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/queued-out"
 # running work remains. It must warn at both snapshots and at the atomic gate.
 reset_fixture
 if ! DEPLOY_TEST_PODS_JSON='[{"id":"running-pod","status":"running"}]' \
-  DEPLOY_TEST_FINAL_ACTIVE=1 run_deploy --force >"$tmp/force-out" 2>&1; then
+  DEPLOY_TEST_DB_ACTIVE=1 DEPLOY_TEST_FINAL_ACTIVE=1 run_deploy --force >"$tmp/force-out" 2>&1; then
   cat "$tmp/force-out" >&2
   exit 1
 fi

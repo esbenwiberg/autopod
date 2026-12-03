@@ -21,6 +21,8 @@
 #   --target <sha|ref>   Commit/ref to deploy (default: origin/main HEAD).
 #   --yes                Skip the confirm-before-swap prompt (CI / unattended).
 #   --force              Explicitly restart despite a verified ordinary blocking count.
+#                        Counts local disposal subjects if Docker is verified idle;
+#                        does not require historical closure for those subjects.
 #                        Requires the deployment drain and a verified final gate.
 #   --force-only IDS    Limit --force to named held pods (comma-separated IDs).
 #                       New blockers or active execution still refuse the switch.
@@ -246,7 +248,7 @@ RESTART_SAFETY_SOURCE="$(cat "$RESTART_SAFETY_PY")"
 RESTART_BLOCKING_QUERY="$(python3 "$RESTART_SAFETY_PY" statuses)"
 api_active_count() {
   local api_mode=legacy
-  if [ "$FORCE" -eq 0 ] && [ "$RESTART_INVENTORY_MODE" != fresh ]; then
+  if [ -z "$FORCED_HOLDS" ] && [ "$RESTART_INVENTORY_MODE" != fresh ]; then
     api_mode=ordinary
   fi
   curl -sS --fail --max-time 10 --max-filesize 8388608 \
@@ -259,6 +261,9 @@ api_active_count() {
 # needs the private read-only observer from the running daemon.
 restart_safety_command() {
   local review_ids="$1" drain="$2" phase="$3" mode="${4:-$RESTART_INVENTORY_MODE}"
+  if [ "$FORCE" -eq 1 ] && [ -z "$FORCED_HOLDS" ]; then
+    case "$mode" in legacy|shadow) mode="force-$mode";; esac
+  fi
   printf '%s\n' "
 restart_safety() {
   gate_pid=\$(systemctl show $SERVICE --property=MainPID --value) || return 1
@@ -297,7 +302,7 @@ restart_safety
         /^RESTART_SAFETY=[0-9]+$/ { n++; sub(/^RESTART_SAFETY=/, ""); count=$0 }
         END { if (n == 1) print count; else print "?" }')"
     if [ "$count" != '?' ]; then
-      printf '%s\n' "$raw" | awk '/^Restart blocker: |^Restart qualification refused |^Azure qualification |^Fresh restart comparison: /' >&2
+      printf '%s\n' "$raw" | awk '/^Restart blocker: |^Restart qualification refused |^Azure qualification |^Fresh restart comparison: |^FORCE: verified idle local Docker/' >&2
       printf '%s\n' "$count"
       return
     fi
