@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "generatedAt": "2026-01-01T00:00:00.000Z",
+  "expiresAt": "2026-01-01T00:00:10.000Z",
+  "azure": {
+    "scopeId": null,
+    "sources": {
+      "ledger": { "status": "unsupported", "observedAt": null, "reasons": ["not-configured"] },
+      "discovery": { "status": "unsupported", "observedAt": null, "reasons": ["not-configured"] },
+      "exact": { "status": "unsupported", "observedAt": null, "reasons": ["not-configured"] }
+    },
+    "resources": []
+  },
+  "docker": { "status": "unsupported", "observedAt": null, "reasons": ["observer-not-wired"] },
+  "restart": {
+    "status": "unsupported",
+    "reasons": ["unsupported-topology", "restart-fences-unverified"]
+  }
+}

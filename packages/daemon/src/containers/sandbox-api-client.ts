@@ -1,4 +1,4 @@
-import type { NativeGoalProcessIdentity } from '@autopod/shared';
+import type { NativeGoalProcessIdentity, RuntimeInventoryExactObservation } from '@autopod/shared';
 import type { ContainerStartOptions } from '../interfaces/container-manager.js';
 import type { SandboxResourceTier } from './sandbox-tiers.js';
 
@@ -305,6 +305,10 @@ export interface SandboxApiClient {
   resume(sandboxId: string, options?: ContainerStartOptions): Promise<void>;
   getStatus(sandboxId: string): Promise<SandboxStatus>;
   observeDisposalAbsence?(sandboxId: string): Promise<boolean>;
+  observeInventorySandbox?(
+    id: string,
+    signal: AbortSignal,
+  ): Promise<RuntimeInventoryExactObservation<SandboxDescriptor>>;
   dispatchDisposalDelete?(
     sandboxId: string,
     validate: () => Promise<void>,

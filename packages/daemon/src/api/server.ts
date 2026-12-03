@@ -89,6 +89,7 @@ import { profileRoutes } from './routes/profiles.js';
 import { providerAccountRoutes } from './routes/provider-accounts.js';
 import { recoverableWorkRoutes } from './routes/recoverable-work.js';
 import { retainedNetworkRoutes } from './routes/retained-networks.js';
+import { runtimeInventoryRoutes } from './routes/runtime-inventory.js';
 import { scanReportRoutes } from './routes/scan-reports.js';
 import { scheduledJobRoutes } from './routes/scheduled-jobs.js';
 import { screenshotRoutes } from './routes/screenshots.js';
@@ -102,6 +103,7 @@ import './types.js';
 
 export interface ServerDependencies {
   authModule: AuthModule;
+  runtimeInventory?: () => Promise<import('@autopod/shared').RuntimeInventoryReportV1>;
   /** Deliberately absent unless a qualified per-human repository/export policy is composed. */
   recoverableWork?: import('../pods/recoverable-work.js').RecoverableWork;
   namedRunners?: {
@@ -205,6 +207,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
   await rateLimitPlugin(app);
   authPlugin(app, deps.authModule, deps.sessionTokenIssuer);
   requestLoggerPlugin(app);
+  if (deps.runtimeInventory) runtimeInventoryRoutes(app, deps.runtimeInventory);
   const namedRunners = deps.namedRunners;
   if (namedRunners) {
     app.addHook('onReady', () => namedRunners.privateListener.start());
