@@ -10,21 +10,29 @@ public struct DesktopHistoryWorkspace: View {
     public var isLoading: Bool
     public var loadError: String?
     @Environment(\.desktopRepositories) private var repositories
-    @State private var filter = DesktopHistoryFilter()
+    @State private var filter: DesktopHistoryFilter
     @State private var tab: String
     @State private var selectedID: String?
     @State private var refreshing = false
+    private let initialPodID: String?
 
     public init(pods: [Pod], configuration: LaunchConfigurationActions? = nil,
                 refresh: (() async -> Void)? = nil, openPod: @escaping (String) -> Void,
                 isConnected: Bool = true, isLoading: Bool = false, loadError: String? = nil,
-                initialTab: String = "Past pods") {
+                initialTab: String = "Past pods", initialPodID: String? = nil) {
         self.pods = pods; self.configuration = configuration; self.refresh = refresh; self.openPod = openPod
         self.isConnected = isConnected; self.isLoading = isLoading; self.loadError = loadError
         _tab = State(initialValue: initialTab)
+        self.initialPodID = initialPodID
+        _selectedID = State(initialValue: initialPodID)
+        _filter = State(initialValue: initialPodID.map { DesktopHistoryFilter(query: $0, days: 0) } ?? DesktopHistoryFilter())
     }
     private var matches: [Pod] {
         let now = Date()
+        if let initialPodID, filter.query == initialPodID, filter.days == 0,
+           filter.repository == "all", filter.profile == "all", filter.outcome == "all" {
+            return pods.filter { $0.id == initialPodID }
+        }
         return pods.filter { filter.matches($0, repository: repositories[$0.id], now: now) }
             .sorted { $0.startedAt > $1.startedAt }
     }

@@ -6,6 +6,8 @@ public struct MainView: View {
     public var pods: [Pod]
     public var managedPods: [ManagedPodSummary]
     public var managedPodAPI: DaemonAPI?
+    public var runtimeInventoryAPI: DaemonAPI?
+    public var runtimeInventoryConnection: String?
     @Binding public var selectedManagedPodId: String?
     public var managedPodsLoading: Bool
     public var managedPodsError: String?
@@ -125,6 +127,8 @@ public struct MainView: View {
         pods: [Pod] = MockData.all,
         managedPods: [ManagedPodSummary] = [],
         managedPodAPI: DaemonAPI? = nil,
+        runtimeInventoryAPI: DaemonAPI? = nil,
+        runtimeInventoryConnection: String? = nil,
         selectedManagedPodId: Binding<String?> = .constant(nil),
         managedPodsLoading: Bool = false,
         managedPodsError: String? = nil,
@@ -227,6 +231,8 @@ public struct MainView: View {
         self.pods = pods
         self.managedPods = managedPods
         self.managedPodAPI = managedPodAPI
+        self.runtimeInventoryAPI = runtimeInventoryAPI
+        self.runtimeInventoryConnection = runtimeInventoryConnection
         self._selectedManagedPodId = selectedManagedPodId
         self.managedPodsLoading = managedPodsLoading
         self.managedPodsError = managedPodsError
@@ -520,7 +526,7 @@ public struct MainView: View {
         case .workspaces:            pods.filter { $0.isWorkspace }
         case .completed:             pods.filter { $0.isInCompletedFleet && !$0.isWorkspace && !$0.hasPendingAzureKill }
         case .all:                   pods
-        case .managedPods, .village, .profilesWorkspace, .settingsWorkspace: []
+        case .managedPods, .village, .profilesWorkspace, .settingsWorkspace, .runtimeInventory: []
         case .analytics:             []
         case .history:               []
         case .memory:                []
@@ -553,6 +559,7 @@ public struct MainView: View {
     @State private var pendingWorkspaceAction: (() -> Void)?
     @State private var showWorkspaceDiscard = false
     @State private var configurationReset = UUID()
+    @State private var inventoryHistoryPodID: String?
 
     private var sidebarTitle: String {
         if case .profile(let identity) = sidebarSelection {
@@ -566,7 +573,10 @@ public struct MainView: View {
             get: { sidebarSelection },
             set: { destination in
                 guard destination != sidebarSelection else { return }
-                requestWorkspace { sidebarSelection = destination }
+                requestWorkspace {
+                    inventoryHistoryPodID = nil
+                    sidebarSelection = destination
+                }
             })
     }
 
@@ -591,7 +601,14 @@ public struct MainView: View {
     }
 
     @ViewBuilder private var configurationWorkspace: some View {
-        if sidebarSelection == .managedPods {
+        if sidebarSelection == .runtimeInventory {
+            RuntimeInventoryView(api: runtimeInventoryAPI, isConnected: isConnected, connectionLabel: connectionLabel,
+                knownPodIDs: Set(pods.map(\.id)), openHistory: { id in
+                    inventoryHistoryPodID = id
+                    sidebarSelection = .history
+                })
+                .id(runtimeInventoryConnection)
+        } else if sidebarSelection == .managedPods {
             DesktopManagedPodsWorkspace(pods: managedPods, selection: $selectedManagedPodId, api: managedPodAPI,
                 isLoading: managedPodsLoading, error: managedPodsError, isConnected: isConnected,
                 refresh: { await onRefreshManagedPods?() }).id(configurationReset)
@@ -600,7 +617,9 @@ public struct MainView: View {
         } else if sidebarSelection == .history {
             DesktopHistoryWorkspace(pods: pods, configuration: configurationActions, refresh: onRefresh,
                 openPod: { id in openFleetPod(id) },
-                isConnected: isConnected, isLoading: isLoading, loadError: loadError)
+                isConnected: isConnected, isLoading: isLoading, loadError: loadError,
+                initialPodID: inventoryHistoryPodID)
+                .id(inventoryHistoryPodID)
         } else if sidebarSelection == .analytics {
             DesktopAnalyticsWorkspace(selected: $selectedAnalyticsCard, days: $analyticsDays, isConnected: isConnected,
                 viewHistory: { sidebarSelection = .history }, overview: { _ in AnyView(analyticsOverview) },
@@ -655,7 +674,9 @@ public struct MainView: View {
             selection: sidebarSelection, browseScope: browseScope, query: searchText,
             sortOrder: sortOrder, selectedPodID: selectedSessionId, repositoryID: repositoryID)
         return Group {
-            if redesign && ([.profilesWorkspace, .settingsWorkspace, .history, .analytics, .memory, .managedPods].contains(sidebarSelection) || (sidebarSelection == .scheduledJobs && scheduledWorkspaceActions != nil)) {
+            if sidebarSelection == .runtimeInventory || (sidebarSelection == .history && inventoryHistoryPodID != nil)
+                || (redesign && ([.profilesWorkspace, .settingsWorkspace, .history, .analytics, .memory, .managedPods].contains(sidebarSelection)
+                    || (sidebarSelection == .scheduledJobs && scheduledWorkspaceActions != nil))) {
                 NavigationSplitView {
                     workspaceSidebar
                 } detail: {
@@ -717,6 +738,7 @@ public struct MainView: View {
     private var observedWorkspace: some View {
         workspaceNavigation
         .onChange(of: sidebarSelection) { _, selection in
+            if selection != .history { inventoryHistoryPodID = nil }
             if redesign, case .series(let id) = selection {
                 selectedDesktopSeriesID = id
                 sidebarSelection = .seriesAll
@@ -744,6 +766,7 @@ public struct MainView: View {
             configurationToOpen = nil; scanWorkspaceJob = nil
             pendingWorkspaceAction = nil; showWorkspaceDiscard = false; configurationReset = UUID()
         }
+        .onChange(of: runtimeInventoryConnection) { _, _ in inventoryHistoryPodID = nil }
     }
 
     private var workspaceWithSheets: some View {
