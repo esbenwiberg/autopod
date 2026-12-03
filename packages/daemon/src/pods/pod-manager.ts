@@ -1284,10 +1284,13 @@ export function createPodManager(
     maybeTriggerDependents,
     prepareApprovalDelivery,
     executeApprovalDelivery,
+    runPushCheckpointScan,
+    completeFixPodAfterPush,
   });
 
   const approvalControls = createApprovalControls({
     podRepo,
+    worktreeManager,
     executionForPod,
     resolveApprovalReadiness,
     logger,

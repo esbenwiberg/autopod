@@ -1,6 +1,6 @@
 import type { Pod } from '@autopod/shared';
 import type { PrMergeStatus } from '../interfaces/pr-manager.js';
-import type { WorktreeManager } from '../interfaces/worktree-manager.js';
+import type { BranchPublicationSource, WorktreeManager } from '../interfaces/worktree-manager.js';
 import type { MergeJournal, MergeJournalEntry } from '../pods/merge-journal.js';
 import type { PodRepository } from '../pods/pod-repository.js';
 import type { SourcePublicationLedger } from '../pods/source-publication-ledger.js';
@@ -35,6 +35,7 @@ export async function publishFixSource(
   repository: string,
   manager: WorktreeManager,
   pat: string | undefined,
+  assertPrepared?: (source: BranchPublicationSource) => void,
 ): Promise<void> {
   const ledger = pods.sourcePublications;
   const journal = pods.mergeJournal;
@@ -63,6 +64,7 @@ export async function publishFixSource(
         branch: source.branch,
         baseBranch: fix.baseBranch ?? entry.request.config.expectedTarget.baseBranch,
       });
+      assertPrepared?.(source);
       publicationId = ledger.admitFix(parent, fix, source, entry.id);
     },
   });

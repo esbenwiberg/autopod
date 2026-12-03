@@ -14,6 +14,13 @@ import {
   requiresCheckedDelivery,
 } from './checked-delivery-policy.js';
 import { assertNoArtifactCheckBypass } from './external-check-policy.js';
+import {
+  assertHumanValidationDecision,
+  assertManualDeliveryBound,
+  assertManualPublicationSource,
+  assertManualValidationEligible,
+  inspectManualPublicationSource,
+} from './manual-validation-delivery.js';
 import { assertOperatorTarget } from './operator-target.js';
 import { validateTransition } from './state-machine.js';
 import { validationSourceError } from './validation-source-evidence.js';
@@ -116,11 +123,42 @@ export function createApprovalWorkflow(captured: ApprovalEntryCaptured) {
         'Original publication observed; current checks and approval authority remain unchanged.',
       );
     }
+    const manualDelivery =
+      requiresCheckedDelivery(pod) && pod.lastValidationResult?.overall !== 'pass'
+        ? pod.validationWaiver?.manualDelivery
+        : undefined;
     if (
       requiresCheckedDelivery(pod) &&
       podRepo.getOrThrow(podId).lastValidationResult?.overall !== 'pass'
     ) {
-      throw new AutopodError(checkedDeliveryRequiredMessage, 'CHECKED_DELIVERY_REQUIRED', 409);
+      if (!manualDelivery || options.automation || options.publishOnly)
+        throw new AutopodError(checkedDeliveryRequiredMessage, 'CHECKED_DELIVERY_REQUIRED', 409);
+      assertHumanValidationDecision(actor);
+      const profile = captured.executionForPod(pod);
+      assertManualDeliveryBound(podRepo.getOrThrow(podId), profile, manualDelivery);
+      const assertCurrent = () => {
+        assertApprovalCurrent(pod);
+        const current = podRepo.getOrThrow(podId);
+        assertManualValidationEligible(current, podRepo);
+        assertManualDeliveryBound(current, profile, manualDelivery);
+      };
+      await inspectManualPublicationSource(
+        pod,
+        profile,
+        manualDelivery,
+        captured.worktreeManager,
+        assertCurrent,
+      );
+      // In the checked flow this scan normally runs on validation entry. A
+      // manual waiver must not bypass configured publication security policy.
+      await captured.runPushCheckpointScan(pod, profile);
+      await inspectManualPublicationSource(
+        pod,
+        profile,
+        manualDelivery,
+        captured.worktreeManager,
+        assertCurrent,
+      );
     }
     emitActivityStatus(podId, 'Preparing approval…');
     const readiness = await resolveApprovalReadiness(pod, { waitForAdvisory: true });
@@ -164,11 +202,29 @@ export function createApprovalWorkflow(captured: ApprovalEntryCaptured) {
       readiness,
       actor,
       approvalReason,
+      manualDelivery,
     });
     if (prepared.kind === 'halted') return;
 
     assertOperatorTarget(podRepo.getOrThrow(podId), options.expectedTarget);
     assertApprovalCurrent(pod);
+    if (manualDelivery && pod.linkedPodId) {
+      if (!pod.prUrl || !captured.completeFixPodAfterPush)
+        validationSourceError('The parent PR fix delivery owner is unavailable.');
+      persistReadinessApproval(podId, readiness, actor, approvalReason);
+      await captured.completeFixPodAfterPush(pod, (source) => {
+        assertApprovalCurrent(pod);
+        const current = podRepo.getOrThrow(podId);
+        assertManualValidationEligible(current, podRepo);
+        assertManualPublicationSource(
+          current,
+          captured.executionForPod(pod),
+          manualDelivery,
+          source,
+        );
+      });
+      return;
+    }
     if (options.publishOnly) {
       if (prepared.recoveredMerge)
         throw new AutopodError(
@@ -214,6 +270,7 @@ export function createApprovalWorkflow(captured: ApprovalEntryCaptured) {
       pod,
       mergingAnchor,
       s2,
+      manualDelivery,
       ...prepared,
     });
     if (executed.kind === 'halted') return;

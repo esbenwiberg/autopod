@@ -82,6 +82,7 @@ export function createApprovalFixture(disk = false) {
     >(async () => {}),
     eventBus: f.deps.eventBus,
     maybeTriggerDependents,
+    runPushCheckpointScan: vi.fn(async () => {}),
     resolveGitCredential: f.captured.resolveGitCredential,
     mergeQueue: new MergeQueue(),
     formatRebaseConflictReason: vi.fn(() => 'Synthetic rebase conflict'),
@@ -93,6 +94,7 @@ export function createApprovalFixture(disk = false) {
   } satisfies ApprovalWorkflowCaptured;
   const controlsCaptured = {
     podRepo: f.podRepo,
+    worktreeManager: f.worktreeManager,
     executionForPod: mainCaptured.executionForPod,
     resolveApprovalReadiness: context.resolveApprovalReadiness,
     logger: f.deps.logger,

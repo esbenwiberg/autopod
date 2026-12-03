@@ -6,7 +6,9 @@ import {
   requiresCheckedDelivery,
 } from './checked-delivery-policy.js';
 import type { CompletionSourcePreparation } from './completion-source.js';
+import { manualSkipActor } from './manual-validation-delivery.js';
 import type { PodRepository, PodUpdates } from './pod-repository.js';
+import { captureValidationOwnership, ValidationSupersededError } from './validation-ownership.js';
 
 interface CompletionDecisionDependencies {
   podRepo: Pick<PodRepository, 'getOrThrow' | 'completionJournal'>;
@@ -14,6 +16,7 @@ interface CompletionDecisionDependencies {
   isPodValidationDisabled(pod: Pod): boolean;
   getPodValidationSuite(pod: Pod): NonNullable<PodOptions['validationSuite']>;
   reworkInProgressPrefix: string;
+  finishManualSkip?(pod: Pod): Promise<Pod | null>;
   cleanupContainer(pod: Pod, label: 'no-changes-complete'): Promise<void>;
   transition(
     pod: Pod,
@@ -136,6 +139,29 @@ export function createCompletionDecision(deps: CompletionDecisionDependencies): 
       });
       emitPodCompletedEvent(completedPod, 0);
       maybeTriggerDependents(completedPod);
+      return;
+    }
+
+    if (checkedDelivery && manualSkipActor(refreshed) && deps.finishManualSkip) {
+      const ownership = captureValidationOwnership(refreshed, {
+        readCurrent: () => podRepo.getOrThrow(podId),
+        isCurrentInvocation: () => true,
+        hasPendingDecision: () => false,
+      });
+      transition(refreshed, 'validating');
+      try {
+        if (await deps.finishManualSkip(ownership.assertCurrent())) return;
+        const current = ownership.assertCurrent();
+        if (validationDisabled && !forceSandboxValidation) {
+          transition(current, 'review_required', { failureReason: checkedDeliveryRequiredMessage });
+          emitActivityStatus(podId, checkedDeliveryRequiredMessage);
+          return;
+        }
+      } catch (error) {
+        if (error instanceof ValidationSupersededError) return;
+        throw error;
+      }
+      await triggerValidation(podId);
       return;
     }
 

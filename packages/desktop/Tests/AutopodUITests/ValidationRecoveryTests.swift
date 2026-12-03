@@ -150,15 +150,67 @@ func validationRecoveryLayoutAndOwnedRendering(width: Double) async throws {
   harness.state = .init(generation: 5, validationTimestamp: "rewrite-result",
     fixValidation: .init(allowed: false, reason: "Docker repair requires a maintained exact dispatch and an already-stopped original", code: "DELIVERY_RECONCILIATION_REQUIRED"),
     retryChecks: .init(allowed: false, code: "DELIVERY_RECONCILIATION_REQUIRED"))
+  let blocker = "Both browser checks could not start because the runner ran out of disk space."
   let host = LaunchComposerHost(ValidationRecoveryControls(podId: "rewrite-pod", status: "review_required",
-    actions: harness.actions), width: 540)
-  defer { host.close() }
-  try await host.wait { host.has("validation.rewriteInspection") }
+    actions: harness.actions, blocker: blocker, hasPastEvidence: true), width: 540)
+  defer {
+    if let sheet = host.window.attachedSheet { host.window.endSheet(sheet) }
+    host.close()
+  }
+  try await host.wait { host.has("validation.recoveryDetails") }
   #expect(!host.enabled("validation.fix"))
   #expect(!host.enabled("validation.retryChecks"))
-  #expect(host.containsText("ap source-recovery rewrite-pod --json"))
-  #expect(host.containsText("it does not repair, push or merge the PR"))
+  #expect(!host.containsText(blocker))
+  #expect(!host.containsText("ap source-recovery rewrite-pod --json"))
+  try host.press("validation.recoveryDetails")
+  try await host.wait {
+    guard let root = host.window.attachedSheet?.contentView else { return false }
+    return host.containsText("ap source-recovery rewrite-pod --json", in: root)
+  }
+  let root = try #require(host.window.attachedSheet?.contentView)
+  #expect(host.containsText(blocker, in: root))
+  #expect(host.containsText("it does not repair, push or merge the PR", in: root))
   #expect(harness.requests.isEmpty)
+}
+
+@MainActor @Test func overriddenBlockerRemainsInItsOwnSheet() async throws {
+  let harness = RecoveryHarness()
+  let diagnostic = "Runner has no space left to preserve reports."
+  let pod = Pod(id: "overridden", status: .validated, hasWorktree: true, branch: "feat/recovery",
+    profileName: "fixture", model: "fixture", startedAt: Date(), validationWaiver: ValidationWaiver(waivedAt: Date(), waivedBy: "Operator", reason: "Investigate separately",
+      attempt: nil, failedPhases: [], failedFactIds: [], manualDeliveryKind: "override",
+      manualDeliveryCommit: String(repeating: "a", count: 40), previousBlocker: diagnostic))
+  let host = LaunchComposerHost(ValidationTab(pod: pod, actions: harness.actions), width: 650)
+  defer {
+    if let sheet = host.window.attachedSheet { host.window.endSheet(sheet) }
+    host.close()
+  }
+  try await host.wait { host.has("validation.previousBlocker") }
+  #expect(host.containsText("Validation overridden"))
+  #expect(!host.containsText(diagnostic))
+  try host.press("validation.previousBlocker")
+  try await host.wait {
+    guard let root = host.window.attachedSheet?.contentView else { return false }
+    return host.containsText(diagnostic, in: root)
+  }
+}
+
+@Test func manualValidationActionsAreCurrentAndSourceAware() {
+  func presentation(_ status: PodStatus, current: Bool = true, skip: Bool = false,
+                    compromised: Bool = false, pending: Bool = false) -> ValidationManualActionsPresentation {
+    ValidationManualActionsPresentation(isCurrent: current, status: status, checkedDelivery: true,
+      skipRequested: skip, hasSavedWorktree: true, compromised: compromised,
+      hasUnansweredDecision: pending, hasOrphanedDecision: false)
+  }
+  #expect(presentation(.running).showSkip)
+  #expect(presentation(.validating).showSkip)
+  #expect(presentation(.failed, skip: true).showSkip)
+  #expect(!presentation(.failed).showSkip)
+  #expect(presentation(.failed).canOverride)
+  #expect(!presentation(.failed, compromised: true).canOverride)
+  #expect(!presentation(.reviewRequired, pending: true).canOverride)
+  #expect(!presentation(.failed, current: false, skip: true).showOverride)
+  #expect(!presentation(.validating, current: false).showSkip)
 }
 
 @MainActor @Test func acceptedRecoveryDoesNotKeepWaitingAfterAdmissionFailure() async throws {

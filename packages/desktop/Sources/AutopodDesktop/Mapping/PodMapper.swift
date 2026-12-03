@@ -784,7 +784,10 @@ public enum PodMapper {
       reason: waiver.reason,
       attempt: waiver.attempt,
       failedPhases: waiver.failedPhases,
-      failedFactIds: waiver.failedFactIds
+      failedFactIds: waiver.failedFactIds,
+      manualDeliveryKind: waiver.manualDelivery?.kind,
+      manualDeliveryCommit: waiver.manualDelivery?.commitSha,
+      previousBlocker: waiver.previousBlocker
     )
   }
 

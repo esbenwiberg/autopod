@@ -45,6 +45,7 @@ export function createApprovalDeliveryExecution(captured: ApprovalDeliveryExecut
     mergingAnchor,
     s2,
     recoveredMerge,
+    manualDelivery,
     publishApprovalBranch,
     commitAndPublishApprovalBranch,
   }: ApprovalExecutionContext): Promise<DeliveryStageResult> {
@@ -230,7 +231,8 @@ export function createApprovalDeliveryExecution(captured: ApprovalDeliveryExecut
         const initialStatus = await deliveryOperation(() =>
           prManager.getPrStatus({ prUrl, worktreePath }),
         );
-        if (options.publishOnly) assertPublishedPr(initialStatus, mergeBaseBranch);
+        if (options.publishOnly || manualDelivery)
+          assertPublishedPr(initialStatus, mergeBaseBranch);
         if (initialStatus.merged) {
           await observePublishedExternalMerge(initialStatus);
           emitActivityStatus(
@@ -276,6 +278,7 @@ export function createApprovalDeliveryExecution(captured: ApprovalDeliveryExecut
             mergeReconciliation(
               'The PR closed while approval waited for delivery ownership; no publication was admitted.',
             );
+          if (manualDelivery) assertPublishedPr(queuedDisposition, mergeBaseBranch);
           // Fix pods make commits in the container but rely on the agent to push.
           // Push explicitly here before attempting to complete the PR so any local
           // commits the agent forgot (or failed) to push are flushed to the remote.
@@ -556,7 +559,9 @@ export function createApprovalDeliveryExecution(captured: ApprovalDeliveryExecut
         const publicationLedger = podRepo.sourcePublications;
         if (!publicationLedger)
           mergeReconciliation('Durable source evidence is unavailable for PR creation.');
-        const recorded = publicationLedger.latestConfirmedForMerge?.(mergingAnchor);
+        const recorded = manualDelivery
+          ? null
+          : publicationLedger.latestConfirmedForMerge?.(mergingAnchor);
         const publishedSource = recorded
           ? await deliveryOperation(async () =>
               reconcilePublication(
@@ -570,7 +575,7 @@ export function createApprovalDeliveryExecution(captured: ApprovalDeliveryExecut
               ),
             )
           : await deliveryOperation(async () =>
-              options.publishOnly
+              options.publishOnly || manualDelivery
                 ? publishApprovalBranch(mergingAnchor, {
                     pat: await deliveryCredential(retryProfile),
                   })
@@ -618,7 +623,8 @@ export function createApprovalDeliveryExecution(captured: ApprovalDeliveryExecut
             profile: retryProfile,
             podModel: pod.model,
             handoffInstructions: pod.handoffInstructions ?? undefined,
-            validationResult: options.publishOnly ? pod.lastValidationResult : null,
+            validationResult:
+              options.publishOnly || manualDelivery ? pod.lastValidationResult : null,
             validationWaiver: pod.validationWaiver,
             filesChanged: pod.filesChanged,
             linesAdded: pod.linesAdded,
@@ -651,8 +657,9 @@ export function createApprovalDeliveryExecution(captured: ApprovalDeliveryExecut
           mergeReconciliation(
             'The PR has an external disposition without a recorded daemon merge.',
           );
-        if (options.publishOnly) {
+        if (options.publishOnly || manualDelivery)
           assertPublishedPr(reviewStatus, baseBranch, publishedSource.commitSha);
+        if (options.publishOnly) {
           emitActivityStatus(
             podId,
             'PR published for review; no merge, polling, completion or cleanup authorized',

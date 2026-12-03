@@ -1,4 +1,5 @@
 import type { Pod } from '@autopod/shared';
+import type { BranchPublicationSource } from '../interfaces/worktree-manager.js';
 import {
   assertFixPublicationAllowed,
   publishFixSource,
@@ -24,7 +25,10 @@ export function createFixDelivery(captured: FixDeliveryCaptured) {
     transition,
     eventBus,
   } = captured;
-  async function completeFixPodAfterPush(fixPod: Pod): Promise<void> {
+  async function completeFixPodAfterPush(
+    fixPod: Pod,
+    assertManualSource?: (source: BranchPublicationSource) => void,
+  ): Promise<void> {
     const assertCurrent = captureValidationMutationGuard(podRepo, fixPod);
     assertGuidanceCollected(fixPod.id);
     const podId = fixPod.id;
@@ -37,6 +41,8 @@ export function createFixDelivery(captured: FixDeliveryCaptured) {
       fixPod.linkedPodId !== null && isTerminalState(podRepo.getOrThrow(fixPod.linkedPodId).status);
 
     if (linkedParentIsTerminal()) {
+      if (assertManualSource)
+        mergeReconciliation('The parent PR no longer accepts new fix delivery.');
       logger.info(
         { podId, parentId: fixPod.linkedPodId },
         'Skipping fix-pod delivery because linked parent is already terminal',
@@ -47,6 +53,8 @@ export function createFixDelivery(captured: FixDeliveryCaptured) {
         await mergeQueue.enqueueMerge(profile.repoUrl ?? null, baseBranch, async () => {
           assertCurrent();
           if (linkedParentIsTerminal()) {
+            if (assertManualSource)
+              mergeReconciliation('The parent PR no longer accepts new fix delivery.');
             logger.info(
               { podId, parentId: fixPod.linkedPodId },
               'Skipping queued fix-pod delivery because linked parent became terminal',
@@ -67,6 +75,26 @@ export function createFixDelivery(captured: FixDeliveryCaptured) {
             return mergeReconciliation(
               'The previous fix publication must be reconciled before another rebase.',
             );
+
+          if (assertManualSource) {
+            // A rebase would replace the commit the human just approved. Reuse
+            // the parent's leased publication path at the exact saved commit.
+            const pat = await resolveGitCredential(profile);
+            assertCurrent();
+            await publishFixSource(
+              podRepo,
+              parent,
+              fixPod,
+              profile.repoUrl,
+              worktreeManager,
+              pat,
+              assertManualSource,
+            );
+            assertCurrent();
+            branchPushed = true;
+            emitActivityStatus(podId, 'Fix branch pushed with a human validation override');
+            return;
+          }
 
           emitActivityStatus(podId, `Rebasing onto origin/${baseBranch}…`);
           const pat = await resolveGitCredential(profile);
@@ -120,6 +148,7 @@ export function createFixDelivery(captured: FixDeliveryCaptured) {
           }
         });
       } catch (err) {
+        if (assertManualSource) throw err;
         parkFixPodDeliveryFailure(podRepo.getOrThrow(podId), err);
         return;
       }

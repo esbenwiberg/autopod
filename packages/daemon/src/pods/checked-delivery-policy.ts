@@ -6,7 +6,7 @@ export function requiresCheckedDelivery(pod: Pick<Pod, 'options'>): boolean {
 }
 
 export const checkedDeliveryRequiredMessage =
-  'Branch and PR delivery require passing checks tied to the exact source. Run fresh checks. For eligible PR tasks, Create draft PR from saved work is review-only and does not require a pass.';
+  'Branch and PR delivery require passing checks tied to the exact source, or a fresh human validation decision for that source. Run fresh checks, or review the saved source and override validation. An eligible saved-work draft PR is review-only.';
 
 export function assertValidationBypassAllowed(pod: Pick<Pod, 'options'>): void {
   if (requiresCheckedDelivery(pod)) {

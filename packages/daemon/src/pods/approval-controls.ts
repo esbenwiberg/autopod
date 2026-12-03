@@ -18,6 +18,11 @@ import {
   requiresCheckedDelivery,
 } from './checked-delivery-policy.js';
 import { assertNoArtifactCheckBypass } from './external-check-policy.js';
+import {
+  assertManualDeliveryBound,
+  assertManualValidationEligible,
+  prepareManualValidationWaiver,
+} from './manual-validation-delivery.js';
 import type { PodUpdates } from './pod-repository.js';
 
 export function createApprovalControls(captured: ApprovalControlsCaptured) {
@@ -145,6 +150,8 @@ export function createApprovalControls(captured: ApprovalControlsCaptured) {
     // A fresh human override is required; a cached waiver is never itself a reply.
     const repairingDecision =
       pod.status === 'validated' && Boolean(pendingDecisionId) && pod.validationWaiver != null;
+    const refreshingManualDecision =
+      pod.status === 'validated' && !!pod.validationWaiver?.manualDelivery;
     if (pod.completionPolicy === 'accept-findings')
       throw new AutopodError(
         'Findings require evidence retention and human acceptance, not validation waiver',
@@ -153,6 +160,7 @@ export function createApprovalControls(captured: ApprovalControlsCaptured) {
       );
     const allowed =
       repairingDecision ||
+      refreshingManualDecision ||
       pod.status === 'failed' ||
       pod.status === 'review_required' ||
       pod.status === 'awaiting_input';
@@ -174,10 +182,37 @@ export function createApprovalControls(captured: ApprovalControlsCaptured) {
         409,
       );
     }
+    let manualUpdates: Partial<PodUpdates> | undefined;
     if (requiresCheckedDelivery(pod)) {
-      if (pod.lastValidationResult?.overall !== 'pass' || !podRepo.validationSources)
-        assertValidationBypassAllowed(pod);
-      podRepo.validationSources?.checked(pod, captured.executionForPod(pod));
+      const profile = captured.executionForPod(pod);
+      if (pod.lastValidationResult?.overall === 'pass') {
+        if (!podRepo.validationSources) assertValidationBypassAllowed(pod);
+        podRepo.validationSources?.checked(pod, profile);
+      } else {
+        if (actor.type !== 'human' || !actor.userId.trim()) assertValidationBypassAllowed(pod);
+        const explanation = reason?.trim() ?? '';
+        if (explanation.length < 10 || explanation.length > 2000)
+          throw new AutopodError(
+            'Enter an override reason between 10 and 2000 characters.',
+            'VALIDATION_ERROR',
+            400,
+          );
+        if (nudgeRepo.hasPending(podId))
+          throw new AutopodError(
+            'Collect pending human guidance before overriding validation.',
+            'UNCOLLECTED_HUMAN_GUIDANCE',
+            409,
+          );
+        manualUpdates = await prepareManualValidationWaiver({
+          pod,
+          podRepo,
+          profile,
+          actor,
+          reason: explanation,
+          kind: 'override',
+          worktreeManager: captured.worktreeManager,
+        });
+      }
     }
     let decision = pod.pendingEscalation;
     if (pendingDecisionId && decision?.id !== pendingDecisionId) {
@@ -232,16 +267,39 @@ export function createApprovalControls(captured: ApprovalControlsCaptured) {
       ? `[FORCE APPROVED] ${overrideReason}`
       : `[FORCE APPROVED] ${actorLabel(actor)} overrode validation — no further agent run needed`;
     const validationWaiver =
-      pod.lastValidationResult?.overall === 'fail'
+      manualUpdates?.validationWaiver ??
+      (pod.lastValidationResult?.overall === 'fail'
         ? buildValidationWaiver(pod.lastValidationResult, overrideReason, actor)
-        : null;
-    const forceApprovalMessage = validationWaiver
-      ? `Force approved with validation waiver — failed phases: ${validationWaiver.failedPhases.join(', ') || 'unknown'}`
-      : pod.lastValidationResult?.overall === 'pass'
-        ? `Force approved — existing validation pass accepted by ${actorLabel(actor)}`
-        : `Force approved — validation bypassed by ${actorLabel(actor)}`;
+        : null);
+    const forceApprovalMessage = manualUpdates
+      ? 'Validation overridden — review the saved source and approve when ready. Checks have not been marked passed.'
+      : validationWaiver
+        ? `Force approved with validation waiver — failed phases: ${validationWaiver.failedPhases.join(', ') || 'unknown'}`
+        : pod.lastValidationResult?.overall === 'pass'
+          ? `Force approved — existing validation pass accepted by ${actorLabel(actor)}`
+          : `Force approved — validation bypassed by ${actorLabel(actor)}`;
     const approvedPod = atomicPodChange(podRepo, () => {
+      if (validationWaiver?.manualDelivery) {
+        const current = podRepo.getOrThrow(podId);
+        assertManualValidationEligible(current, podRepo);
+        if (
+          current.status !== pod.status ||
+          current.pendingEscalation ||
+          nudgeRepo.hasPending(podId)
+        )
+          throw new AutopodError(
+            'The pod changed while preparing the override.',
+            'STALE_APPROVAL',
+            409,
+          );
+        assertManualDeliveryBound(
+          { ...current, validationWaiver },
+          captured.executionForPod(current),
+          validationWaiver.manualDelivery,
+        );
+      }
       const updates: Partial<PodUpdates> = {
+        ...manualUpdates,
         lastCorrectionMessage: note,
         ...(validationWaiver ? { validationWaiver } : {}),
       };
@@ -263,7 +321,7 @@ export function createApprovalControls(captured: ApprovalControlsCaptured) {
         updates.pendingEscalation = null;
       }
       let approved: Pod;
-      if (repairingDecision) {
+      if (repairingDecision || refreshingManualDecision) {
         podRepo.update(podId, updates);
         refreshReadiness(podId);
         approved = podRepo.getOrThrow(podId);
@@ -284,7 +342,7 @@ export function createApprovalControls(captured: ApprovalControlsCaptured) {
       { podId, reason, validationWaiver },
       'Pod force-approved, transitioning to validated',
     );
-    if (!repairingDecision) maybeTriggerDependents(approvedPod);
+    if (!repairingDecision && !manualUpdates) maybeTriggerDependents(approvedPod);
   }
 
   function refreshReadinessAfterQualityScore(podId: string): boolean {

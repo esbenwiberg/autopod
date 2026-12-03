@@ -513,6 +513,8 @@ describe('validation workflow controls', () => {
     const input = f.pod().lastValidationResult;
     if (!input) throw new Error('Missing result');
     const pod = f.owner.applySkipValidationDecision(f.pod(), input);
+    if (pod instanceof Promise)
+      throw new Error('Artifact bypass must not prepare a delivery decision');
     expect(f.buildWaiver).toHaveBeenCalledWith(input, 'Validation skipped by operator', actor);
     expect(pod?.validationWaiver).toEqual(f.waiver);
     expect(pod?.status).toBe('validated');
@@ -549,7 +551,7 @@ describe('validation workflow controls', () => {
   it.each([
     'pr',
     'branch',
-  ] as const)('cannot bypass %s checks at runtime, even with a legacy flag', (output) => {
+  ] as const)('rejects automation and a legacy flag for %s skip', (output) => {
     const f = fixture();
     f.podRepo.update('controls', { options: { ...f.pod().options, output } });
     const before = f.pod();
@@ -567,6 +569,58 @@ describe('validation workflow controls', () => {
     f.owner.setSkipValidation('controls', false);
     expect(f.pod().skipValidation).toBe(false);
   });
+  it('binds an explicit runtime skip to settled saved source without making the failed report pass', async () => {
+    const f = fixture();
+    const actor = { type: 'human', userId: 'operator' } as const;
+    const result = f.pod().lastValidationResult;
+    if (!result) throw new Error('Missing fixture result');
+    f.owner.setSkipValidation('controls', true, actor);
+    expect(f.pod()).toMatchObject({
+      status: 'validating',
+      skipValidation: true,
+      validationWaiver: null,
+    });
+    expect(f.worktree.inspectSourceAdoption).not.toHaveBeenCalled();
+    expect(await f.owner.applySkipValidationDecision(f.pod(), result)).toMatchObject({
+      status: 'validated',
+      skipValidation: false,
+      lastValidationResult: result,
+      validationWaiver: { actor, manualDelivery: { kind: 'skip', commitSha: 'a'.repeat(40) } },
+    });
+    expect(f.worktree.pushBranch).not.toHaveBeenCalled();
+    expect(f.dependent).not.toHaveBeenCalled();
+  });
+
+  it('does not continue the original validation pipeline if source reload supersedes a pending skip', async () => {
+    const f = fixture();
+    const actor = { type: 'human', userId: 'operator' } as const;
+    const result = f.pod().lastValidationResult;
+    if (!result || !f.worktree.inspectSourceAdoption) throw new Error('Missing fixture evidence');
+    f.owner.setSkipValidation('controls', true, actor);
+    const original = f.pod();
+    vi.mocked(f.worktree.inspectSourceAdoption).mockImplementationOnce(async () => {
+      f.podRepo.update('controls', {
+        lifecycleGeneration: original.lifecycleGeneration + 1,
+        worktreePath: '/tmp/replacement-worker',
+      });
+      return {
+        branch: original.branch,
+        worktreeClean: true,
+        commitSha: 'a'.repeat(40),
+        treeSha: 'b'.repeat(40),
+      };
+    });
+    await expect(f.owner.applySkipValidationDecision(original, result)).rejects.toMatchObject({
+      code: 'STALE_VALIDATION_EXECUTION',
+    });
+    expect(f.pod()).toMatchObject({
+      status: 'validating',
+      worktreePath: '/tmp/replacement-worker',
+      validationWaiver: null,
+    });
+    expect(f.captured.transition).not.toHaveBeenCalled();
+  });
+
   it('records PR overrides without turning the cached failure into a pass', async () => {
     const f = fixture('review_required', true);
     const result = f.pod().lastValidationResult;

@@ -161,7 +161,10 @@ export interface ValidationWorkflowDependencies {
     typeof createValidationProvenance
   >['withReviewerLaunchPreflight'];
   ownedValidationCallbacks: ReturnType<typeof createValidationProgress>['ownedValidationCallbacks'];
-  applySkipValidationDecision: (pod: Pod, result: ValidationResult) => Pod | null;
+  applySkipValidationDecision: (
+    pod: Pod,
+    result: ValidationResult,
+  ) => Pod | null | Promise<Pod | null>;
   stopSandboxPreviewProxy: (podId: string) => Promise<void>;
   prManagerFactory: ((profile: PodExecutionSettings) => PrManager | null) | undefined;
   parkOnCredentialFailure: (podId: string, err: GitCredentialError) => true;
