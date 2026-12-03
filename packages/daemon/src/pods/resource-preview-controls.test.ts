@@ -6,6 +6,23 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 describe('resource public preview controls', () => {
+  it('refuses an ineligible frozen sandbox before probing, waking or publishing an endpoint', async () => {
+    const f = createResourceFixture();
+    f.sandbox();
+    f.db.prepare("UPDATE pods SET launch_config_digest='frozen' WHERE id='prepare'").run();
+    f.profiles.update('test-profile', { hasWebUi: false, startCommand: 'serve' });
+    await expect(f.controls.startPreview('prepare')).rejects.toMatchObject({
+      code: 'PREVIEW_NOT_CONFIGURED',
+    });
+    await expect(f.controls.previewStatus('prepare')).resolves.toMatchObject({
+      previewUrl: null,
+      reachable: false,
+    });
+    expect(f.cm.getStatus).not.toHaveBeenCalled();
+    expect(f.cm.start).not.toHaveBeenCalled();
+    expect(f.cm.execInContainer).not.toHaveBeenCalled();
+  });
+
   it('rejects missing/removed containers before starting preview', async () => {
     const f = createResourceFixture();
     f.podRepo.update('prepare', { containerId: null });
@@ -103,33 +120,16 @@ describe('resource public preview controls', () => {
     });
     expect(fetcher).toHaveBeenCalledOnce();
   });
-  it('probes native preview from inside the container rather than the gated external URL', async () => {
-    vi.stubEnv('AUTOPOD_SANDBOX_NATIVE_PREVIEW_EMAILS', 'reviewer@invalid.example');
+  it('does not expose a sandbox port or exec during a status poll', async () => {
     const f = createResourceFixture();
     f.sandbox();
-    f.cm.exposePort = vi.fn(async () => ({ port: 3000, url: 'https://synthetic.invalid/preview' }));
-    f.cm.unexposePort = vi.fn(async () => {});
-    const fetcher = vi.fn();
-    vi.stubGlobal('fetch', fetcher);
-    vi.mocked(f.cm.execInContainer).mockImplementation(async (_id, args) =>
-      result(
-        args[2]?.includes('supervisor.pid')
-          ? '123'
-          : args[2]?.includes('restart-count')
-            ? '0'
-            : args[2]?.includes('kill -0')
-              ? '1'
-              : args[2]?.includes('curl -s')
-                ? '200'
-                : '',
-      ),
-    );
+    f.cm.exposePort = vi.fn();
     await expect(f.controls.previewStatus('prepare')).resolves.toMatchObject({
-      running: true,
-      reachable: true,
-      previewUrl: 'https://synthetic.invalid/preview',
+      running: false,
+      reachable: false,
+      previewUrl: null,
     });
-    expect(fetcher).not.toHaveBeenCalled();
-    await f.preview.stopSandboxPreviewProxy('prepare');
+    expect(f.cm.exposePort).not.toHaveBeenCalled();
+    expect(f.cm.execInContainer).not.toHaveBeenCalled();
   });
 });

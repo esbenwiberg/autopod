@@ -135,7 +135,14 @@ export interface ResourcePreviewControlsCaptured {
   podRepo: PodRepository;
   containerManagerFactory: { get(target: ExecutionTarget): ContainerManager };
   executionForPod: (pod: Pod) => PodExecutionSettings;
-  ensureSandboxPreviewProxy: (pod: Pod) => Promise<string>;
+  startSandboxPreview: (pod: Pod, profile: PodExecutionSettings) => Promise<{ previewUrl: string }>;
+  sandboxPreviewStatus: (pod: Pod) => {
+    running: boolean;
+    reachable: boolean;
+    restartCount: number;
+    lastError: string | null;
+    previewUrl: string | null;
+  };
   schedulePreviewAutoStop: (podId: string, containerId: string, target: ExecutionTarget) => void;
   logger: Logger;
   clearPreviewTimer: (podId: string) => void;

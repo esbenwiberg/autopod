@@ -1274,17 +1274,21 @@ for root in sys.argv[1:]:
     let auth: SandboxPortAuth | undefined;
     if (options?.anonymous) {
       auth = { mode: 'anonymous' };
-    } else if (options?.entraEmails?.length) {
-      auth = { mode: 'entra', emails: options.entraEmails };
+    } else if (options?.entraEmails) {
+      const tenantId = process.env.ENTRA_TENANT_ID ?? process.env.AUTOPOD_TENANT_ID;
+      if (!tenantId || !options.entraEmails.length)
+        throw new Error('Configure the daemon Entra tenant and preview email allowlist first.');
+      auth = { mode: 'entra', emails: options.entraEmails, tenantId };
     }
-    const exposed = await this.client.addPort(containerId, port, auth);
+    options?.assertCurrent?.();
+    const exposed = await this.client.addPort(containerId, port, auth, options?.assertCurrent);
     return { port: exposed.port, url: exposed.url };
   }
 
   async unexposePort(containerId: string, port: number): Promise<void> {
     if (this.managedDatabase)
       assertFinalizationResourceAvailable(this.managedDatabase, containerId);
-    if (!this.client.removePort) return;
+    if (!this.client.removePort) throw new Error('Sandbox port removal is not supported.');
     await this.client.removePort(containerId, port);
   }
 

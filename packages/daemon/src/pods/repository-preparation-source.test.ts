@@ -58,7 +58,7 @@ async function probe(root: string, prelude = '') {
   return JSON.parse(result.stdout) as { head: string; fingerprint: string };
 }
 
-// Real Git and real file reads, under the production probe's unchanged 15-second exec bound.
+// Real Git and real file reads, with a shorter test-only outer exec budget.
 // Fixture creation/commit and multiple probes get an explicit integration-test budget.
 describe('native repository preparation source probe', () => {
   it('preserves existing fingerprint framing for unchanged source', async () => {
@@ -156,20 +156,20 @@ guardedFs.readSync=function(fd, buffer, offset, length, position){
     await commit(root);
     await rm(path.join(root, 'nested'), { recursive: true });
     await symlink(outside, path.join(root, 'nested'));
-    await expect(probe(root)).rejects.toMatchObject({ code: 2 });
+    await expect(probe(root)).rejects.toMatchObject({ code: 22 });
   });
 
   it('rejects non-regular tracked inputs without blocking on a FIFO', async () => {
     const root = await fixture();
     await unlink(path.join(root, 'lock.json'));
     await exec('mkfifo', [path.join(root, 'lock.json')]);
-    await expect(probe(root)).rejects.toMatchObject({ code: 2 });
+    await expect(probe(root)).rejects.toMatchObject({ code: 22 });
   });
 
   it('fails closed on early EOF instead of hashing a partial file', async () => {
     const root = await fixture();
     await expect(probe(root, "require('node:fs').readSync=()=>0;")).rejects.toMatchObject({
-      code: 2,
+      code: 23,
     });
   });
 
@@ -182,13 +182,16 @@ changingFs.readSync=function(...args){
  changingFs.truncateSync(${JSON.stringify(path.join(root, 'lock.json'))},0);
  return count;
 };`;
-    await expect(probe(root, prelude)).rejects.toMatchObject({ code: 2 });
+    await expect(probe(root, prelude)).rejects.toMatchObject({ code: 23 });
   });
 
   it('retains an internal deadline in addition to the outer execution timeout', async () => {
     const root = await fixture();
     await expect(
-      probe(root, 'let ticks=0; Date.now=()=>ticks++===0?0:12001;'),
-    ).rejects.toMatchObject({ code: 2 });
+      probe(
+        root,
+        "let ticks=0; Object.defineProperty(performance,'now',{value:()=>ticks++===0?0:24001});",
+      ),
+    ).rejects.toMatchObject({ code: 20 });
   });
 });

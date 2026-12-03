@@ -13,8 +13,8 @@ describe('preview timer ownership', () => {
     f.timers.schedulePreviewAutoStop('prepare', 'new', 'sandbox');
     expect(vi.getTimerCount()).toBe(1);
     await vi.advanceTimersByTimeAsync(600000);
-    expect(f.cm.stop).toHaveBeenCalledWith('new');
-    expect(f.cm.stop).toHaveBeenCalledOnce();
+    expect(f.cleanupCaptured.stopSandboxPreviewProxy).toHaveBeenCalledWith('prepare');
+    expect(f.cm.stop).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
   });
   it('cancels only its own instance and clears its registered entry before failed cleanup', async () => {

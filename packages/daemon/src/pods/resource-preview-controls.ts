@@ -1,7 +1,6 @@
 import { AutopodError } from '@autopod/shared';
 import { buildSupervisorCommand, parseStatus } from './preview-supervisor.js';
 import type { ResourcePreviewControlsCaptured } from './resource-contracts.js';
-import { CONTAINER_APP_PORT } from './resource-policy.js';
 import { captureValidationMutationGuard } from './validation-recovery-policy.js';
 
 export function createResourcePreviewControls(captured: ResourcePreviewControlsCaptured) {
@@ -9,7 +8,8 @@ export function createResourcePreviewControls(captured: ResourcePreviewControlsC
     podRepo,
     containerManagerFactory,
     executionForPod,
-    ensureSandboxPreviewProxy,
+    startSandboxPreview,
+    sandboxPreviewStatus,
     schedulePreviewAutoStop,
     logger,
     clearPreviewTimer,
@@ -29,8 +29,22 @@ export function createResourcePreviewControls(captured: ResourcePreviewControlsC
       );
     }
 
+    const profile = executionForPod(pod);
+    if (
+      pod.executionTarget === 'sandbox' &&
+      pod.launchConfigDigest &&
+      !(profile.hasWebUi && profile.startCommand?.trim())
+    ) {
+      throw new AutopodError(
+        'App preview is not configured for this repository setup.',
+        'PREVIEW_NOT_CONFIGURED',
+        409,
+      );
+    }
+
+    if (pod.executionTarget === 'sandbox') return startSandboxPreview(pod, profile);
     const retainedContainerId = pod.containerId;
-    if (!pod.previewUrl && pod.executionTarget !== 'sandbox') {
+    if (!pod.previewUrl) {
       throw new AutopodError(`Pod ${podId} has no preview URL`, 'INVALID_STATE', 409);
     }
 
@@ -45,8 +59,6 @@ export function createResourcePreviewControls(captured: ResourcePreviewControlsC
         409,
       );
     }
-
-    const profile = executionForPod(pod);
 
     if (status === 'running') {
       // Container is running. Check if the supervisor is already alive — if so
@@ -77,11 +89,7 @@ export function createResourcePreviewControls(captured: ResourcePreviewControlsC
 
         assertCurrent();
         if (supervisorAlive) {
-          const previewUrl =
-            pod.executionTarget === 'sandbox'
-              ? await ensureSandboxPreviewProxy(pod)
-              : // biome-ignore lint/style/noNonNullAssertion: checked above for local pods
-                pod.previewUrl!;
+          const previewUrl = pod.previewUrl;
           assertCurrent();
           schedulePreviewAutoStop(podId, pod.containerId, pod.executionTarget);
           logger.info({ podId }, 'Supervisor already running — reusing existing preview');
@@ -99,11 +107,7 @@ export function createResourcePreviewControls(captured: ResourcePreviewControlsC
         });
       }
 
-      const previewUrl =
-        pod.executionTarget === 'sandbox'
-          ? await ensureSandboxPreviewProxy(pod)
-          : // biome-ignore lint/style/noNonNullAssertion: checked above for local pods
-            pod.previewUrl!;
+      const previewUrl = pod.previewUrl;
       assertCurrent();
       schedulePreviewAutoStop(podId, pod.containerId, pod.executionTarget);
       logger.info({ podId, previewUrl }, 'Preview started');
@@ -114,11 +118,7 @@ export function createResourcePreviewControls(captured: ResourcePreviewControlsC
     assertCurrent();
     await cm.start(pod.containerId, { assertCurrent });
     assertCurrent();
-    const previewUrl =
-      pod.executionTarget === 'sandbox'
-        ? await ensureSandboxPreviewProxy(pod)
-        : // biome-ignore lint/style/noNonNullAssertion: checked above for local pods
-          pod.previewUrl!;
+    const previewUrl = pod.previewUrl;
 
     // Re-run the start command under the supervisor and wait for health check
     if (profile.startCommand) {
@@ -172,6 +172,15 @@ export function createResourcePreviewControls(captured: ResourcePreviewControlsC
     const assertCurrent = captureValidationMutationGuard(podRepo, pod);
     clearPreviewTimer(podId);
     await stopSandboxPreviewProxy(podId);
+    if (pod.executionTarget === 'sandbox') {
+      if (podRepo.previewLeases?.held(podId))
+        throw new AutopodError(
+          'Previous preview ownership requires inspection; no sandbox process was stopped.',
+          'PREVIEW_OWNERSHIP_UNCERTAIN',
+          409,
+        );
+      return;
+    }
     assertCurrent();
 
     if (!pod.containerId) {
@@ -204,7 +213,14 @@ export function createResourcePreviewControls(captured: ResourcePreviewControlsC
       previewUrl: pod.previewUrl,
     };
 
-    if (!pod.containerId || (!pod.previewUrl && pod.executionTarget !== 'sandbox')) {
+    if (pod.executionTarget === 'sandbox' && pod.launchConfigDigest) {
+      const setup = executionForPod(pod);
+      if (!(setup.hasWebUi && setup.startCommand?.trim())) {
+        return { ...safeDefaults, previewUrl: null };
+      }
+    }
+    if (pod.executionTarget === 'sandbox') return sandboxPreviewStatus(pod);
+    if (!pod.containerId || !pod.previewUrl) {
       return safeDefaults;
     }
 
@@ -219,18 +235,7 @@ export function createResourcePreviewControls(captured: ResourcePreviewControlsC
       return safeDefaults;
     }
 
-    const previewUrl =
-      pod.executionTarget === 'sandbox'
-        ? await ensureSandboxPreviewProxy(pod)
-        : // biome-ignore lint/style/noNonNullAssertion: checked before status probe
-          pod.previewUrl!;
-
-    // A native sandbox preview URL is Entra-gated, so a host-side fetch just
-    // gets 401 — probe the app from inside the container instead (the real
-    // liveness signal). The daemon-local proxy URL (127.0.0.1) is fetched
-    // directly as before.
-    const isNativePreview =
-      pod.executionTarget === 'sandbox' && !previewUrl.startsWith('http://127.0.0.1');
+    const previewUrl = pod.previewUrl;
 
     assertCurrent();
     // Exec parallel reads inside the container + an HTTP probe.
@@ -256,27 +261,9 @@ export function createResourcePreviewControls(captured: ResourcePreviewControlsC
           { assertCurrent },
         )
         .catch(() => null),
-      isNativePreview
-        ? cm
-            .execInContainer(
-              pod.containerId,
-              [
-                'sh',
-                '-c',
-                // Prefer curl for the exact status code; fall back to wget (treat
-                // a 2xx/3xx success as 200) so leaner warm images still probe.
-                `code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://localhost:${CONTAINER_APP_PORT} 2>/dev/null); if [ -n "$code" ] && [ "$code" != "000" ]; then echo "$code"; elif wget -q -T 3 -O /dev/null http://localhost:${CONTAINER_APP_PORT} 2>/dev/null; then echo 200; fi`,
-              ],
-              { assertCurrent },
-            )
-            .then((r) => {
-              const code = Number.parseInt(r.stdout.trim(), 10);
-              return Number.isFinite(code) && code > 0 ? code : null;
-            })
-            .catch(() => null)
-        : fetch(previewUrl, { signal: AbortSignal.timeout(3_000) })
-            .then((r) => r.status)
-            .catch(() => null),
+      fetch(previewUrl, { signal: AbortSignal.timeout(3_000) })
+        .then((r) => r.status)
+        .catch(() => null),
     ]);
 
     assertCurrent();

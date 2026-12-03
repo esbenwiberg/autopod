@@ -1395,11 +1395,13 @@ describe('SandboxContainerManager', () => {
       const mgr = new SandboxContainerManager(client, logger);
       const id = await mgr.spawn(baseConfig);
 
+      const tenantId = '00000000-0000-4000-8000-000000000001';
+      vi.stubEnv('ENTRA_TENANT_ID', tenantId);
       const exposed = await mgr.exposePort(id, 3000, { entraEmails: ['ewi@projectum.com'] });
 
       expect(exposed.url).toBe(`https://${id}--3000.test.adcproxy.io`);
       expect(client.addPortCalls).toEqual([
-        { id, port: 3000, auth: { mode: 'entra', emails: ['ewi@projectum.com'] } },
+        { id, port: 3000, auth: { mode: 'entra', emails: ['ewi@projectum.com'], tenantId } },
       ]);
     });
 

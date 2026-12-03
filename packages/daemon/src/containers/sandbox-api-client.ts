@@ -148,7 +148,9 @@ export interface SandboxTerminalSession {
  * internet (opt-in, ideally IP-fenced); `entra` requires Entra ID sign-in from
  * one of `emails`.
  */
-export type SandboxPortAuth = { mode: 'anonymous' } | { mode: 'entra'; emails: string[] };
+export type SandboxPortAuth =
+  | { mode: 'anonymous' }
+  | { mode: 'entra'; emails: string[]; tenantId: string };
 
 /** A port exposed on a sandbox, with the platform-assigned public URL. */
 export interface SandboxExposedPort {
@@ -274,7 +276,12 @@ export interface SandboxApiClient {
    * clients without native inbound-port support. `auth` defaults to Entra when
    * omitted (never silently anonymous).
    */
-  addPort?(sandboxId: string, port: number, auth?: SandboxPortAuth): Promise<SandboxExposedPort>;
+  addPort?(
+    sandboxId: string,
+    port: number,
+    auth?: SandboxPortAuth,
+    beforeSend?: () => void,
+  ): Promise<SandboxExposedPort>;
   /** Remove a previously exposed port. Idempotent — a missing port is a no-op. */
   removePort?(sandboxId: string, port: number): Promise<void>;
   /**

@@ -320,11 +320,12 @@ export function createPodManager(
   });
   const { destroyPodNetwork } = resourceNetwork;
 
-  const { ensureSandboxPreviewProxy, stopSandboxPreviewProxy } = createResourcePreview({
-    containerManagerFactory,
-    logger,
-    podRepo,
-  });
+  const { startSandboxPreview, sandboxPreviewStatus, stopSandboxPreviewProxy } =
+    createResourcePreview({
+      containerManagerFactory,
+      logger,
+      podRepo,
+    });
 
   const { killSidecarsForPod, cleanupTestRunBranches } = createResourceAuxiliary(deps, {
     sidecarManager,
@@ -1402,7 +1403,8 @@ export function createPodManager(
     podRepo,
     containerManagerFactory,
     executionForPod,
-    ensureSandboxPreviewProxy,
+    startSandboxPreview,
+    sandboxPreviewStatus,
     schedulePreviewAutoStop,
     logger,
     clearPreviewTimer,

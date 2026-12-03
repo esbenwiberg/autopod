@@ -28,6 +28,7 @@ export function createResourcePreviewTimers(captured: ResourcePreviewTimersCaptu
         if (expected.containerId !== containerId || expected.executionTarget !== target) return;
         await stopSandboxPreviewProxy(podId);
         assertCurrent();
+        if (target === 'sandbox') return; // A preview never owns the sandbox itself.
         const cm = containerManagerFactory.get(target);
         await cm.stop(containerId);
         logger.info({ podId, containerId }, 'Preview auto-stopped after timeout');

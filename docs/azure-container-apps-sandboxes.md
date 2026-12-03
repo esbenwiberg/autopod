@@ -38,13 +38,7 @@ Supported:
   ~15 min, and tmux carries the session across reconnects). Caveats vs local workspace pods:
   no host bind mount (host edits after spawn are not live inside the sandbox) and no
   image-paste-to-container support in `ap attach`.
-- Host preview URLs, two modes (see "Native Port Exposure" below):
-  - **Default**: daemon-side exec proxy (`sandbox-preview-proxy.ts`) → a daemon-local
-    `http://127.0.0.1:<hostPort>` URL.
-  - **Opt-in**: set `AUTOPOD_SANDBOX_NATIVE_PREVIEW_EMAILS` and sandbox pods instead expose their
-    app port on the platform's native public URL (`*.adcproxy.io`), Entra-gated to those emails.
-    Native-first with automatic fallback to the exec proxy; reachability is then probed inside the
-    sandbox (the Entra gate makes a host-side probe return 401). Local (Docker) pods are unaffected.
+- Desktop sandbox app preview uses Azure native HTTP, gated by the daemon Entra tenant and the allowlisted pod creator. No daemon exec proxy fallback. Docker still uses the daemon-local host port.
 
 Explicitly unsupported until Autopod wires up the remaining pieces:
 
@@ -378,11 +372,13 @@ enrollment.
 
 ## Native Port Exposure
 
+Desktop offers app preview for a composed sandbox launch only when its frozen repository setup declares a web UI and a nonblank start command. A stored host port is not a running app. For an ineligible setup, the detail and fleet views omit the preview URL and Start returns `409 PREVIEW_NOT_CONFIGURED` without waking the sandbox. Editing the repository setup later does not change an existing launch.
+
 The data plane can expose an in-sandbox port on a public URL, an alternative to the daemon-side
 exec proxy. `SandboxApiClient.addPort(sandboxId, port, auth?)` / `removePort(sandboxId, port)`:
 
 - `POST {sandboxPath}/ports/add` with `{ "port": N }` plus optional
-  `{ "auth": { "entraId": { "enabled": true, "emails": [...] } } }` or `{ "auth": { "anonymous": true } }`.
+  `{ "auth": { "entraId": { "enabled": true, "tenantIds": ["<tenant UUID>"], "emails": ["<owner UPN>"] } } }` or `{ "auth": { "anonymous": true } }`.
   Autopod defaults to **Entra** auth — never silently anonymous.
 - The public URL is assigned **asynchronously**: the POST response has no `url`; it surfaces on the
   sandbox object's `ports[].url` a few seconds later, so `addPort` polls `getSandbox` for it. URL
@@ -394,13 +390,11 @@ exec proxy. `SandboxApiClient.addPort(sandboxId, port, auth?)` / `removePort(san
 leak), and after `removePort` the URL returned **404**. Source-IP ACLs (`ipAccessControl`) are not
 yet modeled — the reference SDK's `addPort` doesn't set them; tracked as a follow-up.
 
-**Preview integration.** `pod-manager`'s `ensureSandboxPreviewProxy` prefers native exposure when
-`AUTOPOD_SANDBOX_NATIVE_PREVIEW_EMAILS` is set (comma/space-separated Entra allowlist — this is both
-the enable switch and where you put your own UPN/email), and falls back to the exec proxy if unset
-or on any failure. When native is active, `pod.previewUrl` is the `adcproxy.io` URL and the preview
-supervisor probes app reachability **inside** the sandbox (`curl localhost:3000`) since a host-side
-probe of the Entra-gated URL would just see 401. `removePort` runs on preview teardown. Local
-(Docker) pods are unaffected — they keep their `http://127.0.0.1:<hostPort>` path.
+**Desktop preview.** Set `ENTRA_TENANT_ID` (or `AUTOPOD_TENANT_ID`) and `AUTOPOD_SANDBOX_NATIVE_PREVIEW_EMAILS` on the daemon. The latter is a comma/space-separated allowlist: only the matching pod creator email is sent. Missing identity/configuration refuses Start; neither status polling nor old daemon proxy URLs open a sandbox port. Docker preview is unchanged.
+
+Start checks port 3000 is unused, requests its gated HTTPS origin, then runs the frozen start command in its configured working directory with only the assigned hostname added to Vite. The preview monitor needs Bash, curl and GNU timeout in the sandbox. It checks the configured health path on loopback with the assigned Host; the browser is opened only after a 2xx. For a fresh interactive workspace, set the repository setup’s `prepareCommand` (for example, `npm ci` for a project with a committed npm lockfile). Provisioning runs that frozen command once, before publishing the running workspace, with its configured build working directory, environment, and timeout. If unset, preparation is skipped; an already-ready app can still start. If preparation fails, the terminal stays available for inspection and preview reports the preparation error. After correcting the setup, launch a fresh workspace. Start Preview never reinstalls dependencies, guesses a package manager, or substitutes the validation setup command.
+
+Stop and the ten-minute expiry remove the preview port and its own process, not the sandbox. Lost exposure responses or daemon restarts with a recorded lease require inspection; the daemon does not adopt a process, replay exposure or delete an unknown port by number. An operator must verify the exact sandbox, port and process before retiring a stale lease. Destroying a disposable workspace is a separate operator action.
 
 ## Snapshot Warm-Starts
 

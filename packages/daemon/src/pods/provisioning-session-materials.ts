@@ -103,7 +103,9 @@ export function createProvisioningSessionMaterials(
     // NuGet configs are sources-only — auth is via credential provider env var above.
     const registryFiles =
       launchRegistry?.files ?? buildRegistryFiles(profile.privateRegistries, effectiveRegistryPat);
-    for (const file of registryFiles) {
+    // A configured fresh interactive sandbox already staged (or reported failure staging)
+    // these files before its prepare command. Do not retry a partial setup after publication.
+    for (const file of input.interactiveRegistryHandled ? [] : registryFiles) {
       await containerManager.writeFile(containerId, file.path, file.content);
       logger.info(
         { podId, path: file.path, bytes: file.content.length },

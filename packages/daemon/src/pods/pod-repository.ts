@@ -341,6 +341,7 @@ import {
   createExternalDeliveryRepository,
   type ExternalDeliveryRepository,
 } from './external-delivery-repository.js';
+import { createInteractivePreparationStore } from './interactive-preparation-store.js';
 import { createMergeJournal, type MergeJournal } from './merge-journal.js';
 import {
   assertNoAzureDisposalResource,
@@ -360,6 +361,18 @@ import {
 import { createTaskExecutionLedger, type TaskExecutionLedger } from './task-execution-ledger.js';
 import { createTaskHistoryArchive } from './task-history-archive.js';
 import { createWorkspaceCheckpointRepository } from './workspace-checkpoint-repository.js';
+
+// Compact polling projects one scalar, never the full frozen configuration or commands.
+const SANDBOX_PREVIEW_COLUMN = `CASE WHEN pods.execution_target='sandbox' AND pods.launch_config_digest IS NOT NULL THEN
+  (SELECT CASE WHEN json_valid(s.payload) THEN
+    json_type(s.payload,'$.repository.setup.hasWebUi')='true' AND
+    json_type(s.payload,'$.repository.setup.startCommand')='text' AND
+    length(trim(json_extract(s.payload,'$.repository.setup.startCommand'), char(9,10,11,12,13,32)))>0
+   ELSE 0 END
+   FROM (SELECT pod_id,digest,payload FROM pod_launch_snapshots
+         UNION ALL SELECT pod_id,digest,payload FROM pod_launch_phases) s
+   WHERE s.pod_id=pods.id AND s.digest=pods.launch_config_digest LIMIT 1)
+  END AS display_preview`;
 
 export interface PodRepository extends Partial<UnitOfWork> {
   operatorDisposals?: OperatorDisposalRepository;
@@ -405,6 +418,13 @@ export interface PodRepository extends Partial<UnitOfWork> {
   getFindingsReceipts?(id: string): NonNullable<Pod['researchFindings']>[];
   getOrThrow(id: string): Pod;
   getRepositoryForDisplay?(id: string): import('@autopod/shared').PodRepositoryDisplay;
+  interactivePreparation?: ReturnType<typeof createInteractivePreparationStore>;
+  previewLeases?: {
+    held(id: string): boolean;
+    reserve(id: string, token: string, container: string, generation: number, port: number): void;
+    release(id: string, token: string): void;
+  };
+  hasSandboxPreviewForDisplay?(id: string): boolean;
   getProfileForDisplay?(id: string): import('@autopod/shared').PodProfileDisplay;
   getActiveTimeForDisplay?(id: string): import('@autopod/shared').PodFleetDisplay['activeTime'];
   /** Read one live or archived pod without admitting further execution. */
@@ -1737,6 +1757,30 @@ export function createPodRepository(db: Database.Database): PodRepository {
       return row ? { elapsedMs: row.elapsed_ms, activeSince: row.active_since } : null;
     },
 
+    interactivePreparation: createInteractivePreparationStore(db),
+    previewLeases: {
+      held(id) {
+        return !!db.prepare('SELECT 1 FROM sandbox_app_preview_leases WHERE pod_id=?').get(id);
+      },
+      reserve(id, token, container, generation, port) {
+        db.prepare(
+          'INSERT INTO sandbox_app_preview_leases(pod_id,token,container_id,generation,port,created_at) VALUES(?,?,?,?,?,?)',
+        ).run(id, token, container, generation, port, new Date().toISOString());
+      },
+      release(id, token) {
+        db.prepare('DELETE FROM sandbox_app_preview_leases WHERE pod_id=? AND token=?').run(
+          id,
+          token,
+        );
+      },
+    },
+    hasSandboxPreviewForDisplay(id: string) {
+      const row = db.prepare(`SELECT ${SANDBOX_PREVIEW_COLUMN} FROM pods WHERE id=?`).get(id) as
+        | { display_preview: number | null }
+        | undefined;
+      return row?.display_preview === 1;
+    },
+
     getProfileForDisplay(id: string) {
       const row = db
         .prepare(`SELECT profile_name, launch_config_digest, ${profileDisplayColumns('retained_pods')}
@@ -1760,7 +1804,7 @@ export function createPodRepository(db: Database.Database): PodRepository {
       return Array.from(
         listRows(
           filters,
-          `${COMPACT_POD_COLUMNS}, ${repositoryDisplayColumns('pods')}, ${profileDisplayColumns('pods')}`,
+          `${COMPACT_POD_COLUMNS}, ${repositoryDisplayColumns('pods')}, ${profileDisplayColumns('pods')}, ${SANDBOX_PREVIEW_COLUMN}`,
         ),
         (row) => {
           const pod = rowToDisplaySession(row);
@@ -1772,6 +1816,11 @@ export function createPodRepository(db: Database.Database): PodRepository {
             pod.recordDiagnostics?.push({ field: 'depends_on_pod_id', code: 'size_limit' });
           return {
             ...pod,
+            ...(pod.executionTarget === 'sandbox' &&
+              pod.launchConfigDigest && {
+                hasWebUi: row.display_preview === 1,
+                previewUrl: null, // Only status/start can attest to live sandbox readiness.
+              }),
             repositoryDisplay: displayRepository(row, pod.profileSnapshot?.repoUrl ?? undefined),
             activeTime:
               typeof row.active_elapsed_ms === 'number'

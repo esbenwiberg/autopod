@@ -275,7 +275,9 @@ interface WireSandboxDirListing {
   entries?: WireSandboxFileInfo[];
 }
 
-type WirePortAuth = { anonymous: true } | { entraId: { enabled: true; emails: string[] } };
+type WirePortAuth =
+  | { anonymous: true }
+  | { entraId: { enabled: true; emails: string[]; tenantIds: string[] } };
 
 interface WireSandboxPort {
   port?: number;
@@ -1674,17 +1676,34 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     sandboxId: string,
     port: number,
     auth?: SandboxPortAuth,
+    beforeSend?: () => void,
   ): Promise<SandboxExposedPort> {
     const body: { port: number; auth?: WirePortAuth } = { port };
     if (auth?.mode === 'anonymous') {
       body.auth = { anonymous: true };
     } else if (auth?.mode === 'entra') {
-      body.auth = { entraId: { enabled: true, emails: auth.emails } };
+      if (
+        !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(auth.tenantId) ||
+        !auth.emails.length ||
+        auth.emails.some((email) => !/^[^\s*@]+@[^\s*@]+\.[^\s*@]+$/.test(email))
+      ) {
+        throw new Error(
+          'Native app preview requires a trusted Entra tenant ID and an explicit email allowlist.',
+        );
+      }
+      const existing = (await this.getSandbox(sandboxId, { beforeSend })).ports;
+      if (existing?.some((p) => Number(p.port) === port))
+        throw new AutopodError(
+          'Sandbox port is already exposed. Inspect it before starting a new preview.',
+          'PREVIEW_PORT_EXISTS',
+          409,
+        );
+      body.auth = { entraId: { enabled: true, emails: auth.emails, tenantIds: [auth.tenantId] } };
     }
     const response = await this.requestData<WireSandboxPort>(
       'POST',
       `${this.sandboxPath(sandboxId)}/ports/add`,
-      { json: body, okStatuses: [200, 201, 202] },
+      { json: body, okStatuses: [200, 201, 202], singleAttempt: true, beforeSend },
     );
     let resolved: WireSandboxPort = response;
     // The public URL is assigned asynchronously (confirmed live: the POST response

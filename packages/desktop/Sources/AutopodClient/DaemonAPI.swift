@@ -904,7 +904,7 @@ public actor DaemonAPI {
   }
 
   public func startPreview(_ id: String) async throws -> String {
-    let res: PreviewResponse = try await request("POST", "/pods/\(id)/preview")
+    let res: PreviewResponse = try await request("POST", "/pods/\(id)/preview", timeout: 360)
     return res.previewUrl
   }
 

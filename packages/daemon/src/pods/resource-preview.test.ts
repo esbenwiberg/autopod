@@ -1,154 +1,166 @@
+import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  createResourceFixture,
-  result,
-  unusedLocalPreviewUrl,
-} from '../test-utils/resource-helpers.js';
-import * as proxyModule from './sandbox-preview-proxy.js';
+import { createResourceFixture, deferred, result } from '../test-utils/resource-helpers.js';
 
 afterEach(() => vi.unstubAllEnvs());
-describe('resource preview caches and transport', () => {
-  it('persists native URL through SQLite reopen, reuses only matching container and unexposes once', async () => {
-    vi.stubEnv('AUTOPOD_SANDBOX_NATIVE_PREVIEW_EMAILS', 'reviewer@invalid.example');
-    const f = createResourceFixture(true);
-    f.sandbox();
-    const expose = vi.fn(async () => ({ port: 3000, url: 'https://synthetic.invalid/preview' }));
-    const unexpose = vi.fn(async () => {});
-    f.cm.exposePort = expose;
-    f.cm.unexposePort = unexpose;
-    await expect(f.preview.ensureSandboxPreviewProxy(f.pod())).resolves.toBe(
-      'https://synthetic.invalid/preview',
-    );
-    await f.preview.ensureSandboxPreviewProxy(f.pod());
-    expect(expose).toHaveBeenCalledOnce();
-    expect(expose).toHaveBeenCalledWith('container-123', 3000, {
-      entraEmails: ['reviewer@invalid.example'],
-    });
-    f.podRepo.update('prepare', { containerId: 'replacement' });
-    await f.preview.ensureSandboxPreviewProxy(f.pod());
-    expect(expose).toHaveBeenCalledTimes(2);
-    await f.preview.stopSandboxPreviewProxy('prepare');
-    await f.preview.stopSandboxPreviewProxy('prepare');
-    expect(unexpose).toHaveBeenCalledOnce();
-    expect(unexpose).toHaveBeenCalledWith('replacement', 3000);
-    const saved = f.pod();
-    const profile = f.profiles.get('test-profile');
-    const next = f.reopen();
-    expect(next.pods.getOrThrow('prepare')).toEqual(saved);
-    expect(next.profiles.get('test-profile')).toEqual(profile);
-    expect(f.db.pragma('integrity_check', { simple: true })).toBe('ok');
-    expect(f.db.pragma('foreign_key_check')).toEqual([]);
+function fixture() {
+  vi.stubEnv('ENTRA_TENANT_ID', '00000000-0000-4000-8000-000000000001');
+  vi.stubEnv('AUTOPOD_SANDBOX_NATIVE_PREVIEW_EMAILS', 'owner@example.invalid');
+  const f = createResourceFixture();
+  f.sandbox();
+  f.db.prepare("UPDATE pods SET creator_email='owner@example.invalid' WHERE id='prepare'").run();
+  f.profiles.update('test-profile', {
+    hasWebUi: true,
+    startCommand: 'serve',
+    healthPath: '/ranking',
+    buildWorkDir: 'client',
   });
-  it('falls back to a real local HTTP proxy, reuses it and closes on replacement', async () => {
-    vi.stubEnv('AUTOPOD_SANDBOX_NATIVE_PREVIEW_EMAILS', '');
-    const f = createResourceFixture();
-    f.sandbox();
-    f.podRepo.update('prepare', { previewUrl: await unusedLocalPreviewUrl() });
-    vi.mocked(f.cm.execInContainer).mockResolvedValue(
-      result(
-        JSON.stringify({
-          statusCode: 200,
-          headers: { 'content-type': 'text/plain' },
-          bodyBase64: Buffer.from('local preview').toString('base64'),
+  const expose = vi.fn(async () => ({ port: 3000, url: 'https://assigned.example.invalid' }));
+  const remove = vi.fn(async () => {});
+  f.cm.exposePort = expose;
+  f.cm.unexposePort = remove;
+  vi.mocked(f.cm.execInContainer).mockResolvedValue(result());
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const exit = deferred<number>();
+  const started = deferred();
+  const kill = vi.fn(async () => {
+    exit.resolve(0);
+  });
+  f.cm.execStreaming = vi.fn(async () => {
+    started.resolve();
+    return { stdout, stderr, kill, exitCode: exit.promise };
+  });
+  return { ...f, expose, remove, kill, stdout, exit, started };
+}
+
+describe('native sandbox app preview', () => {
+  it('coalesces concurrent starts; publishes only after exact-host readiness and stops only the preview', async () => {
+    const f = fixture();
+    const first = f.controls.startPreview('prepare');
+    const second = f.controls.startPreview('prepare');
+    await f.started.promise;
+    await expect(f.controls.previewStatus('prepare')).resolves.toMatchObject({
+      reachable: false,
+      previewUrl: null,
+    });
+    expect(f.cm.execStreaming).toHaveBeenCalledWith(
+      'container-123',
+      expect.arrayContaining([
+        'serve',
+        'assigned.example.invalid',
+        'http://127.0.0.1:3000/ranking',
+      ]),
+      expect.objectContaining({
+        cwd: '/workspace/client',
+        env: expect.objectContaining({
+          __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: 'assigned.example.invalid',
         }),
-      ),
+      }),
     );
-    const url = await f.preview.ensureSandboxPreviewProxy(f.pod());
-    expect(await (await fetch(url)).text()).toBe('local preview');
-    expect(await f.preview.ensureSandboxPreviewProxy(f.pod())).toBe(url);
-    await f.preview.stopSandboxPreviewProxy('prepare');
-    await expect(fetch(url)).rejects.toThrow();
-    f.podRepo.update('prepare', {
-      containerId: 'replacement',
-      previewUrl: await unusedLocalPreviewUrl(),
-    });
-    const replacement = await f.preview.ensureSandboxPreviewProxy(f.pod());
-    expect(await (await fetch(replacement)).text()).toBe('local preview');
-    await f.preview.stopSandboxPreviewProxy('prepare');
+    f.stdout.write('waiting\nrea');
+    f.stdout.write('dy\n');
+    expect(await Promise.all([first, second])).toEqual(
+      Array(2).fill({ previewUrl: 'https://assigned.example.invalid' }),
+    );
+    expect(f.expose).toHaveBeenCalledTimes(1);
+    expect(f.cm.execStreaming).toHaveBeenCalledTimes(1);
+    expect(f.cm.start).not.toHaveBeenCalled();
+    await f.controls.stopPreview('prepare');
+    expect(f.remove).toHaveBeenCalledWith('container-123', 3000);
+    expect(f.kill).toHaveBeenCalledOnce();
+    expect(f.cm.stop).not.toHaveBeenCalled();
   });
-  it('replaces a cached status guard after pause while still refusing stale requests', async () => {
-    vi.stubEnv('AUTOPOD_SANDBOX_NATIVE_PREVIEW_EMAILS', '');
-    const f = createResourceFixture();
-    f.sandbox();
-    f.podRepo.update('prepare', { previewUrl: await unusedLocalPreviewUrl() });
-    vi.mocked(f.cm.execInContainer).mockResolvedValue(
-      result(JSON.stringify({ statusCode: 200, headers: {}, bodyBase64: '' })),
+  it('holds a previous daemon lease for inspection instead of removing an unknown port or process', async () => {
+    const f = fixture();
+    f.podRepo.previewLeases?.reserve(
+      'prepare',
+      'prior-daemon',
+      'container-123',
+      f.pod().lifecycleGeneration,
+      3000,
     );
-    const url = await f.preview.ensureSandboxPreviewProxy(f.pod());
+    await expect(f.controls.previewStatus('prepare')).resolves.toMatchObject({
+      reachable: false,
+      previewUrl: null,
+      lastError: expect.stringContaining('Inspect'),
+    });
+    await expect(f.controls.startPreview('prepare')).rejects.toMatchObject({
+      code: 'PREVIEW_OWNERSHIP_UNCERTAIN',
+    });
+    await expect(f.controls.stopPreview('prepare')).rejects.toMatchObject({
+      code: 'PREVIEW_OWNERSHIP_UNCERTAIN',
+    });
+    expect(f.remove).not.toHaveBeenCalled();
+    expect(f.cm.stop).not.toHaveBeenCalled();
+  });
+  it('does not adopt or expose an existing app listener', async () => {
+    const f = fixture();
+    vi.mocked(f.cm.execInContainer).mockResolvedValue(result('', 1));
+    await expect(f.controls.startPreview('prepare')).rejects.toMatchObject({
+      code: 'PREVIEW_PORT_BUSY',
+    });
+    expect(f.expose).not.toHaveBeenCalled();
+    expect(f.cm.stop).not.toHaveBeenCalled();
+  });
+  it('cleans up a failed startup without returning a URL or stopping the worker', async () => {
+    const f = fixture();
+    const run = f.controls.startPreview('prepare');
+    await f.started.promise;
+    f.exit.resolve(1);
+    await expect(run).rejects.toMatchObject({ code: 'PREVIEW_PROCESS_EXITED' });
+    await expect(f.controls.previewStatus('prepare')).resolves.toMatchObject({
+      reachable: false,
+      previewUrl: null,
+    });
+    expect(f.remove).toHaveBeenCalledOnce();
+    expect(f.cm.stop).not.toHaveBeenCalled();
+  });
+  it('expires the port and its own process without suspending the sandbox', async () => {
+    vi.useFakeTimers();
     try {
-      expect((await fetch(url, { headers: { connection: 'close' } })).status).toBe(200);
-      f.events.transition(f.pod(), 'paused');
-      const calls = vi.mocked(f.cm.execInContainer).mock.calls.length;
-      expect((await fetch(url, { headers: { connection: 'close' } })).status).toBe(502);
-      expect(f.cm.execInContainer).toHaveBeenCalledTimes(calls);
-      expect(await f.preview.ensureSandboxPreviewProxy(f.pod())).toBe(url);
-      expect((await fetch(url, { headers: { connection: 'close' } })).status).toBe(200);
-      const generation = f.pod().lifecycleGeneration;
-      f.podRepo.incrementLifecycleGeneration('prepare');
-      expect(f.pod().lifecycleGeneration).toBe(generation + 1);
-      const renewedCalls = vi.mocked(f.cm.execInContainer).mock.calls.length;
-      expect((await fetch(url, { headers: { connection: 'close' } })).status).toBe(502);
-      expect(f.cm.execInContainer).toHaveBeenCalledTimes(renewedCalls);
+      const f = fixture();
+      const run = f.controls.startPreview('prepare');
+      await f.started.promise;
+      f.stdout.write('ready\n');
+      await run;
+      await vi.advanceTimersByTimeAsync(600000);
+      expect(f.remove).toHaveBeenCalledOnce();
+      expect(f.kill).toHaveBeenCalledOnce();
+      expect(f.cm.stop).not.toHaveBeenCalled();
+      expect(f.podRepo.previewLeases?.held('prepare')).toBe(false);
     } finally {
-      await f.preview.stopSandboxPreviewProxy('prepare');
+      vi.useRealTimers();
     }
   });
-
-  it('closes the actual new listener when ownership changes during construction', async () => {
-    vi.stubEnv('AUTOPOD_SANDBOX_NATIVE_PREVIEW_EMAILS', '');
-    const f = createResourceFixture();
-    f.sandbox();
-    f.podRepo.update('prepare', { previewUrl: await unusedLocalPreviewUrl() });
-    const start = proxyModule.startSandboxPreviewProxy;
-    let created: proxyModule.SandboxPreviewProxy | undefined;
-    const construct = vi
-      .spyOn(proxyModule, 'startSandboxPreviewProxy')
-      .mockImplementationOnce(async (options) => {
-        created = await start(options);
-        f.podRepo.incrementLifecycleGeneration('prepare');
-        return created;
-      });
+  it('returns a deadline error instead of opening a non-ready app', async () => {
+    vi.useFakeTimers();
     try {
-      await expect(f.preview.ensureSandboxPreviewProxy(f.pod())).rejects.toMatchObject({
-        code: 'STALE_VALIDATION_EXECUTION',
+      const f = fixture();
+      f.profiles.update('test-profile', { healthTimeout: 10 });
+      const failure = expect(f.controls.startPreview('prepare')).rejects.toMatchObject({
+        code: 'PREVIEW_NOT_READY',
       });
-      expect(created).toBeDefined();
-      if (!created) throw new Error('Missing actual listener');
-      await expect(fetch(created.url)).rejects.toThrow();
-      await f.preview.stopSandboxPreviewProxy('prepare');
-      expect(f.cm.execInContainer).not.toHaveBeenCalled();
+      await f.started.promise;
+      await vi.advanceTimersByTimeAsync(10000);
+      await failure;
+      expect(f.remove).toHaveBeenCalledOnce();
+      expect(f.cm.stop).not.toHaveBeenCalled();
     } finally {
-      construct.mockRestore();
-      await created?.close().catch(() => {});
+      vi.useRealTimers();
     }
   });
-
-  it('warns and falls back when native exposure fails or has no assigned URL', async () => {
-    vi.stubEnv('AUTOPOD_SANDBOX_NATIVE_PREVIEW_EMAILS', 'reviewer@invalid.example');
-    const f = createResourceFixture();
-    f.sandbox();
-    f.podRepo.update('prepare', { previewUrl: await unusedLocalPreviewUrl() });
-    f.cm.exposePort = vi
-      .fn()
-      .mockRejectedValueOnce(new Error('Synthetic exposure'))
-      .mockResolvedValueOnce({ port: 3000 });
-    expect(await f.preview.tryNativeSandboxPreview(f.pod(), 'container-123')).toBeNull();
-    expect(await f.preview.tryNativeSandboxPreview(f.pod(), 'container-123')).toBeNull();
-    expect(f.deps.logger.warn).toHaveBeenCalledTimes(2);
-    const url = await f.preview.ensureSandboxPreviewProxy(f.pod());
-    expect(url).toMatch(/^http:\/\/127\.0\.0\.1:/);
-    await f.preview.stopSandboxPreviewProxy('prepare');
-  });
-  it('retains local URL and sandbox no-container admission errors', async () => {
-    const f = createResourceFixture();
-    f.podRepo.update('prepare', { previewUrl: null });
-    await expect(f.preview.ensureSandboxPreviewProxy(f.pod())).rejects.toMatchObject({
-      code: 'INVALID_STATE',
+  it.each([
+    '',
+    'other@example.invalid',
+  ])('fails closed without the allowed pod owner, before waking a stopped container', async (allowlist) => {
+    const f = fixture();
+    vi.stubEnv('AUTOPOD_SANDBOX_NATIVE_PREVIEW_EMAILS', allowlist);
+    vi.mocked(f.cm.getStatus).mockResolvedValue('stopped');
+    await expect(f.controls.startPreview('prepare')).rejects.toMatchObject({
+      code: 'PREVIEW_AUTH_REQUIRED',
     });
-    f.sandbox();
-    f.podRepo.update('prepare', { containerId: null });
-    await expect(f.preview.ensureSandboxPreviewProxy(f.pod())).rejects.toMatchObject({
-      code: 'INVALID_STATE',
-    });
+    expect(f.cm.start).not.toHaveBeenCalled();
+    expect(f.cm.execInContainer).not.toHaveBeenCalled();
   });
 });
