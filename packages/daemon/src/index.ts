@@ -103,6 +103,8 @@ import { createSessionBridge } from './pods/pod-bridge-impl.js';
 import { sweepPreparedDependencySnapshots } from './pods/prepared-dependency-snapshot.js';
 import { checkpointCredentialEpoch } from './pods/retained-checkpoint-repository.js';
 import { assertFinalizationPathAvailable } from './pods/retained-finalization-repository.js';
+import { createRuntimeInventory } from './pods/runtime-inventory.js';
+import { readRuntimeClaims } from './pods/runtime-inventory-ledger.js';
 import {
   captureSandboxCheckpointAuthority,
   unpublishedSandboxSourceBase,
@@ -1523,7 +1525,16 @@ const namedRunners =
     : undefined;
 
 // Server
+const inventoryScope = sandboxContainerManager?.executionResourceScope;
+const inventoryCollector = sandboxContainerManager?.runtimeInventoryCollector();
 const app = await createServer({
+  runtimeInventory: createRuntimeInventory({
+    azure:
+      !candidate && inventoryScope && inventoryCollector
+        ? { scope: inventoryScope, collector: inventoryCollector }
+        : undefined,
+    readClaims: (scope) => readRuntimeClaims(db, scope),
+  }),
   namedRunners,
   parentManaged:
     parentManaged && savedPilot

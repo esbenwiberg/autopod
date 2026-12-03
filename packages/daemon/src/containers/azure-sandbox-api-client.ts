@@ -5,6 +5,7 @@ import {
   CONTAINER_HOME_DIR,
   CONTAINER_USER,
   type NativeGoalProcessIdentity,
+  type RuntimeInventoryExactObservation,
 } from '@autopod/shared';
 import { DefaultAzureCredential } from '@azure/identity';
 import type { Logger } from 'pino';
@@ -67,7 +68,10 @@ interface AccessToken {
 }
 
 interface TokenCredentialLike {
-  getToken(scopes: string | string[]): Promise<AccessToken | null>;
+  getToken(
+    scopes: string | string[],
+    options?: { abortSignal: AbortSignal },
+  ): Promise<AccessToken | null>;
 }
 
 type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
@@ -2000,6 +2004,25 @@ export class AzureSandboxApiClient implements SandboxApiClient {
   }
 
   async observeDisposalSandbox(id: string, podId: string, signal: AbortSignal) {
+    const observed = await this.observeInventorySandbox(id, signal);
+    if (observed.kind !== 'present') return observed.kind === 'absent' ? 'absent' : 'unknown';
+    const { labels, state } = observed.resource;
+    if (
+      labels.managedBy !== 'autopod' ||
+      labels.podId !== podId ||
+      labels.savedHostRequest !== undefined ||
+      labels.executionSpecDigest !== undefined
+    )
+      return 'unknown';
+    if (state === 'Stopped' || state === 'Suspended') return 'stopped';
+    if (state === 'Deleting') return 'deleting';
+    return state === 'Running' ? 'running' : 'unknown';
+  }
+
+  async observeInventorySandbox(
+    id: string,
+    signal: AbortSignal,
+  ): Promise<RuntimeInventoryExactObservation<SandboxDescriptor>> {
     // Bypass getSandbox, readStatus and all accounting and wake observations.
     const response = await this.request(
       'data',
@@ -2014,22 +2037,18 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       },
     );
     const body = await readBoundedExecJson(response, 64 * 1024);
-    if (response.status === 404) return isExactSandboxNotFound(body) ? 'absent' : 'unknown';
+    if (response.status === 404)
+      return isExactSandboxNotFound(body)
+        ? { kind: 'absent' }
+        : { kind: 'unverified', reason: 'absence-unverified' };
+    if (!body || typeof body !== 'object' || Array.isArray(body))
+      return { kind: 'unverified', reason: 'invalid-identity' };
     const sandbox = body as SandboxResponse;
     assertConsistentRestartDescriptor(sandbox);
-    const labels = sandbox.labels ?? sandbox.properties?.labels;
+    if (sandbox.id !== id) return { kind: 'unverified', reason: 'invalid-identity' };
+    const labels = sandbox.labels ?? sandbox.properties?.labels ?? {};
     const state = sandbox.state ?? sandbox.properties?.state;
-    if (
-      sandbox.id !== id ||
-      labels?.managedBy !== 'autopod' ||
-      labels.podId !== podId ||
-      labels.savedHostRequest !== undefined ||
-      labels.executionSpecDigest !== undefined
-    )
-      return 'unknown';
-    if (state === 'Stopped' || state === 'Suspended') return 'stopped';
-    if (state === 'Deleting') return 'deleting';
-    return state === 'Running' ? 'running' : 'unknown';
+    return { kind: 'present', resource: { id, labels, state } };
   }
 
   hasRestartMutation(podId: string, ids: string[]): boolean {
@@ -2560,6 +2579,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       plane === 'arm' ? ARM_SCOPE : DATA_SCOPE,
       `${plane} access token`,
       'AZURE_AUTH',
+      options.boundedJsonBytes === undefined ? undefined : options.signal,
     );
 
     options.signal?.throwIfAborted();
@@ -2728,9 +2748,20 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     }
   }
 
-  private async getAzureToken(scope: string, label: string, code: string): Promise<AccessToken> {
+  private async getAzureToken(
+    scope: string,
+    label: string,
+    code: string,
+    signal?: AbortSignal,
+  ): Promise<AccessToken> {
+    signal?.throwIfAborted();
     let timeout: ReturnType<typeof setTimeout> | undefined;
+    let cancel: (() => void) | undefined;
     const timedOut = new Promise<never>((_, reject) => {
+      if (signal) {
+        cancel = () => reject(signal.reason);
+        signal.addEventListener('abort', cancel, { once: true });
+      }
       timeout = setTimeout(() => {
         reject(
           new AutopodError(
@@ -2743,13 +2774,17 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     });
 
     try {
-      const token = await Promise.race([this.credential.getToken(scope), timedOut]);
+      const credential = signal
+        ? this.credential.getToken(scope, { abortSignal: signal })
+        : this.credential.getToken(scope);
+      const token = await Promise.race([credential, timedOut]);
       if (!token) {
         throw new AutopodError(`Azure credential did not return ${label}`, code, 401);
       }
       return token;
     } finally {
       if (timeout) clearTimeout(timeout);
+      if (cancel) signal?.removeEventListener('abort', cancel);
     }
   }
 

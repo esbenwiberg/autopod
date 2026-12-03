@@ -60,6 +60,7 @@ import {
 import { createSandboxComputeCost } from '../pods/sandbox-compute-cost.js';
 import { assertSourceResourceReleasable } from '../pods/source-custody-guards.js';
 import { assertValidationResourceSettled } from '../pods/validation-execution-evidence.js';
+import { azureRuntimeInventoryCollector } from './azure-runtime-inventory.js';
 import { AzureSandboxApiClient } from './azure-sandbox-api-client.js';
 import {
   CGROUP_EXECUTION_METADATA_PROBE,
@@ -266,6 +267,10 @@ export class SandboxContainerManager implements ContainerManager {
 
   get executionResourceScope(): string | undefined {
     return this.client.executionResourceScope;
+  }
+
+  runtimeInventoryCollector() {
+    return azureRuntimeInventoryCollector(this.client);
   }
 
   get readyDiskImageId(): string | undefined {

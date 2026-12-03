@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "generatedAt": "2026-01-01T00:00:00.000Z",
+  "expiresAt": "2026-01-01T00:00:10.000Z",
+  "azure": {
+    "scopeId": "40c3f1436d6145e9f495135726efb5333c11ec3c1ca7c60c316a2c850473b270",
+    "sources": {
+      "ledger": { "status": "complete", "observedAt": "2026-01-01T00:00:00.000Z", "reasons": [] },
+      "discovery": {
+        "status": "complete",
+        "observedAt": "2026-01-01T00:00:00.000Z",
+        "reasons": []
+      },
+      "exact": { "status": "complete", "observedAt": "2026-01-01T00:00:00.000Z", "reasons": [] }
+    },
+    "resources": [
+      {
+        "id": "10000000-0000-0000-0000-000000000001",
+        "podClaims": [
+          { "podId": "fixture-current", "kind": "historical" },
+          { "podId": "fixture-current", "kind": "current" }
+        ],
+        "ownership": "verified-autopod",
+        "state": "stopped",
+        "discovery": null,
+        "exact": { "state": "stopped", "observedAt": "2026-01-01T00:00:00.000Z" },
+        "reasons": []
+      },
+      {
+        "id": "10000000-0000-0000-0000-000000000002",
+        "podClaims": [],
+        "ownership": "potential-autopod",
+        "state": "running",
+        "discovery": { "state": "running" },
+        "exact": null,
+        "reasons": ["ownership-unverified"]
+      },
+      {
+        "id": "10000000-0000-0000-0000-000000000003",
+        "podClaims": [
+          { "podId": "fixture-archived", "kind": "disposal" },
+          { "podId": "fixture-archived", "kind": "archived" }
+        ],
+        "ownership": "potential-autopod",
+        "state": "gone",
+        "discovery": null,
+        "exact": { "state": "gone", "observedAt": "2026-01-01T00:00:00.000Z" },
+        "reasons": ["exact-not-found"]
+      },
+      {
+        "id": "10000000-0000-0000-0000-000000000008",
+        "podClaims": [],
+        "ownership": "foreign",
+        "state": "stopped",
+        "discovery": { "state": "stopped" },
+        "exact": null,
+        "reasons": []
+      }
+    ]
+  },
+  "docker": { "status": "unsupported", "observedAt": null, "reasons": ["observer-not-wired"] },
+  "restart": {
+    "status": "blocked",
+    "reasons": ["unsupported-topology", "restart-fences-unverified", "execution-active"]
+  }
+}
