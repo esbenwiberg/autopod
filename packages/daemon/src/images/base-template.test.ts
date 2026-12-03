@@ -167,6 +167,36 @@ describe('tmux toolchain', () => {
 });
 
 describe('PostgreSQL base image templates', () => {
+  it('keeps the opt-in .NET 10 pilot on a digest-pinned base with real PG17 binaries', async () => {
+    const dockerfile = await readFile(
+      path.join(repoRoot, 'templates/pilot/Dockerfile.dotnet10-pg17'),
+      'utf8',
+    );
+
+    expect(dockerfile).toMatch(/^ARG DOTNET_BASE=\S+\/autopod-dotnet10@sha256:[0-9a-f]{64}$/m);
+    expect(dockerfile).toMatch(/^FROM \$\{DOTNET_BASE\}$/m);
+    expect(dockerfile).toContain('. /etc/os-release');
+    expect(dockerfile).toMatch(/\$\{VERSION_CODENAME:\?\}-pgdg/);
+    expect(dockerfile).toContain('signed-by=/usr/share/postgresql-common/pgdg/');
+    const policy = dockerfile.indexOf('exit 101');
+    const common = dockerfile.indexOf(
+      'apt-get install -y --no-install-recommends postgresql-common',
+    );
+    const noCluster = dockerfile.indexOf('create_main_cluster = false');
+    const server = dockerfile.indexOf('postgresql-17 postgresql-client-17');
+    expect(policy).toBeGreaterThan(-1);
+    expect(common).toBeGreaterThan(policy);
+    expect(noCluster).toBeGreaterThan(common);
+    expect(server).toBeGreaterThan(noCluster);
+    expect(dockerfile.indexOf('pg_lsclusters --no-header')).toBeGreaterThan(server);
+    expect(dockerfile.indexOf('dpkg-divert --local --rename --remove')).toBeGreaterThan(server);
+    expect(dockerfile).toContain('/usr/share/postgresql/17/extension/pgcrypto.control');
+    expect(dockerfile).toMatch(/^ENV PATH="\/usr\/lib\/postgresql\/17\/bin:\$\{PATH\}"$/m);
+    expect(dockerfile.match(/^USER .+$/gm)).toEqual(['USER root', 'USER autopod']);
+    expect(dockerfile).not.toMatch(/^(?:ENTRYPOINT|CMD|COPY|ADD|VOLUME)\s/m);
+    expect(dockerfile).not.toMatch(/\bPGDATA\b|\/run\/postgresql|docker\.sock/);
+  });
+
   it.each([
     'node22-pw-pg',
     'node24-pw-pg',

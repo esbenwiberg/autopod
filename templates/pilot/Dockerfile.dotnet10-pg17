@@ -1,0 +1,33 @@
+ARG DOTNET_BASE=ewiautopodacr.azurecr.io/autopod-dotnet10@sha256:a30b729611432f477db98a6955b92c417728973a019c4484fd0c28c3d8dd36cc
+FROM ${DOTNET_BASE}
+ARG DOTNET_BASE
+
+USER root
+# Inhibit package service starts and disable creation of the default cluster
+# before configuring the server package.
+RUN set -eu; \
+    printf '%s\n' "$DOTNET_BASE" | grep -Eq '^[^[:space:]@]+@sha256:[0-9a-f]{64}$'; \
+    . /etc/os-release; \
+    case "$ID" in debian|ubuntu) ;; *) echo "Unsupported PGDG distro: $ID" >&2; exit 1 ;; esac; \
+    install -d /usr/share/postgresql-common/pgdg; \
+    curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+      -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc; \
+    printf '%s\n' "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME:?}-pgdg main" \
+      > /etc/apt/sources.list.d/pgdg.list; \
+    dpkg-divert --local --rename --add /usr/sbin/policy-rc.d; \
+    printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d; \
+    chmod 0755 /usr/sbin/policy-rc.d; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends postgresql-common; \
+    printf '\ncreate_main_cluster = false\n' >> /etc/postgresql-common/createcluster.conf; \
+    apt-get install -y --no-install-recommends postgresql-17 postgresql-client-17; \
+    clusters="$(pg_lsclusters --no-header)"; \
+    test -z "$clusters"; \
+    test -f /usr/share/postgresql/17/extension/pgcrypto.control; \
+    rm /usr/sbin/policy-rc.d; \
+    dpkg-divert --local --rename --remove /usr/sbin/policy-rc.d; \
+    rm -rf /var/lib/apt/lists/*
+
+# Use PG17 directly. The harness owns cluster configuration and turns off Unix sockets.
+ENV PATH="/usr/lib/postgresql/17/bin:${PATH}"
+USER autopod
