@@ -25,13 +25,20 @@ struct RuntimeInventoryView: View {
         let report = refresh.report(for: connection)
         let canRefresh = isConnected && api != nil
         VStack(spacing: 0) {
-            DesktopInsightsHeader(title: "Runtime Inventory", subtitle: connectionLabel) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Runtime Inventory").font(.title.weight(.semibold))
+                    Text(verbatim: connectionLabel).foregroundStyle(.secondary)
+                }
+                Spacer()
                 Button { refreshID = UUID() } label: {
                     Label(refresh.loading ? "Refreshing…" : "Refresh", systemImage: "arrow.clockwise")
                 }
                 .disabled(!canRefresh || refresh.loading)
                 .accessibilityIdentifier("runtime-inventory-refresh")
             }
+            .padding(24)
+            Divider()
             HStack {
                 Picker("Backend", selection: $filter) {
                     ForEach(RuntimeInventoryFilter.allCases, id: \.self) { filter in
@@ -153,7 +160,7 @@ struct RuntimeInventoryView: View {
                     }
                 }
                 reasons(resource.reasons)
-                HStack {
+                VStack(alignment: .leading, spacing: 6) {
                     Button("Copy resource ID") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(resource.id, forType: .string)
