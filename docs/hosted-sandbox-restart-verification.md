@@ -1,7 +1,7 @@
 # Hosted Azure sandbox restart verification
 
 Ordinary hosted deployment can exempt a standalone Azure task in
-`review_required` after an authenticated human Kill or Delete has fenced its
+`review_required` after an authenticated legacy operator Kill or Delete has fenced its
 exact current generation and the running daemon independently observes idle
 execution. Qualification preserves the pod, source and files. Kill and Delete
 retain their own outcome and cleanup policies.
@@ -46,6 +46,12 @@ release must supply the observer. The pre-change daemon at
 `016d57444f9c53b855a49686b3b31b994fa259a7` has the schema but lacks that
 capability. It continues to report held Azure pods as named blockers. Missing
 historical admissions or ownership evidence remain blocking on newer releases.
+
+Modern Azure Kill (`azure-sandbox-kill` with an `azure-selection-v1` event)
+blocks qualification with `modern Azure Kill restart qualification unsupported`.
+The helper has no verifier for the modern selection and its effect settlement.
+Legacy Kill and Delete retain the existing checks for an exact disposal subject,
+legacy events, durable execution custody and fresh provider observations.
 
 1. Stage the observer-capable daemon in an ordinary maintenance window in which
    the existing gate permits a restart. Set
@@ -110,6 +116,10 @@ task, qualification also needs an immutable, authenticated disposal intent for
 the exact generation, independent current and predecessor custody, and settled
 execution and admission evidence. The disposal fence applies during worker
 dispatch, wake, retry and startup reconciliation. Cleanup may remain pending.
+Every live pod row requires that fence, including failed, complete, handoff and
+killed pods. Those states can lead back to execution, including when a pod no
+longer has a current container pointer. An unfenced row blocks qualification
+even if its last observed execution was idle.
 
 The observer includes discovery when the pod queue is empty. Positively
 attributed foreign resources are excluded. Partial coverage, active or
@@ -118,7 +128,13 @@ claims or provider observations block the fresh gate. The host helper accepts a
 Docker predecessor with unverified exact absence only when the legacy
 independent engine-bound proof also holds. This includes stable, complete
 all-state discovery, engine identity and count checks, and exact exit checks
-for the remaining inventory. Docker 404 remains unverified. Missing current or
+for the remaining inventory. The same fresh Docker proof can account for an
+absent retired allocation when an immutable deletion tombstone, completed
+container cleanup and its settled attempt bind the archived pod's exact ID and
+generation to an owned allocation on that engine. The recorded container ID
+must match the cleanup subject. Incomplete retirement evidence, a conflicting
+allocation claim or any live instance of the retired container blocks.
+Docker 404 remains unverified. Missing current or
 predecessor custody, linked tasks, auxiliary execution, separate candidate or
 managed runtimes, unsupported socket topology, and historical Azure bindings
 outside the configured group remain outside qualification.

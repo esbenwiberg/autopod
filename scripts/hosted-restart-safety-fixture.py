@@ -28,13 +28,54 @@ def compact(value):
 AZURE_SCOPE = compact(["https://example.invalid", "subscription", "resource", "sandbox-group"])
 FRESH_PRIOR = "e" * 64
 UNTRACKED = "9" * 64
+RETIRED_ID, RETIRED_POD = "f" * 64, "retired-history"
+
+
+def owned_allocation(db, pod, cid, attempt=None, engine=ENGINE):
+    attempt = attempt or cid
+    db.execute("""INSERT INTO retained_allocation_attempts
+        (id,version,task_id,execution_id,pod_id,generation,role,locator)
+        VALUES (?,1,?,?,?,1,'container',?)""",
+               (attempt, "task:" + pod, "execution:" + pod, pod, cid))
+    db.execute("INSERT INTO retained_allocation_facts VALUES (?,'owned',?)",
+               (attempt, compact({"engineId": engine, "id": cid})))
+
+
+def seed_retired(db, mode):
+    db.execute("""INSERT INTO pods(id,profile_name,task,model,branch,user_id,status,container_id)
+        VALUES (?,'fixture','synthetic work','fixture-model','fixture-branch','fixture-user','killed',?)""",
+               (RETIRED_POD, RETIRED_ID))
+    task = "task:" + RETIRED_POD
+    db.execute("INSERT INTO logical_tasks VALUES (?,?,?)", (task, RETIRED_POD, NOW))
+    db.execute("INSERT INTO task_executions VALUES (?,?,?,NULL,?)",
+               (RETIRED_POD, "execution:" + RETIRED_POD, task, NOW))
+    owned_allocation(db, RETIRED_POD, RETIRED_ID)
+    db.execute("INSERT INTO retained_allocation_facts VALUES (?,'create-reply',?)",
+               (RETIRED_ID, compact({"engineId": ENGINE, "id": RETIRED_ID})))
+    if mode == "fresh-retired-conflict":
+        owned_allocation(db, RETIRED_POD, RETIRED_ID, "conflict", "another-engine")
+    if mode != "fresh-retired-no-closure":
+        subject = {"id": RETIRED_POD, "execution_target": "local", "lifecycle_generation": 1,
+                   "container_id": RETIRED_ID}
+        db.execute("""INSERT INTO deletion_cleanup_intents(id,pod_id,task_id,identity,created_at)
+            VALUES ('retirement',?,?,?,?)""",
+                   (RETIRED_POD, task, compact({"pod": subject, "configuration": "fixture"}), NOW))
+        db.execute("INSERT INTO deletion_cleanup_attempts VALUES ('cleanup','retirement',?,?)", (NOW, NOW))
+        for step in ("preview", "sidecars", "container", "network", "test branches", "worktree", "runtime state"):
+            db.execute("INSERT INTO deletion_cleanup_steps VALUES ('retirement',?,'cleanup',?)", (step, NOW))
+        db.execute("UPDATE deletion_cleanup_intents SET completed_at=? WHERE id='retirement'", (NOW,))
+    db.execute("INSERT INTO task_history_deletions VALUES (?,?)", (RETIRED_POD, NOW))
+    db.execute("INSERT INTO task_history_pods SELECT * FROM pods WHERE id=?", (RETIRED_POD,))
+    db.execute("INSERT INTO task_history_task_executions SELECT * FROM task_executions WHERE pod_id=?",
+               (RETIRED_POD,))
+    db.execute("DELETE FROM pods WHERE id=?", (RETIRED_POD,))
 
 
 def seed_azure(db, mode, pid, path):
     task, execution = "task:" + pid, "execution:" + pid
     generation, request_key = 2, "kill"
     scope = AZURE_SCOPE if mode != "azure-scope" else AZURE_SCOPE.replace("sandbox-group", "other-group")
-    pod_status = "running" if mode == "fresh-azure" else "review_required"
+    pod_status = "running" if mode.startswith("fresh-azure") else "review_required"
     db.execute("""INSERT INTO pods(id,profile_name,task,model,branch,user_id,status,
         container_id,worktree_path,execution_target,lifecycle_generation,profile_snapshot)
         VALUES (?,'fixture','synthetic work','fixture-model','fixture-branch','fixture-user',
@@ -43,6 +84,8 @@ def seed_azure(db, mode, pid, path):
     db.execute("INSERT INTO logical_tasks VALUES (?,?,?)", (task, pid, NOW))
     db.execute("INSERT INTO task_executions VALUES (?,?,?,NULL,?)", (pid, execution, task, NOW))
     request = {"requestKey": request_key, "expectedGeneration": generation, "intent": "kill"}
+    if mode.endswith("-modern"):
+        request.update(intent="azure-sandbox-kill", acknowledgeDataLoss=True)
     subject = {"id": pid, "status": pod_status, "lifecycle_generation": generation,
                "container_id": AZURE_CURRENT, "execution_target": "sandbox", "worktree_path": path,
                "branch": "fixture-branch", "scope": "exact-pod-unpublished-resources"}
@@ -51,10 +94,22 @@ def seed_azure(db, mode, pid, path):
     db.execute("INSERT INTO operator_disposal_intents VALUES (?,?,?,?,?,?,?,?)",
                (pid, request_key, generation, task, compact(request),
                 '{"type":"human","userId":"fixture-operator"}', compact(subject), NOW))
-    db.execute("""INSERT INTO operator_disposal_events(pod_id, request_key, kind, evidence, recorded_at)
-        VALUES (?,?,'sandbox-execution-closed',?,?)""",
-               (pid, request_key, compact({"proof": "azure-sandboxes-absent", "scope": scope,
-                                           "sandboxIds": [AZURE_CURRENT, AZURE_PRIOR]}), NOW))
+    def event(kind, evidence):
+        db.execute("""INSERT INTO operator_disposal_events(pod_id,request_key,kind,evidence,recorded_at)
+            VALUES (?,?,?,?,?)""", (pid, request_key, kind, compact(evidence), NOW))
+
+    receipt = {"proof": "azure-sandboxes-absent", "scope": scope, "sandboxIds": [AZURE_CURRENT, AZURE_PRIOR]}
+    if mode.endswith(("-modern", "-selection")):
+        event("azure-selection-v1", {"scope": scope, "sandboxIds": [AZURE_CURRENT, AZURE_PRIOR],
+                                     "podId": pid, "generation": generation, "liveIds": [AZURE_CURRENT]})
+        if mode.endswith("-modern"):
+            for sid in (AZURE_CURRENT, AZURE_PRIOR):
+                event("absent:" + sid, {"target": sid, "observedAt": NOW, "observedBy": "fixture-operator"})
+            event("azure-sandbox-deletion-verified", {
+                **receipt, "observedAt": NOW, "observedBy": "fixture-operator",
+            })
+    else:
+        event("sandbox-execution-closed", receipt)
 
     def admission(admission_id, stage, attempt_generation, outcome="pass"):
         db.execute("""INSERT INTO task_retry_attempts
@@ -110,6 +165,9 @@ def seed_azure(db, mode, pid, path):
 def seed(database, mode):
     migrations = Path(__file__).resolve().parents[1] / "packages/daemon/src/db/migrations"
     with sqlite3.connect(database) as db:
+        # This disposable seed is closed before the observer opens it. Avoid
+        # syncing each migration statement on slow worker filesystems.
+        db.execute("PRAGMA synchronous=OFF")
         # The fixture has no retained path ownership records or real mounts.
         db.create_function("autopod_paths_overlap", 2, lambda _left, _right: 0)
         # 194's runner-only rebuild removes a legacy profile FK. These fixtures
@@ -140,7 +198,7 @@ def seed(database, mode):
         for index, (pid, cid) in enumerate(PODS.items()):
             task, generation = "task:" + pid, 1
             path = "/example/worktrees/" + pid
-            if mode == "fresh-azure":
+            if mode.startswith("fresh-azure"):
                 if index == 0:
                     seed_azure(db, mode, pid, path)
                 continue
@@ -150,7 +208,8 @@ def seed(database, mode):
             if mode.startswith("fresh") and (index != 1 or mode == "fresh-empty"):
                 continue
             target = "sandbox" if mode == "sandbox" and index == 0 else "local"
-            pod_status = "running" if mode.startswith("fresh") else "review_required"
+            pod_status = ("failed" if mode == "fresh-failed" else
+                          "running" if mode.startswith("fresh") else "review_required")
             db.execute("""INSERT INTO pods(id,profile_name,task,model,branch,user_id,status,
                 container_id,worktree_path,execution_target,profile_snapshot,require_sidecars)
                 VALUES (?,'fixture','synthetic work','fixture-model','fixture-branch','fixture-user',
@@ -159,6 +218,9 @@ def seed(database, mode):
                         '["example"]' if mode == "sidecar" and index == 0 else None))
             db.execute("INSERT INTO logical_tasks VALUES (?,?,?)", (task, pid, NOW))
             db.execute("INSERT INTO task_executions VALUES (?,?,?,NULL,?)", (pid, "execution:" + pid, task, NOW))
+            if mode == "fresh-failed":
+                owned_allocation(db, pid, cid)
+                continue
             request = {"requestKey": "delete", "expectedGeneration": generation,
                        "intent": "delete", "acknowledgeDataLoss": True}
             subject = {"id": pid, "status": pod_status, "lifecycle_generation": generation,
@@ -208,12 +270,9 @@ def seed(database, mode):
                 for resource in (cid, previous):
                     if resource == previous and mode == "fresh-unbound":
                         continue
-                    db.execute("""INSERT INTO retained_allocation_attempts
-                        (id,version,task_id,execution_id,pod_id,generation,role,locator)
-                        VALUES (?,1,?,?,?,1,'container',?)""",
-                               (resource, task, "execution:" + pid, pid, resource))
-                    db.execute("INSERT INTO retained_allocation_facts VALUES (?,'owned',?)",
-                               (resource, compact({"engineId": ENGINE, "id": resource})))
+                    owned_allocation(db, pid, resource)
+        if mode.startswith("fresh-retired"):
+            seed_retired(db, mode)
         if mode in ("reviewer", "external-reviewer"):
             db.execute("""INSERT INTO isolated_reviewer_runs(
                 id,pod_id,lifecycle_generation,configuration_digest,account_id,runtime,model,
@@ -233,12 +292,17 @@ def serve(database, socket_path, state_path, mode):
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("SELECT count(*) FROM pods").fetchone()
         fresh = mode.startswith("fresh")
-        fresh_azure = mode == "fresh-azure"
+        fresh_azure = mode.startswith("fresh-azure")
+        retired = mode.startswith("fresh-retired")
         fresh_owner = "legacy-replaced-one"
 
         def fresh_inventory(state):
             work = ({} if fresh_azure or mode == "fresh-empty"
                     else {PODS[fresh_owner]: "exited", FRESH_PRIOR: "exited"})
+            if mode == "fresh-failed":
+                work.pop(FRESH_PRIOR)
+            if retired and state in ("retired-running", "retired-stopped"):
+                work[RETIRED_ID] = "running" if state == "retired-running" else "exited"
             if state == "fresh-absent":
                 work.pop(FRESH_PRIOR)
             if state in ("running", "foreign", "starting"):
@@ -273,6 +337,7 @@ def serve(database, socket_path, state_path, mode):
                 else:
                     cid = self.path.split("/")[2]
                     owner = (fresh_owner if fresh and cid == FRESH_PRIOR else
+                             RETIRED_POD if retired and cid == RETIRED_ID else
                              next((pid for pid, value in PODS.items() if value == cid), None))
                     if cid == "9" * 64 and mode.startswith("stale-") and mode != "stale-missing":
                         body = {"Id": cid, "State": {"Status": "exited", "Pid": 99 if mode == "stale-live" else 0,
@@ -281,7 +346,9 @@ def serve(database, socket_path, state_path, mode):
                         status = 404
                         body = {}
                     else:
-                        body = {"Id": cid, "State": {"Status": "exited", "Pid": 0, "Running": False,
+                        running = inventory[cid] == "running"
+                        body = {"Id": cid, "State": {"Status": inventory[cid], "Pid": 99 if running else 0,
+                                "Running": running,
                                 "Paused": False, "Restarting": mode == "inspect-conflict", "Dead": False},
                                 "Config": {"Env": ["POD_ID=" + owner], "Labels": {"com.autopod.pod-id": owner}},
                                 "HostConfig": {"Privileged": False, "PidMode": "", "IpcMode": "private",
@@ -323,7 +390,10 @@ def serve(database, socket_path, state_path, mode):
                                 writer.execute("UPDATE profiles SET test_pipeline='null' WHERE name='fixture'")
                         work = fresh_inventory(state)
                         rows = []
-                        for cid in sorted(set(work) | ({FRESH_PRIOR} if state == "fresh-absent" else set())):
+                        omitted = ({FRESH_PRIOR} if state == "fresh-absent" else set())
+                        if retired and RETIRED_ID not in work:
+                            omitted.add(RETIRED_ID)
+                        for cid in sorted(set(work) | omitted):
                             effect = {"exited": "stopped", "restarting": "starting"}.get(work.get(cid),
                                                                                         work.get(cid, "unknown"))
                             rows.append({
@@ -334,11 +404,19 @@ def serve(database, socket_path, state_path, mode):
                                 if cid == UNTRACKED else "verified-autopod",
                                 "reasons": [] if cid in work else ["absence-unverified", "state-unverified"],
                             })
+                            if cid in omitted:
+                                rows[-1]["ownership"] = "potential-autopod"
+                                rows[-1]["reasons"].append("ownership-unverified")
+                            if cid == RETIRED_ID:
+                                rows[-1]["podClaims"] = [] if state == "retired-unowned" else [{"podId": RETIRED_POD}]
+                                if state == "retired-unknown":
+                                    rows[-1]["reasons"] = ["read-failed", "state-unverified"]
                         coverage = {key: {"status": "complete"} for key in ("ledger", "discovery", "exact")}
                         if state == "partial":
                             coverage["ledger"] = {"status": "partial", "reasons": ["read-limit"]}
-                        if state == "fresh-absent":
-                            coverage["exact"] = {"status": "partial", "reasons": ["absence-unverified"]}
+                        if omitted:
+                            coverage["exact"] = {"status": "partial",
+                                                 "reasons": ["absence-unverified", "ownership-unverified"]}
                         azure = None
                         if fresh_azure:
                             current = "gone" if state == "azure-exact-404" else "stopped"

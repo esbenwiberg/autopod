@@ -320,6 +320,12 @@ def check_profile(db, pod, target="local"):
 
 def disposal_fence(db, pod, target):
     pid, generation, cid = (pod[key] for key in ("id", "lifecycle_generation", "container_id"))
+    if target == "sandbox":
+        require(db.execute("""SELECT 1 FROM operator_disposal_intents WHERE pod_id=:pod
+            AND json_extract(request,'$.intent')='azure-sandbox-kill'
+            UNION ALL SELECT 1 FROM operator_disposal_events WHERE pod_id=:pod
+            AND kind='azure-selection-v1' LIMIT 1""", {"pod": pid}).fetchone() is None,
+            "modern Azure Kill restart qualification unsupported")
     id_pattern = DOCKER_ID if target == "local" else SANDBOX_ID
     require(pod["execution_target"] == target and pod["agent_mode"] == "auto"
             and pod["output_mode"] == "pr" and pod["output_target"] in ("pr", "branch")
@@ -759,7 +765,9 @@ def check_inventory(rows, expected, absent, docker=False):
                     and row["state"] == "unknown" and "absence-unverified" in row["reasons"]
                     and set(row["reasons"]) <= {
                         "absence-unverified", "ownership-unverified", "state-unverified",
-                    }, "unverified Docker predecessor")
+                    } and row["ownership"] in ("verified-autopod", "potential-autopod")
+                    and row["exact"] and row["exact"]["state"] == "unknown",
+                    "unverified Docker absence")
             continue
         require(row["state"] in (("stopped",) if docker else ("stopped", "gone"))
                 and row["exact"] and row["exact"]["state"] == row["state"]
@@ -768,7 +776,55 @@ def check_inventory(rows, expected, absent, docker=False):
                      (not docker and row["state"] == "gone" and len(owners) == 1)),
                 f"relevant execution active or unverified: {rid}")
         require(not owner or owners == {owner}, "inventory contradicts exact execution claim")
+        require(row["state"] != "stopped" or owner,
+                f"stopped execution lacks an exact fenced owner: {rid}")
     require(set(expected) <= rows.keys(), "current or predecessor missing from fresh evidence")
+
+
+def retired_docker_owner(db, cid, engine, row):
+    blocker = f"unproven retired Docker history: {cid}"
+    owners = {claim["podId"] for claim in row["podClaims"]}
+    require(len(owners) == 1, blocker)
+    owner = next(iter(owners))
+    require(POD_ID.fullmatch(owner), blocker)
+    # The deletion transaction binds cleanup to the archived pod identity.
+    # Its tombstone prevents reusing the pod ID. The owned allocation anchors
+    # that same container to this engine, independently of Docker's 404.
+    claims = bounded_rows(db, """SELECT a.id AS attempt_id,a.pod_id,a.generation,a.task_id,a.execution_id,
+        a.recovery_id,json_extract(f.evidence,'$.engineId') AS engine,
+        json_extract(f.evidence,'$.id') AS resource_id,f.kind
+        FROM retained_allocation_attempts a JOIN retained_allocation_facts f ON a.id=f.attempt_id
+        WHERE a.role='container' AND a.id IN (SELECT attempt_id FROM retained_allocation_facts
+            WHERE json_extract(evidence,'$.id')=:cid)""", {"cid": cid})
+    proof = db.execute("""SELECT p.lifecycle_generation,e.task_id,e.execution_id,d.identity
+        FROM retained_pods p JOIN task_history_deletions h ON h.pod_id=p.id
+        JOIN retained_task_executions e ON e.pod_id=p.id
+        JOIN deletion_cleanup_intents d ON d.pod_id=p.id AND d.task_id=e.task_id
+        WHERE p.id=:pod AND p.history_archived=1 AND p.execution_target='local'
+        AND p.container_id=:cid AND d.completed_at IS NOT NULL
+        AND EXISTS (SELECT 1 FROM deletion_cleanup_steps s JOIN deletion_cleanup_attempts a
+            ON a.id=s.attempt_id AND a.intent_id=s.intent_id
+            WHERE s.intent_id=d.id AND s.name='container' AND a.settled_at IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM deletion_cleanup_attempts a
+            WHERE a.intent_id=d.id AND a.settled_at IS NULL)""", {"pod": owner, "cid": cid}).fetchone()
+    require(proof is not None and sum(claim["kind"] == "owned" for claim in claims) == 1
+            and len({claim["attempt_id"] for claim in claims}) == 1
+            and all(claim["kind"] in ("owned", "create-reply") and claim["resource_id"] == cid
+                    for claim in claims)
+            and all((claim["pod_id"], claim["generation"], claim["task_id"], claim["execution_id"],
+                     claim["recovery_id"], claim["engine"]) ==
+                    (owner, proof["lifecycle_generation"], proof["task_id"], proof["execution_id"],
+                     None, engine) for claim in claims),
+            blocker)
+    try:
+        subject = object_of(proof["identity"]).get("pod")
+    except (Refusal, ValueError) as error:
+        raise Refusal(blocker) from error
+    require(isinstance(subject, dict) and subject.get("id") == owner
+            and subject.get("container_id") == cid and subject.get("execution_target") == "local"
+            and type(subject.get("lifecycle_generation")) is int
+            and subject["lifecycle_generation"] == proof["lifecycle_generation"], blocker)
+    return owner
 
 
 def fresh_count(pid, db_name, socket_name, expected_reviews, drain, phase):
@@ -795,8 +851,10 @@ def fresh_count(pid, db_name, socket_name, expected_reviews, drain, phase):
         drain_row = verify_drain()
         statuses = db.execute("SELECT DISTINCT status FROM retained_pods").fetchall()
         require(all(row["status"] in KNOWN for row in statuses), "unknown pod status in live database")
-        candidates = db.execute("""SELECT * FROM retained_pods
-            WHERE status NOT IN ('failed','complete','handoff','killed') ORDER BY id LIMIT 65""").fetchall()
+        # All live states can reach dispatch, including failed, complete,
+        # handoff and killed. The deployment drain only fences new inserts.
+        candidates = db.execute("""SELECT * FROM retained_pods WHERE history_archived=0
+            OR status NOT IN ('failed','complete','handoff','killed') ORDER BY id LIMIT 65""").fetchall()
         require(len(candidates) <= 64, "too many restart candidates")
         require(set(filter(None, expected_reviews.split(","))) <=
                 {p["id"] for p in candidates if p["status"] == "review_required"},
@@ -804,14 +862,12 @@ def fresh_count(pid, db_name, socket_name, expected_reviews, drain, phase):
         for pod in candidates:
             require(POD_ID.fullmatch(pod["id"]), "invalid restart candidate identity")
             require(pod["execution_target"] in ("local", "sandbox"), "unsupported execution target")
-        idle_ids = {p["id"] for p in candidates}
-        owners = db.execute("SELECT id FROM pods WHERE container_id IS NOT NULL LIMIT 65").fetchall()
-        idle_ids.update(row["id"] for row in owners)
-        require(len(idle_ids) <= 64 and all(POD_ID.fullmatch(key) for key in idle_ids),
-                "too many live execution owners for a bounded settlement check")
-        evidence = fresh_observation(db_path, pid, drain, sorted(idle_ids))
         for pod in candidates:
-            disposal_fence(db, pod, pod["execution_target"])
+            try:
+                disposal_fence(db, pod, pod["execution_target"])
+            except Refusal as error:
+                raise Refusal(f'{pod["id"]}: exact execution fence unavailable ({error})') from error
+        evidence = fresh_observation(db_path, pid, drain, [p["id"] for p in candidates])
         for ledger in (
             "retained_task_agent_runs WHERE ended_at IS NULL",
             "task_retry_attempts WHERE ended_at IS NULL",
@@ -870,6 +926,11 @@ def fresh_count(pid, db_name, socket_name, expected_reviews, drain, phase):
                         absent.add(cid)
             require(not set(ids) & expected.keys(), "conflicting exact execution claims")
             expected.update(dict.fromkeys(ids, pid_key))
+        for cid, row in local.items():
+            if (cid not in local_expected and row["discovery"] is None
+                    and "absence-unverified" in row["reasons"]):
+                local_expected[cid] = retired_docker_owner(db, cid, engine, row)
+                absent.add(cid)
         if absent:
             # Retain the old gate's independent exact engine-bound custody,
             # all-exited inventory, count consistency and stable list checks.

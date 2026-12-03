@@ -348,6 +348,38 @@ start_gate_fixture fresh-unbound
 refused_gate 'historical container has no durable binding' --restart-inventory-gate
 start_gate_fixture fresh-open-validation
 refused_gate 'unsettled fleet execution or admission in validation_dispatches' --restart-inventory-gate
+start_gate_fixture fresh-failed
+fixture_digest="$(sha256sum "$fixture_db" "$fixture_db-wal")"
+refused_gate 'legacy-replaced-one: exact execution fence unavailable' --restart-inventory-gate
+if python3 "$(dirname "$script")/hosted-restart-safety.py" "$fixture_pid" "$fixture_db" \
+    "$fixture_socket" '' '2099-01-01T00:00:00.000Z' switch '' fresh >"$tmp/real-gate-out" 2>&1; then
+  echo 'unfenced failed pod qualified under the exact drain' >&2
+  exit 1
+fi
+grep -qF 'legacy-replaced-one: exact execution fence unavailable' "$tmp/real-gate-out"
+[ "$(sha256sum "$fixture_db" "$fixture_db-wal")" = "$fixture_digest" ]
+
+start_gate_fixture fresh-retired
+fixture_digest="$(sha256sum "$fixture_db" "$fixture_db-wal")"
+reset_fixture
+run_real_gate --restart-inventory-gate >"$tmp/real-gate-out" 2>&1 ||
+  { cat "$tmp/real-gate-out" >&2; exit 1; }
+grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
+[ "$(sha256sum "$fixture_db" "$fixture_db-wal")" = "$fixture_digest" ]
+for case in 'retired-running:relevant execution active or unverified' \
+            'retired-stopped:stopped execution lacks an exact fenced owner' \
+            'partial:inventory coverage incomplete' \
+            'retired-unowned:unproven retired Docker history' \
+            'retired-unknown:relevant execution active or unverified'; do
+  printf 'idle\n' >"$fixture_state"
+  DEPLOY_TEST_FINAL_DOCKER="${case%%:*}" refused_gate "${case#*:}" --restart-inventory-gate
+  grep -qF 'final gate refused before the release switch' "$tmp/real-gate-out"
+done
+for mode in fresh-retired-no-closure fresh-retired-conflict; do
+  start_gate_fixture "$mode"
+  refused_gate 'unproven retired Docker history' --restart-inventory-gate
+done
+
 start_gate_fixture fresh-empty
 printf 'running\n' >"$fixture_state"
 refused_gate 'relevant execution active or unverified' --restart-inventory-gate
@@ -734,3 +766,10 @@ grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
 DEPLOY_TEST_FINAL_DOCKER=azure-starting-untracked refused_gate \
   'relevant execution active or unverified' --restart-inventory-gate
 echo 'Fresh Azure sandbox restart safety checks passed.'
+for mode in fresh-azure-modern fresh-azure-selection; do
+  start_gate_fixture "$mode"
+  refused_gate 'modern Azure Kill restart qualification unsupported' --restart-inventory-gate
+done
+start_gate_fixture azure-modern
+review_page='[{"id":"inventory-held","status":"review_required"}]'
+refused_gate 'modern Azure Kill restart qualification unsupported'
