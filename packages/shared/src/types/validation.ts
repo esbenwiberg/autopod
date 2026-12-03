@@ -95,6 +95,8 @@ export type ValidationOperationDiagnostic = {
 export interface ValidationInfrastructureFailure {
   /** Validation phase that could not execute because the harness or container transport failed. */
   phase: ValidationPhase;
+  /** The failing Facts operation, when observed. Attribution never establishes settlement. */
+  factOperation?: 'artifact-stat' | 'artifact-hash' | 'command' | 'attachments';
   /** Stable machine-readable transport/harness error code. */
   code: string;
   /** HTTP status when the underlying infrastructure exposed one. */

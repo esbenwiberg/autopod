@@ -614,6 +614,7 @@ describe('required fact execution', () => {
     expect(result.factValidation?.results.some((fact) => fact.status === 'fail')).toBe(false);
     expect(result.infrastructureFailure).toMatchObject({
       phase: 'facts',
+      factOperation: 'command',
       code: 'EXEC_EXIT_UNVERIFIED',
       retryable: false,
       message: expect.stringContaining(endStatus),
@@ -3811,6 +3812,23 @@ human_review: []
   it.each([
     'local',
     'sandbox',
+  ] as const)('identifies an observed Node worker heap failure on %s without claiming container OOM', async (executionTarget) => {
+    const diagnostic =
+      '\u001b[31mError [ERR_WORKER_OUT_OF_MEMORY]: Worker terminated due to reaching memory limit: JS heap out of memory\u001b[39m';
+    const engine = createLocalValidationEngine(sandboxMemoryContainer(diagnostic));
+    const result = await engine.validate(sandboxMemoryConfig('build', executionTarget));
+    expect(result.infrastructureFailure).toMatchObject({
+      phase: 'build',
+      code: 'PROCESS_MEMORY_EXHAUSTED',
+      message: expect.stringContaining('not proof of a container OOM'),
+      retryable: false,
+    });
+    expect(result.overall).toBe('fail');
+  });
+
+  it.each([
+    'local',
+    'sandbox',
   ] as const)('parks an incomplete Vitest worker on %s without inventing OOM', async (executionTarget) => {
     const diagnostic =
       '\u001b[31mError: [vitest-pool]: Worker forks emitted error.\u001b[39m\nCaused by: Error: Worker exited unexpectedly\n';
@@ -3827,6 +3845,8 @@ human_review: []
 
   it.each([
     { output: 'assertion failed: expected worker exited unexpectedly', exitCode: 1 },
+    { output: 'assertion expected ERR_WORKER_OUT_OF_MEMORY', exitCode: 1 },
+    { output: 'Error [ERR_WORKER_OUT_OF_MEMORY]: synthetic example', exitCode: 0 },
     { output: 'Error: [vitest-pool]: Worker forks emitted error.', exitCode: 1 },
     {
       output:

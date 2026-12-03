@@ -19,6 +19,13 @@ export function isValidationInfrastructureOnlyFailure(result: ValidationResult):
   return result.overall === 'fail' && result.infrastructureFailure !== undefined;
 }
 
+const factOperationLabels = {
+  'artifact-stat': 'Facts artifact existence check',
+  'artifact-hash': 'Facts artifact hashing',
+  command: 'Facts command',
+  attachments: 'Facts attachment listing',
+} as const;
+
 export function validationInfrastructureFailureLabel(result: ValidationResult): string {
   const failure = result.infrastructureFailure;
   if (!failure) return 'Validation infrastructure failure';
@@ -27,13 +34,20 @@ export function validationInfrastructureFailureLabel(result: ValidationResult): 
   if (diagnostic?.operation === 'reviewer_budget') return 'Reviewer reservation refused';
   if (diagnostic?.operation === 'reviewer_allocate') return 'Reviewer allocation failed';
   if (diagnostic?.operation === 'reviewer_execution') return 'Reviewer verdict unavailable';
+  const factOperation =
+    failure.phase === 'facts' && failure.factOperation
+      ? factOperationLabels[failure.factOperation]
+      : undefined;
+  const operation = factOperation ?? failure.phase;
   if (failure.execution?.cause === 'timeout') {
     const budget = failure.execution.timeoutMs;
-    return `Validation timed out${budget === undefined ? '' : ` after ${budget / 1_000}s`} during ${failure.phase}; cleanup ${failure.execution.cleanup}; automatic retry blocked`;
+    return `Validation timed out${budget === undefined ? '' : ` after ${budget / 1_000}s`} during ${operation}; cleanup ${failure.execution.cleanup}; automatic retry blocked`;
   }
   if (requiresValidationSettlement({ lastValidationResult: result }))
-    return 'Validation interrupted; command exit unverified';
-  return `Validation infrastructure failure during ${failure.phase}`;
+    return factOperation
+      ? `Validation interrupted; exit unverified during ${factOperation}`
+      : 'Validation interrupted; command exit unverified';
+  return `Validation infrastructure failure during ${operation}`;
 }
 
 export function isReviewInfrastructureOnlyFailure(result: ValidationResult): boolean {
@@ -123,6 +137,7 @@ export function createValidationInfrastructure(deps: ValidationInfrastructureDep
   ): Promise<void> {
     const label = validationInfrastructureFailureLabel(result);
     const diagnostic = result.operationDiagnostic;
+    const failure = result.infrastructureFailure;
     const settlementRequired = requiresValidationSettlement({ lastValidationResult: result });
     const recoveryGuidance = settlementRequired
       ? `retain source and reports; inspect ap reconcile-validation ${pod.id} --json. Retry, repair and source mutation remain blocked`
@@ -133,9 +148,11 @@ export function createValidationInfrastructure(deps: ValidationInfrastructureDep
           : diagnostic?.operation === 'reviewer_allocate' ||
               diagnostic?.operation === 'reviewer_execution'
             ? `inspect exact run ${diagnostic.reviewerRunId} with ap reviewer-runs ${pod.id}; this is not a review verdict`
-            : result.infrastructureFailure?.code === 'PROCESS_MEMORY_EXHAUSTED'
-              ? 'inspect retained checks recovery; effective command memory improvement and retry permission are required'
-              : result.infrastructureFailure?.retryable
+            : failure?.code === 'PROCESS_MEMORY_EXHAUSTED'
+              ? failure.phase === 'test' && pod.executionTarget === 'local'
+                ? 'inspect retained checks recovery; effective command memory improvement and retry permission are required'
+                : `qualify runner and process memory before retrying; inspect ap retry-state ${pod.id} --stage validation --json for retry admission`
+              : failure?.retryable
                 ? 'parked for explicit Resume within the retry budget'
                 : `plain Resume is blocked for unchanged nonretryable inputs; inspect ap retry-state ${pod.id} --stage validation --json, change relevant conditions or use ap authorize-retry ${pod.id} --stage validation --reason <reason> --request-key <key> before Resume`;
     emitActivityStatus(pod.id, `${label} — ${recoveryGuidance}`);
