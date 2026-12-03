@@ -116,7 +116,7 @@ import Testing
       let window = try #require(host.window.attachedSheet)
       let sheet = try #require(window.contentView)
       #expect(window.attachedSheet == nil)
-      #expect(!host.containsText("Run actions & resources", in: sheet))
+      #expect(!host.containsText("Run details", in: sheet))
       func button(_ label: String) -> NSObject? { hubButton(label, in: sheet) }
       try await host.wait { button(option) != nil }
       #expect(hubValue(try #require(button("Send reply")), "accessibilityEnabled") as? Bool == false)
@@ -129,7 +129,7 @@ import Testing
         #expect(submissions.isEmpty && draft.isEmpty)
         try host.press("overview-actions")
         try await host.wait {
-          host.window.attachedSheet?.contentView.map { host.containsText("Run actions & resources", in: $0) } == true
+          host.window.attachedSheet?.contentView.map { host.containsText("Run details", in: $0) } == true
         }
         let overflow = try #require(host.window.attachedSheet?.contentView)
         #expect(host.matches("monitor-review-question", in: overflow).isEmpty)
