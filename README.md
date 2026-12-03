@@ -108,6 +108,8 @@ Autopod is self-hosted. The daemon runs the work; the macOS app, CLI, and phone
 PWA connect to it. You can run workers locally with Docker or configure Azure
 Container Apps Sandboxes.
 
+[Azure Facts operator qualification and offline checks](docs/azure-container-apps-sandboxes.md#qualify-a-dedicated-azure-facts-target)
+
 **For local development:** Node.js 22+, Git, Docker, and GitHub CLI for
 GitHub-backed repositories. The desktop app additionally needs macOS 15+ and
 Xcode. Hosted sign-in uses Azure Entra ID.

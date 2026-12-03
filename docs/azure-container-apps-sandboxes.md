@@ -273,11 +273,91 @@ validation hold. The prototype leaves fact command dispatch, optional
 attachments, approved replacements, and host/macOS checks on their existing
 paths. It supplies no daemon-restart recovery or final report custody guarantee.
 
-The transport and filesystem fixtures are local. Before enrollment outside
-tests, qualify a disposable Azure Sandbox for the exact backend and image.
-Verify the workspace user and private supervisor boundary, kernel and procfs
-support, mount layout, exact-byte and absence outcomes, and a matching receipt
-after a deliberately lost acknowledgement with one launch.
+#### Qualify a dedicated Azure Facts target
+
+From the repository root with Node.js 22, install the locked dependencies and
+run the offline checks. The tests bundle the shipped Azure client, container
+manager and Facts probe and feed them scripted Azure responses. They exercise
+receipt validation and launch replay protection at the transport boundary.
+They supply no evidence about Azure or the guest filesystem.
+
+```bash
+npx pnpm install --frozen-lockfile
+node --test scripts/qualify-sandbox-facts.test.mjs
+```
+
+For a future operator run, use a clean committed checkout containing
+`d0695d71a` (#804) and the qualifier. Sign into Azure CLI with the intended
+subscription selected. The operator identity needs ARM read access to the
+selected group and data-plane access for listing, reading, creating, buffered
+exec and deleting sandboxes in that group. Use an exclusively reserved, empty
+Sandbox Group tagged `autopodQualification=facts`, with its existing
+image-pull identity and a ready cached disk image for the selected immutable ACR
+digest. Keep the group reserved until cleanup is verified. The qualifier checks
+the subscription, ARM group identity, region, tag, image-pull identity, exact
+cache entry and empty sandbox list before create. The supported API version is
+`2026-02-01-preview` on the regional Azure Sandbox data plane.
+
+Save this template outside the checkout, substituting the dedicated target's
+values. The selection contains only identifiers.
+
+```json
+{
+  "confirm": "dedicated-empty-facts-sandbox-group",
+  "subscriptionId": "00000000-0000-0000-0000-000000000000",
+  "resourceGroup": "facts-qualification-rg",
+  "location": "northeurope",
+  "sandboxGroup": "facts-qualification",
+  "readyDiskImageId": "selected-ready-disk-image-id",
+  "image": "example.azurecr.io/autopod/sandbox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "imagePullIdentityResourceId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/facts-qualification-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/facts-image-pull"
+}
+```
+
+```bash
+node scripts/qualify-sandbox-facts.mjs --live /private/selected-target.json
+```
+
+Without explicit selection the command exits before Azure access. A selected
+run creates one deny-egress sandbox under a generated run ID. It uses the
+adapter's existing root buffered exec for a fixed synthetic fixture and the
+private supervisor. The guest needs a real `/workspace`, Python 3 with
+`pidfd_open` and `pidfd_send_signal`, Linux x86-64 or arm64 with `openat2`,
+procfs descriptor access, and support for running the child as UID/GID 1000.
+The image and provider must allow the supervisor to detach and publish its
+private receipt across buffered exec requests. The check needs no pod, profile,
+worker privilege grant, repository mount, or daemon enrollment.
+
+The fixture has known binary bytes, an absent sibling, a symlink, and a
+root-owned mode-0600 file containing the same bytes. The shipped probe must
+refuse both the symlink and the unreadable file. Each case has a distinct supervisor invocation and
+must produce one launch and a matching started-child terminal receipt. For the
+binary case only, the client discards the successful detach acknowledgement
+after the actual request returns and recovers the result through ordinary
+receipt reads. The absent case must return `missing`, and both inaccessible cases must
+return `unavailable`. Missing and rebound receipts are tested offline and must
+remain unknown.
+
+The private receipt under `.autopod-data/qualification/facts/<run-id>/receipt.json`
+records source and bundle fingerprints, backend, image and run identity, launch
+counts, acknowledgement loss, terminal receipt fingerprints, results and
+cleanup status. If the run fails, inspect the recorded stage, HTTP statuses,
+fixture exit and receipt observation to locate the failed boundary. The guest
+probe intentionally reports a common unavailable result for unreadable or
+unsafe paths and unsupported kernel operations. The receipt omits access
+tokens, command bodies and provider stdout.
+The work process has ten minutes and the independent cleanup process has six.
+Cleanup resolves only the new sandbox with matching run ownership and verifies
+deletion by a subsequent 404. The group and image cache remain available for
+operator inspection. On an unresolved create or cleanup, keep the receipt and
+reconcile the generated run ID and exact ownership in the dedicated group
+before taking further action. A repeated invocation creates a new run.
+
+A pass applies to that recorded backend, API, image and source combination.
+Provider refusal of bounded root exec, loss of a detached process between
+requests, or unavailable worker filesystem primitives leaves the target
+unqualified. The canary does not exercise daemon restart or production Facts
+enrollment.
 
 ## Native Port Exposure
 

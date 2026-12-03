@@ -46,12 +46,12 @@ const log = {
   error() {},
   debug() {},
 };
-const json = (path) => {
+export const json = (path) => {
   const bytes = readFileSync(path);
   assert(bytes.length <= MAX_BYTES, 'oversized-local-input');
   return JSON.parse(bytes);
 };
-const saveJson = (path, object) => {
+export const saveJson = (path, object) => {
   writeFileSync(`${path}.tmp`, JSON.stringify(object, null, 2), { mode: 0o600 });
   renameSync(`${path}.tmp`, path);
 };
@@ -143,7 +143,13 @@ export function openWakeupJournal(bundle, filename) {
   };
 }
 
-async function connection(receipt, receiptPath, bundle, cleanup) {
+export async function connection(
+  receipt,
+  receiptPath,
+  bundle,
+  cleanup,
+  wrapFetch = (fetch) => fetch,
+) {
   const target = validateTarget(receipt.target);
   const { AzureSandboxApiClient, SandboxContainerManager } = daemonRequire(bundle);
   const { AzureCliCredential } = daemonRequire('@azure/identity');
@@ -167,7 +173,7 @@ async function connection(receipt, receiptPath, bundle, cleanup) {
       credential,
       wakeupJournal: wakeup.journal,
       assumeGroupExists: true,
-      fetch: guard.fetch,
+      fetch: wrapFetch(guard.fetch),
       webSocket: guard.webSocket,
       retry: { maxAttempts: 1 },
     },
@@ -193,11 +199,10 @@ async function connection(receipt, receiptPath, bundle, cleanup) {
   return { client, manager, guard, get, save, close: wakeup.close };
 }
 
-async function preflight(receipt, get, save) {
-  const target = receipt.target;
+export function verifyAzureTarget(target, dedicated = false) {
   const account = azure(['account', 'show', '--query', '{id:id,state:state}']);
-  assert.equal(account.id, target.subscriptionId);
-  assert.equal(account.state, 'Enabled');
+  assert.equal(account.id, target.subscriptionId, 'subscription-mismatch');
+  assert.equal(account.state, 'Enabled', 'subscription-disabled');
   const groupId = `/subscriptions/${target.subscriptionId}/resourceGroups/${target.resourceGroup}/providers/Microsoft.App/sandboxGroups/${target.sandboxGroup}`;
   const group = azure([
     'resource',
@@ -207,22 +212,31 @@ async function preflight(receipt, get, save) {
     '--api-version',
     API_VERSION,
     '--query',
-    '{id:id,location:location,state:properties.provisioningState,identity:identity}',
+    '{id:id,location:location,state:properties.provisioningState,identity:identity,tags:tags}',
   ]);
-  assert.equal(group.id.toLowerCase(), groupId.toLowerCase());
-  assert.equal(group.location, target.location);
-  assert.equal(group.state, 'Succeeded');
+  assert.equal(group.id?.toLowerCase(), groupId.toLowerCase(), 'group-id-mismatch');
+  assert.equal(group.location, target.location, 'group-region-mismatch');
+  assert.equal(group.state, 'Succeeded', 'group-not-ready');
   assert(
     Object.keys(group.identity?.userAssignedIdentities ?? {}).some(
       (id) => id.toLowerCase() === target.imagePullIdentityResourceId.toLowerCase(),
     ),
+    'image-pull-identity-missing',
   );
+  if (dedicated)
+    assert.equal(group.tags?.autopodQualification, 'facts', 'dedicated-group-tag-missing');
+}
+
+export async function preflight(receipt, get, save, dedicated = false) {
+  const target = receipt.target;
+  verifyAzureTarget(target, dedicated);
   const diskImages = await get('/diskimages');
   assert.equal(diskImages.status, 200);
   verifyCache(target, listItems(diskImages.body));
   const sandboxes = await get('/sandboxes');
   assert.equal(sandboxes.status, 200);
   const initial = listItems(sandboxes.body);
+  if (dedicated) assert.equal(initial.length, 0, 'dedicated-group-must-be-empty');
   assert(initial.every((item) => typeof item.id === 'string' && item.id.length > 0));
   assert(!initial.some((item) => item.labels?.podId === receipt.runId));
   receipt.initialIds = initial.map((item) => item.id);
