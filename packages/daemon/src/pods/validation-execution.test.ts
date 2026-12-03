@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,12 +11,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AzureSandboxApiClient } from '../containers/azure-sandbox-api-client.js';
 import { ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
 import { SandboxContainerManager } from '../containers/sandbox-container-manager.js';
+import {
+  FACTS_ARTIFACT_OUTPUT_BYTES,
+  FACTS_ARTIFACT_TIMEOUT_MS,
+  sandboxFactsArtifactCommand,
+} from '../containers/sandbox-facts-artifact.js';
 import { createDatabase } from '../db/connection.js';
 import type {
   ValidationEngine,
   ValidationEngineConfig,
   ValidationPhaseCallbacks,
 } from '../interfaces/validation-engine.js';
+import * as claudeCli from '../runtimes/run-claude-cli.js';
 import {
   createMockContainerManager,
   createMockProfileStore,
@@ -302,6 +309,269 @@ function fixture(sandbox = false, exactDocker = false) {
     },
   };
 }
+
+describe('Azure Facts observed proof', () => {
+  const artifact = 'proof.bin';
+  const hash = createHash('sha256')
+    .update(Buffer.from([0, 0xff, 10, 13]))
+    .digest('hex');
+  const factCommand = 'fixture-fact-command';
+
+  function setup(
+    mode:
+      | 'match'
+      | 'missing'
+      | 'wrong'
+      | 'malformed'
+      | 'blocked'
+      | 'child not started'
+      | 'absent'
+      | 'unavailable',
+    enabled = true,
+    loseCommand = false,
+    rejectPath = false,
+  ) {
+    const f = fixture(true);
+    const calls: string[] = [];
+    const review = vi.spyOn(claudeCli, 'runClaudeCli').mockResolvedValue({
+      stdout: JSON.stringify({ status: 'pass', reasoning: 'Fixture review', issues: [] }),
+    });
+    const artifactPath = rejectPath ? 'sub/../proof.bin' : artifact;
+    Object.assign(f.config, {
+      buildCommand: '',
+      startCommand: '',
+      hasWebUi: false,
+      validationSuite: 'custom',
+      extraExecEnv: { FIXTURE_TASK_ENV: 'fixture-only' },
+      diff: `diff --git a/${artifactPath} b/${artifactPath}\ndeleted file mode 100644\n`,
+      contract: {
+        contractVersion: 1,
+        title: 'Observed proof transport fixture',
+        dependsOn: [],
+        scenarios: [],
+        humanReview: [],
+        requiredFacts: [
+          {
+            id: 'proof',
+            proves: [],
+            kind: 'custom-command',
+            artifact: {
+              path: artifactPath,
+              change:
+                rejectPath || mode === 'absent' || mode === 'unavailable' ? 'delete' : 'touch',
+            },
+            command: factCommand,
+          },
+        ],
+      },
+    });
+    const reply = (stdout = '', exitCode = 0) =>
+      new Response(JSON.stringify({ stdout, stderr: '', exitCode }));
+    let execId = '';
+    let stopping = false;
+    const client = new AzureSandboxApiClient(
+      {
+        subscriptionId: 'offline',
+        resourceGroup: 'offline',
+        location: 'offline',
+        sandboxGroup: 'offline',
+        credential: { getToken: async () => ({ token: 'fixture' }) },
+        retry: { maxAttempts: 3, maxDelayMs: 0 },
+        fetch: async (url, init) => {
+          expect(new URL(url).pathname).toMatch(/\/executeShellCommand$/);
+          expect(init?.method).toBe('POST');
+          const { command, user } = JSON.parse(String(init?.body)) as {
+            command: string;
+            user?: string;
+          };
+          if (user === 'root') {
+            expect(init?.redirect).toBe('error');
+            expect(command).not.toContain('FIXTURE_TASK_ENV');
+            if (command.includes('os.mkdir')) {
+              calls.push('stage');
+              const encoded = command.match(/[A-Za-z0-9+/=]{200,}/)?.[0] ?? '';
+              const spec = JSON.parse(Buffer.from(encoded, 'base64').toString());
+              execId = spec.execId;
+              expect(spec).toEqual({
+                root: `/run/autopod-goal-exec-${execId}`,
+                execId,
+                command: sandboxFactsArtifactCommand(artifact),
+                cwd: '/',
+                stdin: false,
+                buffered: {
+                  maxOutputBytes: FACTS_ARTIFACT_OUTPUT_BYTES,
+                  deadlineMs: expect.any(Number),
+                },
+              });
+              expect(spec.buffered.deadlineMs - Date.now()).toBeLessThanOrEqual(
+                FACTS_ARTIFACT_TIMEOUT_MS,
+              );
+              expect(command).toContain('os.setgroups([]);os.setgid(1000);os.setuid(1000)');
+              return reply();
+            }
+            expect(command).toContain(`/run/autopod-goal-exec-${execId}/`);
+            if (command.endsWith('--detach')) {
+              calls.push('launch');
+              return new Response(null, { status: 403 });
+            }
+            if (command.endsWith('/stop')) {
+              calls.push('stop');
+              stopping = true;
+              return reply();
+            }
+            expect(command).toContain('state.json');
+            calls.push('receipt');
+            if (stopping || mode === 'blocked') return new Response(null, { status: 403 });
+            if (mode === 'missing') return reply('null');
+            if (mode === 'malformed') return reply('{');
+            const stdout = mode === 'absent' ? 'missing\n' : `sha256:${hash}\n`;
+            return reply(
+              JSON.stringify({
+                execId: mode === 'wrong' ? 'another-exec' : execId,
+                observedExit: true,
+                childStarted: mode !== 'child not started',
+                exitCode: mode === 'unavailable' ? 2 : 0,
+                timedOut: false,
+                output: { stdout: Buffer.from(stdout).toString('base64'), stderr: '' },
+              }),
+            );
+          }
+          if (command.includes('test -e')) calls.push('incumbent presence');
+          if (command.includes('sha256sum')) {
+            calls.push('incumbent hash');
+            return reply(hash);
+          }
+          if (command.includes(factCommand)) {
+            calls.push('fact command');
+            if (loseCommand) return new Response(null, { status: 403 });
+          }
+          if (command.includes('find ') && command.includes('evidence/proof'))
+            calls.push('attachments');
+          return reply();
+        },
+      },
+      logger,
+    );
+    const manager = new SandboxContainerManager(client, logger);
+    f.dependencies.containerManagerFactory.get = () => manager;
+    const engine = createLocalValidationEngine(
+      manager,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      enabled ? { azureFactsObservedProof: (id) => id === f.config.containerId } : undefined,
+    );
+    f.engine.mockImplementation((...args) => engine.validate(...args));
+    return { ...f, calls, review };
+  }
+
+  it('keeps the production default on the incumbent evidence path', async () => {
+    const f = setup('match', false);
+    try {
+      expect((await f.run()).factValidation?.results[0]?.artifact?.hash).toBe(hash);
+      expect(f.calls).toEqual([
+        'incumbent presence',
+        'incumbent hash',
+        'fact command',
+        'attachments',
+      ]);
+    } finally {
+      f.close();
+    }
+  });
+
+  it('continues in order with the matching private outcome after losing the launch ack', async () => {
+    const f = setup('match');
+    try {
+      const output = await f.run();
+      expect(output.factValidation?.results[0]).toMatchObject({
+        passed: true,
+        artifact: { path: artifact, exists: true, hash },
+      });
+      expect(f.calls).toEqual(['stage', 'launch', 'receipt', 'fact command', 'attachments']);
+      expect(output.taskReview?.status).toBe('pass');
+      expect(f.review).toHaveBeenCalledOnce();
+      expect(f.reopen().repo.validationExecutions?.unsettled('worker')).toBeNull();
+    } finally {
+      f.close();
+    }
+  });
+
+  it.each([
+    'wrong',
+    'malformed',
+    'missing',
+    'blocked',
+    'child not started',
+  ] as const)('holds on a %s receipt without replay or review', async (mode) => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const f = setup(mode);
+    try {
+      const pending = f.run();
+      await vi.advanceTimersByTimeAsync(11_000);
+      const output = await pending;
+      expect(output.infrastructureFailure).toMatchObject({
+        phase: 'facts',
+        factOperation: 'artifact-hash',
+        code: 'EXEC_EXIT_UNVERIFIED',
+      });
+      expect(output.factValidation?.results).toEqual([]);
+      expect(output.taskReview).toBeNull();
+      expect(f.review).not.toHaveBeenCalled();
+      expect(f.reopen().repo.validationExecutions?.unsettled('worker')?.id).toBe(
+        output.executionDispatchId,
+      );
+      expect(f.calls.filter((call) => call === 'launch')).toHaveLength(1);
+      expect(f.calls).not.toContain('fact command');
+      expect(f.calls).not.toContain('attachments');
+    } finally {
+      f.close();
+    }
+  });
+
+  it.each([
+    'absent',
+    'unavailable',
+    'rejected',
+  ] as const)('evaluates deletion with the %s artifact probe outcome', async (mode) => {
+    const f = setup(mode === 'rejected' ? 'match' : mode, true, false, mode === 'rejected');
+    try {
+      const check = (await f.run()).factValidation?.results[0];
+      expect(check?.passed).toBe(mode === 'absent');
+      expect(check?.artifact?.exists).toBe(mode === 'absent' ? false : undefined);
+      expect(f.calls).toEqual([
+        ...(mode === 'rejected' ? [] : ['stage', 'launch', 'receipt']),
+        'fact command',
+        'attachments',
+      ]);
+    } finally {
+      f.close();
+    }
+  });
+
+  it('keeps the existing exact-owner fence when the actual fact command loses exit evidence', async () => {
+    const f = setup('match', true, true);
+    try {
+      const output = await f.run();
+      expect(output.infrastructureFailure).toMatchObject({
+        phase: 'facts',
+        factOperation: 'command',
+        code: 'EXEC_EXIT_UNVERIFIED',
+      });
+      expect(output.taskReview).toBeNull();
+      expect(f.review).not.toHaveBeenCalled();
+      expect(f.calls).toEqual(['stage', 'launch', 'receipt', 'fact command']);
+      await expect(f.run()).rejects.toThrow('no verified execution settlement');
+      expect(f.calls).toEqual(['stage', 'launch', 'receipt', 'fact command']);
+      expect(f.reopen().repo.validationExecutions?.unsettled('worker')?.id).toBe(
+        output.executionDispatchId,
+      );
+    } finally {
+      f.close();
+    }
+  });
+});
 
 describe('validation execution durable effects', () => {
   it.each([
