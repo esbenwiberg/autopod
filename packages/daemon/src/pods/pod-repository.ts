@@ -1021,6 +1021,19 @@ export function createPodRepository(db: Database.Database): PodRepository {
     taskExecutions,
     deletionOwnership,
     insert: db.transaction((pod: NewPod): void => {
+      // Schedulers and internal launches share the same durable admission
+      // boundary as POST /pods, including after an asynchronous preflight.
+      if (
+        db
+          .prepare('SELECT 1 FROM hosted_deploy_drain WHERE singleton=1 AND expires_at>?')
+          .get(new Date().toISOString())
+      ) {
+        throw new AutopodError(
+          'Hosted daemon deployment is in progress. Retry admission after maintenance.',
+          'HOSTED_DEPLOY_DRAIN',
+          503,
+        );
+      }
       if (pod.inputBundle) inputBundles.pin(pod.inputBundle, pod.userId, pod.id);
       // Keep legacy output_mode and new pod columns in sync.
       const podOpts: PodOptions = pod.options ?? podOptionsFromOutputMode(pod.outputMode);

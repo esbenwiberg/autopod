@@ -1,7 +1,7 @@
 # Hosted Azure sandbox restart verification
 
 Ordinary hosted deployment can exempt a standalone Azure task in
-`review_required` after an authenticated human Kill or Delete has fenced its
+`review_required` after an authenticated legacy operator Kill or Delete has fenced its
 exact current generation and the running daemon independently observes idle
 execution. Qualification preserves the pod, source and files. Kill and Delete
 retain their own outcome and cleanup policies.
@@ -47,6 +47,12 @@ release must supply the observer. The pre-change daemon at
 capability. It continues to report held Azure pods as named blockers. Missing
 historical admissions or ownership evidence remain blocking on newer releases.
 
+Modern Azure Kill (`azure-sandbox-kill` with an `azure-selection-v1` event)
+blocks qualification with `modern Azure Kill restart qualification unsupported`.
+The helper has no verifier for the modern selection and its effect settlement.
+Legacy Kill and Delete retain the existing checks for an exact disposal subject,
+legacy events, durable execution custody and fresh provider observations.
+
 1. Stage the observer-capable daemon in an ordinary maintenance window in which
    the existing gate permits a restart. Set
    `AUTOPOD_HOSTED_RESTART_AZURE=1` in the hosted service's launch environment
@@ -77,3 +83,66 @@ historical admissions or ownership evidence remain blocking on newer releases.
    criteria can be met through separately authorized operations. An old
    receipt, the group's omission of an ID and possession of a deploy script
    confer no authority to force, stop, wake or remove a pod.
+
+## Fresh runtime inventory comparison and opt-in gate
+
+`--restart-inventory-shadow` reports the fresh qualification alongside the
+existing deploy checks. An unavailable or blocked comparison leaves the legacy
+switch decision in effect, including its existing force behavior.
+`--restart-inventory-gate` requires fresh qualification at preflight, after
+drain activation, and in the switch shell. It is off by default and incompatible
+with force and rollback. The running service needs
+`AUTOPOD_HOSTED_RESTART_INVENTORY=1` to offer the private observation, and the
+staged release must also support the restart fences. The Azure v1 observer
+continues to use its original launch flag. First activation of the new observer
+requires a separately authorized maintenance window under the existing gate.
+
+To collect only the fresh comparison, an authorized hosted operator can run
+the helper as the service user. Supply the actual live MainPID and paths.
+This command returns the comparison and performs no deployment steps.
+
+```bash
+python3 scripts/hosted-restart-safety.py "$main_pid" "$db_path" "$docker_socket" \
+  '' '' preflight '' compare
+```
+
+The private observation reads the live service's configured Azure group and
+local Docker engine without sharing the public HTTP report's concurrent sample.
+The host helper checks the Unix peer PID and UID, the live database identity
+and snapshot, the engine and Azure namespace, and the current release and drain
+at the switch boundary. The deploy drain closes ordinary pod admission at the
+durable insert, including internal launch callers. For a stale active-looking
+task, qualification also needs an immutable, authenticated disposal intent for
+the exact generation, independent current and predecessor custody, and settled
+execution and admission evidence. The disposal fence applies during worker
+dispatch, wake, retry and startup reconciliation. Cleanup may remain pending.
+Every live pod row requires that fence, including failed, complete, handoff and
+killed pods. Those states can lead back to execution, including when a pod no
+longer has a current container pointer. An unfenced row blocks qualification
+even if its last observed execution was idle.
+
+The observer includes discovery when the pod queue is empty. Positively
+attributed foreign resources are excluded. Partial coverage, active or
+unattributed execution, ambiguous ownership, stale evidence and changing
+claims or provider observations block the fresh gate. The host helper accepts a
+Docker predecessor with unverified exact absence only when the legacy
+independent engine-bound proof also holds. This includes stable, complete
+all-state discovery, engine identity and count checks, and exact exit checks
+for the remaining inventory. The same fresh Docker proof can account for an
+absent retired allocation when an immutable deletion tombstone, completed
+container cleanup and its settled attempt bind the archived pod's exact ID and
+generation to an owned allocation on that engine. The recorded container ID
+must match the cleanup subject. Incomplete retirement evidence, a conflicting
+allocation claim or any live instance of the retired container blocks.
+Docker 404 remains unverified. Missing current or
+predecessor custody, linked tasks, auxiliary execution, separate candidate or
+managed runtimes, unsupported socket topology, and historical Azure bindings
+outside the configured group remain outside qualification.
+
+Run `bash scripts/deploy-hosted-daemon.test.sh` on Linux. It uses synthetic
+same-process Unix socket responses, a migrated fixture database, fixture
+Docker GETs and mocked switch commands. The tests cover shadow and opt-in
+behavior, retained cleanup with stale status, active and unresolved evidence
+and drift after a successful preflight. Live hosted socket, provider coverage,
+and release-switch verification remain pending. A coordinated maintenance
+window must keep out-of-band provider operators from mutating these resources.

@@ -38,15 +38,18 @@ it.skipIf(process.platform !== 'linux')(
     ).run('operator', drain);
     const evidence = { inventory: [], exact: [{ id, state: 'stopped' as const }] };
     const observeHostedRestart = vi.fn().mockResolvedValue(evidence);
+    const inventory = { docker: { resources: [] }, azure: null };
+    const observeInventory = vi.fn().mockResolvedValue(inventory);
     const assertIdle = vi.fn().mockReturnValue(true);
     const server = await startHostedRestartObserver(
       join(directory, 'db'),
       db,
       { executionResourceScope: scope, observeHostedRestart },
       assertIdle,
+      observeInventory,
     );
     const request = { podId, generation: 1, scope, ids: [id], drain };
-    const ask = (body: typeof request) =>
+    const ask = (body: object) =>
       new Promise<unknown>((resolve, reject) => {
         const peer = createConnection(join(directory, '.hosted-restart', `${process.pid}.sock`));
         let raw = '';
@@ -78,6 +81,21 @@ it.skipIf(process.platform !== 'linux')(
         expect.any(AbortSignal),
       );
       expect(db.serialize().equals(bytes)).toBe(true);
+
+      const fresh = { version: 2, pods: [podId], drain };
+      await expect(ask(fresh)).resolves.toEqual({
+        version: 2,
+        startedAt: expect.any(Number),
+        ...inventory,
+      });
+      await expect(ask(fresh)).resolves.toMatchObject({ version: 2 });
+      expect(observeInventory).toHaveBeenCalledTimes(2);
+      observeInventory.mockImplementationOnce(async () => {
+        db.prepare("UPDATE hosted_deploy_drain SET expires_at='2099-01-02T00:00:00.000Z'").run();
+        return inventory;
+      });
+      await expect(ask(fresh)).resolves.toBeNull();
+      db.prepare('UPDATE hosted_deploy_drain SET expires_at=?').run(drain);
 
       observeHostedRestart.mockImplementationOnce(async () => {
         db.prepare('DELETE FROM hosted_deploy_drain').run();

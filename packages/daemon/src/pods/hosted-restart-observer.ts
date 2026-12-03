@@ -5,6 +5,12 @@ import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import type { SandboxContainerManager } from '../containers/sandbox-container-manager.js';
 
+const inventoryRequest = z.strictObject({
+  version: z.literal(2),
+  drain: z.string().max(24),
+  pods: z.array(z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/)).max(64),
+});
+
 const requestSchema = z.strictObject({
   podId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
   generation: z.number().int().positive(),
@@ -20,8 +26,11 @@ const requestSchema = z.strictObject({
 export async function startHostedRestartObserver(
   dbPath: string,
   db: Database.Database,
-  manager: Pick<SandboxContainerManager, 'executionResourceScope' | 'observeHostedRestart'>,
+  manager:
+    | Pick<SandboxContainerManager, 'executionResourceScope' | 'observeHostedRestart'>
+    | undefined,
   assertIdle: (podId: string) => boolean,
+  observeInventory?: () => Promise<object>,
 ) {
   const directory = path.join(path.dirname(path.resolve(dbPath)), '.hosted-restart');
   await mkdir(directory, { mode: 0o700, recursive: true });
@@ -64,17 +73,29 @@ export async function startHostedRestartObserver(
       if (!input.endsWith('\n')) return;
       handling = true;
       void (async () => {
-        const { podId, generation, scope, ids, drain } = requestSchema.parse(JSON.parse(input));
-        const check = () => {
+        const request: unknown = JSON.parse(input);
+        const fresh = inventoryRequest.safeParse(request);
+        const drainMatches = (drain: string) => {
           const current = activeDrain.get() as { expires_at: string } | undefined;
           return (
             !abort.signal.aborted &&
-            (!drain || (current?.expires_at === drain && Date.parse(drain) > Date.now())) &&
-            candidate.get(podId, generation) &&
-            assertIdle(podId)
+            (!drain || (current?.expires_at === drain && Date.parse(drain) > Date.now()))
           );
         };
+        if (fresh.success) {
+          const { drain, pods } = fresh.data;
+          const check = () => drainMatches(drain) && pods.every(assertIdle);
+          if (!observeInventory || !check()) return null;
+          const startedAt = Date.now();
+          const evidence = await observeInventory();
+          return check() ? { version: 2, startedAt, ...evidence } : null;
+        }
+        const { podId, generation, scope, ids, drain } = requestSchema.parse(request);
+        const check = () => {
+          return drainMatches(drain) && candidate.get(podId, generation) && assertIdle(podId);
+        };
         if (
+          !manager ||
           scope !== manager.executionResourceScope ||
           new Set(ids).size !== ids.length ||
           !ids.every((id) => resource.get(podId, JSON.stringify([scope, id]), id)) ||

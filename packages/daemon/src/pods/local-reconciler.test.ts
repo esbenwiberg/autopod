@@ -132,6 +132,42 @@ function makeFailingValidationResult(podId: string, attempt = 1): ValidationResu
 }
 
 describe('reconcileLocalSessions', () => {
+  it('preserves a disposed running-looking pod and its retained resources at restart', async () => {
+    const ctx = createTestContext();
+    const pod = makeSession({ id: 'disposed-task', status: 'running' });
+    ctx.podRepo.insert({
+      ...pod,
+      skipValidation: false,
+    });
+    ctx.podRepo.update(pod.id, { containerId: pod.containerId, worktreePath: pod.worktreePath });
+    ctx.db
+      .prepare(`INSERT INTO operator_disposal_intents
+      (pod_id,request_key,generation,request,actor,subject,accepted_at)
+      VALUES (?,'kill',1,'{"intent":"kill"}','{"type":"human","userId":"fixture"}',
+        '{"execution_target":"local"}','now')`)
+      .run(pod.id);
+    const containerManager = createMockContainerManager();
+    const enqueueSession = vi.fn();
+    const cleanupPodResources = vi.fn();
+    await expect(
+      reconcileLocalSessions({
+        podRepo: ctx.podRepo,
+        eventBus: ctx.eventBus,
+        containerManager,
+        enqueueSession,
+        cleanupPodResources,
+        logger,
+      }),
+    ).resolves.toEqual({ recovered: [], killed: [], skipped: [pod.id] });
+    expect(ctx.podRepo.getOrThrow(pod.id)).toMatchObject({
+      status: 'running',
+      containerId: pod.containerId,
+    });
+    expect(enqueueSession).not.toHaveBeenCalled();
+    expect(cleanupPodResources).not.toHaveBeenCalled();
+    expect(containerManager.getStatus).not.toHaveBeenCalled();
+  });
+
   it.each([
     'paused',
     'achieved',
