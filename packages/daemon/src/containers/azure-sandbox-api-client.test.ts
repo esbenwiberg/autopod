@@ -3245,6 +3245,23 @@ describe('AzureSandboxApiClient', () => {
     expect(requests).toHaveLength(0);
   });
 
+  it.each([
+    401, 403, 429,
+  ])('reports a refused exposure without replaying the POST (%s)', async (status) => {
+    const { client, requests } = makeClient([
+      { status: 200, body: { ports: [] } },
+      { status, body: { title: 'refused' } },
+    ]);
+    await expect(
+      client.addPort('sbx-1', 3000, {
+        mode: 'entra',
+        tenantId: '00000000-0000-4000-8000-000000000001',
+        emails: ['owner@example.invalid'],
+      }),
+    ).rejects.toMatchObject({ code: 'PREVIEW_PORT_NOT_EXPOSED' });
+    expect(requests.map((r) => r.init?.method)).toEqual(['GET', 'POST']);
+  });
+
   it('exposes an anonymous port when explicitly opted in', async () => {
     const { client, requests } = makeClient([
       { status: 201, body: { port: 8080, url: 'https://x' } },

@@ -37,6 +37,8 @@ function fixture() {
 describe('native sandbox app preview', () => {
   it('coalesces concurrent starts; publishes only after exact-host readiness and stops only the preview', async () => {
     const f = fixture();
+    const validationUrl = 'http://127.0.0.1:12345';
+    f.podRepo.update('prepare', { previewUrl: validationUrl });
     const first = f.controls.startPreview('prepare');
     const second = f.controls.startPreview('prepare');
     await f.started.promise;
@@ -66,7 +68,9 @@ describe('native sandbox app preview', () => {
     expect(f.expose).toHaveBeenCalledTimes(1);
     expect(f.cm.execStreaming).toHaveBeenCalledTimes(1);
     expect(f.cm.start).not.toHaveBeenCalled();
+    expect(f.pod().previewUrl).toBe(validationUrl);
     await f.controls.stopPreview('prepare');
+    expect(f.pod().previewUrl).toBe(validationUrl);
     expect(f.remove).toHaveBeenCalledWith('container-123', 3000);
     expect(f.kill).toHaveBeenCalledOnce();
     expect(f.cm.stop).not.toHaveBeenCalled();
@@ -93,6 +97,37 @@ describe('native sandbox app preview', () => {
     });
     expect(f.remove).not.toHaveBeenCalled();
     expect(f.cm.stop).not.toHaveBeenCalled();
+  });
+  it('releases the lease after observed exit without cancelling a nonexistent process', async () => {
+    const f = fixture();
+    const run = f.controls.startPreview('prepare');
+    await f.started.promise;
+    f.stdout.write('ready\n');
+    await run;
+    f.kill.mockRejectedValue(new Error('no such process'));
+    f.exit.resolve(0);
+    await vi.waitFor(() => expect(f.podRepo.previewLeases?.held('prepare')).toBe(false));
+    expect(f.remove).toHaveBeenCalledOnce();
+    expect(f.kill).not.toHaveBeenCalled();
+  });
+  it('retires only a confirmed deleted rework sandbox, never the replacement listener', async () => {
+    const f = fixture();
+    const run = f.controls.startPreview('prepare');
+    await f.started.promise;
+    f.stdout.write('ready\n');
+    await run;
+    const old = f.pod();
+    f.podRepo.incrementLifecycleGeneration(old.id);
+    f.podRepo.update(old.id, { containerId: 'replacement' });
+    vi.mocked(f.cm.kill).mockRejectedValueOnce(new Error('deletion uncertain'));
+    await f.cleanup.cleanupContainer(old, 'Rework');
+    expect(f.podRepo.previewLeases?.held(old.id)).toBe(true);
+    await f.cleanup.cleanupContainer(old, 'Rework');
+    expect(f.podRepo.previewLeases?.held(old.id)).toBe(false);
+    await f.controls.stopPreview(old.id);
+    expect(f.remove).not.toHaveBeenCalled();
+    expect(f.kill).not.toHaveBeenCalled();
+    expect(f.pod().containerId).toBe('replacement');
   });
   it('does not adopt or expose an existing app listener', async () => {
     const f = fixture();

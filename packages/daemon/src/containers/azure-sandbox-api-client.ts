@@ -1687,11 +1687,21 @@ export class AzureSandboxApiClient implements SandboxApiClient {
         !auth.emails.length ||
         auth.emails.some((email) => !/^[^\s*@]+@[^\s*@]+\.[^\s*@]+$/.test(email))
       ) {
-        throw new Error(
+        throw new AutopodError(
           'Native app preview requires a trusted Entra tenant ID and an explicit email allowlist.',
+          'PREVIEW_PORT_NOT_EXPOSED',
+          409,
         );
       }
-      const existing = (await this.getSandbox(sandboxId, { beforeSend })).ports;
+      const existing = (
+        await this.getSandbox(sandboxId, { beforeSend }).catch(() => {
+          throw new AutopodError(
+            'Could not inspect sandbox ports. No exposure was requested.',
+            'PREVIEW_PORT_NOT_EXPOSED',
+            503,
+          );
+        })
+      ).ports;
       if (existing?.some((p) => Number(p.port) === port))
         throw new AutopodError(
           'Sandbox port is already exposed. Inspect it before starting a new preview.',
@@ -1700,11 +1710,33 @@ export class AzureSandboxApiClient implements SandboxApiClient {
         );
       body.auth = { entraId: { enabled: true, emails: auth.emails, tenantIds: [auth.tenantId] } };
     }
+    let dispatched = false;
+    let rejected = false;
     const response = await this.requestData<WireSandboxPort>(
       'POST',
       `${this.sandboxPath(sandboxId)}/ports/add`,
-      { json: body, okStatuses: [200, 201, 202], singleAttempt: true, beforeSend },
-    );
+      {
+        json: body,
+        okStatuses: [200, 201, 202],
+        singleAttempt: true,
+        rejectRedirect: true,
+        beforeSend: () => {
+          beforeSend?.();
+          dispatched = true;
+        },
+        onResponse: (res) => {
+          rejected = [400, 401, 403, 404, 409, 422, 429].includes(res.status);
+        },
+      },
+    ).catch((error) => {
+      if (auth?.mode === 'entra' && (!dispatched || rejected))
+        throw new AutopodError(
+          'Native port request was not sent or was refused by Azure; check sandbox access and preview settings.',
+          'PREVIEW_PORT_NOT_EXPOSED',
+          409,
+        );
+      throw error; // lost response/5xx: do not replay, release the lease, or remove by port number
+    });
     let resolved: WireSandboxPort = response;
     // The public URL is assigned asynchronously (confirmed live: the POST response
     // has no `url`; it appears on the sandbox's `ports[]` a few seconds later), so

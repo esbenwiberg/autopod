@@ -421,6 +421,8 @@ export interface PodRepository extends Partial<UnitOfWork> {
   interactivePreparation?: ReturnType<typeof createInteractivePreparationStore>;
   previewLeases?: {
     held(id: string): boolean;
+    owns(id: string, token: string): boolean;
+    releaseDeleted(id: string, container: string, generation: number): void;
     reserve(id: string, token: string, container: string, generation: number, port: number): void;
     release(id: string, token: string): void;
   };
@@ -1761,6 +1763,16 @@ export function createPodRepository(db: Database.Database): PodRepository {
     previewLeases: {
       held(id) {
         return !!db.prepare('SELECT 1 FROM sandbox_app_preview_leases WHERE pod_id=?').get(id);
+      },
+      owns(id, token) {
+        return !!db
+          .prepare('SELECT 1 FROM sandbox_app_preview_leases WHERE pod_id=? AND token=?')
+          .get(id, token);
+      },
+      releaseDeleted(id, container, generation) {
+        db.prepare(
+          'DELETE FROM sandbox_app_preview_leases WHERE pod_id=? AND container_id=? AND generation=?',
+        ).run(id, container, generation);
       },
       reserve(id, token, container, generation, port) {
         db.prepare(

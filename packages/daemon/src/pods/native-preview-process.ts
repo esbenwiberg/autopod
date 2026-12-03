@@ -12,14 +12,38 @@ set -m
 timeout -k 3 "$5" sh -c "$1" </dev/null >/dev/null 2>&1 &
 app=$!
 set +m
-trap 'kill -TERM -- "-$app" 2>/dev/null || true' EXIT
+cleanup_app() {
+  # A package-manager shell can exit on TERM while a descendant ignores it.
+  # Wait on the owned group, not just its leader; never signal the sandbox.
+  kill -TERM -- "-$app" 2>/dev/null || return 0
+  for _ in {1..3}; do
+    kill -0 -- "-$app" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill -KILL -- "-$app" 2>/dev/null || true
+  wait "$app" 2>/dev/null || true
+  # Zombies cannot serve a listener. Fail closed if live members remain or
+  # the process inventory is unreadable after escalation.
+  for _ in {1..10}; do
+    kill -0 -- "-$app" 2>/dev/null || return 0
+    local inventory
+    command -v awk >/dev/null || exit 72
+    inventory=$(ps -eo pgid=,stat=) || exit 72
+    if ! awk -v group="$app" '$1==group && $2 !~ /^Z/ {found=1} END {exit !found}' <<< "$inventory"; then return 0; fi
+    sleep 0.1
+  done
+  exit 72
+}
+trap cleanup_app EXIT
 trap 'exit 1' INT TERM HUP
 while kill -0 "$app" 2>/dev/null; do
-  code=$(curl --disable --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 -H "Host: $2" -- "$3" || true)
+  code=$(curl --disable --globoff --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 -H "Host: $2" -- "$3" || true)
   case "$code" in 2??) echo ready ;; *) echo waiting ;; esac
-  sleep "$4"
+  if IFS= read -r -t "$4" control; then
+    [ "$control" != stop ] || exit 0
+  elif [ "$?" -le 128 ]; then sleep "$4"; fi
 done
-wait "$app"`;
+wait "$app" || exit 1`;
 
 export async function launchNativePreviewProcess(
   cm: Pick<ContainerManager, 'execStreaming'>,
@@ -55,10 +79,13 @@ export async function launchNativePreviewProcess(
       cwd: profile.buildWorkDir ? `/workspace/${profile.buildWorkDir}` : '/workspace',
       env: { ...profile.buildEnv, __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: host },
       assertCurrent,
+      stdin: true,
     },
   );
   let lastReady = 0;
   let ended = false;
+  let exitObserved = false;
+  let groupUnverified = false;
   let partial = '';
   let resolve!: () => void;
   let reject!: (err: Error) => void;
@@ -97,11 +124,42 @@ export async function launchNativePreviewProcess(
       ),
     );
   };
-  void stream.exitCode.then(onExit, onExit);
+  void stream.exitCode.then((code) => {
+    exitObserved = true;
+    groupUnverified = code === 72;
+    onExit();
+  }, onExit);
   return {
     ready,
     reachable: () => !ended && lastReady > 0 && Date.now() - lastReady < 10000,
-    kill: () => stream.kill(),
+    kill: async () => {
+      const unverified = () =>
+        new AutopodError(
+          'Preview process-group termination could not be verified.',
+          'PREVIEW_PROCESS_UNCERTAIN',
+          409,
+        );
+      if (!exitObserved && stream.stdin) {
+        // Azure cancellation can kill the monitor before its EXIT trap finishes.
+        // Prefer an acknowledged in-band stop. A closed socket is not an exit.
+        let deadline: ReturnType<typeof setTimeout> | undefined;
+        try {
+          stream.stdin.write('stop\n');
+          await Promise.race([
+            stream.exitCode,
+            new Promise<never>((_, reject) => {
+              deadline = setTimeout(() => reject(unverified()), 8000);
+            }),
+          ]);
+        } catch {
+          await stream.kill().catch(() => {});
+          throw unverified();
+        } finally {
+          if (deadline) clearTimeout(deadline);
+        }
+      } else if (!exitObserved) await stream.kill();
+      if (groupUnverified) throw unverified();
+    },
     ended: stream.exitCode,
   };
 }

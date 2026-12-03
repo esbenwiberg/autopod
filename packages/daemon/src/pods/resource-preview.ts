@@ -53,6 +53,12 @@ export function createResourcePreview({
     if (sessions.get(id) !== s) return;
     if (s.timer) clearTimeout(s.timer);
     s.published = false;
+    if (podRepo.previewLeases && !podRepo.previewLeases.owns(id, s.token)) {
+      // Exact deletion already retired this session. Drop only local handles,
+      // never issue an unexpose or process cancellation against its replacement.
+      sessions.delete(id);
+      return;
+    }
     const cm = containerManagerFactory.get('sandbox');
     // Never use a workspace pidfile, stop a container, or adopt an unowned listener.
     if (!current(s, podRepo.getOrThrow(id)))
@@ -78,7 +84,7 @@ export function createResourcePreview({
       );
     podRepo.previewLeases?.release(id, s.token);
     sessions.delete(id);
-    if (current(s, podRepo.getOrThrow(id))) podRepo.update(id, { previewUrl: null });
+    // pod.previewUrl belongs to validation/worker transport, not browser preview.
   }
   function stopSandboxPreviewProxy(id: string) {
     return serialized(id, async () => {
@@ -200,7 +206,7 @@ export function createResourcePreview({
         assertCurrent();
         if (!s.process.reachable()) throw new Error('Preview stopped before publication');
         s.published = true;
-        podRepo.update(pod.id, { previewUrl: s.url });
+        // Only the browser start/status API publishes this gated URL.
         s.timer = setTimeout(() => {
           void serialized(pod.id, () => cleanup(pod.id, s)).catch((err) =>
             logger.warn({ err, podId: pod.id }, 'Native preview cleanup requires inspection'),
@@ -215,7 +221,10 @@ export function createResourcePreview({
         void s.process.ended.then(retire, retire);
         return { previewUrl: s.url };
       } catch (error) {
-        if (error instanceof AutopodError && error.code === 'PREVIEW_PORT_EXISTS')
+        if (
+          error instanceof AutopodError &&
+          ['PREVIEW_PORT_EXISTS', 'PREVIEW_PORT_NOT_EXPOSED'].includes(error.code)
+        )
           s.uncertain = false;
         await cleanup(pod.id, s).catch((err) =>
           logger.warn({ err, podId: pod.id }, 'Native preview cleanup requires inspection'),

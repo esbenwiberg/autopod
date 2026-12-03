@@ -21,14 +21,16 @@ it('runs an app, checks the assigned Host/path, and releases its listener on sto
   const host = 'assigned.example.invalid';
   const settings = {
     ...f.core.executionForPod(f.pod()),
-    startCommand: 'exec node app.cjs',
+    // The launcher exits on TERM, its app does not. Stop must reap the owned group.
+    startCommand: 'node app.cjs & wait',
     healthPath: '/ranking',
     healthTimeout: 8,
     buildEnv: { TEST_PORT: String(port) },
   };
   await writeFile(
     join(temp, 'app.cjs'),
-    `require('node:http').createServer((req,res)=>{
+    `process.on('SIGTERM',()=>{});
+    require('node:http').createServer((req,res)=>{
     if(req.headers.host!==process.env.__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS){res.writeHead(403);return res.end();}
     if(req.url==='/large'){return res.end(Buffer.alloc(2*1024*1024,65));}
     res.writeHead(req.url==='/ranking'?200:404);res.end();
@@ -43,10 +45,11 @@ it('runs an app, checks the assigned Host/path, and releases its listener on sto
           const child = spawn(cmd, args, {
             cwd: temp,
             env: { ...process.env, ...opts?.env },
-            stdio: ['ignore', 'pipe', 'pipe'],
+            stdio: ['pipe', 'pipe', 'pipe'],
           });
           const exitCode = once(child, 'exit').then(([code]) => Number(code ?? 1));
           return {
+            stdin: child.stdin,
             stdout: child.stdout,
             stderr: child.stderr,
             exitCode,

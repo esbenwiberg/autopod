@@ -103,7 +103,17 @@ export function createResourceCleanup(
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deleted = await Promise.race([
       op
-        .then(() => true)
+        .then(() => {
+          // Rework fences the old generation before teardown. Its exact sandbox's
+          // confirmed deletion also retires its preview, even if the wait timed out.
+          if (mode === 'kill' && pod.executionTarget === 'sandbox')
+            podRepo.previewLeases?.releaseDeleted(
+              pod.id,
+              targetContainerId,
+              pod.lifecycleGeneration,
+            );
+          return true;
+        })
         .catch((err) => {
           logger.warn({ err, podId: pod.id, label, mode }, `${label}: container ${mode} failed`);
           return false;
