@@ -365,6 +365,7 @@ export interface ContainerManager {
 }
 
 export interface ExposePortOptions {
+  assertCurrent?: () => void;
   /** Entra ID email allowlist — the exposed URL requires sign-in by one of these. */
   entraEmails?: string[];
   /** Open the port with no auth (public internet). Opt-in only; never a default. */

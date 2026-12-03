@@ -98,6 +98,27 @@ describe('GET /pods/:podId provider-attempt projection', () => {
     db.close();
   });
 
+  it('does not advertise a preview URL for an offline sandbox setup in desktop detail or lists', async () => {
+    insertPod(db, { id: 'preview-offline', status: 'running' });
+    db.prepare(`UPDATE pods SET execution_target='sandbox', launch_config_digest='frozen',
+      preview_url='http://127.0.0.1:12345' WHERE id='preview-offline'`).run();
+    db.prepare(`INSERT INTO pod_launch_snapshots(pod_id,digest,payload,request_digest,created_at)
+      VALUES('preview-offline','frozen',?,'request',?)`).run(
+      JSON.stringify({ repository: { setup: { hasWebUi: false, startCommand: null } } }),
+      new Date().toISOString(),
+    );
+    for (const url of ['/pods/preview-offline', '/pods', '/pods?compact=true']) {
+      const response = await app.inject({ method: 'GET', url });
+      expect(response.statusCode).toBe(200);
+      const body = response.json();
+      expect(Array.isArray(body) ? body[0] : body).toMatchObject({
+        id: 'preview-offline',
+        hasWebUi: false,
+        previewUrl: null,
+      });
+    }
+  });
+
   it('reads retained wakeup evidence without changing custody or dispatching recovery', async () => {
     const repo = createPodRepository(db);
     repo.insert({
@@ -3386,6 +3407,25 @@ describe('GET /pods/:podId/preview/status', () => {
     expect(res.json().previewUrl).toBe(
       'https://autopod-daemon-ewi.swedencentral.cloudapp.azure.com/pods/pod-abc/preview/proxy/',
     );
+  });
+
+  it('refuses cached sandbox proxy and fallback URLs before status or fetch', async () => {
+    db.prepare("UPDATE pods SET execution_target='sandbox' WHERE id='pod-abc'").run();
+    const fetcher = vi.spyOn(globalThis, 'fetch');
+    try {
+      for (const url of ['/pods/pod-abc/preview/proxy/', '/assets/big.js']) {
+        const res = await app.inject({
+          method: 'GET',
+          url,
+          headers: { cookie: 'autopod_preview_pod=pod-abc' },
+        });
+        expect(res.statusCode).toBe(404);
+      }
+      expect(mockPreviewStatus).not.toHaveBeenCalled();
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally {
+      fetcher.mockRestore();
+    }
   });
 
   it('proxies browser preview requests to the internal preview URL without auth headers', async () => {

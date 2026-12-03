@@ -96,6 +96,7 @@ struct OverviewTab: View {
     }
     @State private var infrastructureExpanded = false
     @State private var quality: PodQualitySignals? = nil
+    @State private var startingPreviewFor: String?
     @State private var poller = PreviewPoller()
     @State private var parentFamilyModel = ParentFamilyModel()
     @State private var parentReviewSheet: ParentBundleTarget?
@@ -1008,10 +1009,10 @@ struct OverviewTab: View {
                 .background(monitorInsetSurface)
             if showsAppPreview {
                 Button {
-                    Task { await actions.openLiveApp(pod.id) }
+                    openPreview()
                 } label: {
                     HStack(spacing: 12) {
-                        Label(poller.status?.running == true ? "Open preview" : "Start preview", systemImage: "macwindow")
+                        Label(previewStarting ? "Starting preview…" : poller.status?.reachable == true ? "Open preview" : "Start preview", systemImage: "macwindow")
                             .font(.system(size: 14, weight: .medium)).foregroundStyle(DesktopTheme.accent)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
@@ -1019,6 +1020,7 @@ struct OverviewTab: View {
                         Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(DesktopTheme.accent)
                     }.padding(.horizontal, 12).frame(minHeight: 42).contentShape(Rectangle())
                 }.buttonStyle(OverviewCardStyle())
+                    .disabled(previewStarting)
                     .accessibilityIdentifier("overview-preview")
                     .help(previewDetail + (poller.status.map { " · \($0.restartCount) restarts" } ?? ""))
                     .accessibilityHint(previewDetail)
@@ -1309,6 +1311,18 @@ struct OverviewTab: View {
 
     // MARK: - Preview polling
 
+    private var previewStarting: Bool { startingPreviewFor == pod.id }
+
+    private func openPreview() {
+        let id = pod.id
+        guard startingPreviewFor != id else { return }
+        startingPreviewFor = id
+        Task {
+            await actions.openLiveApp(id)
+            if startingPreviewFor == id { startingPreviewFor = nil }
+        }
+    }
+
     private var showsAppPreview: Bool {
         pod.hasWebUi && !(pod.completionPolicy == "accept-findings" && pod.status == .complete)
     }
@@ -1375,9 +1389,9 @@ struct OverviewTab: View {
             }
 
             Button {
-                Task { await actions.openLiveApp(pod.id) }
+                openPreview()
             } label: {
-                Label("Open", systemImage: "play.fill")
+                Label(previewStarting ? "Starting…" : "Open", systemImage: "play.fill")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -1390,7 +1404,9 @@ struct OverviewTab: View {
     }
 
     private func compactPreviewSubtitle(running: Bool, reachable: Bool, urlString: String?) -> String {
+        if previewStarting { return "Waiting for the app to become ready" }
         if let error = poller.lastFetchError { return "Status check failed: \(error)" }
+        if let error = poller.status?.lastError, !reachable { return error }
         if let urlString { return urlString }
         if running && !reachable { return "Server is starting or respawning" }
         if running { return "Preview server running" }
@@ -1459,9 +1475,9 @@ struct OverviewTab: View {
             }
 
             Button {
-                Task { await actions.openLiveApp(pod.id) }
+                openPreview()
             } label: {
-                Label("Open live app", systemImage: "play.fill")
+                Label(previewStarting ? "Starting preview…" : "Open live app", systemImage: "play.fill")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)

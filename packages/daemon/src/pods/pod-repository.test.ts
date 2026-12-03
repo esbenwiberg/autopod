@@ -151,6 +151,32 @@ describe('PodRepository', () => {
     });
   });
 
+  it.each([
+    [false, null, false],
+    [false, 'serve', false],
+    [true, '\t ', false],
+    [true, 'serve', true],
+  ] as const)('projects frozen sandbox preview: web=%s, start=%s', (hasWebUi, startCommand, expected) => {
+    repo.insert({ ...validSession, executionTarget: 'sandbox' });
+    db.prepare(
+      "UPDATE pods SET launch_config_digest='active', preview_url='http://127.0.0.1:12345' WHERE id=?",
+    ).run(validSession.id);
+    db.prepare(
+      "INSERT INTO pod_launch_snapshots(pod_id,digest,payload,request_digest,created_at) VALUES(?,'active',?,'request',?)",
+    ).run(
+      validSession.id,
+      JSON.stringify({ repository: { setup: { hasWebUi, startCommand } } }),
+      new Date().toISOString(),
+    );
+    expect(repo.hasSandboxPreviewForDisplay?.(validSession.id)).toBe(expected);
+    expect(repo.listCompactForDisplay?.()[0]).toMatchObject({
+      hasWebUi: expected,
+      previewUrl: null,
+    });
+    db.prepare("UPDATE pods SET launch_config_digest='missing' WHERE id=?").run(validSession.id);
+    expect(repo.hasSandboxPreviewForDisplay?.(validSession.id)).toBe(false);
+  });
+
   describe('insert', () => {
     it('fences durable admission under an active hosted deployment drain', () => {
       db.prepare(`INSERT INTO hosted_deploy_drain(singleton,actor_user_id,expires_at)

@@ -93,7 +93,8 @@ export function createResourceFixture(disk = false) {
   const advisory = createResourceAdvisoryState();
   const controlsCaptured = {
     ...core,
-    ensureSandboxPreviewProxy: preview.ensureSandboxPreviewProxy,
+    startSandboxPreview: preview.startSandboxPreview,
+    sandboxPreviewStatus: preview.sandboxPreviewStatus,
     ...timers,
     stopSandboxPreviewProxy: cleanupCaptured.stopSandboxPreviewProxy,
   };

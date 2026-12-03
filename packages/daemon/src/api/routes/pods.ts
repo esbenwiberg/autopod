@@ -299,6 +299,11 @@ function serializePodForRequest(
   wire.reviewProgress = latestActiveReviewProgress(pod, eventRepo);
   if (request.user?.operatorPrincipal === 'delegated-user' && request.user.oid === pod.userId)
     wire.implementationHoldOffer = holdOffer(pod);
+  if (pod.executionTarget === 'sandbox' && pod.launchConfigDigest) {
+    wire.hasWebUi = podRepo?.hasSandboxPreviewForDisplay?.(pod.id) === true;
+    // Stored URL alone is not readiness. Desktop obtains a live origin from status/start.
+    wire.previewUrl = null;
+  }
   if (typeof wire.previewUrl === 'string') {
     wire.previewUrl = rewritePreviewUrlForRequest(pod.id, wire.previewUrl, request);
   }
@@ -2060,6 +2065,11 @@ export function podRoutes(
     reply: FastifyReply,
     targetUrlForRequest: (previewUrl: string) => string,
   ) {
+    // Never bridge sandbox assets through this unauthenticated Docker compatibility route,
+    // including cookie/referer fallbacks and old bookmarks. Reject before status can wake anything.
+    if (podManager.getSession(podId).executionTarget === 'sandbox') {
+      return reply.status(404).send({ error: 'Use the Entra-gated sandbox preview URL.' });
+    }
     const status = await podManager.previewStatus(podId);
     if (!status.previewUrl) {
       reply.status(409);

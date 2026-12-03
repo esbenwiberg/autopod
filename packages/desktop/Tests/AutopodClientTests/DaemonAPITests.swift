@@ -62,6 +62,21 @@ import AutopodUI
   #expect(await recorder.authorizationHeaders == ["Bearer fresh-token"])
 }
 
+@Test func nativeAppPreviewWaitsForReadyURL() async throws {
+  let config = URLSessionConfiguration.ephemeral
+  config.protocolClasses = [RecordingURLProtocol.self]
+  RecordingURLProtocol.previewHandler = { req in
+    #expect(req.httpMethod == "POST")
+    #expect(req.url?.path == "/pods/web/preview")
+    #expect(req.timeoutInterval >= 120)
+    let response = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+    return (response, Data(#"{"previewUrl":"https://assigned.example.invalid"}"#.utf8))
+  }
+  defer { RecordingURLProtocol.previewHandler = nil }
+  let api = DaemonAPI(baseURL: URL(string: "https://daemon.example.invalid")!, token: "test", session: URLSession(configuration: config))
+  #expect(try await api.startPreview("web") == "https://assigned.example.invalid")
+}
+
 // MARK: - Response decoding tests
 
 @Test func partialPodOptionsDeriveResolvedDefaults() throws {
@@ -453,6 +468,7 @@ private actor PathRecorder {
 private final class RecordingURLProtocol: URLProtocol, @unchecked Sendable {
   typealias Handler = @Sendable (URLRequest) async throws -> (HTTPURLResponse, Data)
 
+  nonisolated(unsafe) static var previewHandler: Handler?
   nonisolated(unsafe) static var healthHandler: Handler?
   nonisolated(unsafe) static var podsHandler: Handler?
 
@@ -465,7 +481,7 @@ private final class RecordingURLProtocol: URLProtocol, @unchecked Sendable {
   }
 
   override func startLoading() {
-    let handler = request.url?.path == "/health" ? Self.healthHandler : Self.podsHandler
+    let handler = request.url?.path == "/pods/web/preview" ? Self.previewHandler : request.url?.path == "/health" ? Self.healthHandler : Self.podsHandler
     guard let handler else {
       client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
       return

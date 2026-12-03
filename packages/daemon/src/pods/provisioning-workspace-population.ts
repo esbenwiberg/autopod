@@ -12,6 +12,7 @@ import { PORTABLE_GIT_EXCLUDES } from '../worktrees/source-adoption-git.js';
 import { agentToolingCachePaths } from './agent-tooling-cache-paths.js';
 import { renderPiHandoffFile } from './continuation-policy.js';
 import { materializeIndependentGuest } from './independent-recovery-guest.js';
+import { prepareFreshInteractiveWorkspace } from './interactive-workspace-preparation.js';
 import type { ContainerPrepared } from './provisioning-container.js';
 import { provisioningExecTimeout } from './provisioning-exec-timeout.js';
 import { normalizeCommitEmail } from './provisioning-materials.js';
@@ -107,7 +108,14 @@ export function createProvisioningWorkspacePopulation(
         previewUrl: null,
         runningAt: new Date().toISOString(),
       });
-      return { ...input, kind: 'ready' as const, pod, launchConfig, profile };
+      return {
+        ...input,
+        kind: 'ready' as const,
+        pod,
+        launchConfig,
+        profile,
+        interactiveRegistryHandled: false,
+      };
     }
     // Copy worktree content from bind mount to container's native filesystem.
     // VirtioFS bind mounts break getcwd() on Docker Desktop for Mac — overlayfs does not.
@@ -495,6 +503,8 @@ export function createProvisioningWorkspacePopulation(
       }
     }
 
+    const assertPreparedWorkspace = await prepareFreshInteractiveWorkspace(input, podRepo);
+    assertPreparedWorkspace?.();
     pod = transition(pod, 'running', {
       containerId,
       worktreePath,
@@ -530,7 +540,14 @@ export function createProvisioningWorkspacePopulation(
         pod = podRepo.getOrThrow(pod.id);
       }
     }
-    return { ...input, kind: 'ready' as const, pod, launchConfig, profile };
+    return {
+      ...input,
+      kind: 'ready' as const,
+      pod,
+      launchConfig,
+      profile,
+      interactiveRegistryHandled: Boolean(assertPreparedWorkspace),
+    };
   }
   return { populateWorkspace };
 }

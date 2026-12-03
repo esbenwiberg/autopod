@@ -22824,62 +22824,27 @@ describe('PodManager', () => {
       expect(ctx.containerManager.extractDirectoryFromContainer).not.toHaveBeenCalled();
     });
 
-    it('starts a daemon host-port preview proxy for sandbox pods', async () => {
-      const ctx = createTestContext(undefined, {
-        executionTarget: 'sandbox',
-        warmImageTag: 'example.azurecr.io/autopod/test-profile:latest',
-      });
-      const manager = createPodManager(ctx.deps);
-      const pod = manager.createSession(
-        { profileName: 'test-profile', task: 'Preview sandbox' },
-        'user-1',
-      );
-      ctx.podRepo.update(pod.id, {
-        status: 'running',
-        containerId: 'ctr-1',
-        previewUrl: null,
-      });
-
-      ctx.containerManager.execInContainer = vi.fn(async (_containerId, command) => {
-        if (command[0] === 'node') {
-          return {
-            stdout: JSON.stringify({
-              statusCode: 200,
-              statusMessage: 'OK',
-              headers: { 'content-type': 'text/plain; charset=utf-8' },
-              bodyBase64: Buffer.from('sandbox preview ok').toString('base64'),
-            }),
-            stderr: '',
-            exitCode: 0,
-          };
-        }
-        const script = command[2] ?? '';
-        if (String(script).includes('autopod-supervisor.pid')) {
-          return { stdout: '123\n', stderr: '', exitCode: 0 };
-        }
-        if (String(script).includes('kill -0 123')) {
-          return { stdout: '1\n', stderr: '', exitCode: 0 };
-        }
-        return { stdout: '', stderr: '', exitCode: 0 };
-      });
-
-      const { previewUrl } = await manager.startPreview(pod.id);
-      expect(previewUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-
-      const response = await fetch(previewUrl);
-      expect(response.status).toBe(200);
-      expect(await response.text()).toBe('sandbox preview ok');
-
-      await expect(manager.previewStatus(pod.id)).resolves.toMatchObject({
-        running: true,
-        reachable: true,
-        restartCount: 0,
-        lastError: null,
-        previewUrl,
-      });
-
-      await manager.stopPreview(pod.id);
-      expect(ctx.containerManager.stop).toHaveBeenCalledWith('ctr-1');
+    it('never falls back to a host port for an unconfigured sandbox browser preview', async () => {
+      vi.stubEnv('AUTOPOD_SANDBOX_NATIVE_PREVIEW_EMAILS', '');
+      try {
+        const ctx = createTestContext(undefined, {
+          executionTarget: 'sandbox',
+          warmImageTag: 'example.azurecr.io/autopod/test-profile:latest',
+        });
+        const manager = createPodManager(ctx.deps);
+        const pod = manager.createSession(
+          { profileName: 'test-profile', task: 'Preview sandbox' },
+          'user-1',
+        );
+        ctx.podRepo.update(pod.id, { status: 'running', containerId: 'ctr-1', previewUrl: null });
+        await expect(manager.startPreview(pod.id)).rejects.toMatchObject({
+          code: 'PREVIEW_AUTH_REQUIRED',
+        });
+        expect((await manager.previewStatus(pod.id)).previewUrl).toBeNull();
+        expect(ctx.containerManager.stop).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
 
     it('refreshes the host linked-worktree index after promoting container commits', async () => {

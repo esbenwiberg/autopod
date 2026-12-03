@@ -3196,6 +3196,7 @@ describe('AzureSandboxApiClient', () => {
 
   it('exposes an Entra-gated port and maps the returned public URL', async () => {
     const { client, requests } = makeClient([
+      { status: 200, body: { id: 'sbx-1', ports: [] } },
       {
         status: 200,
         body: {
@@ -3208,6 +3209,7 @@ describe('AzureSandboxApiClient', () => {
 
     const exposed = await client.addPort('sbx-1', 3000, {
       mode: 'entra',
+      tenantId: '00000000-0000-4000-8000-000000000001',
       emails: ['ewi@projectum.com'],
     });
 
@@ -3217,11 +3219,47 @@ describe('AzureSandboxApiClient', () => {
       protocol: 'Http',
       url: 'https://sbx-1-3000.swedencentral.azurecontainerapps.io',
     });
-    expect(requests[0]?.url).toContain('/sandboxes/sbx-1/ports/add');
-    expect(jsonBody(requests[0] ?? failRequest())).toEqual({
+    expect(requests[1]?.url).toContain('/sandboxes/sbx-1/ports/add');
+    expect(jsonBody(requests[1] ?? failRequest())).toEqual({
       port: 3000,
-      auth: { entraId: { enabled: true, emails: ['ewi@projectum.com'] } },
+      auth: {
+        entraId: {
+          enabled: true,
+          emails: ['ewi@projectum.com'],
+          tenantIds: ['00000000-0000-4000-8000-000000000001'],
+        },
+      },
     });
+  });
+
+  it.each([
+    { tenantId: '', emails: ['reviewer@example.invalid'] },
+    { tenantId: 'common', emails: ['reviewer@example.invalid'] },
+    { tenantId: '00000000-0000-4000-8000-000000000001', emails: [] },
+    { tenantId: '00000000-0000-4000-8000-000000000001', emails: ['*@example.invalid'] },
+  ])('refuses incomplete Entra policy before port exposure', async (policy) => {
+    const { client, requests } = makeClient([]);
+    await expect(client.addPort('sbx-1', 3000, { mode: 'entra', ...policy })).rejects.toThrow(
+      /allowlist/,
+    );
+    expect(requests).toHaveLength(0);
+  });
+
+  it.each([
+    401, 403, 429,
+  ])('reports a refused exposure without replaying the POST (%s)', async (status) => {
+    const { client, requests } = makeClient([
+      { status: 200, body: { ports: [] } },
+      { status, body: { title: 'refused' } },
+    ]);
+    await expect(
+      client.addPort('sbx-1', 3000, {
+        mode: 'entra',
+        tenantId: '00000000-0000-4000-8000-000000000001',
+        emails: ['owner@example.invalid'],
+      }),
+    ).rejects.toMatchObject({ code: 'PREVIEW_PORT_NOT_EXPOSED' });
+    expect(requests.map((r) => r.init?.method)).toEqual(['GET', 'POST']);
   });
 
   it('exposes an anonymous port when explicitly opted in', async () => {
