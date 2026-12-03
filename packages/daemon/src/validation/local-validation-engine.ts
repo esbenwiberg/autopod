@@ -2130,14 +2130,18 @@ function classifyCommandResourceFailure(
   if (result.exitCode === 0) return null;
 
   const output = [result.stdout, result.stderr].filter(Boolean).join('\n');
-  if (hasFatalMemorySignature(output))
-    return executionTarget === 'sandbox'
+  // Node terminates just the worker when it reaches its heap limit. This
+  // diagnostic plus a real nonzero exit is not evidence of a cgroup OOM kill.
+  const nodeWorkerHeapLimit = /(?:^|\n)[ \t]*Error \[ERR_WORKER_OUT_OF_MEMORY\]:/.test(
+    stripVTControlCharacters(output),
+  );
+  if (nodeWorkerHeapLimit || hasFatalMemorySignature(output))
+    return executionTarget === 'sandbox' && !nodeWorkerHeapLimit
       ? sandboxMemoryExhaustedFailure(phase)
       : {
           phase,
           code: 'PROCESS_MEMORY_EXHAUSTED',
-          message:
-            'Validation process exhausted its memory or JavaScript heap. Qualify runner/process memory before retrying; a V8 heap limit is not proof of a container OOM. Repository rework is not automatically indicated.',
+          message: `${nodeWorkerHeapLimit ? 'A Node validation worker exceeded its JavaScript heap limit.' : 'Validation process exhausted its memory or JavaScript heap.'} Qualify runner/process memory before retrying; a V8 heap limit is not proof of a container OOM. Repository rework is not automatically indicated.`,
           retryable: false,
         };
   if (isPossiblyKilled(result.exitCode, output)) return killedProcessFailure(phase);
@@ -2289,6 +2293,21 @@ function classifyBufferedExecutionFailure(
 
 // ── Required facts phase ───────────────────────────────────────────────────
 
+type FactOperation = NonNullable<ValidationInfrastructureFailure['factOperation']>;
+
+function throwFactHelperInfrastructureFailure(
+  factOperation: Exclude<FactOperation, 'command'>,
+  error: unknown,
+  config: ValidationEngineConfig,
+): void {
+  // Sandbox's buffered execution fence applies even without an artifact source.
+  // Preserve the first failure here, before a later step can rethrow that same
+  // error from the fence and make it look like the fact command was dispatched.
+  if (!config.artifactSource && config.executionTarget !== 'sandbox') return;
+  const failure = classifyBufferedExecutionFailure('facts', error, config);
+  if (failure) throw new ValidationCommandInfrastructureError({ ...failure, factOperation });
+}
+
 async function runFactValidation(
   containerManager: ContainerManager,
   config: ValidationEngineConfig,
@@ -2341,18 +2360,34 @@ async function runFactValidation(
         );
         const replacementChanged = artifactChangeSatisfied(config.diff, replacementPath, 'update');
         // A fact is proof: an unobserved exit is infrastructure, never a synthetic failure.
-        const replacementCmd = await containerManager.execInContainer(
-          config.containerId,
-          ['sh', '-c', replacement.command],
-          { cwd, requireObservedExit: true },
-        );
+        const replacementCmd = await containerManager
+          .execInContainer(config.containerId, ['sh', '-c', replacement.command], {
+            cwd,
+            requireObservedExit: true,
+          })
+          .catch((error: unknown) => {
+            const failure = classifyValidationInfrastructureFailure(
+              'facts',
+              error,
+              config.executionTarget,
+            );
+            if (failure)
+              throw new ValidationCommandInfrastructureError({
+                ...failure,
+                factOperation: 'command',
+              });
+            throw error;
+          });
         const replacementInfrastructureFailure = classifyCommandResourceFailure(
           'facts',
           replacementCmd,
           config.executionTarget,
         );
         if (replacementInfrastructureFailure) {
-          throw new ValidationCommandInfrastructureError(replacementInfrastructureFailure);
+          throw new ValidationCommandInfrastructureError({
+            ...replacementInfrastructureFailure,
+            factOperation: 'command',
+          });
         }
         const replacementPass =
           replacementExists === true && replacementChanged && replacementCmd.exitCode === 0;
@@ -2474,7 +2509,8 @@ async function runFactValidation(
       }
     } catch (err) {
       const failure = classifyBufferedExecutionFailure('facts', err, config);
-      if (failure) throw new ValidationCommandInfrastructureError(failure);
+      if (failure)
+        throw new ValidationCommandInfrastructureError({ ...failure, factOperation: 'command' });
       const partial = (err as { partialOutput?: string })?.partialOutput;
       commandError = err instanceof Error ? err.message : String(err);
       commandResult = {
@@ -2492,7 +2528,10 @@ async function runFactValidation(
         config.executionTarget,
       );
       if (commandInfrastructureFailure) {
-        throw new ValidationCommandInfrastructureError(commandInfrastructureFailure);
+        throw new ValidationCommandInfrastructureError({
+          ...commandInfrastructureFailure,
+          factOperation: 'command',
+        });
       }
     }
 
@@ -2997,8 +3036,7 @@ async function artifactExistsInContainer(
     );
     return result.exitCode === 0 ? true : result.exitCode === 1 ? false : null;
   } catch (err) {
-    const failure = classifyBufferedExecutionFailure('facts', err, config);
-    if (config.artifactSource && failure) throw new ValidationCommandInfrastructureError(failure);
+    throwFactHelperInfrastructureFailure('artifact-stat', err, config);
     log?.warn({ err, artifactPath }, 'required fact artifact existence check failed');
     return null;
   }
@@ -3028,8 +3066,7 @@ async function collectFactAttachments(
       .filter(Boolean)
       .map((path) => ({ kind: attachmentKindForPath(path), path }));
   } catch (err) {
-    const failure = classifyBufferedExecutionFailure('facts', err, config);
-    if (config.artifactSource && failure) throw new ValidationCommandInfrastructureError(failure);
+    throwFactHelperInfrastructureFailure('attachments', err, config);
     log?.warn({ err, factId }, 'required fact attachment collection failed');
     return [];
   }
@@ -3115,8 +3152,7 @@ async function artifactHashInContainer(
     const hash = result.stdout.trim().split(/\s+/)[0];
     return result.exitCode === 0 && hash ? hash : undefined;
   } catch (err) {
-    const failure = classifyBufferedExecutionFailure('facts', err, config);
-    if (config.artifactSource && failure) throw new ValidationCommandInfrastructureError(failure);
+    throwFactHelperInfrastructureFailure('artifact-hash', err, config);
     log?.warn({ err, artifactPath }, 'required fact artifact hash check failed');
     return undefined;
   }

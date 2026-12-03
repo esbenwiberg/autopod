@@ -44,6 +44,18 @@ echo or index the client ID, and a response ID identifies an HTTP request, not a
 process. An empty 403 after a send proves neither non-dispatch nor exit; never
 retry based on those identifiers or status alone. No historical IDs are backfilled.
 
+For new Facts failures, `infrastructureFailure.factOperation` records which operation
+failed: `artifact-stat`, `artifact-hash`, `command`, or `attachments`. An unverified
+exit during a file helper still fences buffered execution; it is not evidence that the
+fact command itself failed or ran. This does not change file transport, make an
+unavailable read count as absence, or permit a retry. Old results without this field
+cannot distinguish which operation failed.
+
+If a validation command exits nonzero and Node reports `Error [ERR_WORKER_OUT_OF_MEMORY]`,
+Autopod records `PROCESS_MEMORY_EXHAUSTED`. This is a Node worker heap failure, not
+proof of a cgroup OOM kill. Qualify the command's heap and the runner's memory headroom
+before another attempt; this classification does not grant a retry.
+
 A binding includes exact task, pod, lifecycle generation, finalization cycle, attempt,
 admission, sandbox UUID, provider namespace, retained worktree and provider/config digest.
 Current mutable container IDs, human assertions and provenance alone are insufficient.

@@ -305,17 +305,75 @@ function fixture(sandbox = false, exactDocker = false) {
 
 describe('validation execution durable effects', () => {
   it.each([
-    403, 429,
-  ])('sends an ambiguous buffered command once through transport and engine, retains restart custody (HTTP %s)', async (status) => {
+    { step: 'lint', status: 403 },
+    { step: 'lint', status: 429 },
+    { step: 'artifact-stat', status: 403 },
+    { step: 'artifact-hash', status: 403 },
+    { step: 'command', status: 403 },
+    { step: 'replacement-command', status: 403 },
+    { step: 'attachments', status: 403 },
+  ] as const)('attributes ambiguous $step once through transport and engine and retains custody (HTTP $status)', async ({
+    step,
+    status,
+  }) => {
     const f = fixture(true);
     try {
       Object.assign(f.config, {
-        lintCommand: 'fixture-mutable-lint',
+        lintCommand: step === 'lint' ? 'fixture-mutable-lint' : undefined,
         buildCommand: '',
         startCommand: '',
         hasWebUi: false,
-      });
+        taskSummary:
+          step === 'replacement-command'
+            ? {
+                actualSummary: 'Approved replacement fixture',
+                deviations: [],
+                factDeviations: [
+                  {
+                    factId: 'fixture-fact',
+                    action: 'replace',
+                    decision: 'approved_replace',
+                    reason: 'Fixture replacement',
+                    whyImpossible: 'Original fixture unavailable',
+                    replacement: {
+                      artifactPath: 'replacement.txt',
+                      command: 'fixture-replacement-command',
+                    },
+                  },
+                ],
+              }
+            : undefined,
+        contract:
+          step === 'lint'
+            ? undefined
+            : {
+                contractVersion: 1,
+                title: 'Fact transport attribution',
+                dependsOn: [],
+                scenarios: [],
+                humanReview: [],
+                requiredFacts: [
+                  {
+                    id: 'fixture-fact',
+                    kind: 'custom-command',
+                    proves: [],
+                    artifact: { path: 'fixture.txt', change: 'touch' },
+                    command: 'fixture-fact-command',
+                  },
+                ],
+              },
+      } satisfies Partial<ValidationEngineConfig>);
       const target = vi.fn();
+      const factRequests: string[] = [];
+      const selectors = {
+        lint: 'fixture-mutable-lint',
+        'artifact-stat': 'test -e',
+        'artifact-hash': 'sha256sum',
+        command: 'fixture-fact-command',
+        'replacement-command': 'fixture-replacement-command',
+        attachments: 'find ',
+      } as const;
+      const factSteps = ['artifact-stat', 'artifact-hash', 'command', 'attachments'] as const;
       const azureLog = logger.child({ test: 'azure-exec' });
       const warn = vi.spyOn(azureLog, 'warn');
       const providerRequestId = 'c5079ca867f376a9ec700b36314c4c0c';
@@ -323,7 +381,11 @@ describe('validation execution durable effects', () => {
         if (!new URL(url).pathname.endsWith('/executeShellCommand'))
           throw new Error('Unexpected non-fixture request');
         const { command } = JSON.parse(String(init?.body)) as { command: string };
-        if (command.includes('fixture-mutable-lint')) {
+        const factStep = command.includes(selectors['replacement-command'])
+          ? 'replacement-command'
+          : factSteps.find((key) => command.includes(selectors[key]));
+        if (factStep) factRequests.push(factStep);
+        if (command.includes(selectors[step])) {
           target(
             init?.method,
             init?.redirect,
@@ -341,7 +403,7 @@ describe('validation execution durable effects', () => {
         }
         return new Response(JSON.stringify({ stdout: '', stderr: '', exitCode: 0 }));
       });
-      // The earlier buffered reset and the failing lint use the actual HTTP adapter.
+      // The reset, any preceding checks, and the failing operation use the actual HTTP adapter.
       const client = new AzureSandboxApiClient(
         {
           subscriptionId: 'offline',
@@ -377,17 +439,25 @@ describe('validation execution durable effects', () => {
         'Buffered sandbox execution result unverified',
       );
       expect(output.overall).toBe('fail');
-      expect(output.smoke.build.status).toBe('skip');
+      expect(output.smoke.build.status).toBe(step === 'lint' ? 'skip' : 'pass');
       expect(output.smoke.health.status).toBe('skip');
+      const phase = step === 'lint' ? 'lint' : 'facts';
       expect(output.infrastructureFailure).toMatchObject({
-        phase: 'lint',
+        phase,
         code: 'EXEC_EXIT_UNVERIFIED',
         retryable: false,
+        ...(step !== 'lint' && {
+          factOperation: step === 'replacement-command' ? 'command' : step,
+        }),
       });
+      if (step === 'lint') expect(output.infrastructureFailure).not.toHaveProperty('factOperation');
+      else if (step === 'replacement-command')
+        expect(factRequests).toEqual(['artifact-stat', 'replacement-command']);
+      else expect(factRequests).toEqual(factSteps.slice(0, factSteps.indexOf(step) + 1));
       expect(output.operationDiagnostic).toMatchObject({
         version: 1,
         operation: 'validation_engine',
-        phase: 'lint',
+        phase,
         commandDispatch: 'attempted',
         dispatchId: output.executionDispatchId,
         admissionId: expect.any(String),
@@ -408,6 +478,7 @@ describe('validation execution durable effects', () => {
         validationResultHash(output),
       );
       expect(evidence?.result.operationDiagnostic).toEqual(output.operationDiagnostic);
+      expect(evidence?.result.infrastructureFailure).toEqual(output.infrastructureFailure);
       reopened.repo.update('worker', { lastValidationResult: result() });
       expect(reopened.repo.validationExecutions?.unsettled('worker')?.id).toBe(
         output.executionDispatchId,

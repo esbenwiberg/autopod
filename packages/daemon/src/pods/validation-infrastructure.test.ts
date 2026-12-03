@@ -104,6 +104,24 @@ describe('infrastructure classifiers and labels', () => {
     );
   });
 
+  it('attributes unknown Facts execution without claiming the fact command failed', () => {
+    const r = result();
+    r.infrastructureFailure = {
+      phase: 'facts',
+      factOperation: 'attachments',
+      code: 'EXEC_EXIT_UNVERIFIED',
+      message: 'Unknown buffered exit',
+      retryable: false,
+    };
+    expect(validationInfrastructureFailureLabel(r)).toBe(
+      'Validation interrupted; exit unverified during Facts attachment listing',
+    );
+    delete r.infrastructureFailure.factOperation;
+    expect(validationInfrastructureFailureLabel(r)).toBe(
+      'Validation interrupted; command exit unverified',
+    );
+  });
+
   it('requires typed metadata and keeps the generic fallback label', () => {
     const r = result();
     expect(isValidationInfrastructureOnlyFailure(r)).toBe(false);
@@ -509,6 +527,21 @@ describe('createValidationInfrastructure parking contracts', () => {
     );
     expect(f.activity.mock.calls[0]?.[1]).toContain('ap authorize-retry worker');
   });
+  it('routes a build heap failure to memory qualification, not test-only recovery', async () => {
+    const f = fixture();
+    f.r.infrastructureFailure = {
+      phase: 'build',
+      code: 'PROCESS_MEMORY_EXHAUSTED',
+      message: 'A Node validation worker exceeded its JavaScript heap limit',
+      retryable: false,
+    };
+    await f.run('validation');
+    const activity = f.activity.mock.calls[0]?.[1];
+    expect(activity).toContain('qualify runner and process memory before retrying');
+    expect(activity).toContain('ap retry-state worker --stage validation --json');
+    expect(activity).not.toContain('retained checks recovery');
+  });
+
   it('constructs without collaborator calls or writes', () => {
     const f = fixture();
     f.make();
