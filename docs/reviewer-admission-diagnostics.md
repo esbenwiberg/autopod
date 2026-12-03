@@ -28,7 +28,7 @@ remove the reviewer cap, or treat reconciliation as acceptance of the applicatio
 Use `ap reviewer-runs POD` to see the action for each blocked reviewer. Wait if
 it is still active or its cleanup is in progress. For a terminal run with
 unconfirmed cleanup and an exact resource ID, reconciliation first attempts
-cleanup of that reviewer resource. If allocation may have been attempted but
+cleanup of that reviewer resource. For an observed Azure reviewer create, Autopod records intent immediately before the single create request and persists the returned ID before waiting for Running. A failure during group/image preparation is not a reviewer allocation. A readiness-poll failure after acceptance can clean up the exact reviewer without running inference. If allocation may have been attempted but
 the resource ID is missing, neither startup recovery nor reconciliation can
 confirm cleanup on the current adapter. Retain the run; an absent ID is not a
 negative inventory. The optional operation diagnostic records the failing

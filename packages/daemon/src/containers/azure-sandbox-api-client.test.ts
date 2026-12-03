@@ -808,7 +808,10 @@ describe('AzureSandboxApiClient', () => {
       { status: 200, body: { id: 'sbx-1', state: 'Running' } },
     ]);
 
+    const beforeSend = vi.fn(() => expect(requests).toHaveLength(6));
+    const accepted = vi.fn(() => expect(requests).toHaveLength(7));
     const id = await client.createSandbox({
+      allocationObserver: { beforeSend, accepted },
       image: 'mcr.microsoft.com/cbl-mariner/base/core:2.0',
       tier: 'L',
       podId: 'pod-1',
@@ -820,6 +823,8 @@ describe('AzureSandboxApiClient', () => {
     });
 
     expect(id).toBe('sbx-1');
+    expect(beforeSend).toHaveBeenCalledOnce();
+    expect(accepted).toHaveBeenCalledExactlyOnceWith('sbx-1');
     expect(requests).toHaveLength(8);
     expect(requests[0]?.url).toContain(
       'https://management.azure.com/subscriptions/sub-1/resourceGroups/rg-1/providers/Microsoft.App/sandboxGroups/autopod-spike',

@@ -775,6 +775,31 @@ describe('isolated reviewer execution', () => {
     expect(f.runs.list('pod')).toEqual(before);
   });
 
+  it.each([
+    'preflight',
+    'lost-create',
+    'readiness',
+  ])('retains the provider create boundary on a %s refusal', async (failure) => {
+    const f = await fixture();
+    f.config.execution.target = 'sandbox';
+    Object.assign(f.manager, { supportsSandboxCreateBoundary: true });
+    vi.mocked(f.manager.spawn).mockImplementationOnce(async (config) => {
+      if (failure !== 'preflight') config.beforeSandboxCreate?.();
+      if (failure === 'readiness') config.onCreated?.('exact-reviewer');
+      throw new AutopodError('Azure refused', 'AZURE_SANDBOX_TRANSIENT_FORBIDDEN', 403);
+    });
+    await expect(f.execute({ prompt: 'Review', timeout: 5000 })).rejects.toThrow();
+    expect(f.runs.list('pod')[0]).toMatchObject({
+      allocationAttempted: failure !== 'preflight',
+      cleanup: failure === 'lost-create' ? 'uncertain' : 'clean',
+      operationDiagnostic: { modelDispatch: 'not_attempted_proven' },
+    });
+    if (failure === 'readiness')
+      expect(f.manager.kill).toHaveBeenCalledExactlyOnceWith('exact-reviewer');
+    else expect(f.manager.kill).not.toHaveBeenCalled();
+    expect(f.manager.execStreaming).not.toHaveBeenCalled();
+  });
+
   it('preserves the first allocation failure through masking, restart and unsupported reconcile', async () => {
     const f = await fixture();
     f.config.execution.target = 'sandbox';

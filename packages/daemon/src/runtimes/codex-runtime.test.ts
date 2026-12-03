@@ -1524,6 +1524,7 @@ describe('CodexRuntime', () => {
       'fast',
       'compacted',
       'lagged',
+      'late-duplicate',
       'missing-final',
       'conflict',
       'unverified',
@@ -1626,6 +1627,12 @@ describe('CodexRuntime', () => {
             totalOutputTokens: 20,
             usageSegmentId: first.usageSegmentId,
           });
+          const delivered = mode === 'late-duplicate' ? await nextMeasured() : undefined;
+          if (delivered) {
+            expect(delivered).toMatchObject({ type: 'complete', totalInputTokens: 300 });
+            // Hold the consumer on rollout completion; stdout's duplicate cannot obtain proof.
+            await rm(join(dir, `rollout-2026-11-11-${session}.jsonl`));
+          }
           (handle.stdout as PassThrough).write(
             JSON.stringify({
               type: 'turn.completed',
@@ -1636,6 +1643,7 @@ describe('CodexRuntime', () => {
               },
             }) + '\n',
           );
+          if (delivered) await new Promise((resolve) => setImmediate(resolve));
           const pending = remainder(stream);
           if (mode === 'lagged') {
             await new Promise((resolve) => setTimeout(resolve, 30));
@@ -1643,12 +1651,23 @@ describe('CodexRuntime', () => {
           }
           (handle as unknown as { finish(): void }).finish();
           const rest = await pending;
+          if (delivered) {
+            expect(
+              rest.filter((e) => e.type === 'complete' || (e.type === 'error' && e.fatal)),
+            ).toEqual([]);
+            expect(handle.kill).not.toHaveBeenCalled();
+            return;
+          }
           if (mode === 'missing-final') {
-            expect(rest.some((e) => e.type === 'complete')).toBe(false);
-            expect(rest).toContainEqual(
-              expect.objectContaining({ type: 'error', codexUsageConflict: true }),
-            );
-            expect(handle.kill).toHaveBeenCalledOnce();
+            const completions = rest.filter((e) => e.type === 'complete');
+            expect(completions).toHaveLength(1);
+            expect(completions[0]).toMatchObject({
+              usageIncomplete: true,
+              usageSegmentId: first.usageSegmentId,
+            });
+            expect(completions[0]).not.toHaveProperty('totalInputTokens');
+            expect(rest.filter((e) => e.type === 'error' && e.fatal)).toEqual([]);
+            expect(handle.kill).not.toHaveBeenCalled();
             return;
           }
           expect(rest.filter((e) => e.type === 'complete')).toHaveLength(1);
@@ -1818,7 +1837,10 @@ describe('CodexRuntime', () => {
       }
       const session = 'native-sandbox-session';
       const handle = createMockHandle();
-      if (mode === 'timed-out-without-exit') handle.exitCode = new Promise(() => {});
+      if (mode === 'timed-out-without-exit') {
+        vi.stubEnv('AUTOPOD_EXIT_CODE_TIMEOUT_MS', '20');
+        handle.exitCode = new Promise(() => {});
+      }
       if (mode.startsWith('timed-out'))
         vi.mocked(handle.kill).mockRejectedValue(new Error('Exec stop unavailable'));
       const cm = createMockContainerManager(handle);
@@ -1948,24 +1970,18 @@ describe('CodexRuntime', () => {
         }
         const events = await withTimeout(result, 2000);
         if (mode === 'failed' || mode.startsWith('timed-out') || mode === 'missing-final') {
-          expect(events.some((e) => e.type === 'complete')).toBe(false);
-          expect(events).toContainEqual(
-            expect.objectContaining({ type: 'error', fatal: true, usageIncomplete: true }),
-          );
-          const refusal = events.find((e) => e.type === 'error' && e.codexFinalProofRefusal);
-          expect(refusal).toMatchObject({
-            codexFinalProofRefusal:
-              mode === 'failed'
-                ? 'snapshot_unavailable'
-                : mode === 'missing-final'
-                  ? 'missing_terminal'
-                  : 'timeout',
-          });
-          if (mode.startsWith('timed-out')) {
-            expect((refusal as AgentErrorEvent).executionTermination).toBe(
-              mode === 'timed-out-without-exit' ? 'unverified' : undefined,
-            );
-            expect(handle.kill).toHaveBeenCalledTimes(mode === 'timed-out-without-exit' ? 1 : 0);
+          const completions = events.filter((e) => e.type === 'complete');
+          expect(completions).toHaveLength(1);
+          expect(completions[0]).toMatchObject({ usageIncomplete: true });
+          expect(completions[0]).not.toHaveProperty('totalInputTokens');
+          const fatals = events.filter((e) => e.type === 'error' && e.fatal);
+          if (mode === 'timed-out-without-exit') {
+            expect(fatals).toEqual([
+              expect.objectContaining({ executionTermination: 'unverified' }),
+            ]);
+          } else {
+            expect(fatals).toEqual([]);
+            expect(handle.kill).not.toHaveBeenCalled();
           }
         } else {
           expect(events.filter((e) => e.type === 'error' && e.fatal)).toEqual([]);
@@ -1982,6 +1998,7 @@ describe('CodexRuntime', () => {
           expect(handle.kill).not.toHaveBeenCalled();
         }
       } finally {
+        if (mode === 'timed-out-without-exit') vi.unstubAllEnvs();
         if (mode === 'slow-live') {
           await runtime.suspend('pod-1');
           releaseLiveSnapshot();
@@ -3060,7 +3077,8 @@ describe('CodexRuntime', () => {
         } else {
           // The original final-usage timeout remains authoritative, not a
           // fresh 30s window starting at the summary observation deadline.
-          for (let ms = 89_050; ms <= 89_500 && f.fatal().length === 0; ms += 50) {
+          f.finish();
+          for (let ms = 89_050; ms <= 89_500 && f.complete().length === 0; ms += 50) {
             await f.at(ms);
             await realDelay(1);
           }
@@ -3072,13 +3090,9 @@ describe('CodexRuntime', () => {
             expect.objectContaining({ totalInputTokens: 100, totalOutputTokens: 7 }),
           ]);
         } else {
-          expect(f.complete()).toEqual([]);
-          expect(f.fatal()).toEqual([
-            expect.objectContaining({
-              codexFinalProofRefusal: 'missing_terminal',
-              usageIncomplete: true,
-            }),
-          ]);
+          expect(f.fatal()).toEqual([]);
+          expect(f.complete()).toEqual([expect.objectContaining({ usageIncomplete: true })]);
+          expect(f.complete()[0]).not.toHaveProperty('totalInputTokens');
         }
       } finally {
         await f.dispose();

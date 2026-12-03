@@ -505,12 +505,19 @@ export class IsolatedReviewer {
         }
         guard();
         stage = 'sandbox allocation';
-        deps.runs.beginAllocation(id);
-        allocationAttempted = true;
+        const beginAllocation = () => {
+          guard();
+          deps.runs.beginAllocation(id);
+          allocationAttempted = true;
+        };
+        const observesCreate =
+          config.execution.target === 'sandbox' && manager.supportsSandboxCreateBoundary;
+        if (!observesCreate) beginAllocation();
         allocationPending = true;
         containerId = await bounded(
           manager
             .spawn({
+              ...(observesCreate && { beforeSandboxCreate: beginAllocation }),
               image,
               podId: id,
               env: {},
@@ -531,14 +538,20 @@ export class IsolatedReviewer {
                 deps.runs.attach(id, created);
               },
             })
-            .then(async (created) => {
-              allocationPending = false;
-              if (expired) {
-                await manager.kill(created);
-                deps.runs.cleaned(id, false);
-              }
-              return created;
-            }),
+            .then(
+              async (created) => {
+                allocationPending = false;
+                if (expired) {
+                  await manager.kill(created);
+                  deps.runs.cleaned(id, false);
+                }
+                return created;
+              },
+              (error: unknown) => {
+                allocationPending = false;
+                throw error;
+              },
+            ),
         );
         guard();
         if (!containerId) throw new Error('Reviewer allocation returned no identity');
