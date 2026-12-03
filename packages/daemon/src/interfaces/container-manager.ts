@@ -81,6 +81,8 @@ export interface ContainerSpawnConfig {
    * System-owned callers use this to durably record the resource before startup continues.
    */
   onCreated?: (containerId: string) => void;
+  /** Opt-in, fenced at the single sandbox create request (not image/group preparation). */
+  beforeSandboxCreate?: () => void;
   /** Whether Docker should expose host.docker.internal inside the container. Defaults to true. */
   exposeHostGateway?: boolean;
 }
@@ -196,6 +198,8 @@ export interface ContainerManager {
   /** Credential-free exact provider namespace; required for durable sandbox recovery. */
   readonly executionResourceScope?: string;
   readonly readyDiskImageId?: string;
+  /** Calls beforeSandboxCreate immediately before a single send, onCreated before readiness. */
+  readonly supportsSandboxCreateBoundary?: boolean;
   /** Available only when an exec can be recorded before start and inspected after daemon restart. */
   readonly supportsExecRecovery?: boolean;
   /** Exact backend/engine/region/group/resource namespace, never an owner label. */

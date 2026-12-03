@@ -775,6 +775,92 @@ describe('isolated reviewer execution', () => {
     expect(f.runs.list('pod')).toEqual(before);
   });
 
+  it.each([
+    'preflight',
+    'lost-create',
+    'readiness',
+  ])('retains the provider create boundary on a %s refusal', async (failure) => {
+    const f = await fixture();
+    f.config.execution.target = 'sandbox';
+    Object.assign(f.manager, { supportsSandboxCreateBoundary: true });
+    vi.mocked(f.manager.spawn).mockImplementationOnce(async (config) => {
+      if (failure !== 'preflight') config.beforeSandboxCreate?.();
+      if (failure === 'readiness') config.onCreated?.('exact-reviewer');
+      throw new AutopodError('Azure refused', 'AZURE_SANDBOX_TRANSIENT_FORBIDDEN', 403);
+    });
+    await expect(f.execute({ prompt: 'Review', timeout: 5000 })).rejects.toThrow();
+    expect(f.runs.list('pod')[0]).toMatchObject({
+      allocationAttempted: failure !== 'preflight',
+      cleanup: failure === 'lost-create' ? 'uncertain' : 'clean',
+      operationDiagnostic: { modelDispatch: 'not_attempted_proven' },
+    });
+    if (failure === 'readiness')
+      expect(f.manager.kill).toHaveBeenCalledExactlyOnceWith('exact-reviewer');
+    else expect(f.manager.kill).not.toHaveBeenCalled();
+    expect(f.manager.execStreaming).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'before-send',
+    'awaiting-id',
+    'readiness',
+  ] as const)('a deadline during %s fences late sends and never replays exact cleanup', async (phase) => {
+    const f = await fixture();
+    f.config.execution.target = 'sandbox';
+    Object.assign(f.manager, { supportsSandboxCreateBoundary: true });
+    const gate = deferred();
+    const entered = deferred();
+    const settled = deferred();
+    const send = vi.fn();
+    vi.mocked(f.manager.spawn).mockImplementationOnce(async (config) => {
+      try {
+        entered.resolve();
+        if (phase === 'before-send') await gate.promise;
+        config.beforeSandboxCreate?.();
+        send();
+        if (phase === 'awaiting-id') await gate.promise;
+        config.onCreated?.('exact-reviewer');
+        if (phase === 'readiness') await gate.promise;
+        return 'exact-reviewer';
+      } finally {
+        settled.resolve();
+      }
+    });
+    vi.useFakeTimers();
+    try {
+      const outcome = f.execute({ prompt: 'Review', timeout: 5000 }).catch((e) => e);
+      await entered.promise;
+      await vi.advanceTimersByTimeAsync(5001);
+      expect(await outcome).toBeInstanceOf(Error);
+      const [run] = f.runs.list('pod');
+      if (!run) throw new Error('missing run');
+      expect(run).toMatchObject({
+        allocationAttempted: phase !== 'before-send',
+        containerId: phase === 'readiness' ? 'exact-reviewer' : null,
+        cleanup: phase === 'awaiting-id' ? 'uncertain' : 'clean',
+      });
+      gate.resolve();
+      await settled.promise;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(send).toHaveBeenCalledTimes(phase === 'before-send' ? 0 : 1);
+      if (phase === 'awaiting-id') {
+        expect(f.manager.kill).not.toHaveBeenCalled();
+        expect(f.runs.get('pod', run.id)).toMatchObject({
+          containerId: 'exact-reviewer',
+          cleanup: 'uncertain',
+        });
+        await f.service.reconcile('pod', run.id, 'operator', 'Clean exact returned resource');
+      }
+      expect(f.runs.get('pod', run.id)?.cleanup).toBe('clean');
+      if (phase === 'before-send') expect(f.manager.kill).not.toHaveBeenCalled();
+      else expect(f.manager.kill).toHaveBeenCalledExactlyOnceWith('exact-reviewer');
+      expect(f.manager.execStreaming).not.toHaveBeenCalled();
+    } finally {
+      gate.resolve();
+      vi.useRealTimers();
+    }
+  });
+
   it('preserves the first allocation failure through masking, restart and unsupported reconcile', async () => {
     const f = await fixture();
     f.config.execution.target = 'sandbox';

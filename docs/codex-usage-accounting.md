@@ -14,7 +14,7 @@ active, rather than waiting for `turn.completed` or `task_complete`.
 - Pod, agent-phase and provider-attempt counters receive the same transactional
   delta. Final reports add only the unrecorded remainder, never the whole prefix
   again. Aborted runs retain measured spend as **partial**, not zero or complete.
-- Native completion must agree with the deduplicated response sum and the native
+- Complete accounting must agree with the deduplicated response sum and the native
   turn aggregate. Sandbox runs collect guarded session snapshots independently of
   stdout activity (every 10 seconds by default), so a busy stream cannot leave live
   usage stuck at an old host copy. Final stdout completion refreshes the sandbox
@@ -27,7 +27,7 @@ active, rather than waiting for `turn.completed` or `task_complete`.
   timeout or snapshot acquisition failure cannot revoke it. Local bind-mounted
   runs retain their one-second finalization window. Metadata is streamed, not
   capped by total transcript size; oversized metadata records and missing/corrupt
-  final proof fail closed. Ordinary tool bodies are never replayed as accounting
+  final proof cannot certify spend. A current turn.completed/task_complete with missing, timed-out or inconsistent final usage completes the coding turn with partial accounting. Autopod retains measured checkpoints, adds no disputed remainder, and still checks process exit, budget and validation independently. Live conflicting checkpoints, an unverified execution exit or a summary without a terminal event do not get this treatment. Ordinary tool bodies are never replayed as accounting
   or activity.
 - Local resumes use the saved append boundary where available. Restored/sandbox
   files retain the existing strict timestamp boundary; clock uncertainty is not
@@ -91,7 +91,7 @@ for the whole task.
 
 ## Recover committed Docker source after a final-proof refusal
 
-The fatal activity reports a redacted `codexFinalProofRefusal` code; the daemon
+A missing final usage summary after terminal completion no longer creates this hold. For existing recorded holds and genuine missing terminal evidence, the fatal activity reports a redacted `codexFinalProofRefusal` code; the daemon
 records the same code against the exact worker run. A missing response or
 terminal record, aggregate or sequence mismatch, and snapshot failures are
 different observations, not explanations of what caused the provider to omit

@@ -134,8 +134,9 @@ describe('Codex native per-response usage checkpoints', () => {
       const r = response('a');
       Object.assign(r.payload, { turn_token_usage: declared });
       const events = await parse(ready, r, complete);
-      expect(events.at(-1)).toMatchObject({ type: 'error', codexUsageConflict: true });
-      expect(events.some((e) => e.type === 'complete')).toBe(false);
+      expect(events.at(-1)).toMatchObject({ type: 'complete', usageIncomplete: true });
+      expect(events.at(-1)).not.toHaveProperty('totalInputTokens');
+      expect(events.filter((e) => e.type === 'usage')).toHaveLength(1);
     }
   });
 

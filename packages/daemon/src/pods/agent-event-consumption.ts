@@ -607,6 +607,7 @@ export function createAgentEventConsumption(
         } else if (event.type === 'usage' || event.type === 'complete' || claudeUsage) {
           const currentSession = podRepo.getOrThrow(podId);
           let usage: ReturnType<ReturnType<typeof createRuntimeUsageCounter>>;
+          let rejectedFinalCounters = false;
           let nextClaudeCursor: number | undefined;
           try {
             if (
@@ -656,7 +657,26 @@ export function createAgentEventConsumption(
                   { podId },
                   'Claude result cost is missing a usable baseline or native delta',
                 );
-            } else usage = runtimeUsageDelta(event);
+            } else {
+              try {
+                usage = runtimeUsageDelta(event);
+              } catch (error) {
+                if (
+                  event.type !== 'complete' ||
+                  !(error instanceof AutopodError) ||
+                  error.code !== 'RUNTIME_USAGE_CONFLICT'
+                )
+                  throw error;
+                // Completion belongs to the turn, not its accounting attachment.
+                // Keep previously charged checkpoints; never charge a disputed remainder.
+                usage = {};
+                rejectedFinalCounters = true;
+                logger.warn(
+                  { podId },
+                  'Ignoring invalid final usage; keeping measured usage partial',
+                );
+              }
+            }
             const tokenUpdates: PodUpdates = {};
             if (
               usage.totalInputTokens !== undefined ||
@@ -702,6 +722,7 @@ export function createAgentEventConsumption(
               (claudeResultObserved
                 ? !claudeTokensIncomplete
                 : event.totalInputTokens !== undefined && event.totalOutputTokens !== undefined) &&
+              !rejectedFinalCounters &&
               !event.usageIncomplete &&
               !runtimeUsageDelta.hasUnsettledSegments()
             )

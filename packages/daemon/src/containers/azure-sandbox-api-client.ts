@@ -287,6 +287,7 @@ interface WireSandboxPort {
 }
 
 export class AzureSandboxApiClient implements SandboxApiClient {
+  readonly supportsSandboxCreateBoundary = true;
   readonly supportsExecRecovery = true;
   private readonly config: Required<
     Pick<
@@ -2446,13 +2447,14 @@ export class AzureSandboxApiClient implements SandboxApiClient {
           },
         },
         singleAttempt:
-          Boolean(custody || options.managedSpecDigest) ||
+          Boolean(custody || options.allocationObserver || options.managedSpecDigest) ||
           this.config.readyDiskImageId !== undefined,
         beforeSend: () => {
           this.assertCreateAllowed?.(options.podId);
           custody?.assertCurrent();
+          options.allocationObserver?.beforeSend();
         },
-        ...(custody ? { rejectRedirect: true } : {}),
+        ...(custody || options.allocationObserver ? { rejectRedirect: true } : {}),
         timeoutMs: CREATE_REQUEST_TIMEOUT_MS,
       },
     );
@@ -2460,11 +2462,17 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     // Bind before the first provider poll. The binder rejects aliases to the
     // original/another owner, so those IDs do not receive even a status read.
     custody?.acceptCreated(id);
+    options.allocationObserver?.accepted(id);
     const assertCandidate = custody ? () => custody.assertCandidate(id) : undefined;
     this.logger.info({ sandboxId: id, diskImageId }, 'Azure sandbox create accepted');
     return this.pollState(
       async () => {
-        if (!custody) return this.getSandbox(id);
+        if (!custody) {
+          const sandbox = await this.getSandbox(id);
+          if (options.allocationObserver && sandbox.id !== id)
+            throw new Error('Reviewer sandbox readiness returned a different identity');
+          return sandbox;
+        }
         const sandbox = await this.getSandbox(id, {
           beforeSend: assertCandidate,
           beforeObserve: assertCandidate,

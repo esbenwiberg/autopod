@@ -114,17 +114,13 @@ export interface CodexUsageConflictEvent extends AgentErrorEvent {
 }
 
 type CodexParserEvent = AgentEvent | CodexTurnAbortedEvent | CodexUsageConflictEvent;
-function usageConflict(
-  env: CodexEnvelope,
-  finalReason?: CodexUsageConflictEvent['codexFinalProofRefusal'],
-): CodexUsageConflictEvent {
+function usageConflict(env: CodexEnvelope): CodexUsageConflictEvent {
   return {
     type: 'error',
     timestamp: tsOf(env),
     fatal: true,
     codexUsageConflict: true,
     usageIncomplete: true,
-    ...(finalReason && { codexFinalProofRefusal: finalReason }),
     message:
       'Native Codex usage evidence is missing, invalid or conflicting; stop and retain measured usage.',
   };
@@ -986,11 +982,17 @@ async function* parse(
             (key) => usageState.nativeTurnUsage?.[key] !== (usageState.nativeUsage[key] ?? 0),
           ))
       ) {
-        yield usageConflict(
-          env,
-          usageState.nativeTurnUsage ? 'aggregate_mismatch' : 'missing_aggregate',
-        );
-        return;
+        // task_complete establishes turn completion, not the disputed aggregate.
+        // Prior measured checkpoints stand; charge no unverified remainder.
+        yield {
+          type: 'complete',
+          timestamp: tsOf(env),
+          result: completionResult(msg),
+          usageSegmentId: 'codex-parser',
+          usageIncomplete: true,
+        };
+        resetUsageAccumulator(usageState);
+        continue;
       }
       const complete = completeEventFromState(
         msg,

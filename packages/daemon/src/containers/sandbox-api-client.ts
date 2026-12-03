@@ -44,6 +44,9 @@ export interface SandboxRegistryCredentials {
 }
 
 export interface CreateSandboxOptions {
+  /** One create request: record intent immediately before send, ID before polling. */
+  allocationObserver?: { beforeSend(): void; accepted(id: string): void };
+
   /** Managed mode binds Azure discovery to this immutable execution spec. */
   managedSpecDigest?: string;
   image: string;
@@ -215,6 +218,7 @@ export interface SandboxResourceAllocation {
 export interface SandboxApiClient {
   readonly executionResourceScope?: string;
   readonly readyDiskImageId?: string;
+  readonly supportsSandboxCreateBoundary?: boolean;
   readonly supportsExecRecovery?: boolean;
   readonly supportsBoundedExec?: boolean;
   /** Optional maintained proof of all supervisor prerequisites for the exact resource,

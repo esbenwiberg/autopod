@@ -76,6 +76,32 @@ describe('live runtime accounting and hard-stop ownership', () => {
     expect(JSON.stringify(events)).not.toContain('"type":"usage"');
   });
 
+  it.each([
+    undefined,
+    1,
+  ])('settles completed work without charging missing or regressing final usage (%s)', async (input) => {
+    const f = fixture();
+    const outcome = await f.consumer.consumeAgentEvents(
+      'prepare',
+      agentEvents(checkpoint(), {
+        type: 'complete',
+        timestamp: 'now',
+        result: 'Done',
+        usageSegmentId: 'segment-a',
+        totalInputTokens: input,
+      }),
+    );
+    expect(outcome).toBe('completed');
+    expect(f.pod()).toMatchObject({
+      inputTokens: 40,
+      outputTokens: 10,
+      tokenTelemetryAccuracy: 'partial',
+    });
+    expect(f.repo.list('prepare')).toMatchObject([{ inputTokens: 40, outputTokens: 10 }]);
+    expect(f.podRepo.taskExecutions?.snapshot('prepare').budgetCheck?.status).toBe('unavailable');
+    expect(f.deps.runtimeRegistry.get('claude').suspendForUsage).not.toHaveBeenCalled();
+  });
+
   it('retains measured spend when the worker aborts without a terminal usage event', async () => {
     const f = fixture();
     await f.consumer.consumeAgentEvents(

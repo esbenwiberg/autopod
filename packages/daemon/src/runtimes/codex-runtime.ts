@@ -828,6 +828,7 @@ export class CodexRuntime implements Runtime {
           emittedUsage = true;
           yield { ...event, usageSegmentId };
         } else if (event.type === 'complete') {
+          if (terminalUsage) continue;
           terminalUsage = true;
           yield emittedUsage || event.usageSegmentId === 'codex-parser'
             ? { ...event, usageSegmentId }
@@ -1159,12 +1160,6 @@ export class CodexRuntime implements Runtime {
       recordOutputEvent(outputState, event);
       lastMergedEventAt = Date.now();
     }
-    const acceptStdout = (event: AgentEvent) =>
-      !sandboxRollout ||
-      !outputState.sawComplete ||
-      event.type !== 'error' ||
-      (event.codexFinalProofRefusal !== 'timeout' &&
-        event.codexFinalProofRefusal !== 'snapshot_unavailable');
     async function* drainLiveRollout() {
       // Intake is closed. This can only finish the in-flight bounded snapshot
       // or local read and deliver its finite batch, not wait for future appends.
@@ -1276,14 +1271,9 @@ export class CodexRuntime implements Runtime {
             stdoutStats = next.result.value;
           } else {
             const event = next.result.value;
-            // The duplicate stdout snapshot may have failed while the consumer
-            // held an already verified rollout completion. Recheck at merge;
-            // lack of a second read is not contradictory native usage evidence.
-            if (acceptStdout(event)) {
-              noteProgress(event);
-              yield event;
-              lastMergedEventAt = Date.now();
-            }
+            noteProgress(event);
+            yield event;
+            lastMergedEventAt = Date.now();
             stdoutNext = nextFrom('stdout', stdoutIterator);
           }
         } else if (next.result.done) {
@@ -1323,15 +1313,13 @@ export class CodexRuntime implements Runtime {
             return;
           }
           const event = ready.result.value;
-          if (acceptStdout(event)) {
-            if (event.type === 'complete' || (event.type === 'error' && event.fatal)) {
-              // We won't pull the parser again to record this terminal event.
-              recordOutputEvent(outputState, event);
-              yield event;
-              return;
-            }
+          if (event.type === 'complete' || (event.type === 'error' && event.fatal)) {
+            // We won't pull the parser again to record this terminal event.
+            recordOutputEvent(outputState, event);
             yield event;
+            return;
           }
+          yield event;
           stdoutNext = nextFrom('stdout', stdoutIterator);
         }
         if (failure && !abortSandboxRollout.signal.aborted) {
@@ -1748,19 +1736,23 @@ export class CodexRuntime implements Runtime {
           } catch {
             return { events: 0, nonStatusEvents: 0, sawComplete: false };
           }
-          // A concurrently drained native terminal marker already proved this
-          // invocation. A duplicate stdout completion cannot revoke that proof.
-          if (outputState.sawComplete) continue;
-          yield {
-            type: 'error',
+          // The current invocation emitted a terminal frame. Lack of a matching
+          // accounting snapshot is not a failed turn. Never use public cumulative
+          // totals as a substitute, and never replay a late duplicate completion.
+          if (shouldSkipMergedEvent(event, key, seen, outputState)) continue;
+          this.logger.warn(
+            { podId, reason: refusal ?? 'snapshot_unavailable' },
+            'Codex completed with partial final usage',
+          );
+          const partial: AgentCompleteEvent = {
+            type: 'complete',
             timestamp: event.timestamp,
-            fatal: true,
-            codexUsageConflict: true,
+            result: event.result,
             usageIncomplete: true,
-            codexFinalProofRefusal: refusal ?? 'snapshot_unavailable',
-            message: 'Native Codex final usage could not be verified',
-          } as CodexUsageConflictEvent;
-          return { events: 1, nonStatusEvents: 1, sawComplete: false };
+          };
+          seen.add(key);
+          yield partial;
+          recordOutputEvent(outputState, partial);
         } finally {
           finishProof?.();
         }
@@ -1770,10 +1762,11 @@ export class CodexRuntime implements Runtime {
       if (
         finalProofDrain &&
         event.type === 'error' &&
-        (event as CodexUsageConflictEvent).codexUsageConflict &&
-        !event.codexFinalProofRefusal
+        (event as CodexUsageConflictEvent).codexUsageConflict
       ) {
-        yield { ...event, codexFinalProofRefusal: 'sequence_mismatch' };
+        // This is a bounded metadata reread after stdout already completed.
+        // Live checkpoint conflicts still take the normal stop path.
+        throw new Error('Conflicting Codex final accounting snapshot');
       } else yield event;
       recordOutputEvent(outputState, event);
     }

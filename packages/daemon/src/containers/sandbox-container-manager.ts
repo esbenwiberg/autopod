@@ -542,6 +542,10 @@ export class SandboxContainerManager implements ContainerManager {
     return id;
   }
 
+  get supportsSandboxCreateBoundary(): boolean {
+    return this.client.supportsSandboxCreateBoundary === true;
+  }
+
   async spawn(config: ContainerSpawnConfig): Promise<string> {
     assertRegistryQualifiedImage(config.image);
 
@@ -550,17 +554,28 @@ export class SandboxContainerManager implements ContainerManager {
     const tier = resolveSandboxTier(config.memoryBytes, this.defaultTier);
     const egressPolicy = egressPolicyForMode(config.networkPolicyMode, config.allowedHosts ?? []);
 
+    if (config.beforeSandboxCreate && !this.supportsSandboxCreateBoundary)
+      throw new Error('Sandbox create observation unavailable');
     const sandboxId = await this.client.createSandbox({
+      ...(config.beforeSandboxCreate && {
+        allocationObserver: {
+          beforeSend: config.beforeSandboxCreate,
+          accepted: (id: string) => {
+            config.onCreated?.(id);
+            this.egressPolicies.set(id, egressPolicy);
+          },
+        },
+      }),
       image: config.image,
       tier,
       egressPolicy,
       env: config.env,
       podId: config.podId,
     });
-    this.egressPolicies.set(sandboxId, egressPolicy);
+    if (!config.beforeSandboxCreate) this.egressPolicies.set(sandboxId, egressPolicy);
 
     try {
-      config.onCreated?.(sandboxId);
+      if (!config.beforeSandboxCreate) config.onCreated?.(sandboxId);
       if (config.volumes?.length) {
         config.onProgress?.('Uploading workspace to sandbox…');
         await this.uploadVolumes(sandboxId, config.volumes);
