@@ -1,3 +1,4 @@
-// Typecheck standalone production entries in the real application's auth context.
-// The augmentation itself remains defined only in ../types.ts.
+// Standalone declaration batches need the same Fastify augmentations as the server.
+import '@fastify/rate-limit';
+import '@fastify/websocket';
 import '../types.js';

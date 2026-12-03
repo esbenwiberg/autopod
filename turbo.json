@@ -18,7 +18,7 @@
     "@autopod/daemon#typecheck": {
       "dependsOn": ["^build"],
       "env": ["NODE_OPTIONS"],
-      "outputs": [".turbo/typecheck/**"]
+      "outputs": []
     },
     "dev": {
       "dependsOn": ["^build"],
