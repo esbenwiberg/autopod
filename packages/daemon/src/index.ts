@@ -24,6 +24,7 @@ import { boundedDockerCall } from './containers/docker-bounds.js';
 import { DockerContainerManager } from './containers/docker-container-manager.js';
 import { inspectNetworkCapacity } from './containers/docker-network-capacity.js';
 import { DockerNetworkManager } from './containers/docker-network-manager.js';
+import { createDockerRuntimeInventory } from './containers/docker-runtime-inventory.js';
 import { createRetainedCleanupDocker } from './containers/retained-cleanup-docker.js';
 import { RoutingContainerManager } from './containers/routing-container-manager.js';
 import {
@@ -78,6 +79,7 @@ import { composeOperatorSandboxTarget } from './orchestration/operator-sandbox-t
 import { combineParentLanes } from './orchestration/parent-family-lanes.js';
 import { delegationOwnerDigest } from './orchestration/saved-delegation-policy.js';
 import { clearUnusedResourceTimings } from './performance-cleanup.js';
+import { readDockerRuntimeClaims } from './pods/docker-runtime-inventory-ledger.js';
 import {
   createEscalationRepository,
   createEventBus,
@@ -489,6 +491,7 @@ const Dockerode = (await import('dockerode')).default;
 type DockerodeInstance = InstanceType<typeof Dockerode>;
 
 let docker: DockerodeInstance | undefined;
+let inventoryDockerEngine: string | undefined;
 let containerManager: ContainerManager;
 let networkManager: DockerNetworkManager | undefined;
 let acr: import('./images/acr-client.js').AcrClient | null = null;
@@ -521,6 +524,7 @@ if (MOCK_DOCKER) {
   // killer fires first (most visible on Docker Desktop's small Linux VM).
   try {
     const info = await d.info();
+    inventoryDockerEngine = info.ID;
     const memTotalBytes =
       typeof (info as { MemTotal?: unknown }).MemTotal === 'number'
         ? ((info as { MemTotal: number }).MemTotal as number)
@@ -1527,6 +1531,11 @@ const namedRunners =
 // Server
 const inventoryScope = sandboxContainerManager?.executionResourceScope;
 const inventoryCollector = sandboxContainerManager?.runtimeInventoryCollector();
+// docker-modem caches the socket selected by the existing startup calls.
+const inventorySocket: unknown =
+  !candidate && docker && 'socketPathCache' in docker.modem
+    ? docker.modem.socketPathCache
+    : undefined;
 const app = await createServer({
   runtimeInventory: createRuntimeInventory({
     azure:
@@ -1534,6 +1543,14 @@ const app = await createServer({
         ? { scope: inventoryScope, collector: inventoryCollector }
         : undefined,
     readClaims: (scope) => readRuntimeClaims(db, scope),
+    docker:
+      !candidate && docker
+        ? createDockerRuntimeInventory({
+            socketPath: typeof inventorySocket === 'string' ? inventorySocket : undefined,
+            engine: inventoryDockerEngine,
+            readClaims: (engine) => readDockerRuntimeClaims(db, engine),
+          })
+        : undefined,
   }),
   namedRunners,
   parentManaged:
