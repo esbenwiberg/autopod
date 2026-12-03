@@ -1153,11 +1153,16 @@ export function createValidationTriggerWorkflow(
       result = effectiveResult;
 
       // Skip-validation may have been toggled while this run was in flight — bypass result.
-      const skipValidatedPod = podRepo.approvalRewrites?.latest(s2)
+      const skip = podRepo.approvalRewrites?.latest(s2)
         ? null
         : applySkipValidationDecision(s2, result);
+      const skipValidatedPod = skip instanceof Promise ? await skip : skip;
       if (skipValidatedPod) {
-        maybeTriggerDependents(skipValidatedPod);
+        if (
+          skipValidatedPod.status === 'validated' &&
+          !skipValidatedPod.validationWaiver?.manualDelivery
+        )
+          maybeTriggerDependents(skipValidatedPod);
         return;
       }
 

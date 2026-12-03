@@ -897,9 +897,8 @@ public struct ValidationTab: View {
             Divider()
             ScrollView {
               VStack(alignment: .leading, spacing: 20) {
-                currentValidationPark
-                currentFactRequestsPanel
                 recoveryControls
+                currentFactRequestsPanel
                 validationSummaryPanel
                 reviewerBudgetPanel
                 desktopPhaseNavigation
@@ -923,9 +922,8 @@ public struct ValidationTab: View {
 
       ScrollView {
         VStack(alignment: .leading, spacing: 16) {
-          currentValidationPark
-          currentFactRequestsPanel
           recoveryControls
+          currentFactRequestsPanel
           validationSummaryPanel
           reviewerBudgetPanel
           phaseDetailPanel
@@ -1044,8 +1042,14 @@ public struct ValidationTab: View {
           .disabled(isOpeningApp)
         }
         let checkedDelivery = pod.pod.output == .pr || pod.pod.output == .branch
-        if (!checkedDelivery && (pod.status == .validating || pod.status == .running))
-          || (checkedDelivery && pod.skipValidation && [.running, .validating, .failed, .reviewRequired, .validated].contains(pod.status)) {
+        let manualActions = ValidationManualActionsPresentation(
+          isCurrent: selectedHistoryKey == "current", status: pod.status, checkedDelivery: checkedDelivery,
+          skipRequested: pod.skipValidation, hasSavedWorktree: pod.hasWorktree,
+          compromised: pod.worktreeCompromised, hasUnansweredDecision: pod.hasUnansweredDecision,
+          hasOrphanedDecision: pod.hasOrphanedValidationDecision,
+          hasManualDecision: pod.validationWaiver?.manualDeliveryKind != nil
+        )
+        if manualActions.showSkip {
           Button {
             isSkippingValidation = true
             let newSkip = !pod.skipValidation
@@ -1069,6 +1073,8 @@ public struct ValidationTab: View {
           .controlSize(.small)
           .tint(pod.skipValidation ? .orange : nil)
           .disabled(isSkippingValidation)
+          .accessibilityIdentifier("validation.skip")
+          .help("Defer validation when active work has settled. Branch or PR delivery still needs human approval.")
         }
         if pod.status == .validating || pod.status == .failed || pod.status == .reviewRequired {
           Button {
@@ -1116,7 +1122,7 @@ public struct ValidationTab: View {
           .tint(.orange)
           .disabled(isInterrupting)
         }
-        if !checkedDelivery && (pod.status == .failed || pod.status == .reviewRequired || pod.hasOrphanedValidationDecision) {
+        if manualActions.showOverride {
           Button {
             showForceApprovePopover = true
           } label: {
@@ -1133,7 +1139,9 @@ public struct ValidationTab: View {
           .controlSize(.small)
           .tint(.orange)
           .foregroundStyle(.orange)
-          .disabled(isForceApproving)
+          .disabled(isForceApproving || !manualActions.canOverride)
+          .accessibilityIdentifier("validation.override")
+          .help(manualActions.canOverride ? "Continue to approval without a passing result." : "Override requires saved source and no unresolved decision. Review Recovery first.")
           .popover(isPresented: $showForceApprovePopover) {
             forceApprovePopover
           }
@@ -1150,24 +1158,12 @@ public struct ValidationTab: View {
   }
 
   @ViewBuilder
-  private var currentValidationPark: some View {
-    if selectedHistory == nil, pod.status == .failed || pod.status == .reviewRequired,
-       let reason = pod.errorSummary, !reason.isEmpty {
-      VStack(alignment: .leading, spacing: 4) {
-        Text("Current blocker").font(.subheadline.weight(.semibold))
-        Text(reason).font(.caption).textSelection(.enabled)
-        if displayedChecks != nil {
-          Text("Last attempt evidence below is separate from the current blocker.")
-            .font(.caption).foregroundStyle(.secondary)
-        }
-      }
-    }
-  }
-
-  @ViewBuilder
   private var recoveryControls: some View {
-    if selectedHistory == nil && (pod.status == .failed || pod.status == .reviewRequired) {
-      ValidationRecoveryControls(podId: pod.id, status: pod.status.rawValue, actions: actions)
+    if selectedHistoryKey == "current" && (pod.status == .failed || pod.status == .reviewRequired) {
+      ValidationRecoveryControls(
+        podId: pod.id, status: pod.status.rawValue, actions: actions,
+        blocker: pod.errorSummary, hasPastEvidence: displayedChecks != nil
+      )
         // A selection/daemon change must not retain another pod's request controller.
         .id("\(actions.retryDraftScope).\(pod.id)")
     }
@@ -1247,10 +1243,12 @@ public struct ValidationTab: View {
   @ViewBuilder
   private var forceApprovePopover: some View {
     VStack(alignment: .leading, spacing: 12) {
-      Text("Force Approve").font(.headline)
+      Text("Override validation").font(.headline)
       Text(pod.hasOrphanedValidationDecision
         ? "Review the saved waiver and decision \(pod.pendingDecisionId ?? "unknown") before confirming. This records a fresh human override for that exact saved question. It does not run an agent, create a PR, or merge. The original waiver and its restrictions are retained alongside your new reason."
-        : "Bypass validation and mark this pod as validated. If a human question is pending, this also records your override as its answer. No agent run or delivery is performed.")
+        : (pod.pod.output == .pr || pod.pod.output == .branch
+          ? "Continue to approval using saved Git source only. Checks are not marked passed. Nothing is pushed or merged until you approve."
+          : "Continue without a passing validation result. If a human question is pending, this records your override as its answer."))
         .font(.caption)
         .foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)
@@ -1262,7 +1260,7 @@ public struct ValidationTab: View {
         Button("Cancel") { showForceApprovePopover = false }
           .buttonStyle(.plain).foregroundStyle(.secondary)
         Spacer()
-        Button("Force Approve") {
+        Button("Continue to approval") {
           let reason = forceApproveReason.isEmpty ? nil : forceApproveReason
           showForceApprovePopover = false
           forceApproveReason = ""
@@ -1275,7 +1273,7 @@ public struct ValidationTab: View {
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
         .tint(.orange)
-        .disabled(forceApproveReason.trimmingCharacters(in: .whitespacesAndNewlines).count < 10)
+        .disabled(!(10...2000).contains(forceApproveReason.trimmingCharacters(in: .whitespacesAndNewlines).count))
       }
     }
     .padding(16)
@@ -1396,12 +1394,18 @@ public struct ValidationTab: View {
     }
   }
 
+  private var visibleValidationWaiver: ValidationWaiver? {
+    selectedHistoryKey == "current" ? pod.validationWaiver : nil
+  }
+
   private var validationSummaryTitle: String {
+    if let waiver = visibleValidationWaiver {
+      if waiver.manualDeliveryKind == "skip" { return "Validation deferred" }
+      if waiver.manualDeliveryKind == "override" { return "Validation overridden" }
+      return "Approved with validation waiver"
+    }
     if progress == nil, let operation = validationOperationPresentation(displayedChecks?.operationDiagnostic) {
       return operation.title
-    }
-    if pod.validationWaiver != nil {
-      return "Approved with validation waiver"
     }
     if reviewerCapFailureReason(progress: progress, checks: displayedChecks) != nil {
       return "Reviewer didn’t start: token limit reached"
@@ -1434,9 +1438,10 @@ public struct ValidationTab: View {
     let contractSummary = pod.contract.map {
       "\($0.scenarios.count) scenarios, \($0.requiredFacts.count) required facts, \($0.humanReview.count) human review checks."
     }
-    if let waiver = pod.validationWaiver {
+    if let waiver = visibleValidationWaiver {
       let facts = waiver.failedFactIds.isEmpty ? "" : " Failed facts: \(waiver.failedFactIds.joined(separator: ", "))."
-      return ["Human override: \(waiver.reason).\(facts)", contractSummary].compactMap { $0 }.joined(separator: " ")
+      let source = waiver.manualDeliveryCommit.map { "Saved commit \($0.prefix(12)) · No passing result recorded." }
+      return [source, "\(waiver.reason)\(facts)", contractSummary].compactMap { $0 }.joined(separator: " ")
     }
     if progress == nil, let operation = validationOperationPresentation(displayedChecks?.operationDiagnostic) {
       return [operation.detail, contractSummary].compactMap { $0 }.joined(separator: " ")
@@ -1480,7 +1485,7 @@ public struct ValidationTab: View {
   }
 
   private var validationSummaryIcon: String {
-    if pod.validationWaiver != nil { return "checkmark.seal.fill" }
+    if visibleValidationWaiver != nil { return "exclamationmark.shield.fill" }
     if displayedPhases.contains(where: { phaseStatus($0) == .failed }) { return "xmark.seal.fill" }
     if displayedPhases.contains(where: { phaseStatus($0) == .pendingHuman }) { return "questionmark.circle.fill" }
     if displayedPhases.contains(where: { phaseStatus($0) == .running }) { return "arrow.triangle.2.circlepath" }
@@ -1489,7 +1494,7 @@ public struct ValidationTab: View {
   }
 
   private var validationSummaryColor: Color {
-    if pod.validationWaiver != nil { return .orange }
+    if visibleValidationWaiver != nil { return .orange }
     if displayedPhases.contains(where: { phaseStatus($0) == .failed }) { return .red }
     if displayedPhases.contains(where: { phaseStatus($0) == .pendingHuman }) { return .orange }
     if displayedPhases.contains(where: { phaseStatus($0) == .running }) { return .blue }

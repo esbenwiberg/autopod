@@ -333,7 +333,11 @@ function validationArea(inputs: ReadinessInputs): {
         : waiverActor?.type === 'automation'
           ? `automation ${waiverActor.id}`
           : pod.validationWaiver?.waivedBy || 'an operator';
-    return area('validation', 'waived', `Validation was waived by ${waivedBy}.`, [
+    const manual = pod.validationWaiver?.manualDelivery;
+    const summary = manual
+      ? `Validation ${manual.kind === 'skip' ? 'deferred' : 'overridden'} by ${waivedBy} for saved commit ${manual.commitSha.slice(0, 12)}. No passing result recorded.`
+      : `Validation was waived by ${waivedBy}.`;
+    return area('validation', 'waived', summary, [
       finding({
         id: 'validation-waiver',
         area: 'validation',

@@ -81,29 +81,93 @@ public final class ValidationRecoveryController {
   }
 }
 
+struct ValidationManualActionsPresentation {
+  let isCurrent: Bool
+  let status: PodStatus
+  let checkedDelivery: Bool
+  let skipRequested: Bool
+  let hasSavedWorktree: Bool
+  let compromised: Bool
+  let hasUnansweredDecision: Bool
+  let hasOrphanedDecision: Bool
+  var hasManualDecision = false
+
+  var showSkip: Bool {
+    guard isCurrent else { return false }
+    if status == .running || status == .validating { return true }
+    return checkedDelivery && skipRequested && [.failed, .reviewRequired, .validated].contains(status)
+  }
+
+  var showOverride: Bool {
+    isCurrent && (status == .failed || status == .reviewRequired
+      || (status == .validated && checkedDelivery && hasManualDecision)
+      || (!checkedDelivery && hasOrphanedDecision))
+  }
+
+  var canOverride: Bool {
+    showOverride && (!checkedDelivery || (hasSavedWorktree && !compromised && !hasUnansweredDecision))
+  }
+}
+
 struct ValidationRecoveryControls: View {
   let podId: String
   let status: String
   let actions: PodActions
+  let blocker: String?
+  let hasPastEvidence: Bool
   @State private var controller: ValidationRecoveryController
+  @State private var isShowingDetails = false
 
-  init(podId: String, status: String, actions: PodActions) {
+  init(podId: String, status: String, actions: PodActions, blocker: String? = nil, hasPastEvidence: Bool = false) {
     self.podId = podId
     self.status = status
     self.actions = actions
+    self.blocker = blocker?.isEmpty == false ? blocker : nil
+    self.hasPastEvidence = hasPastEvidence
     _controller = State(initialValue: ValidationRecoveryController(podId: podId, actions: actions))
   }
 
+  private var recoveryError: String? {
+    controller.requestError ?? controller.loadError ?? controller.state?.lastError?.message
+  }
+
+  private var shortStatus: String? {
+    if recoveryError != nil { return "Open details to see what happened." }
+    if controller.isPending { return "Waiting for the recovery request." }
+    if controller.state == nil { return "Checking available actions…" }
+    if controller.canRequest("retry-checks") || controller.canRequest("fix-validation") { return nil }
+    return controller.state?.retryChecks.reason ?? controller.state?.fixValidation.reason
+  }
+
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
+    VStack(alignment: .leading, spacing: 12) {
       HStack(spacing: 10) {
+        Image(systemName: blocker != nil || recoveryError != nil ? "exclamationmark.triangle.fill" : "arrow.clockwise.circle")
+          .foregroundStyle(blocker != nil || recoveryError != nil ? Color.orange : Color.secondary)
+          .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 3) {
+          Text(recoveryError != nil ? "Recovery needs attention" : blocker != nil ? "Current blocker" : "Validation recovery")
+            .font(.subheadline.weight(.semibold))
+          if let shortStatus {
+            Text(shortStatus).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+          }
+        }
+        Spacer(minLength: 4)
+        Button { isShowingDetails = true } label: {
+          Label("Details", systemImage: "info.circle")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .accessibilityIdentifier("validation.recoveryDetails")
+      }
+      HStack(spacing: 8) {
         Button {
           Task { await controller.request("fix-validation") }
         } label: {
           Label(controller.state?.activeAction == "fix-validation" ? "Fix requested…" : "Fix validation",
                 systemImage: "wand.and.stars")
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.bordered)
         .disabled(!controller.canRequest("fix-validation"))
         .help(controller.state?.fixValidation.reason ?? "Ask the worker to repair failed checks, then follow normal validation and delivery policy. Existing retry permissions and budgets apply.")
         .accessibilityIdentifier("validation.fix")
@@ -120,55 +184,89 @@ struct ValidationRecoveryControls: View {
         .accessibilityIdentifier("validation.retryChecks")
 
         if controller.isPending { ProgressView().controlSize(.small) }
-        Button("Refresh") { Task { await controller.refresh() } }
-          .buttonStyle(.plain).disabled(controller.isSubmitting)
+        Spacer(minLength: 0)
+        Button { Task { await controller.refresh() } } label: {
+          Label("Refresh eligibility", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+        }
+        .buttonStyle(.borderless)
+        .disabled(controller.isSubmitting)
+        .help("Refresh recovery eligibility")
+        .accessibilityLabel("Refresh recovery eligibility")
       }
       .controlSize(.small)
-
-      Text("Fix asks a worker to repair failures. Retry runs checks without a coding worker. Neither bypasses validation or retry limits. Attempt counts are per cycle; retry permissions remain task-wide.")
-        .font(.caption).foregroundStyle(.secondary)
-      if let message = controller.message { Text(message).font(.caption).foregroundStyle(.secondary) }
-      if let error = controller.requestError ?? controller.loadError ?? controller.state?.lastError?.message {
-        Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
-      }
-      if !controller.isPending, let state = controller.state {
-        if let reason = state.fixValidation.reason {
-          Text("Fix validation: \(reason)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-        }
-        if let reason = state.retryChecks.reason, reason != state.fixValidation.reason {
-          Text("Retry checks: \(reason)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-        }
-        if let command = controller.sourceRecoveryCommand {
-          Text("Approval rewrite owns this source. Inspect its recorded candidate and checks before any recovery. Finalize retained work only stops with work retained or verifies an existing merge; it does not repair, push or merge the PR.")
-            .font(.caption).foregroundStyle(.secondary)
-          Text(command).font(.caption.monospaced()).textSelection(.enabled)
-            .accessibilityIdentifier("validation.rewriteInspection")
-        }
-        if let command = controller.reconciliationCommand {
-          Text("Termination proof is required before repair or checks. Inspect the exact validation evidence with the command below, and retain the original resource and reports. Inspection does not delete anything. Missing legacy ownership remains blocked.")
-            .font(.caption).foregroundStyle(.secondary)
-          Text(command)
-            .font(.caption.monospaced()).textSelection(.enabled)
-          Text("Destructive recovery is unavailable: the current provider cannot prove final source/report preservation while an execution remains unknown. No resume or deletion is performed. Budget selection and retry permission are separate; neither settles the execution.")
-            .font(.caption).foregroundStyle(.secondary)
-        }
-        if state.fixValidation.code?.hasPrefix("TASK_RETRY") == true
-          || state.retryChecks.code?.hasPrefix("TASK_RETRY") == true
-          || state.lastError?.code == "RECOVERY_NOT_STARTED" {
-          DisclosureGroup("Review retry authorization") {
-            TaskRetryCard(podId: podId, status: status, actions: actions, stage: "worker")
-            TaskRetryCard(podId: podId, status: status, actions: actions)
-          }
-        }
-      }
     }
+    .padding(12)
     .frame(maxWidth: .infinity, alignment: .leading)
+    .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+    .sheet(isPresented: $isShowingDetails) { detailsSheet }
     .task(id: "\(podId).\(status)") {
       while !Task.isCancelled {
         await controller.refresh()
         do { try await Task.sleep(for: .seconds(controller.isPending ? 2 : 10)) }
         catch { return }
       }
+    }
+  }
+
+  private var detailsSheet: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      HStack {
+        Text("Validation recovery details").font(.headline)
+        Spacer()
+        Button("Done") { isShowingDetails = false }.keyboardShortcut(.defaultAction)
+      }
+      .padding(16)
+      Divider()
+      ScrollView {
+        VStack(alignment: .leading, spacing: 14) {
+          if let blocker {
+            detail("Current blocker", blocker)
+              .accessibilityIdentifier("validation.blockerText")
+            if hasPastEvidence {
+              Text("Earlier check results are separate from this blocker.")
+                .foregroundStyle(.secondary)
+            }
+          }
+          if let error = recoveryError { detail("Recovery error", error) }
+          if let message = controller.message { detail("Request status", message) }
+          detail("Recovery actions", "Fix validation asks a worker to repair failed checks. Retry checks runs checks without a coding worker. Existing retry permissions and limits still apply.")
+          if !controller.isPending, let state = controller.state {
+            if let reason = state.fixValidation.reason { detail("Fix validation", reason) }
+            if let reason = state.retryChecks.reason, reason != state.fixValidation.reason {
+              detail("Retry checks", reason)
+            }
+            if let command = controller.sourceRecoveryCommand {
+              detail("Inspect the recorded source", "An approval rewrite owns this source. Inspect its recorded candidate and checks first. Finalize retained work may stop work or verify an existing merge; it does not repair, push or merge the PR.")
+              Text(command).font(.system(.caption, design: .monospaced))
+                .accessibilityIdentifier("validation.rewriteInspection")
+            }
+            if let command = controller.reconciliationCommand {
+              detail("Verify execution termination", "Inspect the exact validation evidence and retain the original resource and reports. Inspection does not resume or delete anything. Budget and retry permission do not settle an unknown execution.")
+              Text(command).font(.system(.caption, design: .monospaced))
+            }
+            if state.fixValidation.code?.hasPrefix("TASK_RETRY") == true
+              || state.retryChecks.code?.hasPrefix("TASK_RETRY") == true
+              || state.lastError?.code == "RECOVERY_NOT_STARTED" {
+              DisclosureGroup("Review retry authorization") {
+                TaskRetryCard(podId: podId, status: status, actions: actions, stage: "worker")
+                TaskRetryCard(podId: podId, status: status, actions: actions)
+              }
+            }
+          }
+        }
+        .font(.callout)
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+      }
+    }
+    .frame(minWidth: 450, idealWidth: 600, minHeight: 250, idealHeight: 400)
+  }
+
+  private func detail(_ title: String, _ text: String) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text(title).fontWeight(.semibold)
+      Text(text).foregroundStyle(.secondary)
     }
   }
 }

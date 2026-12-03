@@ -541,10 +541,14 @@ export function createValidationRevalidationWorkflow(
         return { newCommits, result: 'fail' };
       }
 
-      const skipValidatedPod = options?.checksOnly
-        ? undefined
-        : applySkipValidationDecision(s2, result);
+      const skip = options?.checksOnly ? undefined : applySkipValidationDecision(s2, result);
+      const skipValidatedPod = skip instanceof Promise ? await skip : skip;
       if (skipValidatedPod) {
+        if (
+          skipValidatedPod.status !== 'validated' ||
+          skipValidatedPod.validationWaiver?.manualDelivery
+        )
+          return { newCommits, result: 'fail' };
         maybeTriggerDependents(skipValidatedPod);
         if (skipValidatedPod.containerId) {
           try {

@@ -31,6 +31,7 @@ import type {
   ApprovalPreparationContext,
   ApprovalPreparationResult,
 } from './delivery-contracts.js';
+import { publishManuallyWaivedSource } from './manual-validation-delivery.js';
 import { publishValidatedSource } from './validated-source-publication.js';
 export function createApprovalDeliveryPreparation(captured: ApprovalDeliveryPreparationCaptured) {
   const {
@@ -58,6 +59,7 @@ export function createApprovalDeliveryPreparation(captured: ApprovalDeliveryPrep
     readiness,
     actor,
     approvalReason,
+    manualDelivery,
   }: ApprovalPreparationContext): Promise<ApprovalPreparationResult> {
     const isWorkspacePod = pod.options?.agentMode === 'interactive';
     const publishApprovalBranch = async (
@@ -74,6 +76,19 @@ export function createApprovalDeliveryPreparation(captured: ApprovalDeliveryPrep
           'SOURCE_PUBLICATION_RECONCILIATION_REQUIRED',
           409,
         );
+      if (manualDelivery) {
+        if (podRepo.approvalRewrites?.latest(anchor) || forceWithLeaseAllowances.has(anchor.id))
+          rewriteError('A source rewrite requires fresh checks, not a validation override.');
+        return publishManuallyWaivedSource({
+          pod: anchor,
+          podRepo,
+          profile: executionForPod(anchor),
+          worktreeManager,
+          pat: pushOptions?.pat,
+          assertCurrent: () => assertApprovalCurrent(anchor),
+          decision: manualDelivery,
+        });
+      }
       const rewrite = podRepo.approvalRewrites?.assertDelivery(anchor, true);
       const selection = podRepo.approvalRewrites?.latest(anchor);
       if (selection) {

@@ -7,12 +7,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDatabase } from '../db/connection.js';
 import {
   createMockProfileStore,
+  createMockWorktreeManager,
   createTestDb,
   insertTestProfile,
   logger,
 } from '../test-utils/mock-helpers.js';
 import { createCompletionDecision } from './completion-decision.js';
 import type { CompletionSourcePreparation } from './completion-source.js';
+import { finishManualValidationSkip } from './manual-validation-delivery.js';
 import { createPodRepository, type PodUpdates } from './pod-repository.js';
 import { validateTransition } from './state-machine.js';
 
@@ -180,6 +182,45 @@ function fixture(target: Pod['executionTarget'] = 'local', scheduled = false, li
 }
 
 describe('completion decision persisted effects', () => {
+  it('settles a new human skip on saved source without starting validation or delivery', async () => {
+    const f = fixture();
+    const worktreeManager = createMockWorktreeManager();
+    try {
+      f.repo.update('worker', {
+        filesChanged: 2,
+        skipValidation: true,
+        skipValidationActor: {
+          type: 'human',
+          userId: 'owner',
+          manualSkipGeneration: f.repo.getOrThrow('worker').lifecycleGeneration,
+        },
+      });
+      const completion = createCompletionDecision({
+        ...f.dependencies,
+        finishManualSkip: (pod) =>
+          finishManualValidationSkip({
+            pod,
+            podRepo: f.repo,
+            profile: f.profile,
+            worktreeManager,
+            transition: f.transition,
+            emitActivityStatus: f.activity,
+          }),
+      });
+      await completion.applyCompletionDecision(f.repo.getOrThrow('worker'), f.source, f.validate);
+      expect(f.order).toEqual(['validating', 'validated']);
+      expect(f.reopen()).toMatchObject({
+        status: 'validated',
+        lastValidationResult: null,
+        skipValidation: false,
+        validationWaiver: { manualDelivery: { kind: 'skip', commitSha: 'a'.repeat(40) } },
+      });
+      expect(worktreeManager.pushBranch).not.toHaveBeenCalled();
+    } finally {
+      f.close();
+    }
+  });
+
   it.each([
     'complete',
     'failed',

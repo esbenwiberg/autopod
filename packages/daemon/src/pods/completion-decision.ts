@@ -6,6 +6,7 @@ import {
   requiresCheckedDelivery,
 } from './checked-delivery-policy.js';
 import type { CompletionSourcePreparation } from './completion-source.js';
+import { manualSkipActor } from './manual-validation-delivery.js';
 import type { PodRepository, PodUpdates } from './pod-repository.js';
 
 interface CompletionDecisionDependencies {
@@ -14,6 +15,7 @@ interface CompletionDecisionDependencies {
   isPodValidationDisabled(pod: Pod): boolean;
   getPodValidationSuite(pod: Pod): NonNullable<PodOptions['validationSuite']>;
   reworkInProgressPrefix: string;
+  finishManualSkip?(pod: Pod): Promise<Pod | null>;
   cleanupContainer(pod: Pod, label: 'no-changes-complete'): Promise<void>;
   transition(
     pod: Pod,
@@ -137,6 +139,12 @@ export function createCompletionDecision(deps: CompletionDecisionDependencies): 
       emitPodCompletedEvent(completedPod, 0);
       maybeTriggerDependents(completedPod);
       return;
+    }
+
+    if (checkedDelivery && manualSkipActor(refreshed) && deps.finishManualSkip) {
+      const checking = transition(refreshed, 'validating');
+      if (await deps.finishManualSkip(checking)) return;
+      if (podRepo.getOrThrow(podId).status !== 'validating') return;
     }
 
     if (checkedDelivery && validationDisabled && !forceSandboxValidation) {

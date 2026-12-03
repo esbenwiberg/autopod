@@ -252,6 +252,13 @@ export interface ValidationWaiver {
   failedPhases: string[];
   /** Failed required fact IDs at waiver time. Empty when facts were not the failure. */
   failedFactIds: string[];
+  /** Separate human delivery authority; never a passing check or a legacy waiver. */
+  manualDelivery?: {
+    kind: 'skip' | 'override';
+    binding: string;
+    commitSha: string;
+    treeSha: string;
+  };
 }
 
 export interface ResearchFindings {
@@ -330,7 +337,7 @@ export interface Pod {
   escalationCount: number;
   skipValidation: boolean;
   /** Actor that most recently enabled skip-validation, retained until consumed or disabled. */
-  skipValidationActor?: OperatorActor | null;
+  skipValidationActor?: (OperatorActor & { manualSkipGeneration?: number }) | null;
   createdAt: string;
   startedAt: string | null;
   runningAt: string | null;

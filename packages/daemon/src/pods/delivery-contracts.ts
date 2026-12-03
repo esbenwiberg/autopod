@@ -1,4 +1,4 @@
-import type { OperatorActor, Pod, PodStatus, ScanFinding } from '@autopod/shared';
+import type { OperatorActor, Pod, PodStatus, ScanFinding, ValidationWaiver } from '@autopod/shared';
 import type { Logger } from 'pino';
 import type { PrManager, PrMergeStatus, WorktreeManager } from '../interfaces/index.js';
 import type { PodExecutionSettings } from '../interfaces/pod-execution-settings.js';
@@ -79,6 +79,7 @@ export interface ApprovalPreparationContext {
   readiness: ApprovalReadiness;
   actor: OperatorActor;
   approvalReason: string | undefined;
+  manualDelivery?: ValidationWaiver['manualDelivery'];
 }
 export interface ApprovalPrepared {
   kind: 'ready';
@@ -95,6 +96,6 @@ export interface ApprovalPrepared {
 export type ApprovalPreparationResult = ApprovalPrepared | { kind: 'halted' };
 export type ApprovalExecutionContext = Pick<
   ApprovalPreparationContext,
-  'podId' | 'options' | 'pod'
+  'podId' | 'options' | 'pod' | 'manualDelivery'
 > &
   Omit<ApprovalPrepared, 'kind'> & { mergingAnchor: Pod; s2: Pod };

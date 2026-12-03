@@ -3,7 +3,6 @@ import type {
   ExecutionTarget,
   IntentionalRerun,
   NetworkPolicyMode,
-  OperatorActor,
   OutputMode,
   OutputTarget,
   PhaseTokenUsage,
@@ -289,7 +288,7 @@ export interface PodUpdates {
   preSubmitReview?: PreSubmitReviewSnapshot | null;
   validationOverrides?: ValidationOverride[] | null;
   validationWaiver?: ValidationWaiver | null;
-  skipValidationActor?: OperatorActor | null;
+  skipValidationActor?: Pod['skipValidationActor'];
   readinessReview?: ReadinessReview | null;
   profileSnapshot?: Profile | null;
   prFixAttempts?: number;
@@ -607,7 +606,7 @@ function decodeSessionRow(row: Record<string, unknown>): Pod {
     escalationCount: row.escalation_count as number,
     skipValidation: Boolean(row.skip_validation),
     skipValidationActor: row.skip_validation_actor
-      ? (JSON.parse(row.skip_validation_actor as string) as OperatorActor)
+      ? (JSON.parse(row.skip_validation_actor as string) as Pod['skipValidationActor'])
       : null,
     createdAt: row.created_at as string,
     startedAt: (row.started_at as string) ?? null,

@@ -22,6 +22,7 @@ import type { createCompletionGuards } from './completion-guards.js';
 import type { EscalationRepository } from './escalation-repository.js';
 import type { EventBus } from './event-bus.js';
 import type { EventRepository } from './event-repository.js';
+import type { createFixDelivery } from './fix-delivery.js';
 import type { NudgeRepository } from './nudge-repository.js';
 import type { PodRepository } from './pod-repository.js';
 import type { ProviderAttemptRepository } from './provider-attempt-repository.js';
@@ -131,11 +132,13 @@ export interface ApprovalWorkflowCaptured {
     callerLabel: string,
   ) => Promise<void>;
   getLatestPushFindings: (podId: string) => ScanFinding[];
+  runPushCheckpointScan(pod: Pod, profile: PodExecutionSettings): Promise<void>;
   handleDeletionGuardError: (podId: string, err: unknown) => boolean;
 }
 
 export interface ApprovalControlsCaptured {
   podRepo: PodRepository;
+  worktreeManager: WorktreeManager;
   executionForPod: (pod: Pod) => PodExecutionSettings;
   resolveApprovalReadiness: ReturnType<typeof createApprovalReadiness>['resolveApprovalReadiness'];
   logger: Logger;
@@ -211,7 +214,9 @@ export type ApprovalEntryCaptured = Pick<
   | 'cleanupContainerAfterAdvisorySettles'
   | 'eventBus'
   | 'maybeTriggerDependents'
+  | 'runPushCheckpointScan'
 > & {
+  completeFixPodAfterPush?: ReturnType<typeof createFixDelivery>['completeFixPodAfterPush'];
   prepareApprovalDelivery: ReturnType<
     typeof createApprovalDeliveryPreparation
   >['prepareApprovalDelivery'];

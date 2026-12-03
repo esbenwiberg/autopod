@@ -1393,6 +1393,8 @@ public struct ValidationWaiver: Sendable, Equatable {
     public var attempt: Int?
     public var failedPhases: [String]
     public var failedFactIds: [String]
+    public var manualDeliveryKind: String?
+    public var manualDeliveryCommit: String?
 
     public init(
         waivedAt: Date,
@@ -1400,7 +1402,9 @@ public struct ValidationWaiver: Sendable, Equatable {
         reason: String,
         attempt: Int?,
         failedPhases: [String],
-        failedFactIds: [String]
+        failedFactIds: [String],
+        manualDeliveryKind: String? = nil,
+        manualDeliveryCommit: String? = nil
     ) {
         self.waivedAt = waivedAt
         self.waivedBy = waivedBy
@@ -1408,6 +1412,8 @@ public struct ValidationWaiver: Sendable, Equatable {
         self.attempt = attempt
         self.failedPhases = failedPhases
         self.failedFactIds = failedFactIds
+        self.manualDeliveryKind = manualDeliveryKind
+        self.manualDeliveryCommit = manualDeliveryCommit
     }
 }
 

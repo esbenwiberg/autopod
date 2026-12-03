@@ -346,12 +346,16 @@ export function buildPrBody(config: PrBodyConfig): string {
       validationWaiver.failedFactIds.length > 0
         ? `\n- Failed facts: ${validationWaiver.failedFactIds.map(escapeMd).join(', ')}`
         : '';
+    const manual = validationWaiver.manualDelivery;
+    const description = manual
+      ? `Autopod validation was ${manual.kind === 'skip' ? 'deferred' : 'overridden'} by ${escapeMd(waiverActor)} for saved commit \`${manual.commitSha}\`. This is not a passing result.`
+      : `This PR was approved by ${escapeMd(waiverActor)} despite failed validation.`;
     sections.push(`## Validation Waiver
 
-This PR was approved by ${escapeMd(waiverActor)} despite failed validation.
+${description}
 
 - Reason: ${escapeMd(validationWaiver.reason)}
-- Attempt: ${validationWaiver.attempt ?? 'unknown'}
+- Attempt: ${validationWaiver.attempt ?? (manual ? 'not recorded' : 'unknown')}
 - Failed phases: ${escapeMd(failedPhases)}${failedFacts}`);
   }
 

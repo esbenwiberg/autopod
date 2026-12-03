@@ -14,6 +14,7 @@ import {
   assertCheckedArtifactWorkerSettled,
   checkedArtifactTask,
 } from './external-check-policy.js';
+import { finishManualValidationSkip } from './manual-validation-delivery.js';
 import { isTerminalState } from './state-machine.js';
 import { assertValidationMutationSettled } from './validation-recovery-policy.js';
 import { getPodValidationSuite, isPodValidationDisabled } from './validation-workflow-policy.js';
@@ -77,6 +78,15 @@ export function createCompletionOwners(captured: CompletionOwnersCaptured) {
     isPodValidationDisabled,
     getPodValidationSuite,
     reworkInProgressPrefix: REWORK_IN_PROGRESS_PREFIX,
+    finishManualSkip: (pod) =>
+      finishManualValidationSkip({
+        pod,
+        podRepo,
+        profile: executionForPod(pod),
+        worktreeManager,
+        transition,
+        emitActivityStatus,
+      }),
     cleanupContainer,
     transition,
     emitPodCompletedEvent,

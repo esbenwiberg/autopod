@@ -60,6 +60,18 @@ Azure confirms deletion of every selected sandbox. Use **Check Azure deletion**
 to refresh the receipt without retrying deletion. Recovery and Suspend remain
 separate actions.
 
+### Defer or override validation
+
+Use **Skip Validation** while a task is running or checking to request that
+Autopod defer validation once active work settles. On a failed or review-required
+task, **Override validation…** records your reason against exact saved Git source.
+Neither action publishes, marks checks passed, or recovers uncaptured files.
+Review the saved commit in Validation or Readiness, then use the usual approval
+flow for branch or PR delivery. This is a separate human approval, not automatic
+approval; provider checks and source/report preservation still apply. You can run
+checks independently on the published commit. For diagnostics, open **Details**
+in the Validation recovery card.
+
 ### Continue work
 
 Review separate controls for checks-only retries or validation repair, qualified

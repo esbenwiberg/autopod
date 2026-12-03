@@ -99,6 +99,26 @@ describe('validated fix delivery leaves parent merge ownership intact', () => {
     expect(f.db.pragma('integrity_check', { simple: true })).toBe('ok');
     expect(f.db.pragma('foreign_key_check')).toEqual([]);
   });
+  it('publishes the human-bound fix through the parent lease without rewriting or merging', async () => {
+    const f = await fixture();
+    const fix = f.insertFix();
+    const verify = vi.fn();
+    await f.delivery().completeFixPodAfterPush(fix, verify);
+    expect(verify).toHaveBeenCalledOnce();
+    expect(verify).toHaveBeenCalledWith(expect.objectContaining({ commitSha: 'c'.repeat(40) }));
+    expect(f.worktreeManager.rebaseOntoBase).not.toHaveBeenCalled();
+    expect(f.worktreeManager.pushBranch).toHaveBeenCalledWith(
+      f.directory,
+      'branch',
+      expect.objectContaining({
+        expectedRemoteCommitSha: 'a'.repeat(40),
+      }),
+    );
+    expect(f.provider.mergePr).not.toHaveBeenCalled();
+    expect(f.fix().status).toBe('complete');
+    expect(f.pod().status).toBe('merge_pending');
+  });
+
   it('skips delivery for an already completed parent but retains the original fix completion path', async () => {
     const f = await fixture();
     const fix = f.insertFix();

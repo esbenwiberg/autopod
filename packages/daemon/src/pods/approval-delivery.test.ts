@@ -1,3 +1,4 @@
+import { AutopodError } from '@autopod/shared';
 import { describe, expect, it, vi } from 'vitest';
 import { createDeliveryFixture, pendingStatus } from '../test-utils/delivery-helpers.js';
 import { createFailingValidationResult } from '../test-utils/mock-helpers.js';
@@ -34,6 +35,112 @@ describe('approval delivery stages', () => {
     expect(f.provider.mergePr).not.toHaveBeenCalled();
     expect(f.worktreeManager.pushBranch).not.toHaveBeenCalled();
   });
+  it.each([
+    'branch',
+    'pr',
+  ] as const)('delivers %s only after separate human approval of the waived source', async (output) => {
+    const f = createDeliveryFixture();
+    const result = output === 'branch' ? null : createFailingValidationResult('prepare');
+    const actor = { type: 'human', userId: 'owner' } as const;
+    const reason = 'I will run checks independently.';
+    f.podRepo.update('prepare', {
+      status: 'failed',
+      lastValidationResult: result,
+      options: { ...f.pod().options, output },
+    });
+    await f.controls().forceApprove('prepare', reason, actor);
+    expect(f.pod()).toMatchObject({
+      status: 'validated',
+      lastValidationResult: result,
+      validationWaiver: {
+        actor,
+        reason,
+        manualDelivery: { kind: 'override', commitSha: 'a'.repeat(40) },
+      },
+    });
+    expect(f.provider.createPr).not.toHaveBeenCalled();
+    expect(f.worktreeManager.pushBranch).not.toHaveBeenCalled();
+    await expect(
+      f.workflow().approveSession('prepare', { automation: true }),
+    ).rejects.toMatchObject({
+      code: 'CHECKED_DELIVERY_REQUIRED',
+    });
+    f.provider.getPrStatus.mockResolvedValue(
+      pendingStatus({
+        headSha: 'a'.repeat(40),
+        mergeBlocked: true,
+        sourceTarget: {
+          repository: 'https://github.com/org/repo',
+          branch: f.pod().branch,
+          baseBranch: 'main',
+        },
+      }),
+    );
+    const captured = {
+      ...f.mainCaptured,
+      prManagerFactory: output === 'pr' ? () => f.provider : undefined,
+    };
+    const workflow = createApprovalWorkflow({
+      ...captured,
+      ...createApprovalDeliveryPreparation(captured),
+      ...createApprovalDeliveryExecution(captured),
+    });
+    await workflow.approveSession('prepare', { actor, reason });
+    expect(f.mainCaptured.runPushCheckpointScan).toHaveBeenCalledOnce();
+    expect(f.worktreeManager.pushBranch).toHaveBeenCalledOnce();
+    expect(f.pod().lastValidationResult).toEqual(result);
+    expect(f.pod().status).toBe(output === 'pr' ? 'merge_pending' : 'complete');
+    expect(f.provider.mergePr).not.toHaveBeenCalled();
+    if (output === 'pr')
+      expect(f.provider.createPr).toHaveBeenCalledWith(
+        expect.objectContaining({
+          validationResult: result,
+          validationWaiver: expect.objectContaining({ reason }),
+        }),
+      );
+  });
+
+  it('refuses to publish if the exact saved commit changes after an override', async () => {
+    const f = createDeliveryFixture();
+    const actor = { type: 'human', userId: 'owner' } as const;
+    const reason = 'I will validate the exact commit later.';
+    f.podRepo.update('prepare', {
+      status: 'failed',
+      lastValidationResult: null,
+      options: { ...f.pod().options, output: 'branch' },
+    });
+    await f.controls().forceApprove('prepare', reason, actor);
+    const inspect = f.worktreeManager.inspectSourceAdoption;
+    if (!inspect) throw new Error('Exact source inspection is not configured in the fixture');
+    vi.mocked(inspect).mockResolvedValueOnce({
+      branch: f.pod().branch,
+      commitSha: 'c'.repeat(40),
+      treeSha: 'b'.repeat(40),
+      worktreeClean: true,
+    });
+    await expect(f.workflow().approveSession('prepare', { actor, reason })).rejects.toThrow();
+    expect(f.worktreeManager.pushBranch).not.toHaveBeenCalled();
+    expect(f.pod().status).toBe('validated');
+    expect(f.pod().lastValidationResult).toBeNull();
+  });
+
+  it('does not waive a blocking publication security scan', async () => {
+    const f = createDeliveryFixture();
+    const actor = { type: 'human', userId: 'owner' } as const;
+    const reason = 'I will run checks independently.';
+    f.podRepo.update('prepare', { status: 'failed', lastValidationResult: null });
+    await f.controls().forceApprove('prepare', reason, actor);
+    f.mainCaptured.runPushCheckpointScan.mockRejectedValueOnce(
+      new AutopodError('Publication scan blocked', 'SECURITY_SCAN_BLOCKED', 400),
+    );
+    await expect(f.workflow().approveSession('prepare', { actor, reason })).rejects.toMatchObject({
+      code: 'SECURITY_SCAN_BLOCKED',
+    });
+    expect(f.pod().status).toBe('validated');
+    expect(f.worktreeManager.pushBranch).not.toHaveBeenCalled();
+    expect(f.provider.mergePr).not.toHaveBeenCalled();
+  });
+
   it.each([
     'permitted',
     'default-provider',

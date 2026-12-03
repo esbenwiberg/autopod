@@ -1,13 +1,15 @@
 import type { OperatorActor, Pod, UpdateFromBaseResponse, ValidationResult } from '@autopod/shared';
 import { AutopodError } from '@autopod/shared';
 import { applyOverrides } from '../validation/override-applicator.js';
-import {
-  assertValidationBypassAllowed,
-  requiresCheckedDelivery,
-} from './checked-delivery-policy.js';
+import { requiresCheckedDelivery } from './checked-delivery-policy.js';
 import { assertNoInfrastructureBlocker } from './escalation-coordinator.js';
 import { assertNoArtifactCheckBypass, checkedArtifactTask } from './external-check-policy.js';
 import { assertCodingNotHeld } from './implementation-hold.js';
+import {
+  assertHumanValidationDecision,
+  finishManualValidationSkip,
+  manualSkipActor,
+} from './manual-validation-delivery.js';
 import type { PodManager } from './pod-manager-contracts.js';
 import { captureValidationOwnership } from './validation-ownership.js';
 import {
@@ -123,7 +125,10 @@ export function createValidationWorkflowControls(
     startFollowUpValidation();
   }
 
-  function applySkipValidationDecision(pod: Pod, result: ValidationResult): Pod | null {
+  function applySkipValidationDecision(
+    pod: Pod,
+    result: ValidationResult,
+  ): Pod | null | Promise<Pod | null> {
     // Older launches may already have the flag. Do not use it to replace a
     // failed result or divert a genuine pass from checked delivery.
     if (!pod.skipValidation || podRepo.completionJournal?.hasImplementationHold(pod.id))
@@ -132,7 +137,22 @@ export function createValidationWorkflowControls(
     assertValidationExecutionSettled({ ...pod, lastValidationResult: result });
     assertValidationMutationSettled(podRepo, pod.id);
 
-    if (requiresCheckedDelivery(pod) || checkedArtifactTask(pod)) return null;
+    if (requiresCheckedDelivery(pod)) {
+      if (!manualSkipActor(pod)) return null;
+      if (result.overall === 'pass') {
+        podRepo.update(pod.id, { skipValidation: false, skipValidationActor: null });
+        return null;
+      }
+      return finishManualValidationSkip({
+        pod,
+        podRepo,
+        profile: executionForPod(pod),
+        worktreeManager,
+        transition,
+        emitActivityStatus,
+      });
+    }
+    if (checkedArtifactTask(pod)) return null;
 
     const skipActor = pod.skipValidationActor ?? {
       type: 'automation' as const,
@@ -179,7 +199,15 @@ export function createValidationWorkflowControls(
         (podRepo.hasUnansweredDecision?.(expectedPod.id) ??
           Boolean(podRepo.getOrThrow(expectedPod.id).pendingEscalation)),
     });
-    ownership.assertCurrent();
+    const current = ownership.assertCurrent();
+    if (current.validationWaiver?.manualDelivery) {
+      podRepo.update(expectedPod.id, {
+        validationWaiver: null,
+        ...(current.lastCorrectionMessage?.startsWith('[FORCE APPROVED]') && {
+          lastCorrectionMessage: null,
+        }),
+      });
+    }
     validationAbortControllers.set(expectedPod.id, validationController);
     claimed = true;
     return ownership;
@@ -417,9 +445,27 @@ export function createValidationWorkflowControls(
     if (skip) {
       assertNoInfrastructureBlocker(podRepo, podId);
       assertCodingNotHeld(podRepo, podId);
-      assertValidationMutationSettled(podRepo, podId);
       assertNoArtifactCheckBypass(pod);
-      assertValidationBypassAllowed(pod);
+      if (requiresCheckedDelivery(pod)) {
+        assertHumanValidationDecision(actor);
+        if (pod.options.agentMode !== 'auto' || !['running', 'validating'].includes(pod.status))
+          throw new AutopodError(
+            'Skip can be requested while the task is running or checking. Use Override validation after a failure.',
+            'INVALID_STATE',
+            409,
+          );
+        // Request only. An in-flight operation is not interrupted or treated as settled.
+        podRepo.update(podId, {
+          skipValidation: true,
+          skipValidationActor: { ...actor, manualSkipGeneration: pod.lifecycleGeneration },
+        });
+        emitActivityStatus(
+          podId,
+          'Skip requested — waiting for active work to settle. Delivery still requires human approval of saved source.',
+        );
+        return;
+      }
+      assertValidationMutationSettled(podRepo, podId);
     }
     podRepo.update(podId, {
       skipValidation: skip,
