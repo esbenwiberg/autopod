@@ -26,8 +26,12 @@ the base's Debian or Ubuntu release codename and follows PGDG's current PG17
 package updates. Record the base digest, OS codename, installed PG17 version,
 and candidate image identity with the result.
 
-The smoke runs as the image's worker user. It renders a page with the inherited
-Chromium and initializes a private temporary PostgreSQL 17 cluster. It checks TCP
+The smoke runs as the image's worker user with the standard
+`/usr/local/bin:/usr/bin:/bin` search path. It verifies `initdb`, `pg_ctl`,
+`postgres` and `psql` resolve to the PostgreSQL 17 executables via
+`/usr/local/bin`, even when a sandbox login shell resets an image's `PATH`.
+It renders a page with the inherited Chromium and initializes a private temporary
+PostgreSQL 17 cluster. It checks TCP
 on loopback, disabled Unix sockets, a working `pgcrypto` digest, and explicit
 shutdown. The isolated network keeps the smoke's loopback trust authentication
 local to that container.
@@ -45,5 +49,7 @@ bash scripts/verify-sentry-settings-case.sh --native
 
 Capture the candidate digest, Signal SHA, and harness result showing real PG17
 migrations and privilege assertions, hosted Chromium, the app restart, and
-same-case replay with no duplicate. Hosted acceptance remains pending until
-that exact lane passes.
+same-case replay with no duplicate. The first pilot passed this suite only
+with an explicit PostgreSQL `PATH` prefix. To qualify a corrected image as
+drop-in, use the unmodified command above with the worker's normal inherited
+`PATH`; a pass with the prefix does not qualify the default invocation.
