@@ -39,6 +39,7 @@ function classify(
   claims: RuntimeClaim[],
   unsettled: boolean,
   stale: boolean,
+  requireUnambiguousForeign: boolean,
 ): RuntimeInventoryResource {
   const reasons = new Set<RuntimeInventoryReason>();
   const listed = listings[0];
@@ -51,6 +52,9 @@ function classify(
   const owners = new Set(podClaims.map(({ podId }) => podId));
   const ownerConflict =
     owners.size > 1 ||
+    (requireUnambiguousForeign &&
+      observed?.ownerHint === 'foreign' &&
+      (observed.podIdHint !== null || observed.managedExecution)) ||
     (listed &&
       found &&
       (listed.podIdHint !== found.podIdHint ||
@@ -112,7 +116,7 @@ export function createRuntimeInventory(options: {
   const now = options.now ?? Date.now;
   let inFlight: Promise<RuntimeInventoryReportV1> | undefined;
 
-  async function collect(): Promise<RuntimeInventoryReportV1> {
+  async function collect(recheckDiscovery = false): Promise<RuntimeInventoryReportV1> {
     const started = now();
     const configured = options.azure;
     const unsupported = coverage('unsupported', null, 'not-configured');
@@ -180,9 +184,13 @@ export function createRuntimeInventory(options: {
 
     const listings = new Map<string, RuntimeInventoryObservation[]>();
     const discoveryAt = iso(now());
+    let firstDiscovery: string | undefined;
+    const fingerprint = (rows: RuntimeInventoryObservation[]) =>
+      JSON.stringify(rows.map((row) => JSON.stringify(row)).sort());
     try {
       const found = await collector.discover(signal);
       signal.throwIfAborted();
+      if (recheckDiscovery) firstDiscovery = fingerprint(found);
       const issues = new Set<RuntimeInventoryReason>();
       if (found.length > discoveryLimit) issues.add('read-limit');
       for (const item of found.slice(0, discoveryLimit)) {
@@ -207,11 +215,15 @@ export function createRuntimeInventory(options: {
     const samples = new Map<string, ExactSample>();
     const exactIssues = new Set<RuntimeInventoryReason>();
     // Prioritize current claims over historical allocations when the budget is exhausted.
-    const ids = [...claims.keys()].sort(
-      (a, b) =>
-        Number(claims.get(b)?.some((c) => c.kind === 'current')) -
-          Number(claims.get(a)?.some((c) => c.kind === 'current')) || a.localeCompare(b),
-    );
+    const ids = [...new Set([...claims.keys(), ...(recheckDiscovery ? listings.keys() : [])])]
+      .filter((id) => !recheckDiscovery || exactId.test(id))
+      .sort(
+        (a, b) =>
+          Number(claims.get(b)?.some((c) => c.kind === 'current')) -
+            Number(claims.get(a)?.some((c) => c.kind === 'current')) || a.localeCompare(b),
+      );
+    if (recheckDiscovery && [...listings.keys()].some((id) => !exactId.test(id)))
+      exactIssues.add('invalid-identity');
     const exactAt = iso(now());
     if (ids.length > exactLimit) exactIssues.add('read-limit');
     for (
@@ -241,6 +253,16 @@ export function createRuntimeInventory(options: {
       ? coverage(exactStatus, exactStatus === 'unavailable' ? null : exactAt, ...exactIssues)
       : coverage('unavailable', null, 'incomplete-coverage');
 
+    if (recheckDiscovery && firstDiscovery !== undefined) {
+      try {
+        const final = await collector.discover(signal);
+        signal.throwIfAborted();
+        if (fingerprint(final) !== firstDiscovery)
+          sources.discovery = coverage('partial', discoveryAt, 'conflicting-evidence');
+      } catch {
+        sources.discovery = coverage('unavailable', null, 'read-failed');
+      }
+    }
     checkMutations();
     if (rows) {
       try {
@@ -272,6 +294,7 @@ export function createRuntimeInventory(options: {
         refs,
         unsettled.has(id) || refs.some((ref) => ref.unsettled),
         stale,
+        recheckDiscovery,
       );
       if (refs.length && !sample) {
         resource.state = 'unknown';
@@ -326,10 +349,12 @@ export function createRuntimeInventory(options: {
     return report;
   }
 
-  return () => {
+  const report = () => {
     inFlight ??= collectReport().finally(() => {
       inFlight = undefined;
     });
     return inFlight;
   };
+  // The same bounded provider reads, without the public single-flight report.
+  return Object.assign(report, { observeAzure: async () => (await collect(true)).azure });
 }

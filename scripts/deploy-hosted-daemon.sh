@@ -31,6 +31,8 @@
 #                        newest releases other than current and previous-live, which are
 #                        always kept. Total retained = N + current + previous-live (up to N+2).
 #   --stage-only         Build and prewarm without activation, restart or release pruning.
+#   --restart-inventory-shadow   Compare fresh execution evidence while using the legacy gate.
+#   --restart-inventory-gate     Require fresh execution evidence (no force or rollback).
 #   --verify-release     Require exact clean build identity before releasing maintenance.
 #                        A failed post-swap check retains the existing expiring drain.
 #   --verify-string STR  Extra gate: find literal STR on one built output line
@@ -73,6 +75,7 @@ CODEX_CLI_NPM_PACKAGE="${CODEX_CLI_NPM_PACKAGE:-@openai/codex}"
 TARGET_REF=""
 ASSUME_YES=0
 FORCE=0
+RESTART_INVENTORY_MODE=legacy
 FORCED_HOLDS=
 FULL=0
 # Additional releases kept beyond the always-protected current and previous-live.
@@ -93,6 +96,8 @@ while [ $# -gt 0 ]; do
     --target) TARGET_REF="${2:-}"; shift 2;;
     --yes|-y) ASSUME_YES=1; shift;;
     --force) FORCE=1; shift;;
+    --restart-inventory-shadow) RESTART_INVENTORY_MODE=shadow; shift;;
+    --restart-inventory-gate) RESTART_INVENTORY_MODE=fresh; shift;;
     --force-only) FORCED_HOLDS="${2:-}"; [ -n "$FORCED_HOLDS" ] || die '--force-only requires pod IDs'; shift 2;;
     --full) FULL=1; shift;;
     --keep) KEEP="${2:-}"; shift 2;;
@@ -105,6 +110,11 @@ while [ $# -gt 0 ]; do
     *) die "unknown arg: $1";;
   esac
 done
+
+if [ "$RESTART_INVENTORY_MODE" = fresh ]; then
+  [[ "$FORCE" = 0 && -z "$ROLLBACK_SHA" ]] ||
+    die '--restart-inventory-gate is incompatible with force and rollback'
+fi
 
 command -v az >/dev/null || die "az CLI not found"
 az account show >/dev/null 2>&1 || die "az not logged in — run: az login"
@@ -244,16 +254,21 @@ api_active_count() {
 # Stream the checked-out helper over Run Command. The Azure exception also
 # needs the private read-only observer from the running daemon.
 restart_safety_command() {
-  local review_ids="$1" drain="$2" phase="$3"
+  local review_ids="$1" drain="$2" phase="$3" mode="${4:-$RESTART_INVENTORY_MODE}"
   printf '%s\n' "
 restart_safety() {
   gate_pid=\$(systemctl show $SERVICE --property=MainPID --value) || return 1
-  gate_result=\$(timeout 30s sudo -n -u $SERVICE_USER -H -- python3 -I -B - \"\$gate_pid\" /data/autopod/autopod.db /var/run/docker.sock '$review_ids' '$drain' '$phase' '$FORCED_HOLDS' <<'PY_RESTART_SAFETY'
+  gate_result=\$(timeout 45s sudo -n -u $SERVICE_USER -H -- python3 -I -B - \"\$gate_pid\" /data/autopod/autopod.db /var/run/docker.sock '$review_ids' '$drain' '$phase' '$FORCED_HOLDS' '$mode' <<'PY_RESTART_SAFETY'
 $RESTART_SAFETY_SOURCE
 PY_RESTART_SAFETY
   ) || return 1
   [ \"\$(systemctl show $SERVICE --property=MainPID --value)\" = \"\$gate_pid\" ] || return 1
   case \"\$gate_result\" in
+    RESTART_COMPARISON_ONLY=1)
+      [ '$mode' = compare ] || return 1
+      printf '%s\\n' \"\$gate_result\"
+      return
+      ;;
     RESTART_SAFETY=*) gate_count=\${gate_result#RESTART_SAFETY=} ;;
     *) return 1 ;;
   esac
@@ -266,15 +281,19 @@ vm_db_active_count() {
   local raw
   if raw="$(remote "
 set -eu
-$(restart_safety_command "$1" "$DRAIN_EXPIRY" "$GATE_PHASE")
+$(restart_safety_command "$1" "$DRAIN_EXPIRY" "$GATE_PHASE" "${2:-$RESTART_INVENTORY_MODE}")
 restart_safety
 ")"; then
+    if [ "${2:-}" = compare ] && printf '%s\n' "$raw" | grep -qxF RESTART_COMPARISON_ONLY=1; then
+      printf '%s\n' "$raw" | awk '/^Fresh restart comparison: /' >&2
+      return
+    fi
     local count
     count="$(printf '%s\n' "$raw" | awk '
         /^RESTART_SAFETY=[0-9]+$/ { n++; sub(/^RESTART_SAFETY=/, ""); count=$0 }
         END { if (n == 1) print count; else print "?" }')"
     if [ "$count" != '?' ]; then
-      printf '%s\n' "$raw" | awk '/^Restart blocker: |^Azure qualification /' >&2
+      printf '%s\n' "$raw" | awk '/^Restart blocker: |^Azure qualification |^Fresh restart comparison: /' >&2
       printf '%s\n' "$count"
       return
     fi
@@ -294,7 +313,15 @@ active_count() {
   else
     note "WARN: no token/daemon URL" >&2
   fi
-  if [[ "$count" =~ ^[0-9]+$ ]]; then
+  if [ "$RESTART_INVENTORY_MODE" = fresh ]; then
+    local review_ids=""
+    if [[ "$count" =~ ^review:[a-zA-Z0-9_,\-]+$ ]]; then review_ids="${count#review:}"; fi
+    vm_db_active_count "$review_ids"
+  elif [[ "$count" =~ ^[0-9]+$ ]]; then
+    if [ "$RESTART_INVENTORY_MODE" = shadow ] &&
+       { [ -z "$FORCED_HOLDS" ] || [ "$count" = 0 ]; }; then
+      vm_db_active_count "" compare >/dev/null
+    fi
     if [ -n "$FORCED_HOLDS" ] && [ "$count" != 0 ]; then vm_db_active_count ""; else echo "$count"; fi
   elif [[ "$count" =~ ^review:[a-zA-Z0-9_,\-]+$ ]]; then
     note "checking review-held pods against the live VM DB and configured execution backends" >&2
@@ -644,6 +671,12 @@ if [ \"\$(basename \"\$PREV\")\" != '$LIVE_SHA' ]; then
   exit 1
 fi
 FORCE=$FORCE
+if [ '$RESTART_INVENTORY_MODE' = fresh ] &&
+   ! grep -Fq 'AUTOPOD_HOSTED_RESTART_INVENTORY' $NEW/packages/daemon/dist/index.js; then
+  echo 'staged daemon does not support inventory restart fences'
+  echo FINAL_GATE_REFUSED
+  exit 1
+fi
 $(restart_safety_command "" "$DRAIN_EXPIRY" switch)
 if ! FINAL_RESULT=\$(restart_safety) || [ \"\$(readlink $CURRENT_LINK)\" != \"\$PREV\" ]; then
   echo 'Final restart safety or live release identity could not be verified'

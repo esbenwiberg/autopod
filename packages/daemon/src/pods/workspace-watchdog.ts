@@ -80,6 +80,7 @@ export function createWorkspaceWatchdog(
     ): { pod: Pod; state: 'owned' | 'reported' | 'retained' | 'superseded' } => {
       const pod = podRepo.getOrThrow(expected.id);
       if (
+        pod.operatorDisposal ||
         pod.status !== 'running' ||
         pod.options?.agentMode === 'interactive' ||
         pod.lifecycleGeneration !== expected.lifecycleGeneration ||
@@ -114,7 +115,7 @@ export function createWorkspaceWatchdog(
         const now = Date.now();
         for (const listed of running) {
           const pod = podRepo.getOrThrow(listed.id);
-          if (pod.status !== 'running') continue;
+          if (pod.operatorDisposal || pod.status !== 'running') continue;
           // Workspace (interactive) pods have no agent by design — the human
           // drives the container directly. They will never emit agent events,
           // so silence-based timeout cannot apply.

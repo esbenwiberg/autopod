@@ -1536,22 +1536,24 @@ const inventorySocket: unknown =
   !candidate && docker && 'socketPathCache' in docker.modem
     ? docker.modem.socketPathCache
     : undefined;
+const observeDockerInventory =
+  !candidate && docker
+    ? createDockerRuntimeInventory({
+        socketPath: typeof inventorySocket === 'string' ? inventorySocket : undefined,
+        engine: inventoryDockerEngine,
+        readClaims: (engine) => readDockerRuntimeClaims(db, engine),
+      })
+    : undefined;
+const runtimeInventory = createRuntimeInventory({
+  azure:
+    !candidate && inventoryScope && inventoryCollector
+      ? { scope: inventoryScope, collector: inventoryCollector }
+      : undefined,
+  readClaims: (scope) => readRuntimeClaims(db, scope),
+  docker: observeDockerInventory,
+});
 const app = await createServer({
-  runtimeInventory: createRuntimeInventory({
-    azure:
-      !candidate && inventoryScope && inventoryCollector
-        ? { scope: inventoryScope, collector: inventoryCollector }
-        : undefined,
-    readClaims: (scope) => readRuntimeClaims(db, scope),
-    docker:
-      !candidate && docker
-        ? createDockerRuntimeInventory({
-            socketPath: typeof inventorySocket === 'string' ? inventorySocket : undefined,
-            engine: inventoryDockerEngine,
-            readClaims: (engine) => readDockerRuntimeClaims(db, engine),
-          })
-        : undefined,
-  }),
+  runtimeInventory,
   namedRunners,
   parentManaged:
     parentManaged && savedPilot
@@ -1720,21 +1722,50 @@ try {
 }
 
 const hostedSandboxManager = sandboxContainerManager;
+const hostedAzureEnabled = process.env.AUTOPOD_HOSTED_RESTART_AZURE === '1';
+const observeHostedInventory =
+  process.env.AUTOPOD_HOSTED_RESTART_INVENTORY === '1' &&
+  observeDockerInventory &&
+  !managedRuntime &&
+  !savedPilot &&
+  !partition &&
+  !namedRunners &&
+  !separateRuntime &&
+  operatorSandboxManager === sandboxContainerManager
+    ? async () => {
+        const [azure, docker] = await Promise.all([
+          runtimeInventory.observeAzure(),
+          observeDockerInventory(),
+        ]);
+        return {
+          azure: hostedSandboxManager ? azure : null,
+          azureScope: inventoryScope ?? null,
+          docker,
+          dockerEngine: inventoryDockerEngine,
+          dockerSocket: inventorySocket,
+        };
+      }
+    : undefined;
 const hostedRestartObserver =
   !candidate &&
-  hostedSandboxManager &&
   process.platform === 'linux' &&
-  process.env.AUTOPOD_HOSTED_RESTART_AZURE === '1'
+  ((hostedAzureEnabled && hostedSandboxManager) || observeHostedInventory)
     ? await import('./pods/hosted-restart-observer.js')
         .then(({ startHostedRestartObserver }) =>
-          startHostedRestartObserver(DB_PATH, db, hostedSandboxManager, (id) => {
-            podRepo.assertFailureCloseoutSettled(id);
-            podRepo.validationExecutions?.assertTaskSettled(id);
-            return podManager.isHostedRestartIdle(id);
-          }),
+          startHostedRestartObserver(
+            DB_PATH,
+            db,
+            hostedAzureEnabled ? hostedSandboxManager : undefined,
+            (id) => {
+              podRepo.assertFailureCloseoutSettled(id);
+              podRepo.validationExecutions?.assertTaskSettled(id);
+              return podManager.isHostedRestartIdle(id);
+            },
+            observeHostedInventory,
+          ),
         )
         .catch(() => {
-          logger.warn('Hosted Azure restart observer unavailable');
+          logger.warn('Hosted restart observer unavailable');
           return undefined;
         })
     : undefined;

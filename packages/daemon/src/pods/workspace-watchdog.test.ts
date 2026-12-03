@@ -18,6 +18,14 @@ function silent(f: ReturnType<typeof createWorkspaceFixture>) {
   const old = new Date(Date.now() - 60000).toISOString();
   f.podRepo.update('prepare', { lastAgentEventAt: old, lastHeartbeatAt: old, startedAt: old });
 }
+function fenceDisposal(f: ReturnType<typeof createWorkspaceFixture>) {
+  f.db
+    .prepare(`INSERT INTO operator_disposal_intents
+    (pod_id,request_key,generation,request,actor,subject,accepted_at)
+    VALUES ('prepare','kill',1,'{"intent":"kill"}','{"type":"human","userId":"fixture"}',
+      '{"execution_target":"local"}','now')`)
+    .run();
+}
 function beginWorker(f: ReturnType<typeof createWorkspaceFixture>, owned = false) {
   f.podRepo.completionJournal?.begin(f.pod());
   const pod = f.pod();
@@ -54,6 +62,23 @@ function watchNotices(f: ReturnType<typeof createWorkspaceFixture>) {
 }
 
 describe('workspace watchdog and wake ownership', () => {
+  it('leaves a disposal-fenced stale running label and its resources alone', async () => {
+    vi.useFakeTimers();
+    const f = createWorkspaceFixture();
+    silent(f);
+    fenceDisposal(f);
+    try {
+      f.watchdog.startStuckPodWatchdog.call(f.calls, { intervalMs: 10, thresholdMs: 100 });
+      await vi.advanceTimersByTimeAsync(30);
+      expect(f.pod()).toMatchObject({ status: 'running', completedAt: null });
+      expect(f.cm.stop).not.toHaveBeenCalled();
+      expect(f.common.stopSandboxPreviewProxy).not.toHaveBeenCalled();
+    } finally {
+      f.watchdog.stopStuckPodWatchdog();
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps rework and recovery state intact while reporting an ownership hold once', async () => {
     vi.useFakeTimers();
     const f = createWorkspaceFixture();
@@ -289,6 +314,8 @@ describe('workspace watchdog and wake ownership', () => {
     { stage: 'preview', change: 'generation' },
     { stage: 'stop', change: 'generation' },
     { stage: 'preview', change: 'heartbeat' },
+    { stage: 'preview', change: 'disposal' },
+    { stage: 'stop', change: 'disposal' },
   ] as const)('retains fresh ownership/activity after watchdog %j', async ({ stage, change }) => {
     vi.useFakeTimers();
     const f = createWorkspaceFixture();
@@ -308,6 +335,8 @@ describe('workspace watchdog and wake ownership', () => {
       if (change === 'generation') {
         f.podRepo.incrementLifecycleGeneration('prepare');
         f.podRepo.update('prepare', { containerId: 'replacement-container' });
+      } else if (change === 'disposal') {
+        fenceDisposal(f);
       } else f.podRepo.update('prepare', { lastHeartbeatAt: new Date().toISOString() });
       const current = f.pod();
       gate.resolve();
