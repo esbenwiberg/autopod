@@ -1,0 +1,153 @@
+{
+  "version": 1,
+  "generatedAt": "2026-01-01T00:00:00.000Z",
+  "expiresAt": "2026-01-01T00:00:10.000Z",
+  "azure": {
+    "scopeId": null,
+    "sources": {
+      "ledger": {
+        "status": "unsupported",
+        "observedAt": null,
+        "reasons": ["not-configured"]
+      },
+      "discovery": {
+        "status": "unsupported",
+        "observedAt": null,
+        "reasons": ["not-configured"]
+      },
+      "exact": {
+        "status": "unsupported",
+        "observedAt": null,
+        "reasons": ["not-configured"]
+      }
+    },
+    "resources": []
+  },
+  "docker": {
+    "status": "partial",
+    "observedAt": "2026-01-01T00:00:00.000Z",
+    "reasons": ["ownership-unverified"],
+    "scopeId": "801ef19647e162b2a1d93721a35d0f91d5985a1b7cea691ebe187292fc396f14",
+    "sources": {
+      "ledger": {
+        "status": "complete",
+        "observedAt": "2026-01-01T00:00:00.000Z",
+        "reasons": []
+      },
+      "discovery": {
+        "status": "complete",
+        "observedAt": "2026-01-01T00:00:00.000Z",
+        "reasons": []
+      },
+      "exact": {
+        "status": "partial",
+        "observedAt": "2026-01-01T00:00:00.000Z",
+        "reasons": ["ownership-unverified"]
+      }
+    },
+    "resources": [
+      {
+        "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "podClaims": [
+          {
+            "podId": "fixture-current",
+            "kind": "historical"
+          },
+          {
+            "podId": "fixture-current",
+            "kind": "current"
+          }
+        ],
+        "ownership": "verified-autopod",
+        "state": "stopped",
+        "discovery": {
+          "state": "stopped"
+        },
+        "exact": {
+          "state": "stopped",
+          "observedAt": "2026-01-01T00:00:00.000Z"
+        },
+        "reasons": []
+      },
+      {
+        "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "podClaims": [
+          {
+            "podId": "fixture-predecessor",
+            "kind": "historical"
+          },
+          {
+            "podId": "fixture-predecessor",
+            "kind": "current"
+          }
+        ],
+        "ownership": "verified-autopod",
+        "state": "stopped",
+        "discovery": {
+          "state": "stopped"
+        },
+        "exact": {
+          "state": "stopped",
+          "observedAt": "2026-01-01T00:00:00.000Z"
+        },
+        "reasons": []
+      },
+      {
+        "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "podClaims": [
+          {
+            "podId": "fixture-current",
+            "kind": "historical"
+          }
+        ],
+        "ownership": "verified-autopod",
+        "state": "stopped",
+        "discovery": {
+          "state": "stopped"
+        },
+        "exact": {
+          "state": "stopped",
+          "observedAt": "2026-01-01T00:00:00.000Z"
+        },
+        "reasons": []
+      },
+      {
+        "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "podClaims": [],
+        "ownership": "potential-autopod",
+        "state": "running",
+        "discovery": {
+          "state": "running"
+        },
+        "exact": {
+          "state": "running",
+          "observedAt": "2026-01-01T00:00:00.000Z"
+        },
+        "reasons": ["ownership-unverified"]
+      },
+      {
+        "id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "podClaims": [],
+        "ownership": "foreign",
+        "state": "running",
+        "discovery": {
+          "state": "running"
+        },
+        "exact": {
+          "state": "running",
+          "observedAt": "2026-01-01T00:00:00.000Z"
+        },
+        "reasons": []
+      }
+    ]
+  },
+  "restart": {
+    "status": "blocked",
+    "reasons": [
+      "unsupported-topology",
+      "restart-fences-unverified",
+      "incomplete-coverage",
+      "execution-active"
+    ]
+  }
+}

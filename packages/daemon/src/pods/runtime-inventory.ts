@@ -105,6 +105,7 @@ function classify(
 
 export function createRuntimeInventory(options: {
   azure?: { scope: string; collector: RuntimeInventoryCollectorV1<AbortSignal> };
+  docker?: () => Promise<RuntimeInventoryReportV1['docker']>;
   readClaims(scope: string): RuntimeClaim[];
   now?: () => number;
 }) {
@@ -303,8 +304,30 @@ export function createRuntimeInventory(options: {
   }
 
   // Bound aggregate provider load across concurrently polling operator clients.
+  async function collectReport() {
+    if (!options.docker) return collect();
+    const [report, docker] = await Promise.all([collect(), options.docker()]);
+    report.docker = docker;
+    report.generatedAt = iso(now());
+    const reasons = new Set(report.restart.reasons);
+    if (docker.status !== 'complete') reasons.add('incomplete-coverage');
+    for (const row of docker.resources ?? []) {
+      if (row.ownership === 'foreign') continue;
+      if (row.state === 'running' || row.state === 'starting') reasons.add('execution-active');
+      if (row.state === 'unknown' || row.state === 'deleting') reasons.add('state-unverified');
+    }
+    if (
+      reasons.has('incomplete-coverage') ||
+      reasons.has('execution-active') ||
+      reasons.has('state-unverified')
+    )
+      report.restart.status = 'blocked';
+    report.restart.reasons = [...reasons];
+    return report;
+  }
+
   return () => {
-    inFlight ??= collect().finally(() => {
+    inFlight ??= collectReport().finally(() => {
       inFlight = undefined;
     });
     return inFlight;

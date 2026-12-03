@@ -25,6 +25,9 @@ export type RuntimeInventoryReason =
   | 'mutation-in-flight'
   | 'execution-active'
   | 'incomplete-coverage'
+  | 'docker-engine-unverified'
+  | 'docker-engine-changed'
+  | 'docker-observation-changed'
   | 'restart-fences-unverified';
 
 export interface RuntimeInventoryCoverage {
@@ -56,7 +59,7 @@ export interface RuntimeInventoryReportV1 {
     };
     resources: RuntimeInventoryResource[];
   };
-  docker: RuntimeInventoryCoverage;
+  docker: RuntimeInventoryCoverage & Partial<RuntimeInventoryReportV1['azure']>;
   restart: {
     status: 'blocked' | 'unsupported';
     reasons: RuntimeInventoryReason[];
