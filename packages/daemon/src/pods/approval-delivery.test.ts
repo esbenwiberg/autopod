@@ -46,15 +46,18 @@ describe('approval delivery stages', () => {
     f.podRepo.update('prepare', {
       status: 'failed',
       lastValidationResult: result,
+      failureReason: 'Runner failed before checks completed.',
       options: { ...f.pod().options, output },
     });
     await f.controls().forceApprove('prepare', reason, actor);
     expect(f.pod()).toMatchObject({
       status: 'validated',
+      failureReason: null,
       lastValidationResult: result,
       validationWaiver: {
         actor,
         reason,
+        previousBlocker: 'Runner failed before checks completed.',
         manualDelivery: { kind: 'override', commitSha: 'a'.repeat(40) },
       },
     });

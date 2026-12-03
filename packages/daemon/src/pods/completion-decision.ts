@@ -8,6 +8,7 @@ import {
 import type { CompletionSourcePreparation } from './completion-source.js';
 import { manualSkipActor } from './manual-validation-delivery.js';
 import type { PodRepository, PodUpdates } from './pod-repository.js';
+import { captureValidationOwnership, ValidationSupersededError } from './validation-ownership.js';
 
 interface CompletionDecisionDependencies {
   podRepo: Pick<PodRepository, 'getOrThrow' | 'completionJournal'>;
@@ -142,9 +143,26 @@ export function createCompletionDecision(deps: CompletionDecisionDependencies): 
     }
 
     if (checkedDelivery && manualSkipActor(refreshed) && deps.finishManualSkip) {
-      const checking = transition(refreshed, 'validating');
-      if (await deps.finishManualSkip(checking)) return;
-      if (podRepo.getOrThrow(podId).status !== 'validating') return;
+      const ownership = captureValidationOwnership(refreshed, {
+        readCurrent: () => podRepo.getOrThrow(podId),
+        isCurrentInvocation: () => true,
+        hasPendingDecision: () => false,
+      });
+      transition(refreshed, 'validating');
+      try {
+        if (await deps.finishManualSkip(ownership.assertCurrent())) return;
+        const current = ownership.assertCurrent();
+        if (validationDisabled && !forceSandboxValidation) {
+          transition(current, 'review_required', { failureReason: checkedDeliveryRequiredMessage });
+          emitActivityStatus(podId, checkedDeliveryRequiredMessage);
+          return;
+        }
+      } catch (error) {
+        if (error instanceof ValidationSupersededError) return;
+        throw error;
+      }
+      await triggerValidation(podId);
+      return;
     }
 
     if (checkedDelivery && validationDisabled && !forceSandboxValidation) {

@@ -430,6 +430,7 @@ public struct ValidationWaiverResponse: Codable, Sendable {
   }
 
   public let manualDelivery: ManualDelivery?
+  public let previousBlocker: String?
   public let waivedAt: String
   public let waivedBy: String
   public let reason: String

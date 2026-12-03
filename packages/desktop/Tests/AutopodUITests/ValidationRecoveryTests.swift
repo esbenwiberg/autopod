@@ -173,6 +173,28 @@ func validationRecoveryLayoutAndOwnedRendering(width: Double) async throws {
   #expect(harness.requests.isEmpty)
 }
 
+@MainActor @Test func overriddenBlockerRemainsInItsOwnSheet() async throws {
+  let harness = RecoveryHarness()
+  let diagnostic = "Runner has no space left to preserve reports."
+  let pod = Pod(id: "overridden", status: .validated, hasWorktree: true, branch: "feat/recovery",
+    profileName: "fixture", model: "fixture", startedAt: Date(), validationWaiver: ValidationWaiver(waivedAt: Date(), waivedBy: "Operator", reason: "Investigate separately",
+      attempt: nil, failedPhases: [], failedFactIds: [], manualDeliveryKind: "override",
+      manualDeliveryCommit: String(repeating: "a", count: 40), previousBlocker: diagnostic))
+  let host = LaunchComposerHost(ValidationTab(pod: pod, actions: harness.actions), width: 650)
+  defer {
+    if let sheet = host.window.attachedSheet { host.window.endSheet(sheet) }
+    host.close()
+  }
+  try await host.wait { host.has("validation.previousBlocker") }
+  #expect(host.containsText("Validation overridden"))
+  #expect(!host.containsText(diagnostic))
+  try host.press("validation.previousBlocker")
+  try await host.wait {
+    guard let root = host.window.attachedSheet?.contentView else { return false }
+    return host.containsText(diagnostic, in: root)
+  }
+}
+
 @Test func manualValidationActionsAreCurrentAndSourceAware() {
   func presentation(_ status: PodStatus, current: Bool = true, skip: Bool = false,
                     compromised: Bool = false, pending: Bool = false) -> ValidationManualActionsPresentation {

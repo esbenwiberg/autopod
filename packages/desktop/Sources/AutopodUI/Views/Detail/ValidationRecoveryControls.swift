@@ -209,58 +209,42 @@ struct ValidationRecoveryControls: View {
   }
 
   private var detailsSheet: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      HStack {
-        Text("Validation recovery details").font(.headline)
-        Spacer()
-        Button("Done") { isShowingDetails = false }.keyboardShortcut(.defaultAction)
+    ValidationDiagnosticSheet(title: "Validation recovery details") {
+      if let blocker {
+        detail("Current blocker", blocker)
+          .accessibilityIdentifier("validation.blockerText")
+        if hasPastEvidence {
+          Text("Earlier check results are separate from this blocker.")
+            .foregroundStyle(.secondary)
+        }
       }
-      .padding(16)
-      Divider()
-      ScrollView {
-        VStack(alignment: .leading, spacing: 14) {
-          if let blocker {
-            detail("Current blocker", blocker)
-              .accessibilityIdentifier("validation.blockerText")
-            if hasPastEvidence {
-              Text("Earlier check results are separate from this blocker.")
-                .foregroundStyle(.secondary)
-            }
-          }
-          if let error = recoveryError { detail("Recovery error", error) }
-          if let message = controller.message { detail("Request status", message) }
-          detail("Recovery actions", "Fix validation asks a worker to repair failed checks. Retry checks runs checks without a coding worker. Existing retry permissions and limits still apply.")
-          if !controller.isPending, let state = controller.state {
-            if let reason = state.fixValidation.reason { detail("Fix validation", reason) }
-            if let reason = state.retryChecks.reason, reason != state.fixValidation.reason {
-              detail("Retry checks", reason)
-            }
-            if let command = controller.sourceRecoveryCommand {
-              detail("Inspect the recorded source", "An approval rewrite owns this source. Inspect its recorded candidate and checks first. Finalize retained work may stop work or verify an existing merge; it does not repair, push or merge the PR.")
-              Text(command).font(.system(.caption, design: .monospaced))
-                .accessibilityIdentifier("validation.rewriteInspection")
-            }
-            if let command = controller.reconciliationCommand {
-              detail("Verify execution termination", "Inspect the exact validation evidence and retain the original resource and reports. Inspection does not resume or delete anything. Budget and retry permission do not settle an unknown execution.")
-              Text(command).font(.system(.caption, design: .monospaced))
-            }
-            if state.fixValidation.code?.hasPrefix("TASK_RETRY") == true
-              || state.retryChecks.code?.hasPrefix("TASK_RETRY") == true
-              || state.lastError?.code == "RECOVERY_NOT_STARTED" {
-              DisclosureGroup("Review retry authorization") {
-                TaskRetryCard(podId: podId, status: status, actions: actions, stage: "worker")
-                TaskRetryCard(podId: podId, status: status, actions: actions)
-              }
-            }
+      if let error = recoveryError { detail("Recovery error", error) }
+      if let message = controller.message { detail("Request status", message) }
+      detail("Recovery actions", "Fix validation asks a worker to repair failed checks. Retry checks runs checks without a coding worker. Existing retry permissions and limits still apply.")
+      if !controller.isPending, let state = controller.state {
+        if let reason = state.fixValidation.reason { detail("Fix validation", reason) }
+        if let reason = state.retryChecks.reason, reason != state.fixValidation.reason {
+          detail("Retry checks", reason)
+        }
+        if let command = controller.sourceRecoveryCommand {
+          detail("Inspect the recorded source", "An approval rewrite owns this source. Inspect its recorded candidate and checks first. Finalize retained work may stop work or verify an existing merge; it does not repair, push or merge the PR.")
+          Text(command).font(.system(.caption, design: .monospaced))
+            .accessibilityIdentifier("validation.rewriteInspection")
+        }
+        if let command = controller.reconciliationCommand {
+          detail("Verify execution termination", "Inspect the exact validation evidence and retain the original resource and reports. Inspection does not resume or delete anything. Budget and retry permission do not settle an unknown execution.")
+          Text(command).font(.system(.caption, design: .monospaced))
+        }
+        if state.fixValidation.code?.hasPrefix("TASK_RETRY") == true
+          || state.retryChecks.code?.hasPrefix("TASK_RETRY") == true
+          || state.lastError?.code == "RECOVERY_NOT_STARTED" {
+          DisclosureGroup("Review retry authorization") {
+            TaskRetryCard(podId: podId, status: status, actions: actions, stage: "worker")
+            TaskRetryCard(podId: podId, status: status, actions: actions)
           }
         }
-        .font(.callout)
-        .textSelection(.enabled)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
       }
     }
-    .frame(minWidth: 450, idealWidth: 600, minHeight: 250, idealHeight: 400)
   }
 
   private func detail(_ title: String, _ text: String) -> some View {
@@ -268,5 +252,31 @@ struct ValidationRecoveryControls: View {
       Text(title).fontWeight(.semibold)
       Text(text).foregroundStyle(.secondary)
     }
+  }
+}
+
+struct ValidationDiagnosticSheet<Details: View>: View {
+  @Environment(\.dismiss) private var dismiss
+  let title: String
+  @ViewBuilder let details: Details
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      HStack {
+        Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+        Spacer()
+        Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+      }
+      .padding(16)
+      Divider()
+      ScrollView {
+        VStack(alignment: .leading, spacing: 14) { details }
+          .font(.callout)
+          .textSelection(.enabled)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(16)
+      }
+    }
+    .frame(minWidth: 450, idealWidth: 600, minHeight: 250, idealHeight: 400)
   }
 }

@@ -252,6 +252,8 @@ export interface ValidationWaiver {
   failedPhases: string[];
   /** Failed required fact IDs at waiver time. Empty when facts were not the failure. */
   failedFactIds: string[];
+  /** Original diagnostic when an override replaces the active blocker, not PR copy. */
+  previousBlocker?: string;
   /** Separate human delivery authority; never a passing check or a legacy waiver. */
   manualDelivery?: {
     kind: 'skip' | 'override';

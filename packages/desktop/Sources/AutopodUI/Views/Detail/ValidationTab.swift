@@ -335,6 +335,7 @@ public struct ValidationTab: View {
   @State private var isUpdatingFromBase = false
   @State private var updateFromBaseMessage: String?
   @State private var showForceApprovePopover = false
+  @State private var showPreviousBlocker = false
   @State private var forceApproveReason: String = ""
   @State private var factWaiverPopoverFactId: String? = nil
   @State private var factWaiverReason: String = ""
@@ -934,6 +935,7 @@ public struct ValidationTab: View {
       }
     }
     .task(id: pod.id) {
+      showPreviousBlocker = false
       await fetchValidationHistory()
     }
     .task(id: auditLookup) { [lookup = auditLookup] in
@@ -1356,6 +1358,19 @@ public struct ValidationTab: View {
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
+          if let previousBlocker = visibleValidationWaiver?.previousBlocker {
+            Button { showPreviousBlocker = true } label: {
+              Label("Original blocker", systemImage: "info.circle")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityIdentifier("validation.previousBlocker")
+            .sheet(isPresented: $showPreviousBlocker) {
+              ValidationDiagnosticSheet(title: "Original validation blocker") {
+                Text(previousBlocker).fixedSize(horizontal: false, vertical: true)
+              }
+            }
+          }
         }
         Spacer(minLength: 8)
       }

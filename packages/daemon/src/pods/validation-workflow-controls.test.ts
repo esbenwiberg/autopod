@@ -591,6 +591,36 @@ describe('validation workflow controls', () => {
     expect(f.dependent).not.toHaveBeenCalled();
   });
 
+  it('does not continue the original validation pipeline if source reload supersedes a pending skip', async () => {
+    const f = fixture();
+    const actor = { type: 'human', userId: 'operator' } as const;
+    const result = f.pod().lastValidationResult;
+    if (!result || !f.worktree.inspectSourceAdoption) throw new Error('Missing fixture evidence');
+    f.owner.setSkipValidation('controls', true, actor);
+    const original = f.pod();
+    vi.mocked(f.worktree.inspectSourceAdoption).mockImplementationOnce(async () => {
+      f.podRepo.update('controls', {
+        lifecycleGeneration: original.lifecycleGeneration + 1,
+        worktreePath: '/tmp/replacement-worker',
+      });
+      return {
+        branch: original.branch,
+        worktreeClean: true,
+        commitSha: 'a'.repeat(40),
+        treeSha: 'b'.repeat(40),
+      };
+    });
+    await expect(f.owner.applySkipValidationDecision(original, result)).rejects.toMatchObject({
+      code: 'STALE_VALIDATION_EXECUTION',
+    });
+    expect(f.pod()).toMatchObject({
+      status: 'validating',
+      worktreePath: '/tmp/replacement-worker',
+      validationWaiver: null,
+    });
+    expect(f.captured.transition).not.toHaveBeenCalled();
+  });
+
   it('records PR overrides without turning the cached failure into a pass', async () => {
     const f = fixture('review_required', true);
     const result = f.pod().lastValidationResult;

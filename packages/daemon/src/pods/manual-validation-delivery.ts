@@ -10,6 +10,7 @@ import { requiresCheckedDelivery } from './checked-delivery-policy.js';
 import type { PodRepository, PodUpdates } from './pod-repository.js';
 import { recoveryCheckHash } from './recovery-fork-checks.js';
 import { assertTaskExecutionTerminationVerified } from './task-execution-ledger.js';
+import { ValidationSupersededError } from './validation-ownership.js';
 import { assertValidationMutationSettled } from './validation-recovery-policy.js';
 import { publicSourceRepository } from './validation-source-evidence.js';
 
@@ -99,6 +100,7 @@ export async function prepareManualValidationWaiver(input: {
     assertManualValidationEligible(current, podRepo);
     if (
       current.status !== pod.status ||
+      current.failureReason !== pod.failureReason ||
       binding(current, profile) !== identity ||
       (kind === 'skip' &&
         configurationDigest(manualSkipActor(current)) !== configurationDigest(actor))
@@ -154,12 +156,14 @@ export async function prepareManualValidationWaiver(input: {
       ' Uses saved Git checkpoint only; uncaptured workspace files and reports are not included.';
   }
   assertCurrent();
+  const previousBlocker = pod.validationWaiver?.previousBlocker ?? pod.failureReason?.trim();
   return {
     skipValidation: false,
     skipValidationActor: null,
     failureReason: null,
     validationWaiver: {
       ...buildValidationWaiver(pod.lastValidationResult, reason + savedSource, actor),
+      ...(previousBlocker ? { previousBlocker } : {}),
       manualDelivery: {
         kind,
         binding: identity,
@@ -199,6 +203,20 @@ export async function finishManualValidationSkip(input: {
   const { pod, podRepo, profile, transition, emitActivityStatus } = input;
   const actor = manualSkipActor(pod);
   if (!actor) return null;
+  const originalBinding = binding(pod, profile);
+  const originalActor = configurationDigest(actor);
+  const currentSettlement = () => {
+    const current = podRepo.getOrThrow(pod.id);
+    // Returning null permits the caller to continue the validation pipeline.
+    // That is safe for a cancelled skip, but never for a replacement run.
+    if (
+      current.status !== pod.status ||
+      current.failureReason !== pod.failureReason ||
+      binding(current, profile) !== originalBinding
+    )
+      throw new ValidationSupersededError();
+    return current;
+  };
   let updates: Partial<PodUpdates>;
   try {
     updates = await prepareManualValidationWaiver({
@@ -209,26 +227,18 @@ export async function finishManualValidationSkip(input: {
     });
   } catch (error) {
     if (!(error instanceof AutopodError)) throw error;
-    const current = podRepo.getOrThrow(pod.id);
-    if (
-      current.status !== pod.status ||
-      binding(current, profile) !== binding(pod, profile) ||
-      !manualSkipActor(current)
-    )
-      return null;
-    emitActivityStatus(pod.id, error.message);
-    return transition(current, 'review_required', {
+    const current = currentSettlement();
+    if (configurationDigest(manualSkipActor(current)) !== originalActor) return null;
+    const parked = transition(current, 'review_required', {
       failureReason: error.message,
       skipValidation: false,
       skipValidationActor: null,
     });
+    emitActivityStatus(pod.id, error.message);
+    return parked;
   }
-  const current = podRepo.getOrThrow(pod.id);
-  if (
-    current.status !== pod.status ||
-    configurationDigest(manualSkipActor(current)) !== configurationDigest(actor)
-  )
-    return null;
+  const current = currentSettlement();
+  if (configurationDigest(manualSkipActor(current)) !== originalActor) return null;
   assertManualValidationEligible(current, podRepo);
   const waiver = updates.validationWaiver;
   if (!waiver?.manualDelivery) blocked('Manual validation decision is missing.');

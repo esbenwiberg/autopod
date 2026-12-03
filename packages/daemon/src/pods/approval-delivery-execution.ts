@@ -657,8 +657,9 @@ export function createApprovalDeliveryExecution(captured: ApprovalDeliveryExecut
           mergeReconciliation(
             'The PR has an external disposition without a recorded daemon merge.',
           );
-        if (options.publishOnly) {
+        if (options.publishOnly || manualDelivery)
           assertPublishedPr(reviewStatus, baseBranch, publishedSource.commitSha);
+        if (options.publishOnly) {
           emitActivityStatus(
             podId,
             'PR published for review; no merge, polling, completion or cleanup authorized',
