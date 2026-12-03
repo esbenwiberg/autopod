@@ -105,6 +105,8 @@ public struct AppRootView: View {
       pods: podStore.pods,
       managedPods: managedPodStore.pods,
       managedPodAPI: managedPodStore.api,
+      runtimeInventoryAPI: connectionManager.api,
+      runtimeInventoryConnection: connectionManager.connection.map { "\($0.id)|\($0.url.absoluteString)" },
       selectedManagedPodId: Binding(
         get: { managedPodStore.selectedPodId },
         set: { managedPodStore.selectedPodId = $0 }

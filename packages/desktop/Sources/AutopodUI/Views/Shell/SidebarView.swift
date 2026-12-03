@@ -106,6 +106,7 @@ public struct SidebarView: View {
             List(selection: $selection) {
                 Section("Pods") {
                     sidebarRow(.attention, icon: "exclamationmark.circle.fill", color: .orange, badge: attentionCount)
+                    sidebarRow(.runtimeInventory, icon: "server.rack", color: .secondary, badge: 0)
                     sidebarRow(.village, icon: "house.lodge.fill", color: .teal, badge: 0)
                     sidebarRow(.active, icon: "bolt.circle.fill", color: .blue, badge: activeCount)
                     sidebarRow(.running, icon: "play.circle.fill", color: .secondary, badge: runningCount)
@@ -198,6 +199,8 @@ public struct SidebarView: View {
                     navigationHeading("Your work")
                     redesignedRow(.all, "square.grid.2x2", "All pods", pods.count)
                     redesignedRow(.attention, "exclamationmark.circle", "Needs attention", attentionCount)
+                    redesignedRow(.runtimeInventory, "server.rack", SidebarItem.runtimeInventory.label, 0)
+                        .accessibilityIdentifier("desktop-runtime-inventory")
                     redesignedRow(.active, "bolt.circle", "Active", activeCount)
                     redesignedRow(.running, "arrow.trianglehead.2.clockwise", "In progress", runningCount)
                     redesignedRow(.workspaces, "terminal", "Interactive", workspaceCount)
@@ -350,6 +353,7 @@ public struct SidebarView: View {
 
 public enum SidebarItem: Hashable {
     case attention
+    case runtimeInventory
     case active
     case running
     case workspaces
@@ -376,6 +380,7 @@ public enum SidebarItem: Hashable {
     public var label: String {
         switch self {
         case .attention: "Attention"
+        case .runtimeInventory: "Runtime Inventory"
         case .active: "Active"
         case .running: "Running"
         case .workspaces: "Interactive"
