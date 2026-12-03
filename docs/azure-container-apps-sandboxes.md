@@ -156,6 +156,23 @@ historical lost executions nor authorize retries or worker recovery. Regression
 tests simulate delayed transport and failure/redaction behavior; they do not
 establish live Azure latency or reliability.
 
+## Validation build dispatch
+
+For new Azure Sandbox validation runs, configured setup and build commands use
+streaming exec with their existing working directories, environment, worker
+identity and deadlines. The speculative empty `node_modules/.bin` scan,
+conditional `npm rebuild` and root executable-bit repair remain on Docker.
+Azure dependencies should come from the qualified image and the project's
+declared preparation, such as a locked install in `validationSetupCommand`.
+Qualify setup on a fresh sandbox using the selected image and configuration.
+
+A configured build with an observed nonzero exit fails the build phase and
+reports its output. The engine dispatches the build once per validation run.
+Losing the target exit still fences validation as `EXEC_EXIT_UNVERIFIED`.
+Skipping these helpers removes up to three buffered launches that could lose
+their acknowledgements before the build starts. Genuine stream loss and Facts
+execution are outside the scope of this change.
+
 ## Exec Streaming Transport
 
 The preview Python SDK (`azure-containerapps-sandbox==0.1.0b3`) only exposes buffered
