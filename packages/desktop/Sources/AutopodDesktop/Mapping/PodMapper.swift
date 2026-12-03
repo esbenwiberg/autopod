@@ -79,6 +79,13 @@ public enum PodMapper {
     let context: String
   }
 
+  private static let factOperationLabels = [
+    "artifact-stat": "Facts artifact existence check",
+    "artifact-hash": "Facts artifact hashing",
+    "command": "Facts command",
+    "attachments": "Facts attachment listing"
+  ]
+
   private static func validationBlocker(_ response: SessionResponse, status: PodStatus) -> ValidationBlocker? {
     guard status == .reviewRequired || status == .failed,
           let v = response.lastValidationResult, v.podId == response.id, v.overall == "fail",
@@ -99,20 +106,22 @@ public enum PodMapper {
     ]
     if let failure = v.infrastructureFailure {
       let phase = labels[failure.phase] ?? "Validation"
+      let factOperation = failure.phase == "facts" ? failure.factOperation.flatMap { factOperationLabels[$0] } : nil
+      let operation = factOperation ?? phase
       if failure.code == "EXEC_EXIT_UNVERIFIED" && failure.execution?.observedExitCode == nil {
-        return ValidationBlocker(title: "\(phase) command exit unverified", context: "Inspect recovery before retrying.")
+        return ValidationBlocker(title: "\(factOperation ?? "\(phase) command") exit unverified", context: "Inspect recovery before retrying.")
       }
       if ["EXEC_EXIT_UNVERIFIED", "CONTINUATION_OUTCOME_UNVERIFIED",
           "AZURE_SANDBOX_EXEC_INVALID_RESPONSE", "VALIDATION_ENGINE_TERMINATION_UNVERIFIED"].contains(failure.code)
           || ["failed", "unverified"].contains(failure.execution?.cleanup ?? "") {
-        return ValidationBlocker(title: "\(phase) termination unverified", context: "Inspect recovery before retrying.")
+        return ValidationBlocker(title: "\(operation) termination unverified", context: "Inspect recovery before retrying.")
       }
-      if failure.execution?.cause == "timeout" { return checks("\(phase) timed out") }
+      if failure.execution?.cause == "timeout" { return checks("\(operation) timed out") }
       switch failure.code {
-      case "VALIDATION_RUNNER_CRASHED": return checks("\(phase) runner crashed")
-      case "PROCESS_MEMORY_EXHAUSTED", "SANDBOX_MEMORY_EXHAUSTED": return checks("\(phase) process memory exhausted")
-      case "PROCESS_KILLED": return checks("\(phase) process killed")
-      default: return checks("\(phase) infrastructure failed")
+      case "VALIDATION_RUNNER_CRASHED": return checks("\(operation) runner crashed")
+      case "PROCESS_MEMORY_EXHAUSTED", "SANDBOX_MEMORY_EXHAUSTED": return checks("\(operation) process memory exhausted")
+      case "PROCESS_KILLED": return checks("\(operation) process killed")
+      default: return checks("\(operation) infrastructure failed")
       }
     }
     if v.reviewSkipKind == "review-timeout" { return checks("Review timed out") }
@@ -143,10 +152,18 @@ public enum PodMapper {
       .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
       .first { !$0.isEmpty }
     // The compact wire exposes the daemon's reason, not the validation result.
-    let exitUnverified = recorded?.hasPrefix("Validation interrupted; command exit unverified") == true
+    // Match only the known labels, not arbitrary detail from the reason.
+    let exitUnverifiedTitle = recorded.flatMap { text -> String? in
+      if text.hasPrefix("Validation interrupted; command exit unverified") {
+        return "Validation command exit unverified"
+      }
+      return factOperationLabels.values.first {
+        text.hasPrefix("Validation interrupted; exit unverified during \($0):")
+      }.map { "\($0) exit unverified" }
+    }
     return FleetBlocker(
-      title: validation?.title ?? (exitUnverified ? "Validation command exit unverified" : recorded),
-      context: validation?.context ?? (exitUnverified ? "Inspect recovery before retrying." : nil),
+      title: validation?.title ?? exitUnverifiedTitle ?? recorded,
+      context: validation?.context ?? (exitUnverifiedTitle != nil ? "Inspect recovery before retrying." : nil),
       sourcePreservationRecorded: finalization.map { $0.sourcePreservedAt != nil }
     )
   }
