@@ -16,6 +16,7 @@ import type {
   ContinuationResumeCalls,
 } from './continuation-ports.js';
 import { assertNoInfrastructureBlocker } from './escalation-coordinator.js';
+import { checkedArtifactTask } from './external-check-policy.js';
 import { assertCodingNotHeld } from './implementation-hold.js';
 import { assertAgentTurnNotInterrupted } from './interrupted-turn.js';
 import type { PodRepository } from './pod-repository.js';
@@ -324,6 +325,8 @@ export function createContinuationControls(deps: ContinuationLiveDependencies, c
       logger.info({ podId }, 'Coalesced duplicate validation Resume');
       return { action: 'revalidate' };
     }
+    const checkedArtifact = checkedArtifactTask(pod);
+    if (checkedArtifact) assertCanRetryValidation(podId);
     if (pod.status === 'failed' && hasInterruptedArtifactCollection(pod)) {
       if (!pod.finalization?.sourcePreservedAt && !pod.containerId)
         throw new AutopodError(
@@ -417,7 +420,12 @@ export function createContinuationControls(deps: ContinuationLiveDependencies, c
       pod.status === 'review_required' &&
       podRepo.taskRetries?.state(podId).latest?.outcome != null &&
       podRepo.taskRetries?.state(podId).latest?.outcome !== 'pass';
-    if (pod.status !== 'failed' && !isInfrastructureReviewResume && !hasSettledRetryFailure) {
+    if (
+      pod.status !== 'failed' &&
+      !checkedArtifact &&
+      !isInfrastructureReviewResume &&
+      !hasSettledRetryFailure
+    ) {
       throw new AutopodError(
         `Cannot resume pod ${podId} in status ${pod.status} — only failed pods or review_required pods with a recorded validation failure can be resumed${pausedResumeHint(pod)}`,
         'INVALID_STATE',
@@ -533,6 +541,7 @@ export function createContinuationControls(deps: ContinuationLiveDependencies, c
     // Path 1: validation already passed, downstream step (push / PR) blew up.
     // Push + open PR, no agent rework, no validation rerun. Cheapest possible recovery.
     if (
+      !checkedArtifact &&
       !isInfrastructureReviewResume &&
       pod.lastValidationResult?.overall === 'pass' &&
       !pod.prUrl

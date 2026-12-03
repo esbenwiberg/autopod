@@ -218,7 +218,6 @@ export function createValidationWorkflowControls(
         400,
       );
     }
-    assertNoArtifactCheckBypass(pod);
     this.assertCanRetryValidation(podId);
     podRepo.update(podId, { maxValidationAttempts: newMax });
     logger.info(

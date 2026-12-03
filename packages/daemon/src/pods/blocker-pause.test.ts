@@ -580,6 +580,15 @@ async function checkedArtifactFixture(
       };
     },
   });
+  // Simulate an authorized corrected source identity on retry without a real runner.
+  let retrySource = 'a'.repeat(64);
+  ctx.deps.captureRetryIdentity = async () => ({
+    source: retrySource,
+    contract: null,
+    commands: null,
+    environment: null,
+    implementation: null,
+  });
   const dir = await mkdtemp(path.join(tmpdir(), 'autopod-external-check-'));
   vi.stubEnv('DATA_DIR', dir);
   const pending = new PendingRequests();
@@ -722,7 +731,11 @@ async function checkedArtifactFixture(
     };
     const report = (args: Record<string, unknown> = externalReport) =>
       client.callTool({ name: 'report_blocker', arguments: args });
-    return { ctx, podId, pod, manager, finish, report, close };
+    const repairChecks = () => {
+      retrySource = 'b'.repeat(64);
+      checkOutcome = 'pass';
+    };
+    return { ctx, podId, pod, manager, finish, report, repairChecks, close };
   } catch (error) {
     await close();
     throw error;
@@ -739,6 +752,87 @@ describe('declared external NOT-RUN checks', () => {
       expect(f.pod()).toMatchObject({ status: 'running', validationAttempts: 0 });
       expect(f.ctx.validationEngine.validate).not.toHaveBeenCalled();
       expect(f.ctx.containerManager.extractDirectoryFromContainer).not.toHaveBeenCalled();
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('prepares and auto-commits Docker deliverables before validation begins', async () => {
+    const f = await checkedArtifactFixture();
+    try {
+      vi.mocked(
+        f.ctx.worktreeManager.commitPendingChangesWithGeneratedMessage,
+      ).mockResolvedValueOnce(true);
+      await f.finish();
+      expect(f.ctx.worktreeManager.commitPendingChangesWithGeneratedMessage).toHaveBeenCalledOnce();
+      expect(f.ctx.worktreeManager.commitPendingChangesWithGeneratedMessage).toHaveBeenCalledBefore(
+        f.ctx.validationEngine.validate,
+      );
+      expect(f.pod().status).toBe('complete');
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('does not publish an artifact when the checked source cannot be verified after copying', async () => {
+    const f = await checkedArtifactFixture();
+    try {
+      let copied = false;
+      const exec = vi.mocked(f.ctx.containerManager.execInContainer);
+      const run = exec.getMockImplementation();
+      if (!run) throw new Error('Missing execution fixture');
+      exec.mockImplementation((...args) => {
+        if (copied && args[1].includes('AUTOPOD_SOURCE_PROBE=autopod-validation-source-v1'))
+          return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'Source unavailable' });
+        return run(...args);
+      });
+      vi.mocked(f.ctx.containerManager.extractDirectoryFromContainer).mockImplementationOnce(
+        async (_container, _source, destination) => {
+          await writeFile(path.join(destination, 'research-output.md'), 'Source changed');
+          copied = true;
+        },
+      );
+      await f.finish();
+      expect(copied).toBe(true);
+      expect(f.pod()).toMatchObject({
+        status: 'failed',
+        lastValidationResult: { overall: 'pass' },
+        artifactsPath: null,
+        failureReason: expect.stringContaining('matching the checked source'),
+      });
+      expect(f.ctx.containerManager.kill).not.toHaveBeenCalled();
+      await expect(f.manager.resumePod(f.podId)).rejects.toMatchObject({ code: 'INVALID_STATE' });
+      expect(f.ctx.worktreeManager.pushBranch).not.toHaveBeenCalled();
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('can retry failed checks on settled artifact work without an agent, pull or PR', async () => {
+    const f = await checkedArtifactFixture(false, 'fail');
+    try {
+      await f.finish();
+      expect(f.pod().status).toBe('review_required');
+      f.repairChecks();
+      expect(await f.manager.resumePod(f.podId)).toMatchObject({ action: 'revalidate' });
+      expect(f.pod().status).toBe('complete');
+      expect(f.ctx.validationEngine.validate).toHaveBeenCalledTimes(2);
+      expect(f.ctx.worktreeManager.pullBranch).not.toHaveBeenCalled();
+      expect(f.ctx.worktreeManager.pushBranch).not.toHaveBeenCalled();
+      expect(f.ctx.runtime.resume).not.toHaveBeenCalled();
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('can request explicit Rework after a configured artifact check fails', async () => {
+    const f = await checkedArtifactFixture(false, 'fail');
+    try {
+      await f.finish();
+      const generation = f.pod().lifecycleGeneration;
+      await f.manager.triggerValidation(f.podId, { force: true });
+      expect(f.pod()).toMatchObject({ status: 'queued', lifecycleGeneration: generation + 1 });
+      expect(f.ctx.validationEngine.validate).toHaveBeenCalledOnce();
     } finally {
       await f.close();
     }

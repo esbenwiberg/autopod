@@ -15,6 +15,7 @@ export async function collectArtifactSnapshot(options: {
   /** Exact source/execution selection for pre-stop approval reuse; not delivery authority. */
   approvalBinding?: string;
   isCurrent: () => boolean;
+  verifySource?: () => Promise<void>;
   timeoutMs?: number;
   /** Sandbox wakeup has its own budget; export retains the normal copy budget. */
   wakeupTimeoutMs?: number;
@@ -99,38 +100,46 @@ export async function collectArtifactSnapshot(options: {
       );
     }, ms);
   };
-  const copy = Promise.resolve().then(() => {
+  const copy = Promise.resolve().then(async () => {
     armDeadline();
+    if (options.verifySource) {
+      await options.verifySource();
+      if (expired || !options.isCurrent()) throw failure();
+    }
     if (options.wakeupTimeoutMs === undefined) {
-      return options.containerManager.extractDirectoryFromContainer(
+      await options.containerManager.extractDirectoryFromContainer(
         containerId,
         '/workspace',
         staging,
         options.excludes,
       );
+    } else
+      await options.containerManager.extractDirectoryFromContainer(
+        containerId,
+        '/workspace',
+        staging,
+        options.excludes,
+        {
+          signal: controller.signal,
+          assertCurrent: () => {
+            if (expired || !options.isCurrent()) throw failure();
+          },
+          onExportStep: (step) => {
+            exportStep = step;
+          },
+          onExportStarted: () => {
+            if (expired || !options.isCurrent()) throw failure();
+            if (stage === 'wakeup') {
+              stage = 'export';
+              armDeadline();
+            }
+          },
+        },
+      );
+    if (options.verifySource) {
+      if (expired || !options.isCurrent()) throw failure();
+      await options.verifySource();
     }
-    return options.containerManager.extractDirectoryFromContainer(
-      containerId,
-      '/workspace',
-      staging,
-      options.excludes,
-      {
-        signal: controller.signal,
-        assertCurrent: () => {
-          if (expired || !options.isCurrent()) throw failure();
-        },
-        onExportStep: (step) => {
-          exportStep = step;
-        },
-        onExportStarted: () => {
-          if (expired || !options.isCurrent()) throw failure();
-          if (stage === 'wakeup') {
-            stage = 'export';
-            armDeadline();
-          }
-        },
-      },
-    );
   });
   // A timeout cannot cancel the adapter's copy. Remove its staging directory only
   // after it actually settles, and never publish it or delete the source container.
@@ -143,7 +152,7 @@ export async function collectArtifactSnapshot(options: {
   try {
     await Promise.race([copy, deadline]);
     if (timer) clearTimeout(timer);
-    if (!options.isCurrent()) throw failure();
+    if (expired || !options.isCurrent()) throw failure();
     snapshot = path.join(options.artifactRoot, `generation-${options.generation}-${randomUUID()}`);
     exportStep = 'snapshot inventory and receipt';
     await writeArtifactSnapshotReceipt(

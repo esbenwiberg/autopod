@@ -18,8 +18,10 @@ import { buildCorrectionMessage } from './correction-context.js';
 import { assertNoInfrastructureBlocker, persistEscalation } from './escalation-coordinator.js';
 import {
   assertCheckedArtifactLaunch,
+  assertCheckedArtifactWorkerSettled,
   checkedArtifactFactsPassed,
   checkedArtifactTask,
+  externalReviewPendingReason,
 } from './external-check-policy.js';
 import {
   assertCodingNotHeld,
@@ -38,6 +40,7 @@ import {
 } from './validation-infrastructure.js';
 import { captureValidationOwnership, ValidationSupersededError } from './validation-ownership.js';
 import {
+  assertFailedValidationRecoverable,
   assertValidationExecutionSettled,
   assertValidationMutationSettled,
   captureValidationDispatchGuard,
@@ -140,6 +143,7 @@ export function createValidationTriggerWorkflow(
     options?: {
       force?: boolean;
       validationOnly?: boolean;
+      continueAttempts?: boolean;
       onReworkQueued?: (generation: number, mode?: 'retained-budget') => void;
     },
   ): Promise<void> {
@@ -149,6 +153,11 @@ export function createValidationTriggerWorkflow(
     let pod = podRepo.getOrThrow(podId);
     const launch = deps.launchConfiguration?.read(podId);
     const checkedArtifact = checkedArtifactTask(pod);
+    const checkedArtifactFailed =
+      checkedArtifact && ['failed', 'review_required'].includes(pod.status);
+    const checkedArtifactRework =
+      checkedArtifactFailed && options?.force && !options.validationOnly;
+    const checkedArtifactRetry = checkedArtifactFailed && options?.force && options.validationOnly;
     if (checkedArtifact) {
       if (
         !launch ||
@@ -161,23 +170,21 @@ export function createValidationTriggerWorkflow(
           503,
         );
       assertCheckedArtifactLaunch(launch);
-      const settlement = pod.finalization;
-      const executions = podRepo.taskExecutions;
-      const run = executions?.latestRun?.(podId, pod.lifecycleGeneration);
-      if (
-        pod.status !== 'running' ||
-        !settlement?.agentSettledAt ||
-        settlement.generation !== pod.lifecycleGeneration ||
-        run?.cycle !== settlement.cycle ||
-        run.outcome !== 'completed' ||
-        !executions?.hasSettledRun?.(pod, settlement.cycle) ||
-        executions.hasActiveRun(podId)
-      ) {
-        throw new AutopodError(
-          'Checked artifact validation requires a completed worker on this exact lifecycle and container.',
-          'CHECKED_ARTIFACT_WORKER_UNSETTLED',
-          409,
-        );
+      const externalPending = externalReviewPendingReason(pod);
+      if (externalPending && pod.failureReason === externalPending)
+        throw new AutopodError(externalPending, 'EXTERNAL_ACCEPTANCE_PENDING', 409);
+      if (checkedArtifactRework) {
+        this.assertCanRework(podId);
+      } else {
+        if (checkedArtifactRetry)
+          assertFailedValidationRecoverable(pod, podRepo.validationExecutions?.isSettled(pod));
+        else if (pod.status !== 'running')
+          throw new AutopodError(
+            'Use Retry checks or Rework for a failed checked artifact.',
+            'INVALID_STATE',
+            409,
+          );
+        assertCheckedArtifactWorkerSettled(pod, podRepo.taskExecutions);
       }
     }
     const isSavedHost = Boolean(podRepo.retainedCheckpoints?.latest(podId)?.savedHost);
@@ -220,7 +227,7 @@ export function createValidationTriggerWorkflow(
       assertAgentTurnNotInterrupted(podRepo, pod);
     }
     const validationOnly =
-      checkedArtifact ||
+      (checkedArtifact && !checkedArtifactRework) ||
       options?.validationOnly ||
       pod.reworkReason === BUDGET_CONTINUATION_CHECKS_ONLY;
 
@@ -539,7 +546,7 @@ export function createValidationTriggerWorkflow(
     const { s1, attempt, validationSuite } = await startValidationAttempt(
       pod,
       profile,
-      fromTerminal,
+      fromTerminal && !(checkedArtifactRetry && options.continueAttempts),
     );
 
     const assertPreflight = captureValidationDispatchGuard(podRepo, s1);
@@ -776,11 +783,12 @@ export function createValidationTriggerWorkflow(
         } else if (
           result.overall === 'pass' &&
           validationSyncOk &&
+          validationConfig.reviewSource &&
           checkedArtifactFactsPassed(s2, result) &&
           (!launch?.workflow.validationPhases.includes('review') ||
             result.taskReview?.status === 'pass')
         ) {
-          await finalizeCheckedArtifact(s2);
+          await finalizeCheckedArtifact(s2, validationConfig.reviewSource);
         } else {
           const reason = validationSyncOk
             ? 'Configured artifact checks did not produce all required passing evidence. Original work retained.'

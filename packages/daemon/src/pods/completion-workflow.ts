@@ -10,7 +10,10 @@ import type {
 } from './completion-ports.js';
 import { createCompletionSource } from './completion-source.js';
 import { REWORK_IN_PROGRESS_PREFIX } from './continuation-policy.js';
-import { checkedArtifactTask } from './external-check-policy.js';
+import {
+  assertCheckedArtifactWorkerSettled,
+  checkedArtifactTask,
+} from './external-check-policy.js';
 import { isTerminalState } from './state-machine.js';
 import { assertValidationMutationSettled } from './validation-recovery-policy.js';
 import { getPodValidationSuite, isPodValidationDisabled } from './validation-workflow-policy.js';
@@ -151,19 +154,24 @@ export function createCompletionWorkflow(
       const key = `${pod.id}:${pod.lifecycleGeneration}:${pod.finalization?.cycle ?? 0}`;
       const pending = artifactCompletionRuns.get(key);
       if (pending) return pending;
-      const completion = Promise.resolve().then(() => {
+      const completion = Promise.resolve().then(async () => {
         if (!checkedArtifactTask(pod)) return finalizeArtifactPod(pod);
 
-        // Legacy artifact finalization only collects files. This opt-in uses
-        // ordinary source-bound validation before collecting the artifact.
-        const current = podRepo.getOrThrow(podId);
-        if (
-          current.status !== 'running' ||
-          current.lifecycleGeneration !== pod.lifecycleGeneration ||
-          current.containerId !== pod.containerId ||
-          current.finalization?.cycle !== pod.finalization?.cycle
-        )
-          return;
+        // Legacy artifacts only collect files. This opt-in uses the normal
+        // guarded source sync/commit before source-bound validation.
+        const readOwner = () => {
+          const current = podRepo.getOrThrow(podId);
+          return current.status === 'running' &&
+            current.lifecycleGeneration === pod.lifecycleGeneration &&
+            current.containerId === pod.containerId &&
+            current.finalization?.cycle === pod.finalization?.cycle
+            ? current
+            : undefined;
+        };
+        const owner = readOwner();
+        if (!owner) return;
+        assertCheckedArtifactWorkerSettled(owner, podRepo.taskExecutions);
+        if (!(await prepareSourceForCompletion(owner)) || !readOwner()) return;
         return this.triggerValidation(podId, { validationOnly: true });
       });
       artifactCompletionRuns.set(key, completion);

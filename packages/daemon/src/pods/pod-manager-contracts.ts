@@ -449,6 +449,7 @@ export interface PodManager {
     options?: {
       force?: boolean;
       validationOnly?: boolean;
+      continueAttempts?: boolean;
       onReworkQueued?: (generation: number, mode?: 'retained-budget') => void;
     },
   ): Promise<void>;

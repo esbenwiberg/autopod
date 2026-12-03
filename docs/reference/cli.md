@@ -401,8 +401,13 @@ or `prerequisiteBlocker`) and mirrors the result in
 `report_task_summary.deferredChecks`. Autopod binds the report to that
 declaration and records **not run**, without blocking unrelated checks. Genuine
 infrastructure failures still hold completion. After settled work, Autopod
-runs the configured checks on the repository source before collecting
-artifacts. A missing or failed configured gate cannot be bypassed. A linked
+prepares the repository source and runs configured checks before collecting
+artifacts. Commit deliverables before settlement, especially in Azure: a
+checkpoint of dirty sandbox work preserves it but does not make it the
+committed source under test. For a failed configured check, Retry checks uses
+the retained worker and normal retry admission without pulling or publishing;
+explicit Rework remains available. A missing or failed configured gate cannot
+be bypassed. A linked
 external review item leaves the pod **Review required** even if its own checks
 pass; the artifact is retained and the external executor still owns sign-off.
 This workflow does not import external test receipts, approve/waive the
