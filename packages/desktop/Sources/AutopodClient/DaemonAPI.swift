@@ -48,6 +48,13 @@ public actor DaemonAPI {
     DaemonAuth.normalizeBearerToken(token)
   }
 
+  public func getRuntimeInventory() async throws -> RuntimeInventoryReport {
+    let report: RuntimeInventoryReport = try await request("GET", "/runtime-inventory",
+      delegate: RefuseDaemonRedirect(), cachePolicy: .reloadIgnoringLocalCacheData)
+    guard report.version == 1 else { throw DaemonError.decodingError("Unsupported runtime inventory version") }
+    return report
+  }
+
   // MARK: - Sandbox recovery (never resumes the coding agent)
 
   public func getSandboxRecovery(_ id: String) async throws -> SandboxRecoveryState {
@@ -1850,11 +1857,12 @@ public actor DaemonAPI {
     recoveryForkRejection: (podId: String, request: RecoveryForkRequest)? = nil,
     delegate: (any URLSessionTaskDelegate)? = nil,
     beforeSend: (@MainActor @Sendable () throws -> Void)? = nil,
-    expectedRecoveryActor: String? = nil
+    expectedRecoveryActor: String? = nil,
+    cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy
   ) async throws -> T {
     let url = try makeRequestURL(path, query: query)
 
-    var req = URLRequest(url: url)
+    var req = URLRequest(url: url, cachePolicy: cachePolicy)
     req.httpMethod = method
     req.setValue(try await recoveryAuthorization(expectedRecoveryActor), forHTTPHeaderField: "Authorization")
     req.setValue("application/json", forHTTPHeaderField: "Accept")

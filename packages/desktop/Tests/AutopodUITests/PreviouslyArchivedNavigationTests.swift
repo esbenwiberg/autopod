@@ -28,13 +28,13 @@ import Testing
             host.press(try #require(host.find(label: PreviouslyArchivedPods.title)))
         } else {
             // The legacy sidebar uses an outline, whose virtual AX rows have no labels in the host.
-            // History is the ninth item in the Pods section (the section header is row 0).
+            // The Pods header is row 0, and Runtime Inventory makes History the tenth item.
             func sidebar(in view: NSView) -> NSOutlineView? {
                 (view as? NSOutlineView) ?? view.subviews.lazy.compactMap(sidebar).first
             }
             try await wait("legacy sidebar outline") { sidebar(in: host.hosting) != nil }
             let table = try #require(sidebar(in: host.hosting))
-            table.selectRowIndexes(IndexSet(integer: 9), byExtendingSelection: false)
+            table.selectRowIndexes(IndexSet(integer: 10), byExtendingSelection: false)
             try await wait("legacy History segments") { host.fleetSegment(PreviouslyArchivedPods.title) != nil }
             try host.selectFleetSegment(PreviouslyArchivedPods.title)
         }
