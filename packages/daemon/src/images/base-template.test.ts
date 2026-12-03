@@ -191,7 +191,11 @@ describe('PostgreSQL base image templates', () => {
     expect(dockerfile.indexOf('pg_lsclusters --no-header')).toBeGreaterThan(server);
     expect(dockerfile.indexOf('dpkg-divert --local --rename --remove')).toBeGreaterThan(server);
     expect(dockerfile).toContain('/usr/share/postgresql/17/extension/pgcrypto.control');
-    expect(dockerfile).toMatch(/^ENV PATH="\/usr\/lib\/postgresql\/17\/bin:\$\{PATH\}"$/m);
+    expect(dockerfile).toContain('for binary in initdb pg_ctl postgres psql; do');
+    expect(dockerfile).toContain('target="/usr/lib/postgresql/17/bin/$binary"');
+    expect(dockerfile).toContain('test -x "$target"');
+    expect(dockerfile).toContain('ln -s "$target" "/usr/local/bin/$binary"');
+    expect(dockerfile).not.toMatch(/^ENV PATH=.*postgresql/m);
     expect(dockerfile.match(/^USER .+$/gm)).toEqual(['USER root', 'USER autopod']);
     expect(dockerfile).not.toMatch(/^(?:ENTRYPOINT|CMD|COPY|ADD|VOLUME)\s/m);
     expect(dockerfile).not.toMatch(/\bPGDATA\b|\/run\/postgresql|docker\.sock/);

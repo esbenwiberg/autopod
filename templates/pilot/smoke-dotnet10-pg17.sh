@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Exercise the standard worker search path, not an image-specific PATH extension.
+export PATH=/usr/local/bin:/usr/bin:/bin
+
 test "$(id -un)" = autopod
 test "$(id -u)" -ne 0
 # shellcheck source=/dev/null
@@ -28,6 +31,9 @@ const { chromium } = require('playwright');
 JS
 
 for binary in initdb pg_ctl postgres psql; do
+  launcher=$(command -v "$binary")
+  test "$launcher" = "/usr/local/bin/$binary"
+  test "$(readlink -f "$launcher")" = "/usr/lib/postgresql/17/bin/$binary"
   "$binary" --version | grep -E 'PostgreSQL\) 17\.'
 done
 clusters=$(pg_lsclusters --no-header)

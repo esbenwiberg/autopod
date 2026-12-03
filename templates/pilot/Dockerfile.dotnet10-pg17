@@ -28,6 +28,12 @@ RUN set -eu; \
     dpkg-divert --local --rename --remove /usr/sbin/policy-rc.d; \
     rm -rf /var/lib/apt/lists/*
 
-# Use PG17 directly. The harness owns cluster configuration and turns off Unix sockets.
-ENV PATH="/usr/lib/postgresql/17/bin:${PATH}"
+# Sandbox login shells can reset PATH. Expose the exact PG17 tools on the
+# standard path without changing the environment or starting a service.
+RUN set -eu; \
+    for binary in initdb pg_ctl postgres psql; do \
+      target="/usr/lib/postgresql/17/bin/$binary"; \
+      test -x "$target"; \
+      ln -s "$target" "/usr/local/bin/$binary"; \
+    done
 USER autopod
