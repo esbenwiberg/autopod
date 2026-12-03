@@ -79,9 +79,12 @@ bounded retry window is a deployment failure.
   not run `--rollback`; resolve the blocking pod and redeploy.
 - **`--force` means explicit interruption authority.** Use it only after the
   user explicitly approves restarting despite the exact restart-blocking pods.
-  It overrides a verified ordinary lifecycle count with loud warnings. Unknown
-  counts, unverified local Docker disposal candidates and an unavailable drain still stop
-  the deploy. Azure sandboxes in `review_required` count as named restart blockers even
+  It overrides a verified ordinary lifecycle count with loud warnings. Unscoped
+  force counts local Docker disposal subjects as named blockers without qualifying
+  their historical receipts. It requires fresh exact exit checks across the complete
+  stable local engine inventory. This does not settle the ledger or finish cleanup.
+  Unknown counts, an active or unverified local engine in this case, and an unavailable
+  drain still stop the deploy. Azure sandboxes in `review_required` count as named restart blockers even
   with accepted disposal; the Docker-only exception cannot prove they are idle. Use
   `--force --force-only <id>,<id>` to limit approval to exact named held pods. A new
   blocker or a pod that leaves `review_required`, `validated` or `merge_pending` for

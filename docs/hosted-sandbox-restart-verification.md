@@ -93,6 +93,20 @@ supported histories.
    receipt, the group's omission of an ID and possession of a deploy script
    confer no authority to force, stop, wake or remove a pod.
 
+## Forced restart without historical local disposal qualification
+
+Unscoped `--force` counts exact local Docker disposal subjects as restart
+blockers instead of trying to prove their old execution and cleanup histories
+settled. It independently inspects every container on the configured local
+engine for exit and verifies that the complete inventory and engine identity
+stay stable. This proves local engine idleness, not historical ownership,
+provider or external execution closure, or permission to clean up resources.
+
+Ordinary deploy and `--force-only` do not use this exception. Active or
+uninspectable Docker work on that engine, unknown engine or database identity,
+and an unverifiable drain still stop it. The same check runs again under the
+drain immediately before the release switch.
+
 ## Fresh runtime inventory comparison and opt-in gate
 
 `--restart-inventory-shadow` reports the fresh qualification alongside the

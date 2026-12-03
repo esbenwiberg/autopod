@@ -243,7 +243,8 @@ def seed(database, mode):
                 continue
             target = "sandbox" if mode == "sandbox" and index == 0 else "local"
             pod_status = ("failed" if mode == "fresh-failed" else
-                          "running" if mode.startswith("fresh") or (mode == "ordinary-stale" and index == 0)
+                          "running" if mode.startswith("fresh") or (index == 0 and
+                              (mode == "ordinary-stale" or mode.startswith("force-open-provider")))
                           else "review_required")
             db.execute("""INSERT INTO pods(id,profile_name,task,model,branch,user_id,status,
                 container_id,worktree_path,execution_target,profile_snapshot,require_sidecars)
@@ -318,6 +319,12 @@ def seed(database, mode):
                     owned_allocation(db, pid, resource)
         if mode.startswith("fresh-retired"):
             seed_retired(db, mode)
+        if mode.startswith("force-open-provider"):
+            db.execute("""INSERT INTO provider_attempts(pod_id,ordinal,provider,runtime,model,
+                profile_reference,profile_snapshot,started_at)
+                VALUES ('inventory-held',12,'fixture','codex','fixture-model','fixture','{}',?)""", (NOW,))
+        if mode == "force-open-provider-linked":
+            db.execute("UPDATE task_executions SET parent_pod_id='legacy-replaced-one' WHERE pod_id='inventory-held'")
         if mode in ("reviewer", "external-reviewer"):
             db.execute("""INSERT INTO isolated_reviewer_runs(
                 id,pod_id,lifecycle_generation,configuration_digest,account_id,runtime,model,
@@ -365,8 +372,8 @@ def serve(database, socket_path, state_path, mode):
                     inventory = fresh_inventory(mode)
                 elif mode == "running":
                     inventory["e" * 64] = "running"
-                elif mode.startswith("stale-"):
-                    inventory["9" * 64] = "exited"
+                elif mode.startswith("stale-") or mode == "force-contradictory-inspect":
+                    inventory[UNTRACKED] = "exited"
                 if mode == "current-missing":
                     inventory.pop(PODS["inventory-held"])
                 status = 200
@@ -384,9 +391,10 @@ def serve(database, socket_path, state_path, mode):
                     owner = (fresh_owner if fresh and cid == FRESH_PRIOR else
                              RETIRED_POD if retired and cid == RETIRED_ID else
                              next((pid for pid, value in PODS.items() if value == cid), None))
-                    if cid == "9" * 64 and mode.startswith("stale-") and mode != "stale-missing":
-                        body = {"Id": cid, "State": {"Status": "exited", "Pid": 99 if mode == "stale-live" else 0,
-                                "Running": mode == "stale-live", "Paused": False, "Restarting": False, "Dead": False}}
+                    if cid == UNTRACKED and mode in ("stale-idle", "stale-live", "force-contradictory-inspect"):
+                        active = mode != "stale-idle"
+                        body = {"Id": cid, "State": {"Status": "exited", "Pid": 99 if active else 0,
+                                "Running": active, "Paused": False, "Restarting": False, "Dead": False}}
                     elif cid not in inventory or not owner or mode == "inspect-error":
                         status = 404
                         body = ({"message": "No such container: " + cid}
