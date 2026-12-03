@@ -15,7 +15,13 @@ public struct DesktopDesignPreview: View {
   @State private var fixtureReplyID = UUID()
   @State private var recoveryFixtures = DesktopRecoveryFixtures()
   @State private var namedRunnerFixtures = NamedRunnerFixtures.sample()
-  @State private var selectedID: String? = ProcessInfo.processInfo.arguments.contains("--recovery-preview") ? "cleanup-demo" : (ProcessInfo.processInfo.arguments.contains("--runbook-preview") ? "docs-demo" : "retry-demo")
+  @State private var selectedID: String? = {
+    let arguments = ProcessInfo.processInfo.arguments
+    if arguments.contains("--run-details-preview") { return "run-details-demo" }
+    if arguments.contains("--recovery-preview") { return "cleanup-demo" }
+    if arguments.contains("--runbook-preview") { return "docs-demo" }
+    return "retry-demo"
+  }()
   @State private var showRunbook = false
   @State private var showSettings = false
   @State private var configurationDocuments = DesktopConfigurationFixtures.documents
@@ -101,6 +107,10 @@ public struct DesktopDesignPreview: View {
           Text(staging?.isReal == true ? "This MacBook · Real Linux VM" :
             staging == nil ? "Design fixtures · sample data" : "Design fixtures · private staging").font(.caption)
           if staging?.isReal != true { Menu("Fixture options") {
+            Button("Run details · Mixed content") {
+              usePerformanceFleet = false
+              selectedID = "run-details-demo"
+            }
             Button("Full pod example · Recovery runbook") {
               usePerformanceFleet = false
               selectedID = "docs-demo"
@@ -379,7 +389,31 @@ public struct DesktopDesignPreview: View {
     return pod
   }
 
+  private static var mixedRunDetails: Pod {
+    let now = Date()
+    var pod = Pod(id: "run-details-demo", status: .failed, branch: "research/native-check", profileName: "backend",
+        task: "Qualify PostgreSQL in the native execution environment.", model: "Codex", startedAt: now.addingTimeInterval(-240),
+        updatedAt: now, briefTitle: "Qualify the native PostgreSQL run", artifactsPath: "/fixture/daemon/artifacts/native-check")
+    pod.completionPolicy = "accept-findings"
+    pod.failureClosedAt = "2026-12-03T11:00:00Z"
+    pod.failureDetail = .init(podID: pod.id, updatedAt: now, status: .failed, reason: """
+        The native check could not find initdb on the worker’s PATH. The attempt stopped before PostgreSQL started and the validation checks did not run.
+
+        The checkout was unchanged. Review the saved output and the execution environment before considering another run.
+        """, validationTitle: "Validation stopped before PostgreSQL started")
+    pod.taskSummary = TaskSummary(actualSummary: "The native check stopped before startup. The saved report records the tooling and output from the attempted run.", deviations: [])
+    pod.readinessReview = .init(status: .notAvailable, summary: "Recovery was not resolved by closeout.", computedAt: now, areas: [],
+        findings: [
+            .init(id: "recovery-unresolved", area: .validation, severity: .error, title: "Pod recovery unresolved",
+                detail: "Execution needs an explicit recovery review.", sourceRefs: []),
+            .init(id: "proof-missing", area: .validation, severity: .warning, title: "Current validation proof unavailable",
+                detail: "The checks were not run.", sourceRefs: [])
+        ])
+    return pod
+  }
+
   static let pods: [Pod] = [
+    mixedRunDetails,
     completedResearch,
     Pod(id: "retry-demo", status: .validated, branch: "fix/reconnect-retry", profileName: "backend",
         task: "Preserve active work when a daemon connection drops, then resume safely after reconnecting.", model: "Codex", startedAt: Date().addingTimeInterval(-1080),
@@ -415,7 +449,7 @@ public struct DesktopDesignPreview: View {
     Pod(id: "artifact-demo", status: .running, branch: "fix/artifact-handoff", profileName: "backend", task: "Resume artifact collection after an interrupted connection.", model: "Codex", startedAt: Date().addingTimeInterval(-840),
         plan: SessionPlan(summary: "Recover artifact collection without losing verified outputs.", steps: ["Inspect handoff", "Preserve outputs", "Reconnect collector", "Resume collection", "Handle interrupted downloads", "Check integrity", "Validate sync-back", "Exercise retry paths", "Verify artifacts", "Write summary"]),
         phase: PhaseProgress(current: 3, total: 10, description: "Reconnect the collector"), costUsd: 1.02,
-        profileSnapshot: MockProfiles.backend, briefTitle: "Harden artifact collection"),
+        profileSnapshot: MockProfiles.backend, briefTitle: "Harden artifact collection", artifactsPath: "/fixture/daemon/artifacts/collector"),
     Pod(id: "docs-demo", status: .complete, pod: PodConfig(output: .artifact, validate: false), branch: "docs/recovery", profileName: "webapp", task: "Document hosted recovery and verify the runbook links.", model: "Claude", startedAt: runbookEnd.addingTimeInterval(-1920), updatedAt: runbookEnd,
         hasWebUi: true, plan: SessionPlan(summary: "Publish a verified recovery runbook.", steps: runbookSteps),
         phase: PhaseProgress(current: 3, total: 3, description: runbookSteps[2]), costUsd: 0.46,

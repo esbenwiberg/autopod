@@ -5,6 +5,14 @@ separate sandbox, environment replacement, stalled execution and finalization
 banners. Supported running tasks keep a quiet discovery entry; a failed task,
 recorded pending decision or retained environment gets a contextual card.
 
+The redesigned Overview also has a **Run details** card above the commits area.
+Its sheet brings together the information available for that pod: recovery,
+readiness findings, research, recorded reasons and resources. A closed failure
+can still have an unresolved finding or an available **Review recovery…** entry.
+Open **Recorded reason** to read the full text or **Open Evidence** for artifacts
+stored by the daemon. A question with no other details keeps its direct reply
+button; the card does not appear when there is nothing else to show.
+
 ## Understand before acting
 
 The overview separates:

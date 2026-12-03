@@ -53,7 +53,6 @@ struct OverviewTab: View {
     @State private var recoveryAfterActions = false
     @State private var reading: OverviewReading?
     @State private var completedValidation: StoredValidationResponse?
-    @State private var showingReason = false
     @State private var reviewingQuestion = false
     @State private var reviewingOtherInput = false
     @State private var selectedOption: String?
@@ -140,10 +139,12 @@ struct OverviewTab: View {
                 onReviewRecovery?()
             }
         }) {
-            monitorSheet("Run actions & resources") { monitorActions }
-                .sheet(isPresented: $showingReason) { reasonSheet }
+            runDetailsSheet
                 .sheet(isPresented: $reviewingOtherInput) { monitorReplySheet($reviewingOtherInput) }
                 .sheet(item: $parentReviewSheet) { parentBundleSheet($0) }
+        }
+        .onChange(of: runDetails.sections.isEmpty) { _, empty in
+            if empty { showingActions = false }
         }
         .sheet(isPresented: $reviewingQuestion) { monitorReplySheet($reviewingQuestion) }
         .sheet(item: $reading) { item in
@@ -198,7 +199,6 @@ struct OverviewTab: View {
             if !newStatus.isTerminal { startPollingIfNeeded() }
         }
         .onChange(of: pod.id) { _, _ in
-            showingReason = false
             poller.stop()
             startPollingIfNeeded()
         }
@@ -260,12 +260,23 @@ struct OverviewTab: View {
         .sheet(item: $parentReviewSheet) { parentBundleSheet($0) }
     }
 
-    @ViewBuilder private var researchSection: some View {
+    private var researchSection: some View { researchContent(compact: false) }
+
+    @ViewBuilder private func researchContent(compact: Bool) -> some View {
         if pod.completionPolicy == "accept-findings" {
+            let summary = pod.researchFindings?.summary.actualSummary ?? pod.taskSummary?.actualSummary
             VStack(alignment: .leading, spacing: 8) {
                 Text(pod.status == .complete ? "Research result" : "Research findings").font(.headline)
-                Text(pod.researchFindings?.summary.actualSummary ?? pod.taskSummary?.actualSummary ?? "Summary is not yet available.")
-                    .textSelection(.enabled)
+                if compact, let summary, pod.status != .complete || summary.count > 200 {
+                    DisclosureGroup("Read findings") {
+                        Text(verbatim: summary).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 6)
+                    }
+                } else {
+                    Text(verbatim: summary ?? "Summary is not yet available.").textSelection(.enabled)
+                }
                 if pod.status == .complete, pod.researchFindings != nil, let onOpenResearchReports {
                     Button {
                         showingActions = false
@@ -311,13 +322,6 @@ struct OverviewTab: View {
             }
             .id(target)
         }
-    }
-
-    private var reasonSheet: some View {
-        VStack(alignment: .trailing) {
-            ScrollView { OverviewFailureReason(detail: pod.currentFailureDetail) }
-            Button("Done") { showingReason = false }.keyboardShortcut(.cancelAction)
-        }.padding().frame(idealWidth: 520, idealHeight: 300)
     }
 
     private var hasInfrastructure: Bool {
@@ -478,6 +482,7 @@ struct OverviewTab: View {
                 ViewThatFits(in: .vertical) {
                     VStack(alignment: .leading, spacing: 0) {
                             monitorSummary(wide: true)
+                            if !runDetails.sections.isEmpty { runDetailsCard.padding(.horizontal, 12) }
                             HStack(alignment: .top, spacing: 0) {
                                 monitorDetails
                                     .overviewInsetBox()
@@ -524,13 +529,15 @@ struct OverviewTab: View {
                     .accessibilityIdentifier("overview-open-panel")
             }
             VStack(spacing: 0) {
+                if !runDetails.sections.isEmpty {
+                    runDetailsCard.padding(.horizontal, 16).padding(.vertical, 5)
+                }
                 monitorRule
                 HStack(spacing: 10) {
                     Text("\(panel.rawValue) · \((panels.firstIndex(of: panel) ?? 0) + 1) of \(panels.count)")
                         .font(.system(size: 14, weight: .medium))
                         .accessibilityIdentifier("overview-panel-position")
                     Spacer(minLength: 0)
-                    if hasMonitorActions { monitorActionsButton }
                     monitorPageButton("Previous", icon: "arrow.left", offset: -1, panel: panel, panels: panels)
                     monitorPageButton("Next", icon: "arrow.right", offset: 1, panel: panel, panels: panels)
                 }.padding(.horizontal, 16).padding(.vertical, 6)
@@ -887,78 +894,120 @@ struct OverviewTab: View {
                     }
                 }.accessibilityHidden(true)
                 Spacer(minLength: 8)
-                if hasMonitorActions { monitorActionsButton }
                 monitorCaption(commitCaption)
             }.overviewInsetBox()
         }
     }
 
-    private var hasMonitorActions: Bool {
-        pod.completionPolicy == "accept-findings" || pod.needsExecutionInspection
-            || pod.worktreeCompromised || pod.isFixDeliveryFailure
-            || (pod.status == .awaitingInput && !showsMonitorQuestion)
-            || [.failed, .killed, .reviewRequired, .validated].contains(pod.status)
-            || parentFamilyModel.family(for: parentFamilyScope) != nil || !pendingMemories.isEmpty
-            || pod.operatorDisposal != nil || pod.linkedSessionId != nil
-            || pod.artifactsPath?.isEmpty == false || hasInfrastructure
-            || (pod.readinessReview?.findings.contains { $0.severity != .info } == true)
+    private var runDetails: OverviewRunDetails {
+        .init(pod: pod, hasDirectQuestion: showsMonitorQuestion, hasRecoveryAction: onReviewRecovery != nil,
+              hasFamily: parentFamilyModel.family(for: parentFamilyScope) != nil, hasMemory: !pendingMemories.isEmpty)
     }
 
-    private var monitorActionsButton: some View {
+    private var runDetailsCard: some View {
         Button { showingActions = true } label: {
-            Label("Run actions & resources", systemImage: "ellipsis.circle")
-                .labelStyle(.iconOnly)
-        }.help("Run actions & resources")
-            .accessibilityLabel("Run actions & resources")
-            .accessibilityIdentifier("overview-actions")
+            HStack(spacing: 11) {
+                Image(systemName: "doc.text")
+                    .font(.system(size: 16, weight: .medium)).foregroundStyle(DesktopTheme.accent)
+                    .frame(width: 32, height: 32)
+                    .background(DesktopTheme.accent.opacity(0.13), in: RoundedRectangle(cornerRadius: 7))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Run details").font(.system(size: 15, weight: .semibold))
+                    Text(verbatim: runDetails.subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                    .foregroundStyle(DesktopTheme.accent).accessibilityHidden(true)
+            }
+            .padding(9).contentShape(Rectangle())
+        }
+        .buttonStyle(OverviewCardStyle())
+        .accessibilityLabel("Run details, \(runDetails.subtitle)")
+        .accessibilityIdentifier("overview-actions")
     }
 
-    private var monitorActions: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            researchSection
-            if pod.needsExecutionInspection || pod.worktreeCompromised || pod.isFixDeliveryFailure {
-                Text(overviewStatusSubtitle).textSelection(.enabled)
+    private var runDetailsSheet: some View {
+        let details = runDetails
+        return OverviewRunDetailsSheet(podTitle: pod.briefTitle ?? pod.task, podID: pod.id, status: pod.status) {
+            VStack(alignment: .leading, spacing: 14) {
+                ForEach(details.sections, id: \.self) { runDetailsSection($0, details: details) }
             }
-            if pod.worktreeCompromised { WorktreeCompromisedBanner() }
-            if [.failed, .killed, .reviewRequired].contains(pod.status) {
-                if let reason = pod.currentFailureDetail?.reason ?? pod.errorSummary {
-                    Text(verbatim: reason).textSelection(.enabled)
-                }
-                if onReviewRecovery != nil {
-                    Button("Review recovery…") { recoveryAfterActions = true; showingActions = false }
-                }
-                Button("Recorded reason…") { showingReason = true }
-            }
-            if pod.status == .failed {
-                FailureCloseoutControl(pod: pod, close: actions.closeFailure).id(pod.id)
-            }
-            if pod.status == .awaitingInput && !pod.isFixDeliveryFailure && !showsMonitorQuestion {
-                let prompt = pod.escalationQuestion ?? "Agent needs input"
-                if pod.escalationType == "action_approval" {
-                    actionApprovalCard(prompt)
-                } else {
+        }
+    }
+
+    @ViewBuilder private func runDetailsSection(_ section: OverviewRunDetails.Section, details: OverviewRunDetails) -> some View {
+        switch section {
+        case .failure: runDetailsFailure(details)
+        case .input:
+            let prompt = pod.escalationQuestion ?? "Agent needs input"
+            if pod.escalationType == "action_approval" {
+                actionApprovalCard(prompt)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
                     Text(prompt).textSelection(.enabled)
                     Button("Review and respond…") {
                         prepareMonitorReply()
                         reviewingOtherInput = true
                     }.buttonStyle(MonitorActionStyle())
+                }.runDetailsBox()
+            }
+        case .readiness: runDetailsReadiness(details)
+        case .research: researchContent(compact: true).runDetailsBox()
+        case .family: parentFamilyCard
+        case .memory: memorySuggestionsSection
+        case .disposal: OperatorDisposalReceiptView(pod: pod, actions: actions)
+        case .artifacts:
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label("Artifacts", systemImage: "archivebox").font(.headline)
+                    Spacer(minLength: 6)
+                    Button("Open Evidence") {
+                        showingActions = false
+                        onOpenProof(.artifacts)
+                    }.buttonStyle(.link).accessibilityIdentifier("overview-run-details-artifacts")
                 }
+                Text("Files stored with this run.").font(.callout).foregroundStyle(.secondary)
+            }.runDetailsBox()
+        case .infrastructure: infrastructureSection
+        case .linkedRun: chainSection
+        case .recordedReason:
+            DisclosureGroup("Recorded reason") {
+                if pod.currentFailureDetail?.reason == nil, let summary = pod.errorSummary {
+                    Text(verbatim: summary).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 6)
+                }
+                OverviewFailureReason(detail: pod.currentFailureDetail)
             }
-            if pod.status == .reviewRequired { reviewRequiredSection }
-            if pod.status == .validated || pod.status == .reviewRequired {
-                Button {
-                    showingActions = false
-                    onOpenReadiness()
-                } label: {
-                    Label(readinessCardLine, systemImage: "checkmark.shield")
-                }.buttonStyle(.link)
+            .accessibilityIdentifier("overview-run-details-reason")
+            .runDetailsBox()
+        }
+    }
+
+    private func runDetailsFailure(_ details: OverviewRunDetails) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(details.canReviewRecovery ? "RECOVERY" : "RUN OUTCOME")
+                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+                Text(overviewStatusTitle).font(.headline)
+                if pod.needsExecutionInspection || pod.worktreeCompromised || pod.isFixDeliveryFailure {
+                    Text(overviewStatusSubtitle).font(.callout).textSelection(.enabled)
+                } else if let reason = pod.currentFailureDetail?.reason ?? pod.errorSummary {
+                    Text(verbatim: OverviewRunDetails.reasonPreview(reason))
+                        .font(.callout).foregroundStyle(.secondary).lineLimit(3)
+                }
+                if details.canReviewRecovery {
+                    Button("Review recovery…") { recoveryAfterActions = true; showingActions = false }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("overview-run-details-recovery")
+                }
+            }.runDetailsBox()
+            if pod.worktreeCompromised { WorktreeCompromisedBanner() }
+            if pod.status == .failed {
+                FailureCloseoutControl(pod: pod, close: actions.closeFailure).id(pod.id)
             }
-            monitorReadinessFindings
-            parentFamilyCard
-            if !pendingMemories.isEmpty { memorySuggestionsSection }
-            if pod.operatorDisposal != nil { OperatorDisposalReceiptView(pod: pod, actions: actions) }
-            resourceCards
-            if pod.linkedSessionId != nil { chainSection }
         }
     }
 
@@ -1028,32 +1077,32 @@ struct OverviewTab: View {
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder private var monitorReadinessFindings: some View {
-        if let findings = pod.readinessReview?.findings.filter({ $0.severity != .info }), !findings.isEmpty {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack {
-                    Text("Readiness findings").font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Button("Review") {
-                        showingActions = false
-                        onOpenReadiness()
-                    }.buttonStyle(.bordered).controlSize(.small)
-                        .accessibilityLabel("Review readiness findings")
-                }
-                ForEach(findings.sorted { $0.severity == .error && $1.severity != .error }.prefix(2)) { finding in
-                    Label {
-                        Text(finding.title)
-                    } icon: {
-                        Image(systemName: finding.area == .network ? "network" : "exclamationmark.triangle")
-                            .foregroundStyle(finding.severity.color)
-                    }
-                    .font(.callout)
-                }
-                if findings.count > 2 {
-                    Text("+\(findings.count - 2) more").font(.caption).foregroundStyle(.secondary)
-                }
+    private func runDetailsReadiness(_ details: OverviewRunDetails) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(details.findings.isEmpty ? "Readiness" : "Readiness findings").font(.headline)
+                Spacer(minLength: 6)
+                Button("Open Readiness") {
+                    showingActions = false
+                    onOpenReadiness()
+                }.buttonStyle(.link)
             }
-        }
+            if pod.status == .reviewRequired { reviewRequiredSection }
+            if details.hasReadinessDestination {
+                Text(readinessCardLine).font(.callout).foregroundStyle(.secondary)
+            }
+            ForEach(details.findings.prefix(2)) { finding in
+                Label {
+                    Text(finding.title)
+                } icon: {
+                    Image(systemName: finding.area == .network ? "network" : "exclamationmark.triangle")
+                        .foregroundStyle(finding.severity.color)
+                }.font(.callout)
+            }
+            if details.findings.count > 2 {
+                Text("+\(details.findings.count - 2) more in Readiness").font(.caption).foregroundStyle(.secondary)
+            }
+        }.runDetailsBox()
     }
 
     private var previewDetail: String {
@@ -2259,6 +2308,15 @@ struct OverviewTab: View {
         guard let decision = pod.escalationId, replySnapshot.canSubmit else { return }
         if let selectedAnswer { actions.decisionReply.edit(pod.id, decision, selectedAnswer) }
         _ = actions.decisionReply.submit(pod.id, decision)
+    }
+}
+
+private extension View {
+    func runDetailsBox() -> some View {
+        padding(11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(DesktopTheme.canvas.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(DesktopTheme.line).allowsHitTesting(false) }
     }
 }
 
