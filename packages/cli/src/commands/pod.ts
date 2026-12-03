@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type {
   AgentActivityEvent,
   CompactPod,
@@ -1402,6 +1402,7 @@ export function registerPodCommands(program: Command, getClient: () => AutopodCl
     previewToken?: string;
     acknowledgeDataLoss?: boolean;
   };
+  type AbandonOptions = KillOptions & { apply?: boolean; expectedSelection?: string };
   async function disposalAction(
     client: AutopodClient,
     id: string,
@@ -1497,10 +1498,11 @@ export function registerPodCommands(program: Command, getClient: () => AutopodCl
     .command('abandon <ids...>')
     .description('Preview or abandon exact runs while preserving their history')
     .option('--apply', 'Apply the reported action to the selected IDs')
+    .option('--expected-selection <sha256>', 'Exact batch selection digest printed by preview')
     .option('--preview-token <token>', 'Azure Kill preview token for a single exact ID')
     .option('--acknowledge-data-loss', 'Confirm permanent loss of sandbox-only files and reports')
     .option('--request-key <key>', 'Idempotency key for a single exact ID')
-    .action(async (ids: string[], opts: KillOptions & { apply?: boolean }) => {
+    .action(async (ids: string[], opts: AbandonOptions) => {
       if (
         ids.length > 16 ||
         new Set(ids).size !== ids.length ||
@@ -1515,17 +1517,62 @@ export function registerPodCommands(program: Command, getClient: () => AutopodCl
         throw new Error(
           'Azure confirmation requires --apply, one ID, a preview token and loss acknowledgement. A request key also requires --apply and one ID.',
         );
+      if (
+        (opts.expectedSelection !== undefined && (!opts.apply || opts.previewToken)) ||
+        (opts.apply && !opts.previewToken && !/^[a-f0-9]{64}$/.test(opts.expectedSelection ?? ''))
+      )
+        throw new Error(
+          'Run Abandon preview first, then apply with its --expected-selection digest.',
+        );
       const client = getClient();
-      const results = [];
-      for (const id of ids) {
+      async function inspectTarget(id: string) {
         try {
           const pod = await client.getSession(id);
           if (pod.id !== id) throw new Error('Use the exact full pod ID.');
-          let { receipt } = await client.getOperatorDisposal(id);
+          const { receipt } = await client.getOperatorDisposal(id);
           if (receipt && (receipt.podId !== id || receipt.generation !== pod.lifecycleGeneration))
             throw new Error('Disposal receipt does not bind this exact generation.');
           if (pod.executionTarget !== 'local' && pod.executionTarget !== 'sandbox')
             throw new Error('Unsupported execution backend.');
+          return { id, pod, receipt } as const;
+        } catch (error) {
+          return { id, reason: error instanceof Error ? error.message : String(error) } as const;
+        }
+      }
+      const targets = [];
+      for (const id of ids) targets.push(await inspectTarget(id));
+      const selectionDigest = createHash('sha256')
+        .update(
+          JSON.stringify([
+            'abandon-selection-v1',
+            targets.map((target) =>
+              target.pod
+                ? [
+                    target.id,
+                    target.pod.lifecycleGeneration,
+                    target.pod.executionTarget,
+                    target.pod.containerId ?? null,
+                    target.receipt?.requestKey ?? null,
+                    target.receipt?.intent ?? null,
+                  ]
+                : [target.id, 'refused'],
+            ),
+          ]),
+        )
+        .digest('hex');
+      if (opts.expectedSelection !== undefined && opts.expectedSelection !== selectionDigest)
+        throw new Error(
+          'Abandon targets changed; preview the exact batch again. No actions applied.',
+        );
+      const results = [];
+      for (const target of targets) {
+        const { id, pod } = target;
+        if (!pod) {
+          results.push({ id, outcome: 'refused', reason: target.reason });
+          continue;
+        }
+        let { receipt } = target;
+        try {
           if (opts.previewToken && (receipt || pod.executionTarget !== 'sandbox'))
             throw new Error('Azure confirmation requires an unfenced sandbox run.');
           const action = receipt
@@ -1596,7 +1643,7 @@ export function registerPodCommands(program: Command, getClient: () => AutopodCl
                         previewToken: opts.previewToken!,
                         acknowledgeDataLoss: true,
                       }
-                    : { intent: 'kill' }),
+                    : { intent: 'kill', expectedContainerId: pod.containerId ?? null }),
                 });
               } catch (error) {
                 if (
@@ -1654,7 +1701,7 @@ export function registerPodCommands(program: Command, getClient: () => AutopodCl
           });
         }
       }
-      console.log(JSON.stringify(results, null, 2));
+      console.log(JSON.stringify({ selectionDigest, results }, null, 2));
       if (opts.apply && results.some((result) => result.outcome !== 'verified'))
         process.exitCode = 1;
     });

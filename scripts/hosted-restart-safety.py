@@ -377,7 +377,10 @@ def disposal_fence(db, pod, target, ordinary=False):
                 and request.get("requestKey") == intent["request_key"]
                 and (modern or request.get("intent") in ("kill", "delete"))
                 and set(request) <= ({"requestKey", "expectedGeneration", "intent", "acknowledgeDataLoss"}
-                                     | ({"previewToken"} if modern else set()))
+                                     | ({"previewToken"} if modern else set())
+                                     | ({"expectedContainerId"} if target == "local" else set()))
+                and ("expectedContainerId" not in request or (
+                    request["intent"] == "kill" and request["expectedContainerId"] == cid))
                 and (not modern or (isinstance(request.get("previewToken"), str)
                                     and SANDBOX_ID.fullmatch(request["previewToken"])))
                 and ("acknowledgeDataLoss" not in request or request["acknowledgeDataLoss"] is True)

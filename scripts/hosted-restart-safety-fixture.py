@@ -263,10 +263,12 @@ def seed(database, mode):
                        "branch": "fixture-branch", "scope": "exact-pod-unpublished-resources"}
             if mode == "ordinary-stale" and index == 0:
                 subject["status"] = "review_required"
+                request = {"requestKey": "kill", "expectedGeneration": generation,
+                           "expectedContainerId": cid, "intent": "kill"}
             if mode == "wrong-subject" and index == 0:
                 subject["worktree_path"] += "-stale"
             db.execute("INSERT INTO operator_disposal_intents VALUES (?,?,?,?,?,?,?,?)",
-                       (pid, "delete", generation, task, json.dumps(request),
+                       (pid, request["requestKey"], generation, task, json.dumps(request),
                         json.dumps({"type": "human", "userId": "fixture-operator"}), json.dumps(subject), NOW))
 
             docker = {"kind": "docker_container", "id": cid, "namespace": (
@@ -274,7 +276,7 @@ def seed(database, mode):
 
             def event(kind, evidence):
                 db.execute("""INSERT INTO operator_disposal_events(pod_id,request_key,kind,evidence,recorded_at)
-                    VALUES (?,'delete',?,?,?)""", (pid, kind, json.dumps(evidence), NOW))
+                    VALUES (?,?,?,?,?)""", (pid, request["requestKey"], kind, json.dumps(evidence), NOW))
 
             if mode != "unbound-engine" or index != 0:
                 event("stopped:" + cid, {"target": docker})

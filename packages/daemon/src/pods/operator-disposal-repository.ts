@@ -396,6 +396,11 @@ export function createOperatorDisposalRepository(db: Database.Database) {
           if (!pod) throw new PodNotFoundError(id);
           if (pod.lifecycle_generation !== request.expectedGeneration)
             conflict('Stale generation; refresh the exact pod.');
+          if (
+            request.expectedContainerId !== undefined &&
+            (pod.execution_target !== 'local' || pod.container_id !== request.expectedContainerId)
+          )
+            conflict('The previewed Docker container changed; refresh the exact pod.');
           const latest = receipt(id);
           if (request.intent === 'azure-sandbox-kill') {
             if (!azureAuthority) return conflict('Fresh exact Azure confirmation is required.');

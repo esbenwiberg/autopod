@@ -5,15 +5,18 @@ preview of each target's generation, receipt and applicable action.
 
 ```sh
 ap abandon exact-full-pod-id another-exact-pod-id
-ap abandon exact-full-pod-id another-exact-pod-id --apply
+ap abandon exact-full-pod-id another-exact-pod-id --apply --expected-selection <selectionDigest>
 ap abandon exact-azure-pod-id --apply --preview-token <token> --acknowledge-data-loss
 ```
 
-Apply submits a stop for an unfenced Docker run and can record execution
-closure for an existing Docker or Azure receipt. Observation uses fresh
-provider evidence and preserves pending file cleanup. An unfenced Azure run requires a fresh preview and
-explicit confirmation for that single pod. Review the selected sandbox IDs
-before accepting permanent loss of sandbox-only files and reports.
+Batch apply requires the preview's `selectionDigest`. It refuses the whole
+batch before dispatch if the selected identities or actions changed. A new
+Docker stop also checks the previewed container when the daemon records the
+request, even if the pod generation hasn't changed. Apply can record execution
+closure for an existing Docker or Azure receipt without completing pending
+file cleanup. An unfenced Azure run requires a fresh preview token and explicit
+confirmation for that single pod. Review the selected sandbox IDs before
+accepting permanent loss of sandbox-only files and reports.
 
 Each target reports verified closure, pending, or refusal independently. Apply
 exits nonzero if any target remains unverified. A pending submission includes

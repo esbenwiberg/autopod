@@ -20,11 +20,20 @@ function fixture(executionTarget: 'local' | 'sandbox' = 'local') {
     diagnostics: [],
   };
   const client = {
-    getSession: vi.fn(async (_id: string) => ({
-      id: 'exact-pod',
-      lifecycleGeneration: 1,
-      executionTarget,
-    })),
+    getSession: vi.fn(
+      async (
+        _id: string,
+      ): Promise<{
+        id: string;
+        lifecycleGeneration: number;
+        executionTarget: string;
+        containerId?: string;
+      }> => ({
+        id: 'exact-pod',
+        lifecycleGeneration: 1,
+        executionTarget,
+      }),
+    ),
     previewAzureSandboxKill: vi.fn(async () => ({
       intent: 'azure-sandbox-kill',
       podId: 'exact-pod',
@@ -165,10 +174,13 @@ it('previews exact Abandon targets read-only, including a refused prefix', async
   expect(f.client.previewAzureSandboxKill).toHaveBeenCalledExactlyOnceWith('exact-pod');
   expect(f.client.requestOperatorDisposal).not.toHaveBeenCalled();
   expect(f.client.observeOperatorDisposal).not.toHaveBeenCalled();
-  expect(JSON.parse(f.log.mock.calls[0]![0])).toMatchObject([
-    { id: 'exact-pod', outcome: 'preview', action: 'azure-sandbox-kill' },
-    { id: 'exact', outcome: 'refused' },
-  ]);
+  expect(JSON.parse(f.log.mock.calls[0]![0])).toMatchObject({
+    selectionDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+    results: [
+      { id: 'exact-pod', outcome: 'preview', action: 'azure-sandbox-kill' },
+      { id: 'exact', outcome: 'refused' },
+    ],
+  });
 });
 
 it('observes an existing fence once and reports a partial outcome', async () => {
@@ -214,21 +226,21 @@ it('observes an existing fence once and reports a partial outcome', async () => 
       observedAt: f.receipt.acceptedAt,
     },
   });
+  const args = ['abandon', 'exact-pod', 'docker-fenced', 'docker-pod', 'stale-pod'];
+  await f.program.parseAsync(args, { from: 'user' });
+  const { selectionDigest } = JSON.parse(f.log.mock.calls[0]![0]);
   const priorExitCode = process.exitCode;
   try {
-    await f.program.parseAsync(
-      ['abandon', 'exact-pod', 'docker-fenced', 'docker-pod', 'stale-pod', '--apply'],
-      {
-        from: 'user',
-      },
-    );
+    await f.program.parseAsync([...args, '--apply', '--expected-selection', selectionDigest], {
+      from: 'user',
+    });
     expect(process.exitCode).toBe(1);
   } finally {
     process.exitCode = priorExitCode;
   }
   expect(f.client.requestOperatorDisposal).toHaveBeenCalledExactlyOnceWith(
     'docker-pod',
-    expect.objectContaining({ expectedGeneration: 1, intent: 'kill' }),
+    expect.objectContaining({ expectedGeneration: 1, expectedContainerId: null, intent: 'kill' }),
   );
   expect(f.client.observeOperatorDisposal).not.toHaveBeenCalled();
   expect(f.client.observeOperatorExecutionClosure).toHaveBeenNthCalledWith(
@@ -241,12 +253,51 @@ it('observes an existing fence once and reports a partial outcome', async () => 
     'docker-fenced',
     'decision-1',
   );
-  expect(JSON.parse(f.log.mock.calls[0]![0])).toMatchObject([
-    { id: 'exact-pod', outcome: 'verified', receipt: { state: 'cleanup_pending' } },
-    { id: 'docker-fenced', outcome: 'verified', receipt: { state: 'cleanup_pending' } },
-    { id: 'docker-pod', outcome: 'pending', action: 'kill' },
-    { id: 'stale-pod', outcome: 'refused' },
-  ]);
+  expect(JSON.parse(f.log.mock.calls[1]![0])).toMatchObject({
+    selectionDigest,
+    results: [
+      { id: 'exact-pod', outcome: 'verified', receipt: { state: 'cleanup_pending' } },
+      { id: 'docker-fenced', outcome: 'verified', receipt: { state: 'cleanup_pending' } },
+      { id: 'docker-pod', outcome: 'pending', action: 'kill' },
+      { id: 'stale-pod', outcome: 'refused' },
+    ],
+  });
+});
+
+it.each([
+  { lifecycleGeneration: 2, containerId: 'a'.repeat(64) },
+  { lifecycleGeneration: 1, containerId: 'b'.repeat(64) },
+])('refuses the whole Abandon batch when a later target changes: %j', async (replacement) => {
+  const f = fixture();
+  let changed = false;
+  f.client.getSession.mockImplementation(async (id) => ({
+    id,
+    executionTarget: 'local',
+    ...(changed && id === 'second-pod'
+      ? replacement
+      : { lifecycleGeneration: 1, containerId: 'a'.repeat(64) }),
+  }));
+  f.client.getOperatorDisposal.mockResolvedValue({ receipt: null });
+  const args = ['abandon', 'first-pod', 'second-pod'];
+  await f.program.parseAsync(args, { from: 'user' });
+  const { selectionDigest } = JSON.parse(f.log.mock.calls[0]![0]);
+  changed = true;
+  await expect(
+    f.program.parseAsync([...args, '--apply', '--expected-selection', selectionDigest], {
+      from: 'user',
+    }),
+  ).rejects.toThrow('No actions applied');
+  expect(f.client.requestOperatorDisposal).not.toHaveBeenCalled();
+  expect(f.client.observeOperatorExecutionClosure).not.toHaveBeenCalled();
+});
+
+it('requires a preview digest for non-Azure Abandon apply', async () => {
+  const f = fixture();
+  await expect(
+    f.program.parseAsync(['abandon', 'exact-pod', '--apply'], { from: 'user' }),
+  ).rejects.toThrow('--expected-selection');
+  expect(f.client.getSession).not.toHaveBeenCalled();
+  expect(f.client.requestOperatorDisposal).not.toHaveBeenCalled();
 });
 
 it('requires separate exact Azure consent before Abandon can dispatch destruction', async () => {

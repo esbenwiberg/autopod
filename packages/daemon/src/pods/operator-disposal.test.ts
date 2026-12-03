@@ -777,6 +777,23 @@ describe('exact operator disposal', () => {
     expect(f.stops()).toBe(0);
     expect(f.pods.operatorDisposals!.receipt(f.podId)).toBeNull();
   });
+  it('binds previewed Docker Kill to the container even when generation has not changed', async () => {
+    const f = await fixture();
+    const s = f.service();
+    const request = { ...f.request(), expectedContainerId: f.guest.Id };
+    const setContainer = f.db.prepare('UPDATE pods SET container_id=? WHERE id=?');
+    setContainer.run('b'.repeat(64), f.podId);
+    expect(() => s.submit(f.podId, request, actor)).toThrow(/previewed Docker container changed/);
+    expect(() => s.submit(f.podId, { ...request, expectedContainerId: null }, actor)).toThrow(
+      /previewed Docker container changed/,
+    );
+    expect(f.pods.operatorDisposals!.receipt(f.podId)).toBeNull();
+    expect(f.stops()).toBe(0);
+    setContainer.run(f.guest.Id, f.podId);
+    s.submit(f.podId, request, actor);
+    expect((await s.observe(f.podId, 'kill')).state).toBe('stopped');
+    expect(f.stops()).toBe(1);
+  });
   it('keeps lost stop pending without replay after restart or duplicate acceptance', async () => {
     const f = await fixture();
     f.loseStop();
