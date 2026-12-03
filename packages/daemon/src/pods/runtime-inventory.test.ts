@@ -46,6 +46,7 @@ describe('GET /runtime-inventory', () => {
   let clock: number;
   let fetch: ReturnType<typeof vi.fn>;
   let compute: ReturnType<typeof vi.fn>;
+  let inventory: ReturnType<typeof createRuntimeInventory>;
 
   function respond(id: string, body: unknown, status = 200) {
     replies.set(id, () => Response.json(body, { status }));
@@ -129,19 +130,50 @@ describe('GET /runtime-inventory', () => {
         };
       },
     });
-    runtimeInventoryRoutes(
-      app,
-      createRuntimeInventory({
-        azure: { scope, collector },
-        readClaims: (namespace) => readRuntimeClaims(db, namespace),
-        now: () => clock,
-      }),
-    );
+    inventory = createRuntimeInventory({
+      azure: { scope, collector },
+      readClaims: (namespace) => readRuntimeClaims(db, namespace),
+      now: () => clock,
+    });
+    runtimeInventoryRoutes(app, inventory);
   });
 
   afterEach(async () => {
     await app.close();
     db.close();
+  });
+
+  it('resamples discovery and reads exact untracked resources for the private observer', async () => {
+    let lists = 0;
+    replies.set('sandboxes', () =>
+      Response.json({
+        value: ++lists === 1 ? [descriptor(unexpected, 'Starting', 'unknown-worker')] : [],
+      }),
+    );
+    respond(unexpected, descriptor(unexpected, 'Starting', 'unknown-worker'));
+    const result = await inventory.observeAzure();
+    expect(result.sources.discovery).toMatchObject({
+      status: 'partial',
+      reasons: ['conflicting-evidence'],
+    });
+    expect(result.resources).toEqual([
+      expect.objectContaining({ id: unexpected, state: 'starting', exact: expect.any(Object) }),
+    ]);
+    expect(compute).not.toHaveBeenCalled();
+    expect(lists).toBe(2);
+  });
+
+  it('distinguishes foreign Azure resources from conflicting ownership hints for restart', async () => {
+    const unrelated = descriptor(foreign, 'Running', undefined, 'another-service');
+    const conflicting = descriptor(unexpected, 'Running', 'fixture-current', 'another-service');
+    respond('sandboxes', { value: [unrelated, conflicting] });
+    respond(foreign, unrelated);
+    respond(unexpected, conflicting);
+    const result = await inventory.observeAzure();
+    expect(result.resources).toEqual([
+      expect.objectContaining({ id: unexpected, ownership: 'conflict' }),
+      expect.objectContaining({ id: foreign, ownership: 'foreign', state: 'running' }),
+    ]);
   });
 
   it('joins omitted current and archived resources with discovery and exposes unmatched execution', async () => {

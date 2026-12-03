@@ -6,6 +6,9 @@ export function isOrdinaryFleetTask(repo: PodRepository, pod: Pod): boolean {
 }
 
 export function retainFleetDisposition(repo: PodRepository, pod: Pod): boolean {
+  // An accepted disposal owns this execution across daemon restarts. Recovery
+  // must leave its status and retained resources to the disposal workflow.
+  if (pod.operatorDisposal) return true;
   // Older releases also used 'manual' for automatic recovery parking. That legacy
   // intent is ambiguous: retain it rather than invent permission to execute.
   return (

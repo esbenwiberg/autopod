@@ -1,6 +1,7 @@
 """Read-only hosted deploy gate, streamed to the VM by deploy-hosted-daemon.sh."""
 
 import http.client
+import hashlib
 from datetime import datetime, timezone
 import json
 import os
@@ -11,6 +12,7 @@ import sqlite3
 import stat
 import struct
 import sys
+import time
 
 
 BLOCKING = (
@@ -30,6 +32,10 @@ class Refusal(Exception):
 
 
 class DrainRefusal(Refusal):
+    pass
+
+
+class ObserverUnavailable(Refusal):
     pass
 
 
@@ -189,7 +195,7 @@ class Docker(http.client.HTTPConnection):
         finally:
             self.close()
 
-    def identity(self):
+    def identity(self, allow_paused=False):
         st = self.path.stat()
         require(stat.S_ISSOCK(st.st_mode), "configured Docker endpoint is not a socket")
         info = self.get("/info")
@@ -197,22 +203,24 @@ class Docker(http.client.HTTPConnection):
                 and type(info.get("Containers")) is int and 0 <= info["Containers"] <= 4096
                 and type(info.get("ContainersRunning")) is int
                 and 0 <= info["ContainersRunning"] <= info["Containers"]
-                and type(info.get("ContainersPaused")) is int and info["ContainersPaused"] == 0
+                and type(info.get("ContainersPaused")) is int
+                and 0 <= info["ContainersPaused"] <= (info["Containers"] if allow_paused else 0)
                 and info["Swarm"]["LocalNodeState"] == "inactive",
                 "Docker engine identity or idle state is unverified")
         return (st.st_dev, st.st_ino, info["ID"]), info["Containers"], info["ContainersRunning"]
 
-    def inventory(self):
+    def inventory(self, require_exited=True):
         rows = self.get("/containers/json?all=1")
-        require(isinstance(rows, list), "Docker inventory is malformed")
-        ids = set()
+        require(isinstance(rows, list) and len(rows) <= 4096, "Docker inventory is malformed")
+        ids = {}
         for row in rows:
             require(isinstance(row, dict) and isinstance(row.get("Id"), str)
                     and DOCKER_ID.fullmatch(row["Id"]) and row["Id"] not in ids,
                     "Docker inventory contains an invalid or duplicate ID")
-            require(row.get("State") == "exited", "local Docker inventory contains non-exited work")
-            ids.add(row["Id"])
-        return ids
+            require(not require_exited or row.get("State") == "exited",
+                    "local Docker inventory contains non-exited work")
+            ids[row["Id"]] = row.get("State")
+        return set(ids) if require_exited else ids
 
     def inspect_exited(self, cid):
         live = self.get("/containers/" + cid + "/json")
@@ -312,6 +320,12 @@ def check_profile(db, pod, target="local"):
 
 def disposal_fence(db, pod, target):
     pid, generation, cid = (pod[key] for key in ("id", "lifecycle_generation", "container_id"))
+    if target == "sandbox":
+        require(db.execute("""SELECT 1 FROM operator_disposal_intents WHERE pod_id=:pod
+            AND json_extract(request,'$.intent')='azure-sandbox-kill'
+            UNION ALL SELECT 1 FROM operator_disposal_events WHERE pod_id=:pod
+            AND kind='azure-selection-v1' LIMIT 1""", {"pod": pid}).fetchone() is None,
+            "modern Azure Kill restart qualification unsupported")
     id_pattern = DOCKER_ID if target == "local" else SANDBOX_ID
     require(pod["execution_target"] == target and pod["agent_mode"] == "auto"
             and pod["output_mode"] == "pr" and pod["output_target"] in ("pr", "branch")
@@ -374,7 +388,7 @@ def execution_claims(db, pod, engine):
 
     ids = {cid}
     engine_bound = set()
-    for event in db.execute("""SELECT e.* FROM operator_disposal_events e
+    for event in bounded_rows(db, """SELECT e.* FROM operator_disposal_events e
         WHERE e.pod_id=? ORDER BY e.sequence""", (pid,)):
         kind, evidence = event["kind"], decode(event["evidence"])
         require(event["request_key"] in keys, "unbound disposal evidence")
@@ -419,13 +433,13 @@ def execution_claims(db, pod, engine):
                 ids.add(target["id"])
                 engine_bound.add(target["id"])
 
-    for run in db.execute("SELECT * FROM task_agent_runs WHERE pod_id=?", (pid,)):
+    for run in bounded_rows(db, "SELECT * FROM task_agent_runs WHERE pod_id=?", (pid,)):
         binding = object_of(run["binding"])["resource"]
         require(run["ended_at"] and run["outcome"] in ("completed", "failed", "paused", "stopped")
                 and run["generation"] == generation and binding["executionTarget"] == "local"
                 and DOCKER_ID.fullmatch(binding["containerId"]), "open or unsupported worker run")
         ids.add(binding["containerId"])
-    for dispatch in db.execute("SELECT * FROM validation_dispatches WHERE pod_id=?", (pid,)):
+    for dispatch in bounded_rows(db, "SELECT * FROM validation_dispatches WHERE pod_id=?", (pid,)):
         binding = object_of(dispatch["binding"])
         require(dispatch["generation"] == binding["generation"] == generation
                 and dispatch["task_id"] == binding["taskId"] == task["task_id"]
@@ -437,7 +451,7 @@ def execution_claims(db, pod, engine):
                 "validation dispatch has an unknown or foreign engine")
         ids.add(binding["containerId"])
         engine_bound.add(binding["containerId"])
-    for allocation in db.execute("""SELECT a.*,f.kind,f.evidence FROM retained_allocation_attempts a
+    for allocation in bounded_rows(db, """SELECT a.*,f.kind,f.evidence FROM retained_allocation_attempts a
         LEFT JOIN retained_allocation_facts f ON f.attempt_id=a.id AND f.kind<>'create-reply'
         WHERE a.pod_id=? OR a.task_id=?""", (pid, task["task_id"])):
         require(allocation["pod_id"] == pid and allocation["execution_id"] == task["execution_id"]
@@ -470,7 +484,7 @@ def execution_claims(db, pod, engine):
 
 def bounded_rows(db, sql, bindings):
     rows = db.execute(sql + " LIMIT 65", bindings).fetchall()
-    require(len(rows) < 65, "too many Azure execution claims")
+    require(len(rows) < 65, "too many execution claims")
     return rows
 
 
@@ -690,6 +704,265 @@ def azure_idle(db, pod, db_path, pid, drain):
     return True
 
 
+def fresh_observation(db_path, pid, drain, pods):
+    directory = db_path.parent / ".hosted-restart"
+    address = directory / (pid + ".sock")
+    try:
+        info = directory.lstat()
+        require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700
+                and info.st_uid == os.geteuid(), "private restart observation unavailable")
+        with socket.socket(socket.AF_UNIX) as provider:
+            provider.settimeout(12)
+            provider.connect(str(address))
+            peer, uid, _ = struct.unpack("3i", provider.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+            require(str(peer) == pid and uid == os.geteuid(), "observer is not the live daemon")
+            provider.sendall(json.dumps({"version": 2, "drain": drain, "pods": pods}).encode() + b"\n")
+            with provider.makefile("rb") as response:
+                raw = response.readline(MAX_BODY + 1)
+        require(raw.endswith(b"\n"), "incomplete restart observation")
+        evidence = decode(raw)
+        if not isinstance(evidence, dict) or evidence.get("version") != 2:
+            raise ObserverUnavailable("compatible idle restart observer unavailable")
+        return evidence
+    except (OSError, ValueError) as error:
+        raise ObserverUnavailable("compatible restart observer unavailable") from error
+
+
+def millis():
+    return time.time_ns() // 1_000_000
+
+
+def inventory_rows(section, docker=False):
+    sources = section["sources"]
+    require(set(sources) == {"ledger", "discovery", "exact"}, "inventory coverage unavailable")
+    for kind, source in sources.items():
+        # Docker has a narrowly scoped independent predecessor proof below.
+        allowed = {"absence-unverified", "ownership-unverified"} if docker and kind == "exact" else set()
+        require(source["status"] == "complete" or
+                (source["status"] == "partial" and source["reasons"] and
+                 set(source["reasons"]) <= allowed), "inventory coverage incomplete")
+    rows = section["resources"]
+    require(isinstance(rows, list) and len(rows) <= 640, "inventory row limit exceeded")
+    result = {}
+    for row in rows:
+        rid = row["id"]
+        require((DOCKER_ID if docker else SANDBOX_ID).fullmatch(rid) and rid not in result,
+                "invalid or conflicting inventory identity")
+        result[rid] = row
+    return result
+
+
+def check_inventory(rows, expected, absent, docker=False):
+    for rid, row in rows.items():
+        owners = {claim["podId"] for claim in row["podClaims"]}
+        owner = expected.get(rid)
+        if (row["ownership"] == "foreign" and not owners and not owner and row["exact"]
+                and "conflicting-evidence" not in row["reasons"]):
+            continue
+        if rid in absent:
+            require(owner and owners == {owner} and row["discovery"] is None
+                    and row["state"] == "unknown" and "absence-unverified" in row["reasons"]
+                    and set(row["reasons"]) <= {
+                        "absence-unverified", "ownership-unverified", "state-unverified",
+                    } and row["ownership"] in ("verified-autopod", "potential-autopod")
+                    and row["exact"] and row["exact"]["state"] == "unknown",
+                    "unverified Docker absence")
+            continue
+        require(row["state"] in (("stopped",) if docker else ("stopped", "gone"))
+                and row["exact"] and row["exact"]["state"] == row["state"]
+                and set(row["reasons"]) <= ({"exact-not-found", "ownership-unverified"} if not docker else set())
+                and (row["ownership"] == "verified-autopod" or
+                     (not docker and row["state"] == "gone" and len(owners) == 1)),
+                f"relevant execution active or unverified: {rid}")
+        require(not owner or owners == {owner}, "inventory contradicts exact execution claim")
+        require(row["state"] != "stopped" or owner,
+                f"stopped execution lacks an exact fenced owner: {rid}")
+    require(set(expected) <= rows.keys(), "current or predecessor missing from fresh evidence")
+
+
+def retired_docker_owner(db, cid, engine, row):
+    blocker = f"unproven retired Docker history: {cid}"
+    owners = {claim["podId"] for claim in row["podClaims"]}
+    require(len(owners) == 1, blocker)
+    owner = next(iter(owners))
+    require(POD_ID.fullmatch(owner), blocker)
+    # The deletion transaction binds cleanup to the archived pod identity.
+    # Its tombstone prevents reusing the pod ID. The owned allocation anchors
+    # that same container to this engine, independently of Docker's 404.
+    claims = bounded_rows(db, """SELECT a.id AS attempt_id,a.pod_id,a.generation,a.task_id,a.execution_id,
+        a.recovery_id,json_extract(f.evidence,'$.engineId') AS engine,
+        json_extract(f.evidence,'$.id') AS resource_id,f.kind
+        FROM retained_allocation_attempts a JOIN retained_allocation_facts f ON a.id=f.attempt_id
+        WHERE a.role='container' AND a.id IN (SELECT attempt_id FROM retained_allocation_facts
+            WHERE json_extract(evidence,'$.id')=:cid)""", {"cid": cid})
+    proof = db.execute("""SELECT p.lifecycle_generation,e.task_id,e.execution_id,d.identity
+        FROM retained_pods p JOIN task_history_deletions h ON h.pod_id=p.id
+        JOIN retained_task_executions e ON e.pod_id=p.id
+        JOIN deletion_cleanup_intents d ON d.pod_id=p.id AND d.task_id=e.task_id
+        WHERE p.id=:pod AND p.history_archived=1 AND p.execution_target='local'
+        AND p.container_id=:cid AND d.completed_at IS NOT NULL
+        AND EXISTS (SELECT 1 FROM deletion_cleanup_steps s JOIN deletion_cleanup_attempts a
+            ON a.id=s.attempt_id AND a.intent_id=s.intent_id
+            WHERE s.intent_id=d.id AND s.name='container' AND a.settled_at IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM deletion_cleanup_attempts a
+            WHERE a.intent_id=d.id AND a.settled_at IS NULL)""", {"pod": owner, "cid": cid}).fetchone()
+    require(proof is not None and sum(claim["kind"] == "owned" for claim in claims) == 1
+            and len({claim["attempt_id"] for claim in claims}) == 1
+            and all(claim["kind"] in ("owned", "create-reply") and claim["resource_id"] == cid
+                    for claim in claims)
+            and all((claim["pod_id"], claim["generation"], claim["task_id"], claim["execution_id"],
+                     claim["recovery_id"], claim["engine"]) ==
+                    (owner, proof["lifecycle_generation"], proof["task_id"], proof["execution_id"],
+                     None, engine) for claim in claims),
+            blocker)
+    try:
+        subject = object_of(proof["identity"]).get("pod")
+    except (Refusal, ValueError) as error:
+        raise Refusal(blocker) from error
+    require(isinstance(subject, dict) and subject.get("id") == owner
+            and subject.get("container_id") == cid and subject.get("execution_target") == "local"
+            and type(subject.get("lifecycle_generation")) is int
+            and subject["lifecycle_generation"] == proof["lifecycle_generation"], blocker)
+    return owner
+
+
+def fresh_count(pid, db_name, socket_name, expected_reviews, drain, phase):
+    require(phase in ("preflight", "post-drain", "switch"), "unknown gate phase")
+    if not drain and phase != "preflight":
+        raise DrainRefusal("deployment drain is required for this gate")
+    db_path, socket_path = Path(db_name), Path(socket_name)
+    start = service_config(pid, db_path, socket_path)
+    db_identity = file_identity(db_path)
+    started = millis()
+    with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=1) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        version = db.execute("PRAGMA data_version").fetchone()[0]
+        db.execute("BEGIN")
+
+        def verify_drain():
+            row = db.execute("SELECT * FROM hosted_deploy_drain WHERE singleton=1").fetchone()
+            if drain and (row is None or row["expires_at"] != drain or
+                          datetime.fromisoformat(drain.replace("Z", "+00:00")) <= datetime.now(timezone.utc)):
+                raise DrainRefusal("deployment drain changed, disappeared or expired")
+            return tuple(row) if row else None
+
+        drain_row = verify_drain()
+        statuses = db.execute("SELECT DISTINCT status FROM retained_pods").fetchall()
+        require(all(row["status"] in KNOWN for row in statuses), "unknown pod status in live database")
+        # All live states can reach dispatch, including failed, complete,
+        # handoff and killed. The deployment drain only fences new inserts.
+        candidates = db.execute("""SELECT * FROM retained_pods WHERE history_archived=0
+            OR status NOT IN ('failed','complete','handoff','killed') ORDER BY id LIMIT 65""").fetchall()
+        require(len(candidates) <= 64, "too many restart candidates")
+        require(set(filter(None, expected_reviews.split(","))) <=
+                {p["id"] for p in candidates if p["status"] == "review_required"},
+                "API and live database disagree on review pods")
+        for pod in candidates:
+            require(POD_ID.fullmatch(pod["id"]), "invalid restart candidate identity")
+            require(pod["execution_target"] in ("local", "sandbox"), "unsupported execution target")
+        for pod in candidates:
+            try:
+                disposal_fence(db, pod, pod["execution_target"])
+            except Refusal as error:
+                raise Refusal(f'{pod["id"]}: exact execution fence unavailable ({error})') from error
+        evidence = fresh_observation(db_path, pid, drain, [p["id"] for p in candidates])
+        for ledger in (
+            "retained_task_agent_runs WHERE ended_at IS NULL",
+            "task_retry_attempts WHERE ended_at IS NULL",
+            "provider_attempts WHERE ended_at IS NULL",
+            "sandbox_wakeup_intents WHERE ended_at IS NULL",
+            "isolated_reviewer_runs WHERE state NOT IN ('completed','failed')",
+            "rework_requests WHERE settled_at IS NULL",
+            "podsitter_action_audit WHERE dispatch_state='dispatching'",
+            """validation_dispatches d WHERE NOT EXISTS
+            (SELECT 1 FROM validation_dispatch_results r WHERE r.dispatch_id=d.id)""",
+            """validation_source_intents i WHERE NOT EXISTS
+            (SELECT 1 FROM validation_source_results r WHERE r.intent_id=i.id)""",
+            "validation_preservation_attempts WHERE settled_at IS NULL",
+            """retained_allocation_attempts a WHERE a.role='container' AND NOT EXISTS
+            (SELECT 1 FROM retained_allocation_facts f WHERE f.attempt_id=a.id AND f.kind='owned')""",
+        ):
+            require(db.execute("SELECT 1 FROM " + ledger + " LIMIT 1").fetchone() is None,
+                    "unsettled fleet execution or admission in " + ledger.split()[0])
+
+        require(evidence["dockerSocket"] == str(socket_path), "daemon Docker socket disagrees")
+        docker = Docker(socket_path)
+        identity = docker.identity(allow_paused=True)
+        engine = identity[0][2]
+        require(evidence["dockerEngine"] == engine, "daemon Docker engine disagrees")
+        local = inventory_rows(evidence["docker"], docker=True)
+        docker_scope = hashlib.sha256(json.dumps(["docker", engine], separators=(",", ":")).encode())
+        require(evidence["docker"]["scopeId"] == docker_scope.hexdigest(),
+                "Docker inventory scope disagrees")
+        listed = docker.inventory(require_exited=False)
+        require(identity[1] == len(listed) and set(listed) == {
+            cid for cid, row in local.items() if row["discovery"] is not None
+        }, "Docker list changed or conflicts with fresh observation")
+        azure = evidence["azure"]
+        remote = inventory_rows(azure) if azure is not None else {}
+        if azure is not None:
+            require(azure["scopeId"] == hashlib.sha256(evidence["azureScope"].encode()).hexdigest(),
+                    "Azure inventory scope disagrees")
+        else:
+            require(evidence["azureScope"] is None and db.execute("""SELECT 1 FROM sandbox_compute_cost
+                UNION ALL SELECT 1 FROM retained_pods
+                WHERE execution_target='sandbox' AND container_id IS NOT NULL LIMIT 1""").fetchone() is None,
+                    "historical Azure scope is unavailable")
+        local_expected, remote_expected, absent = {}, {}, set()
+        for pod in candidates:
+            pid_key = pod["id"]
+            if pod["execution_target"] == "sandbox":
+                scope, ids = azure_claims(db, pod)
+                require(scope == evidence["azureScope"], "daemon Azure scope disagrees")
+                expected = remote_expected
+            else:
+                ids = execution_claims(db, pod, engine)
+                expected = local_expected
+                for cid in sorted(ids):
+                    if (cid != pod["container_id"] and local.get(cid, {}).get("discovery") is None
+                            and "absence-unverified" in local.get(cid, {}).get("reasons", [])):
+                        absent.add(cid)
+            require(not set(ids) & expected.keys(), "conflicting exact execution claims")
+            expected.update(dict.fromkeys(ids, pid_key))
+        for cid, row in local.items():
+            if (cid not in local_expected and row["discovery"] is None
+                    and "absence-unverified" in row["reasons"]):
+                local_expected[cid] = retired_docker_owner(db, cid, engine, row)
+                absent.add(cid)
+        if absent:
+            # Retain the old gate's independent exact engine-bound custody,
+            # all-exited inventory, count consistency and stable list checks.
+            inventory = docker.inventory()
+            require(docker.identity() == identity and identity[1] == len(inventory) and not absent & inventory,
+                    "independent Docker predecessor proof unavailable")
+            for cid in sorted(inventory):
+                docker.inspect_exited(cid)
+            require(docker.inventory() == inventory, "Docker inventory changed")
+        check_inventory(local, local_expected, absent, docker=True)
+        check_inventory(remote, remote_expected, set())
+        for cid, row in local.items():
+            if cid not in absent and row["ownership"] != "foreign":
+                owners = {claim["podId"] for claim in row["podClaims"]}
+                require(len(owners) == 1, "Docker execution ownership is unresolved")
+                docker.check_exited(cid, next(iter(owners)))
+        require(docker.inventory(require_exited=False) == listed
+                and docker.identity(allow_paused=True) == identity,
+                "Docker inventory or engine changed during qualification")
+        db.rollback()
+        if verify_drain() != drain_row:
+            raise DrainRefusal("deployment drain changed during qualification")
+        require(db.execute("PRAGMA data_version").fetchone()[0] == version
+                and file_identity(db_path) == db_identity
+                and service_config(pid, db_path, socket_path) == start,
+                "daemon or database changed during qualification")
+        finished = millis()
+        require(type(evidence["startedAt"]) is int and started <= evidence["startedAt"] <= finished
+                and finished < started + 10_000, "restart evidence is stale")
+    return 0
+
+
 def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_holds=""):
     require(phase in ("preflight", "post-drain", "switch"), "unknown gate phase")
     if not drain and phase != "preflight":
@@ -808,7 +1081,28 @@ try:
     elif sys.argv[1:] == ["drain"]:
         print(drain_expiry())
     else:
-        print("RESTART_SAFETY=" + str(vm_count(*sys.argv[1:])))
+        args = sys.argv[1:]
+        mode = args.pop() if len(args) == 8 else "legacy"
+        if mode in ("shadow", "compare", "fresh"):
+            try:
+                result = fresh_count(*args[:6])
+                print("Fresh restart comparison: clear", file=sys.stderr)
+            except (Refusal, OSError, sqlite3.Error, ValueError, KeyError, TypeError,
+                    http.client.HTTPException) as error:
+                if mode == "fresh":
+                    raise
+                reason = str(error) if isinstance(error, Refusal) else type(error).__name__
+                outcome = "unavailable" if isinstance(error, ObserverUnavailable) else "blocked"
+                print(f"Fresh restart comparison: {outcome} ({reason})", file=sys.stderr)
+            if mode == "compare":
+                print("RESTART_COMPARISON_ONLY=1")
+            elif mode == "fresh":
+                print("RESTART_SAFETY=" + str(result))
+            else:
+                print("RESTART_SAFETY=" + str(vm_count(*args)))
+        else:
+            require(mode == "legacy", "unknown restart evidence mode")
+            print("RESTART_SAFETY=" + str(vm_count(*args)))
 except (Refusal, OSError, sqlite3.Error, ValueError, KeyError, TypeError, http.client.HTTPException) as error:
     # Only controlled refusal text is printed. SQLite, Docker and config may contain secrets.
     reason = str(error) if isinstance(error, Refusal) else type(error).__name__

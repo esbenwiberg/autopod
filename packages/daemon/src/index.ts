@@ -24,6 +24,7 @@ import { boundedDockerCall } from './containers/docker-bounds.js';
 import { DockerContainerManager } from './containers/docker-container-manager.js';
 import { inspectNetworkCapacity } from './containers/docker-network-capacity.js';
 import { DockerNetworkManager } from './containers/docker-network-manager.js';
+import { createDockerRuntimeInventory } from './containers/docker-runtime-inventory.js';
 import { createRetainedCleanupDocker } from './containers/retained-cleanup-docker.js';
 import { RoutingContainerManager } from './containers/routing-container-manager.js';
 import {
@@ -78,6 +79,7 @@ import { composeOperatorSandboxTarget } from './orchestration/operator-sandbox-t
 import { combineParentLanes } from './orchestration/parent-family-lanes.js';
 import { delegationOwnerDigest } from './orchestration/saved-delegation-policy.js';
 import { clearUnusedResourceTimings } from './performance-cleanup.js';
+import { readDockerRuntimeClaims } from './pods/docker-runtime-inventory-ledger.js';
 import {
   createEscalationRepository,
   createEventBus,
@@ -489,6 +491,7 @@ const Dockerode = (await import('dockerode')).default;
 type DockerodeInstance = InstanceType<typeof Dockerode>;
 
 let docker: DockerodeInstance | undefined;
+let inventoryDockerEngine: string | undefined;
 let containerManager: ContainerManager;
 let networkManager: DockerNetworkManager | undefined;
 let acr: import('./images/acr-client.js').AcrClient | null = null;
@@ -521,6 +524,7 @@ if (MOCK_DOCKER) {
   // killer fires first (most visible on Docker Desktop's small Linux VM).
   try {
     const info = await d.info();
+    inventoryDockerEngine = info.ID;
     const memTotalBytes =
       typeof (info as { MemTotal?: unknown }).MemTotal === 'number'
         ? ((info as { MemTotal: number }).MemTotal as number)
@@ -1527,14 +1531,29 @@ const namedRunners =
 // Server
 const inventoryScope = sandboxContainerManager?.executionResourceScope;
 const inventoryCollector = sandboxContainerManager?.runtimeInventoryCollector();
+// docker-modem caches the socket selected by the existing startup calls.
+const inventorySocket: unknown =
+  !candidate && docker && 'socketPathCache' in docker.modem
+    ? docker.modem.socketPathCache
+    : undefined;
+const observeDockerInventory =
+  !candidate && docker
+    ? createDockerRuntimeInventory({
+        socketPath: typeof inventorySocket === 'string' ? inventorySocket : undefined,
+        engine: inventoryDockerEngine,
+        readClaims: (engine) => readDockerRuntimeClaims(db, engine),
+      })
+    : undefined;
+const runtimeInventory = createRuntimeInventory({
+  azure:
+    !candidate && inventoryScope && inventoryCollector
+      ? { scope: inventoryScope, collector: inventoryCollector }
+      : undefined,
+  readClaims: (scope) => readRuntimeClaims(db, scope),
+  docker: observeDockerInventory,
+});
 const app = await createServer({
-  runtimeInventory: createRuntimeInventory({
-    azure:
-      !candidate && inventoryScope && inventoryCollector
-        ? { scope: inventoryScope, collector: inventoryCollector }
-        : undefined,
-    readClaims: (scope) => readRuntimeClaims(db, scope),
-  }),
+  runtimeInventory,
   namedRunners,
   parentManaged:
     parentManaged && savedPilot
@@ -1703,21 +1722,50 @@ try {
 }
 
 const hostedSandboxManager = sandboxContainerManager;
+const hostedAzureEnabled = process.env.AUTOPOD_HOSTED_RESTART_AZURE === '1';
+const observeHostedInventory =
+  process.env.AUTOPOD_HOSTED_RESTART_INVENTORY === '1' &&
+  observeDockerInventory &&
+  !managedRuntime &&
+  !savedPilot &&
+  !partition &&
+  !namedRunners &&
+  !separateRuntime &&
+  operatorSandboxManager === sandboxContainerManager
+    ? async () => {
+        const [azure, docker] = await Promise.all([
+          runtimeInventory.observeAzure(),
+          observeDockerInventory(),
+        ]);
+        return {
+          azure: hostedSandboxManager ? azure : null,
+          azureScope: inventoryScope ?? null,
+          docker,
+          dockerEngine: inventoryDockerEngine,
+          dockerSocket: inventorySocket,
+        };
+      }
+    : undefined;
 const hostedRestartObserver =
   !candidate &&
-  hostedSandboxManager &&
   process.platform === 'linux' &&
-  process.env.AUTOPOD_HOSTED_RESTART_AZURE === '1'
+  ((hostedAzureEnabled && hostedSandboxManager) || observeHostedInventory)
     ? await import('./pods/hosted-restart-observer.js')
         .then(({ startHostedRestartObserver }) =>
-          startHostedRestartObserver(DB_PATH, db, hostedSandboxManager, (id) => {
-            podRepo.assertFailureCloseoutSettled(id);
-            podRepo.validationExecutions?.assertTaskSettled(id);
-            return podManager.isHostedRestartIdle(id);
-          }),
+          startHostedRestartObserver(
+            DB_PATH,
+            db,
+            hostedAzureEnabled ? hostedSandboxManager : undefined,
+            (id) => {
+              podRepo.assertFailureCloseoutSettled(id);
+              podRepo.validationExecutions?.assertTaskSettled(id);
+              return podManager.isHostedRestartIdle(id);
+            },
+            observeHostedInventory,
+          ),
         )
         .catch(() => {
-          logger.warn('Hosted Azure restart observer unavailable');
+          logger.warn('Hosted restart observer unavailable');
           return undefined;
         })
     : undefined;
