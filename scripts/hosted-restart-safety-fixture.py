@@ -1,6 +1,7 @@
 """Isolated pre-change schema and Docker Unix socket for the hosted deploy test."""
 
 from http.server import BaseHTTPRequestHandler
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import socketserver
 import sqlite3
 import sys
 from threading import Thread
+import time
 
 
 ENGINE = "fixture-engine"
@@ -24,21 +26,24 @@ def compact(value):
 
 
 AZURE_SCOPE = compact(["https://example.invalid", "subscription", "resource", "sandbox-group"])
+FRESH_PRIOR = "e" * 64
+UNTRACKED = "9" * 64
 
 
 def seed_azure(db, mode, pid, path):
     task, execution = "task:" + pid, "execution:" + pid
     generation, request_key = 2, "kill"
     scope = AZURE_SCOPE if mode != "azure-scope" else AZURE_SCOPE.replace("sandbox-group", "other-group")
+    pod_status = "running" if mode == "fresh-azure" else "review_required"
     db.execute("""INSERT INTO pods(id,profile_name,task,model,branch,user_id,status,
         container_id,worktree_path,execution_target,lifecycle_generation,profile_snapshot)
         VALUES (?,'fixture','synthetic work','fixture-model','fixture-branch','fixture-user',
-        'review_required',?,?,'sandbox',?,'{"name":"fixture","executionTarget":"sandbox","testPipeline":null}')""",
-               (pid, AZURE_CURRENT, path, generation))
+        ?,?,?,'sandbox',?,'{"name":"fixture","executionTarget":"sandbox","testPipeline":null}')""",
+               (pid, pod_status, AZURE_CURRENT, path, generation))
     db.execute("INSERT INTO logical_tasks VALUES (?,?,?)", (task, pid, NOW))
     db.execute("INSERT INTO task_executions VALUES (?,?,?,NULL,?)", (pid, execution, task, NOW))
     request = {"requestKey": request_key, "expectedGeneration": generation, "intent": "kill"}
-    subject = {"id": pid, "status": "review_required", "lifecycle_generation": generation,
+    subject = {"id": pid, "status": pod_status, "lifecycle_generation": generation,
                "container_id": AZURE_CURRENT, "execution_target": "sandbox", "worktree_path": path,
                "branch": "fixture-branch", "scope": "exact-pod-unpublished-resources"}
     if mode == "azure-fence":
@@ -135,21 +140,28 @@ def seed(database, mode):
         for index, (pid, cid) in enumerate(PODS.items()):
             task, generation = "task:" + pid, 1
             path = "/example/worktrees/" + pid
+            if mode == "fresh-azure":
+                if index == 0:
+                    seed_azure(db, mode, pid, path)
+                continue
             if mode.startswith("azure-") and index == 0:
                 seed_azure(db, mode, pid, path)
                 continue
+            if mode.startswith("fresh") and (index != 1 or mode == "fresh-empty"):
+                continue
             target = "sandbox" if mode == "sandbox" and index == 0 else "local"
+            pod_status = "running" if mode.startswith("fresh") else "review_required"
             db.execute("""INSERT INTO pods(id,profile_name,task,model,branch,user_id,status,
                 container_id,worktree_path,execution_target,profile_snapshot,require_sidecars)
                 VALUES (?,'fixture','synthetic work','fixture-model','fixture-branch','fixture-user',
-                'review_required',?,?,?,?,?)""",
-                       (pid, cid, path, target, '{"name":"fixture","executionTarget":"local","testPipeline":null}',
+                ?,?,?,?,?,?)""",
+                       (pid, pod_status, cid, path, target, '{"name":"fixture","executionTarget":"local","testPipeline":null}',
                         '["example"]' if mode == "sidecar" and index == 0 else None))
             db.execute("INSERT INTO logical_tasks VALUES (?,?,?)", (task, pid, NOW))
             db.execute("INSERT INTO task_executions VALUES (?,?,?,NULL,?)", (pid, "execution:" + pid, task, NOW))
             request = {"requestKey": "delete", "expectedGeneration": generation,
                        "intent": "delete", "acknowledgeDataLoss": True}
-            subject = {"id": pid, "status": "review_required", "lifecycle_generation": generation,
+            subject = {"id": pid, "status": pod_status, "lifecycle_generation": generation,
                        "container_id": cid, "execution_target": target, "worktree_path": path,
                        "branch": "fixture-branch", "scope": "exact-pod-unpublished-resources"}
             if mode == "wrong-subject" and index == 0:
@@ -181,16 +193,27 @@ def seed(database, mode):
                 if mode == "unbound-worker" and index == 1:
                     continue
                 dispatch = "dispatch:" + pid
-                db.execute("INSERT INTO validation_dispatches VALUES (?,?,?,?,?,?,?,?)",
-                           (dispatch, pid, task, generation, 1, "admission:" + pid, json.dumps({
-                               "podId": pid, "taskId": task, "cycle": 1, "admissionId": "admission:" + pid,
-                               "generation": generation, "executionTarget": "local",
-                               "worktreePath": path, "containerId": previous, "resourceScope": json.dumps(
-                                   ["docker", "another-engine" if mode == "foreign-validation" else ENGINE, previous],
-                                   separators=(",", ":"))}), NOW))
-                db.execute("INSERT INTO validation_dispatch_outcomes VALUES (?,?,?)",
-                           (dispatch, "fixture", '{"status":"unverified","category":"timeout"}'))
+                if not mode.startswith("fresh") or mode == "fresh-open-validation":
+                    db.execute("INSERT INTO validation_dispatches VALUES (?,?,?,?,?,?,?,?)",
+                               (dispatch, pid, task, generation, 1, "admission:" + pid, json.dumps({
+                                   "podId": pid, "taskId": task, "cycle": 1, "admissionId": "admission:" + pid,
+                                   "generation": generation, "executionTarget": "local",
+                                   "worktreePath": path, "containerId": previous, "resourceScope": json.dumps(
+                                       ["docker", "another-engine" if mode == "foreign-validation" else ENGINE, previous],
+                                       separators=(",", ":"))}), NOW))
+                    db.execute("INSERT INTO validation_dispatch_outcomes VALUES (?,?,?)",
+                               (dispatch, "fixture", '{"status":"unverified","category":"timeout"}'))
                 event("diagnostic", {"message": "Recorded predecessor lacks independently verified stop closure."})
+            if mode.startswith("fresh"):
+                for resource in (cid, previous):
+                    if resource == previous and mode == "fresh-unbound":
+                        continue
+                    db.execute("""INSERT INTO retained_allocation_attempts
+                        (id,version,task_id,execution_id,pod_id,generation,role,locator)
+                        VALUES (?,1,?,?,?,1,'container',?)""",
+                               (resource, task, "execution:" + pid, pid, resource))
+                    db.execute("INSERT INTO retained_allocation_facts VALUES (?,'owned',?)",
+                               (resource, compact({"engineId": ENGINE, "id": resource})))
         if mode in ("reviewer", "external-reviewer"):
             db.execute("""INSERT INTO isolated_reviewer_runs(
                 id,pod_id,lifecycle_generation,configuration_digest,account_id,runtime,model,
@@ -209,6 +232,19 @@ def serve(database, socket_path, state_path, mode):
     with sqlite3.connect(database) as db:
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("SELECT count(*) FROM pods").fetchone()
+        fresh = mode.startswith("fresh")
+        fresh_azure = mode == "fresh-azure"
+        fresh_owner = "legacy-replaced-one"
+
+        def fresh_inventory(state):
+            work = ({} if fresh_azure or mode == "fresh-empty"
+                    else {PODS[fresh_owner]: "exited", FRESH_PRIOR: "exited"})
+            if state == "fresh-absent":
+                work.pop(FRESH_PRIOR)
+            if state in ("running", "foreign", "starting"):
+                work[UNTRACKED] = "restarting" if state == "starting" else "running"
+            return work
+
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
                 pass
@@ -216,7 +252,9 @@ def serve(database, socket_path, state_path, mode):
             def do_GET(self):
                 mode = Path(state_path).read_text().strip()
                 inventory = {cid: "exited" for cid in PODS.values()}
-                if mode == "running":
+                if fresh:
+                    inventory = fresh_inventory(mode)
+                elif mode == "running":
                     inventory["e" * 64] = "running"
                 elif mode.startswith("stale-"):
                     inventory["9" * 64] = "exited"
@@ -234,7 +272,8 @@ def serve(database, socket_path, state_path, mode):
                         body.append(body[0])
                 else:
                     cid = self.path.split("/")[2]
-                    owner = next((pid for pid, value in PODS.items() if value == cid), None)
+                    owner = (fresh_owner if fresh and cid == FRESH_PRIOR else
+                             next((pid for pid, value in PODS.items() if value == cid), None))
                     if cid == "9" * 64 and mode.startswith("stale-") and mode != "stale-missing":
                         body = {"Id": cid, "State": {"Status": "exited", "Pid": 99 if mode == "stale-live" else 0,
                                 "Running": mode == "stale-live", "Paused": False, "Restarting": False, "Dead": False}}
@@ -252,9 +291,13 @@ def serve(database, socket_path, state_path, mode):
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(encoded)))
                 self.end_headers()
-                self.wfile.write(encoded)
+                try:
+                    self.wfile.write(encoded)
+                except BrokenPipeError:
+                    # The gate closes failed HTTP responses without consuming the body.
+                    pass
 
-        if mode.startswith("azure-") and mode != "azure-old":
+        if fresh or (mode.startswith("azure-") and mode != "azure-old"):
             directory = Path(database).parent / ".hosted-restart"
             directory.mkdir(mode=0o700, exist_ok=True)
             address = directory / (str(os.getpid()) + ".sock")
@@ -266,6 +309,64 @@ def serve(database, socket_path, state_path, mode):
                         return
                     request = json.loads(raw)
                     state = Path(state_path).read_text().strip()
+                    if request.get("version") == 2:
+                        if not fresh or state == "unavailable":
+                            self.wfile.write(b"null\n")
+                            return
+                        assert request["drain"] in ("", EXPIRY)
+                        owners = [] if mode == "fresh-empty" else ["inventory-held" if fresh_azure else fresh_owner]
+                        assert request["pods"] == owners
+                        with Path(state_path + ".gets").open("a") as log:
+                            print("fresh", request["drain"] or "preflight", file=log)
+                        if state == "fresh-db-drift":
+                            with sqlite3.connect(database) as writer:
+                                writer.execute("UPDATE profiles SET test_pipeline='null' WHERE name='fixture'")
+                        work = fresh_inventory(state)
+                        rows = []
+                        for cid in sorted(set(work) | ({FRESH_PRIOR} if state == "fresh-absent" else set())):
+                            effect = {"exited": "stopped", "restarting": "starting"}.get(work.get(cid),
+                                                                                        work.get(cid, "unknown"))
+                            rows.append({
+                                "id": cid, "state": effect, "exact": {"state": effect},
+                                "discovery": {"state": effect} if cid in work else None,
+                                "podClaims": [] if cid == UNTRACKED else [{"podId": fresh_owner}],
+                                "ownership": ("foreign" if state == "foreign" else "potential-autopod")
+                                if cid == UNTRACKED else "verified-autopod",
+                                "reasons": [] if cid in work else ["absence-unverified", "state-unverified"],
+                            })
+                        coverage = {key: {"status": "complete"} for key in ("ledger", "discovery", "exact")}
+                        if state == "partial":
+                            coverage["ledger"] = {"status": "partial", "reasons": ["read-limit"]}
+                        if state == "fresh-absent":
+                            coverage["exact"] = {"status": "partial", "reasons": ["absence-unverified"]}
+                        azure = None
+                        if fresh_azure:
+                            current = "gone" if state == "azure-exact-404" else "stopped"
+                            azure_rows = [
+                                {"id": sid, "state": effect, "exact": {"state": effect},
+                                 "discovery": {"state": "stopped"} if sid == AZURE_PRIOR else None,
+                                 "podClaims": [{"podId": "inventory-held"}],
+                                 "ownership": "potential-autopod" if effect == "gone" else "verified-autopod",
+                                 "reasons": ["exact-not-found"] if effect == "gone" else []}
+                                for sid, effect in ((AZURE_CURRENT, current), (AZURE_PRIOR, "stopped"))
+                            ]
+                            if state == "azure-starting-untracked":
+                                azure_rows.append({
+                                    "id": AZURE_EXTRA, "state": "starting",
+                                    "discovery": {"state": "starting"}, "exact": {"state": "starting"},
+                                    "podClaims": [], "ownership": "potential-autopod", "reasons": [],
+                                })
+                            azure = {"scopeId": sha256(AZURE_SCOPE.encode()).hexdigest(),
+                                     "sources": coverage, "resources": azure_rows}
+                        self.wfile.write(compact({
+                            "version": 2, "startedAt": time.time_ns() // 1_000_000
+                            - (11_000 if state == "stale-evidence" else 0),
+                            "dockerEngine": ENGINE, "dockerSocket": socket_path,
+                            "azure": azure, "azureScope": AZURE_SCOPE if fresh_azure else None,
+                            "docker": {"sources": coverage, "resources": rows,
+                                       "scopeId": sha256(compact(["docker", ENGINE]).encode()).hexdigest()},
+                        }).encode() + b"\n")
+                        return
                     if request["scope"] != AZURE_SCOPE:
                         self.wfile.write(b"null\n")
                         return

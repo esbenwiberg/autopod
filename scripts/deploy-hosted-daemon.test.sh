@@ -10,6 +10,7 @@ trap 'if [ -n "$fixture_pid" ]; then kill "$fixture_pid"; wait "$fixture_pid" ||
 mkdir -p "$tmp/bin" "$tmp/home/.autopod"
 mkdir -p "$tmp/releases/deadbeef/packages/daemon"
 mkdir -p "$tmp/releases/cafebabe/packages/daemon/dist"
+printf 'AUTOPOD_HOSTED_RESTART_INVENTORY\n' >"$tmp/releases/cafebabe/packages/daemon/dist/index.js"
 ln -s "$tmp/releases/deadbeef" "$tmp/current"
 printf 'daemon: https://daemon.example\n' >"$tmp/home/.autopod/config.yaml"
 
@@ -311,6 +312,53 @@ DEPLOY_TEST_DRAIN_FAIL=1 refused_gate 'cannot verify the hosted deployment drain
 [ ! -e "$tmp/drain-removed" ]
 DEPLOY_TEST_FINAL_DRAIN_CHANGED=1 refused_gate 'deployment drain changed or disappeared' --force
 [ ! -e "$tmp/drain-removed" ]
+
+# The fresh gate observes even when the API reports an empty queue. The
+# stale running label and incomplete cleanup stay intact after qualification.
+review_page='[]'
+start_gate_fixture fresh
+fixture_digest="$(sha256sum "$fixture_db" "$fixture_db-wal")"
+refused_gate 'final gate refused before the release switch' --restart-inventory-shadow
+grep -qF 'Fresh restart comparison: clear' "$tmp/real-gate-out"
+for state in idle foreign fresh-absent; do
+  printf '%s\n' "$state" >"$fixture_state"
+  : >"$fixture_state.gets"
+  reset_fixture
+  run_real_gate --restart-inventory-gate >"$tmp/real-gate-out" 2>&1 ||
+    { cat "$tmp/real-gate-out" >&2; exit 1; }
+  grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
+  [ "$(cat "$fixture_state.gets")" = "$(printf 'fresh preflight\nfresh %s\nfresh %s' \
+    '2099-01-01T00:00:00.000Z' '2099-01-01T00:00:00.000Z')" ]
+  [ "$(sha256sum "$fixture_db" "$fixture_db-wal")" = "$fixture_digest" ]
+done
+for state in running starting partial unavailable stale-evidence; do
+  printf '%s\n' "$state" >"$fixture_state"
+  refused_gate 'Restart safety unverified' --restart-inventory-gate
+done
+printf 'idle\n' >"$fixture_state"
+DEPLOY_TEST_FINAL_DOCKER=running refused_gate 'final gate refused before the release switch' --restart-inventory-gate
+printf 'idle\n' >"$fixture_state"
+DEPLOY_TEST_POST_DRAIN_DOCKER=partial refused_gate 'after drain activation' --restart-inventory-gate
+start_gate_fixture fresh
+DEPLOY_TEST_FINAL_DRAIN_CHANGED=1 refused_gate 'deployment drain changed' --restart-inventory-gate
+[ ! -e "$tmp/drain-removed" ]
+start_gate_fixture fresh
+DEPLOY_TEST_FINAL_DOCKER=fresh-db-drift refused_gate 'daemon or database changed' --restart-inventory-gate
+start_gate_fixture fresh-unbound
+refused_gate 'historical container has no durable binding' --restart-inventory-gate
+start_gate_fixture fresh-open-validation
+refused_gate 'unsettled fleet execution or admission in validation_dispatches' --restart-inventory-gate
+start_gate_fixture fresh-empty
+printf 'running\n' >"$fixture_state"
+refused_gate 'relevant execution active or unverified' --restart-inventory-gate
+start_gate_fixture idle
+refused_gate 'compatible restart observer unavailable' --restart-inventory-gate
+review_page='[{"id":"inventory-held","status":"review_required","fleetArchivedAt":"2026-01-01T00:00:00Z"},{"id":"legacy-replaced-one","status":"review_required"},{"id":"legacy-replaced-two","status":"review_required"}]'
+reset_fixture
+run_real_gate --restart-inventory-shadow >"$tmp/real-gate-out" 2>&1 ||
+  { cat "$tmp/real-gate-out" >&2; exit 1; }
+grep -qF 'Fresh restart comparison: unavailable' "$tmp/real-gate-out"
+grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
 
 for item in 'wrong-subject:does not bind the current exact human subject' \
   'foreign-engine:unknown or foreign engine' 'remote-host:not the supported local socket' \
@@ -673,3 +721,16 @@ run_prune 4 >/dev/null
 for n in r1 r2 r4 r5 r6 r7; do [ -d "$prune/releases/$n" ] || { echo "keep 4: $n wrongly pruned" >&2; exit 1; }; done
 [ ! -e "$prune/releases/r3" ] || { echo 'keep 4: r3 not pruned' >&2; exit 1; }
 echo 'Release pruning selection checks passed.'
+
+review_page='[]'
+start_gate_fixture fresh-azure
+fixture_digest="$(sha256sum "$fixture_db" "$fixture_db-wal")"
+printf 'azure-exact-404\n' >"$fixture_state"
+reset_fixture
+run_real_gate --restart-inventory-gate >"$tmp/real-gate-out" 2>&1 ||
+  { cat "$tmp/real-gate-out" >&2; exit 1; }
+grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
+[ "$(sha256sum "$fixture_db" "$fixture_db-wal")" = "$fixture_digest" ]
+DEPLOY_TEST_FINAL_DOCKER=azure-starting-untracked refused_gate \
+  'relevant execution active or unverified' --restart-inventory-gate
+echo 'Fresh Azure sandbox restart safety checks passed.'

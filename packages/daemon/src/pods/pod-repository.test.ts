@@ -152,6 +152,16 @@ describe('PodRepository', () => {
   });
 
   describe('insert', () => {
+    it('fences durable admission under an active hosted deployment drain', () => {
+      db.prepare(`INSERT INTO hosted_deploy_drain(singleton,actor_user_id,expires_at)
+        VALUES (1,'operator','2099-01-01T00:00:00.000Z')`).run();
+      expect(() => repo.insert(validSession)).toThrow(/deployment is in progress/);
+      expect(() => repo.getOrThrow(validSession.id)).toThrow(PodNotFoundError);
+      db.prepare("UPDATE hosted_deploy_drain SET expires_at='2000-01-01T00:00:00.000Z'").run();
+      repo.insert(validSession);
+      expect(repo.getOrThrow(validSession.id).status).toBe('queued');
+    });
+
     it('should insert a pod and read it back', () => {
       repo.insert(validSession);
       const pod = repo.getOrThrow('sess-001');
