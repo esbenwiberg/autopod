@@ -4058,6 +4058,131 @@ human_review: []
     ).toHaveLength(1);
   });
 
+  describe('Azure build dispatch', () => {
+    it.each([
+      { exit: 0, buildStatus: 'pass', overall: 'pass' },
+      { exit: 7, buildStatus: 'fail', overall: 'fail' },
+      { exit: null, buildStatus: 'skip', overall: 'fail' },
+    ])('runs the configured build once with target exit $exit', async ({
+      exit,
+      buildStatus,
+      overall,
+    }) => {
+      const cm = stubContainerManager();
+      const env = { BUILD_MODE: 'ci' };
+      vi.mocked(cm.execStreaming).mockImplementation(async (_id, command) => ({
+        stdout: Readable.from(['output from ', command.at(-1), '\n']),
+        stderr: Readable.from(command.at(-1) === 'compile-app' ? ['compiler diagnostics\n'] : []),
+        exitCode:
+          command.at(-1) === 'compile-app' && exit === null
+            ? Promise.reject(new AutopodError('Build exit was lost', 'EXEC_EXIT_UNVERIFIED', 409))
+            : Promise.resolve(command.at(-1) === 'compile-app' ? (exit ?? 0) : 0),
+        kill: vi.fn(),
+      }));
+
+      const result = await createLocalValidationEngine(cm).validate(
+        baseConfig({
+          executionTarget: 'sandbox',
+          validationSetupCommand: 'prepare-app',
+          buildCommand: 'compile-app',
+          testCommand: 'test-app',
+          buildWorkDir: 'app',
+          buildTimeout: 75_000,
+          extraExecEnv: env,
+          nonSecretExecEnv: env,
+        }),
+      );
+
+      // The required workspace reset is the only buffered call. This also excludes
+      // a buffered fallback after a failed or unverified streaming exit.
+      expect(vi.mocked(cm.execInContainer).mock.calls).toEqual([
+        [
+          'container-test',
+          ['sh', '-c', 'git reset --hard HEAD && git clean -fd'],
+          expect.objectContaining({ requireObservedExit: true, fenceBufferedReplay: true }),
+        ],
+      ]);
+      const shell = ['/usr/bin/env', '--', 'BUILD_MODE=ci', 'sh', '-c'];
+      const streaming = vi.mocked(cm.execStreaming);
+      expect(streaming).toHaveBeenNthCalledWith(1, 'container-test', [...shell, 'prepare-app'], {
+        cwd: '/workspace',
+        timeout: 75_000,
+        env,
+      });
+      expect(streaming).toHaveBeenNthCalledWith(2, 'container-test', [...shell, 'compile-app'], {
+        cwd: '/workspace/app',
+        timeout: 75_000,
+        env,
+      });
+      expect(streaming).toHaveBeenCalledTimes(exit === 0 ? 3 : 2);
+      if (exit === 0) {
+        expect(streaming.mock.calls[2]?.[1]).toEqual([...shell, 'test-app']);
+      }
+      expect(result.setup?.status).toBe('pass');
+      expect(result.smoke.build.status).toBe(buildStatus);
+      expect(result.smoke.build.output).toContain('output from compile-app');
+      expect(result.smoke.build.output).toContain('compiler diagnostics');
+      expect(result.test?.status).toBe(exit === 0 ? 'pass' : 'skip');
+      expect(result.overall).toBe(overall);
+      if (exit === null) {
+        expect(result.infrastructureFailure).toMatchObject({
+          phase: 'build',
+          code: 'EXEC_EXIT_UNVERIFIED',
+          retryable: false,
+        });
+      } else {
+        expect(result.infrastructureFailure).toBeUndefined();
+      }
+    });
+
+    it('keeps scan, conditional rebuild, and root chmod before a Docker build', async () => {
+      const cm = stubContainerManager();
+      vi.mocked(cm.execInContainer).mockImplementation(async (_id, command) => ({
+        stdout: command[2]?.endsWith('head -1') ? '/workspace/app/node_modules/.bin/tool' : '',
+        stderr: '',
+        exitCode: 0,
+      }));
+
+      const result = await createLocalValidationEngine(cm).validate(
+        baseConfig({ executionTarget: 'local', buildCommand: 'compile-app', buildWorkDir: 'app' }),
+      );
+
+      expect(result.smoke.build.status).toBe('pass');
+      expect(cm.execStreaming).not.toHaveBeenCalled();
+      expect(vi.mocked(cm.execInContainer).mock.calls).toEqual([
+        [
+          'container-test',
+          ['sh', '-c', 'git reset --hard HEAD && git clean -fd'],
+          expect.anything(),
+        ],
+        [
+          'container-test',
+          [
+            'sh',
+            '-c',
+            expect.stringContaining('find /workspace/app -path "*/node_modules/.bin/*" -empty'),
+          ],
+          { timeout: 5_000 },
+        ],
+        [
+          'container-test',
+          ['sh', '-c', expect.stringContaining('npm rebuild')],
+          { timeout: 120_000 },
+        ],
+        [
+          'container-test',
+          ['sh', '-c', expect.stringMatching(/^find \/workspace\/app .*chmod a\+rx/)],
+          { timeout: 10_000, user: 'root' },
+        ],
+        [
+          'container-test',
+          ['sh', '-c', 'compile-app'],
+          { cwd: '/workspace/app', timeout: 300_000 },
+        ],
+      ]);
+    });
+  });
+
   it('classifies typed sandbox transport failures by validation phase', async () => {
     const cases: Array<{
       phase: 'setup' | 'lint' | 'sast' | 'build' | 'test';

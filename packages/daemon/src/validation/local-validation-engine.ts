@@ -1867,21 +1867,12 @@ export function parseWarningCount(output: string): number {
   return (output.match(lineRegex) || []).length;
 }
 
-async function runBuild(
+async function repairDockerBuildBinaries(
   containerManager: ContainerManager,
   config: ValidationEngineConfig,
+  buildCwd: string,
   log?: Logger,
 ) {
-  if (!config.buildCommand) {
-    log?.info('no build command configured, skipping build');
-    return { status: 'pass' as const, output: '', duration: 0 };
-  }
-
-  const buildStart = Date.now();
-  log?.info({ buildCommand: config.buildCommand }, 'running build');
-
-  const buildCwd = config.buildWorkDir ? `/workspace/${config.buildWorkDir}` : '/workspace';
-
   // Heal 0-byte .bin stubs before the build — the agent may have run
   // `npm install --ignore-scripts` which leaves empty, non-executable stubs.
   const stubCheck = await containerManager
@@ -1929,6 +1920,26 @@ async function runBuild(
       { timeout: 10_000, user: 'root' },
     )
     .catch(() => null);
+}
+
+async function runBuild(
+  containerManager: ContainerManager,
+  config: ValidationEngineConfig,
+  log?: Logger,
+) {
+  if (!config.buildCommand) {
+    log?.info('no build command configured, skipping build');
+    return { status: 'pass' as const, output: '', duration: 0 };
+  }
+
+  const buildStart = Date.now();
+  log?.info({ buildCommand: config.buildCommand }, 'running build');
+
+  const buildCwd = config.buildWorkDir ? `/workspace/${config.buildWorkDir}` : '/workspace';
+  // A lost buffered acknowledgement can fence sandbox validation before the build starts.
+  if (config.executionTarget !== 'sandbox') {
+    await repairDockerBuildBinaries(containerManager, config, buildCwd, log);
+  }
 
   let result: { stdout: string; stderr: string; exitCode: number };
   try {
