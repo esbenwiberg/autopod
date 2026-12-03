@@ -77,6 +77,7 @@ export async function runSandboxObservedExec(
   containerId: string,
   command: string[],
   options: ExecOptions,
+  requireStartedChild = false,
 ): Promise<ExecResult> {
   const timeoutMs = options.timeout ?? 300_000;
   const maxOutputBytes = options.maxOutputBytes ?? 65536;
@@ -128,6 +129,7 @@ export async function runSandboxObservedExec(
           timeoutMs,
           maxOutputBytes: 100_000,
           singleAttempt: true,
+          ...(requireStartedChild && { rejectRedirect: true }),
           beforeSend: () => {
             if (cleanupDeadline === undefined) check();
             if (expired || Date.now() >= rpcDeadline)
@@ -149,6 +151,8 @@ export async function runSandboxObservedExec(
     try {
       const value = JSON.parse(result.stdout);
       const code = value === null ? null : sandboxGoalExit(identity, result.stdout);
+      if (code !== null && requireStartedChild && value.childStarted !== true)
+        throw new SupervisorEvidenceError('Supervisor child start was not observed');
       return { value, code };
     } catch {
       throw new SupervisorEvidenceError('Supervisor receipt invalid or mismatched');

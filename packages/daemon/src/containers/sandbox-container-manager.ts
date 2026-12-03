@@ -86,6 +86,13 @@ import {
   type SandboxRegistryCredentials,
   type SandboxResourceTier,
 } from './sandbox-api-client.js';
+import {
+  FACTS_ARTIFACT_OUTPUT_BYTES,
+  FACTS_ARTIFACT_TIMEOUT_MS,
+  type SandboxFactsArtifactProof,
+  sandboxFactsArtifactCommand,
+  sandboxFactsArtifactProof,
+} from './sandbox-facts-artifact.js';
 import { runSandboxObservedExec } from './sandbox-observed-exec.js';
 import {
   DEFAULT_SANDBOX_TIER,
@@ -1120,13 +1127,49 @@ for root in sys.argv[1:]:
     containerId: string,
     command: string[],
     options: ExecOptions,
+    requireStartedChild = false,
   ): Promise<ExecResult> {
     const assertCurrent = () => {
       options.assertCurrent?.();
       if (this.managedDatabase)
         assertFinalizationResourceAvailable(this.managedDatabase, containerId);
     };
-    return runSandboxObservedExec(this.client, containerId, command, { ...options, assertCurrent });
+    return runSandboxObservedExec(
+      this.client,
+      containerId,
+      command,
+      { ...options, assertCurrent },
+      requireStartedChild,
+    );
+  }
+
+  async observeFactsArtifact(
+    containerId: string,
+    path: string,
+    assertCurrent: () => void,
+  ): Promise<SandboxFactsArtifactProof> {
+    assertCurrent();
+    const command = sandboxFactsArtifactCommand(path);
+    if (!command || this.client.supportsBoundedExec !== true) return { kind: 'unavailable' };
+    try {
+      const result = await this.execObserved(
+        containerId,
+        command,
+        {
+          cwd: '/',
+          timeout: FACTS_ARTIFACT_TIMEOUT_MS,
+          maxOutputBytes: FACTS_ARTIFACT_OUTPUT_BYTES,
+          assertCurrent,
+        },
+        true,
+      );
+      return sandboxFactsArtifactProof(result);
+    } catch (error) {
+      // Staging refusal proves the child never launched. Uncertain execution
+      // still has to reach the validation result fence.
+      if (error instanceof ExecNotDispatchedError) return { kind: 'unavailable' };
+      throw error;
+    }
   }
 
   async execStreaming(

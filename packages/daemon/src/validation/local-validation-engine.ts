@@ -34,6 +34,8 @@ import {
   ExecNotDispatchedError,
   isObservedExitCode,
 } from '../containers/exec-exit-evidence.js';
+import { SandboxContainerManager } from '../containers/sandbox-container-manager.js';
+import type { SandboxFactsArtifactProof } from '../containers/sandbox-facts-artifact.js';
 import type { ContainerManager } from '../interfaces/container-manager.js';
 import { REVIEW_RETRY_BLOCKED } from '../interfaces/reviewer-executor.js';
 import type {
@@ -436,6 +438,7 @@ export function createLocalValidationEngine(
   hostBrowserRunner?: HostBrowserRunner,
   screenshotStore?: import('../pods/screenshot-store.js').ScreenshotStore,
   evidenceCache?: ValidationEvidenceCache,
+  internalCapabilities?: { azureFactsObservedProof?: (containerId: string) => boolean },
 ): ValidationEngine {
   const log = logger?.child({ component: 'local-validation-engine' });
 
@@ -862,11 +865,32 @@ export function createLocalValidationEngine(
             onProgress?.('Checking required facts…');
           if (tier1Pass) {
             try {
+              const assertOwner = config.assertReviewerCurrent;
+              const observeArtifact =
+                config.executionTarget === 'sandbox' &&
+                containerManager instanceof SandboxContainerManager &&
+                assertOwner &&
+                internalCapabilities?.azureFactsObservedProof?.(config.containerId)
+                  ? async (artifactPath: string) => {
+                      const assertCurrent = () => {
+                        checkAbort();
+                        assertOwner();
+                      };
+                      const proof = await containerManager.observeFactsArtifact(
+                        config.containerId,
+                        artifactPath,
+                        assertCurrent,
+                      );
+                      assertCurrent();
+                      return proof;
+                    }
+                  : undefined;
               factValidation = await runFactValidation(
                 containerManager,
                 config,
                 log,
                 hostBrowserRunner,
+                observeArtifact,
               );
             } catch (err) {
               const factsInfrastructureFailure = classifyValidationInfrastructureFailure(
@@ -2294,6 +2318,7 @@ async function runFactValidation(
   config: ValidationEngineConfig,
   log?: Logger,
   hostBrowserRunner?: HostBrowserRunner,
+  observeArtifact?: (artifactPath: string) => Promise<SandboxFactsArtifactProof>,
 ): Promise<FactValidationResult> {
   const facts = config.contract?.requiredFacts ?? [];
   const factDeviationMap = new Map(
@@ -2398,17 +2423,27 @@ async function runFactValidation(
       artifactPath,
       fact.artifact.change,
     );
-    const artifactExists = await artifactExistsInContainer(
-      containerManager,
-      config,
-      artifactPath,
-      log,
-    );
-    const artifactHash = artifactExists
-      ? await artifactHashInContainer(containerManager, config, artifactPath, log)
-      : undefined;
+    const macOsDesktopFact = isMacOsDesktopFact(fact.command, artifactPath);
+    const hostBrowserFact =
+      fact.kind === 'browser-test' && config.browserFactExecution !== 'container';
+    const proof =
+      !macOsDesktopFact && !hostBrowserFact
+        ? await observeArtifact?.(fact.artifact.path)
+        : undefined;
+    const artifactExists = proof
+      ? proof.kind === 'unavailable'
+        ? null
+        : proof.kind === 'present'
+      : await artifactExistsInContainer(containerManager, config, artifactPath, log);
+    const artifactHash = proof
+      ? proof.kind === 'present'
+        ? proof.hash
+        : undefined
+      : artifactExists
+        ? await artifactHashInContainer(containerManager, config, artifactPath, log)
+        : undefined;
 
-    if (isMacOsDesktopFact(fact.command, artifactPath)) {
+    if (macOsDesktopFact) {
       results.push({
         factId: fact.id,
         proves: fact.proves,
@@ -2433,8 +2468,6 @@ async function runFactValidation(
     let commandResult: { stdout: string; stderr: string; exitCode: number } | null = null;
     let commandError: string | undefined;
     const commandStart = Date.now();
-    const hostBrowserFact =
-      fact.kind === 'browser-test' && config.browserFactExecution !== 'container';
     try {
       if (hostBrowserFact) {
         commandResult = await runBrowserFactOnHost(
@@ -2505,9 +2538,11 @@ async function runFactValidation(
       fact.artifact.change === 'delete' ? artifactExists === false : artifactExists === true;
     const passed = presenceSatisfied && artifactChanged && commandPassed;
     const failedReasons = [
-      presenceSatisfied
-        ? null
-        : `artifact ${artifactPath} ${fact.artifact.change === 'delete' ? 'is still present or absence is unverified' : 'does not exist or presence is unverified'}`,
+      proof?.kind === 'unavailable'
+        ? `artifact ${artifactPath} proof is unavailable`
+        : presenceSatisfied
+          ? null
+          : `artifact ${artifactPath} ${fact.artifact.change === 'delete' ? 'is still present or absence is unverified' : 'does not exist or presence is unverified'}`,
       artifactChanged
         ? null
         : `artifact ${artifactPath} does not satisfy ${fact.artifact.change} requirement`,
@@ -2524,8 +2559,9 @@ async function runFactValidation(
           ? ` Browser-test fact executed on daemon host worktree (${config.worktreePath}), not inside the agent container.`
           : ' Browser-test fact executed in the selected validation container.'
         : '';
+    const presenceDescription = proof?.kind === 'missing' ? 'is absent' : 'exists';
     const reasoning = passed
-      ? `Fact ${fact.id} passed: ${artifactPath} exists, satisfies ${fact.artifact.change}, and command exited 0.`
+      ? `Fact ${fact.id} passed: ${artifactPath} ${presenceDescription}, satisfies ${fact.artifact.change}, and command exited 0.`
       : pendingHumanReason
         ? `Fact ${fact.id} needs human decision: ${pendingHumanReason}`
         : `Fact ${fact.id} failed: ${failedReasons.join('; ')}.${executionNote}${commandError ? ` ${commandError}` : ''}`;
@@ -2540,13 +2576,15 @@ async function runFactValidation(
       status: factStatus,
       exitCode: commandResult.exitCode,
       durationMs,
-      artifact: {
-        path: artifactPath,
-        change: fact.artifact.change,
-        exists: artifactExists ?? false,
-        changed: artifactChanged,
-        ...(artifactHash ? { hash: artifactHash } : {}),
-      },
+      ...(proof?.kind !== 'unavailable' && {
+        artifact: {
+          path: artifactPath,
+          change: fact.artifact.change,
+          exists: artifactExists ?? false,
+          changed: artifactChanged,
+          ...(artifactHash ? { hash: artifactHash } : {}),
+        },
+      }),
       attachments,
       reasoning,
       stdout: commandResult.stdout.slice(0, 20_000),

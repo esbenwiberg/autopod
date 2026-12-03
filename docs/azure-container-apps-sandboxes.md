@@ -252,6 +252,33 @@ respawn work or delete a sandbox to settle an unknown exit.
 These adapter regressions are local protocol/receipt tests. They do not qualify
 native process behavior or transport reliability against the live Azure service.
 
+### Prototype Facts artifact proof
+
+The internal validation engine seam can enroll an exact Azure Sandbox for a
+single observed probe per required artifact. Production supplies no enrollment.
+The existing root-private supervisor starts a fixed isolated Python invocation
+as the workspace user (UID and GID 1000, no supplementary groups). The child
+resolves a relative path under a pinned `/workspace` descriptor with Linux
+`openat2`. It rejects symlinks, mount crossings, and non-regular files and hashes
+up to 64 MiB from the pinned file using the worker's read permissions. The probe
+has an eight-second child alarm, a ten-second observation deadline plus bounded
+cleanup, and a 512-byte supervisor output limit. A missing path and an
+unavailable proof are separate outcomes.
+
+An in-flight validator can use the matching private terminal receipt after
+losing the launch acknowledgement. It sends a single launch and reads the
+receipt through the supervisor RPC. This path does not use a generic Azure
+workspace file GET. Unresolved probe or fact command execution retains the
+validation hold. The prototype leaves fact command dispatch, optional
+attachments, approved replacements, and host/macOS checks on their existing
+paths. It supplies no daemon-restart recovery or final report custody guarantee.
+
+The transport and filesystem fixtures are local. Before enrollment outside
+tests, qualify a disposable Azure Sandbox for the exact backend and image.
+Verify the workspace user and private supervisor boundary, kernel and procfs
+support, mount layout, exact-byte and absence outcomes, and a matching receipt
+after a deliberately lost acknowledgement with one launch.
+
 ## Native Port Exposure
 
 The data plane can expose an in-sandbox port on a public URL, an alternative to the daemon-side
