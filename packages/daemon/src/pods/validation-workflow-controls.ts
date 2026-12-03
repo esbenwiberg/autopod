@@ -6,6 +6,7 @@ import {
   requiresCheckedDelivery,
 } from './checked-delivery-policy.js';
 import { assertNoInfrastructureBlocker } from './escalation-coordinator.js';
+import { assertNoArtifactCheckBypass, checkedArtifactTask } from './external-check-policy.js';
 import { assertCodingNotHeld } from './implementation-hold.js';
 import type { PodManager } from './pod-manager-contracts.js';
 import { captureValidationOwnership } from './validation-ownership.js';
@@ -131,7 +132,7 @@ export function createValidationWorkflowControls(
     assertValidationExecutionSettled({ ...pod, lastValidationResult: result });
     assertValidationMutationSettled(podRepo, pod.id);
 
-    if (requiresCheckedDelivery(pod)) return null;
+    if (requiresCheckedDelivery(pod) || checkedArtifactTask(pod)) return null;
 
     const skipActor = pod.skipValidationActor ?? {
       type: 'automation' as const,
@@ -280,7 +281,7 @@ export function createValidationWorkflowControls(
 
     podRepo.update(podId, { validationOverrides: currentOverrides });
 
-    if (requiresCheckedDelivery(pod)) {
+    if (requiresCheckedDelivery(pod) || checkedArtifactTask(pod)) {
       emitActivityStatus(
         podId,
         'Human overrides recorded — run fresh checks on the source before delivery',
@@ -417,6 +418,7 @@ export function createValidationWorkflowControls(
       assertNoInfrastructureBlocker(podRepo, podId);
       assertCodingNotHeld(podRepo, podId);
       assertValidationMutationSettled(podRepo, podId);
+      assertNoArtifactCheckBypass(pod);
       assertValidationBypassAllowed(pod);
     }
     podRepo.update(podId, {

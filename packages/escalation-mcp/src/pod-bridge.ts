@@ -5,6 +5,7 @@ import type {
   EscalationRequest,
   EscalationResponse,
   ExecutionRequirements,
+  ExternalCheck,
   FactEvidence,
   GitHubMutation,
   GitHubReadRequest,
@@ -50,7 +51,15 @@ export interface ScopedPodTools {
   ): Promise<unknown>;
 }
 
+export interface DeclaredExternalChecks {
+  generation: number;
+  launchDigest: string;
+  checks: ExternalCheck[];
+}
+
 export interface PodBridge {
+  /** Scope captured by the MCP server; verified again by the daemon on report. */
+  getDeclaredExternalChecks?(podId: string): DeclaredExternalChecks | null;
   renderReference?(podId: string, path: string): Promise<ReferencePreviewResponse>;
   getScopedTools?(podId: string): ScopedPodTools | undefined;
   /** Read-only declaration for the report tool schema; never qualification, status or authority. */

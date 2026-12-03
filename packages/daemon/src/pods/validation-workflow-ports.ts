@@ -218,6 +218,7 @@ export interface ValidationWorkflowCalls {
     options?: {
       force?: boolean;
       validationOnly?: boolean;
+      continueAttempts?: boolean;
       onReworkQueued?: (generation: number, mode?: 'retained-budget') => void;
     },
   ): Promise<void>;
@@ -329,7 +330,11 @@ export type ValidationTriggerCaptured = Pick<
   | 'claimValidation'
   | 'maybeTriggerDependents'
   | 'completeValidationPass'
->;
+> & {
+  finalizeCheckedArtifact: ReturnType<
+    typeof import('./artifact-finalizer.js').createArtifactFinalizer
+  >['finalizeArtifactPod'];
+};
 
 export type RevalidationPassCaptured = Pick<
   ValidationWorkflowDependencies,

@@ -11,18 +11,29 @@ import type { WorktreeManager } from '../interfaces/worktree-manager.js';
 import { collectArtifactSnapshot } from './artifact-preservation.js';
 import { verifyArtifactSnapshot } from './artifact-snapshot-receipt.js';
 import {
+  checkedArtifactFactsPassed,
+  checkedArtifactTask,
+  externalReviewPendingReason,
+} from './external-check-policy.js';
+import {
   captureArtifactPartialResearchReport,
   isPartialResearchPod,
 } from './partial-research-report.js';
 import type { PodRepository, PodUpdates } from './pod-repository.js';
 import { retainFindings } from './research-findings.js';
+import { type CheckedSource, observeValidationSource } from './validation-source-evidence.js';
 
 const execFileAsync = promisify(execFile);
 
 interface ArtifactFinalizerDependencies {
   podRepo: Pick<PodRepository, 'getOrThrow' | 'update' | 'completionJournal' | 'atomically'>;
   getContainerManager(target: Pod['executionTarget']): ContainerManager;
-  ownsArtifactCompletion(pod: Pod, allowRemovedContainer?: boolean): boolean;
+  ownsArtifactCompletion(
+    pod: Pod,
+    allowRemovedContainer?: boolean,
+    allowQueuedGuidance?: boolean,
+    expectedStatus?: 'running' | 'validating',
+  ): boolean;
   executionForPod(pod: Pod): PodExecutionSettings;
   syncSandboxSeriesHandover(podId: string): Promise<void>;
   resolveGitCredential(profile: PodExecutionSettings): Promise<string | undefined>;
@@ -39,7 +50,7 @@ interface ArtifactFinalizerDependencies {
   assertExecutionTerminationVerified(podId: string): void;
   transition(
     pod: Pod,
-    to: 'failed' | 'complete' | 'research_ready',
+    to: 'failed' | 'complete' | 'research_ready' | 'review_required',
     updates?: Partial<PodUpdates>,
   ): Pod;
   logger: Pick<Logger, 'error' | 'warn' | 'info'>;
@@ -50,7 +61,7 @@ interface ArtifactFinalizerDependencies {
 /** Artifact delivery after manager admission; captured lifecycle/cycle remains authority. */
 export function createArtifactFinalizer(deps: ArtifactFinalizerDependencies): {
   preserveArtifacts(pod: Pod): Promise<string>;
-  finalizeArtifactPod(pod: Pod): Promise<void>;
+  finalizeArtifactPod(pod: Pod, checkedSource?: CheckedSource): Promise<void>;
 } {
   const {
     podRepo,
@@ -70,8 +81,12 @@ export function createArtifactFinalizer(deps: ArtifactFinalizerDependencies): {
   // Pause then Message can start a new worker cycle in the same generation/container.
   function ownsArtifactFinalization(pod: Pod, allowRemovedContainer = false): boolean {
     return (
-      ownsArtifactCompletion(pod, allowRemovedContainer) &&
-      (podRepo.getOrThrow(pod.id).finalization?.cycle ?? 0) === (pod.finalization?.cycle ?? 0)
+      ownsArtifactCompletion(
+        pod,
+        allowRemovedContainer,
+        false,
+        checkedArtifactTask(pod) ? 'validating' : 'running',
+      ) && (podRepo.getOrThrow(pod.id).finalization?.cycle ?? 0) === (pod.finalization?.cycle ?? 0)
     );
   }
 
@@ -85,11 +100,12 @@ export function createArtifactFinalizer(deps: ArtifactFinalizerDependencies): {
       );
   }
 
-  async function preserveArtifacts(pod: Pod): Promise<string> {
+  async function preserveArtifacts(pod: Pod, checkedSource?: CheckedSource): Promise<string> {
     assertArtifactFinalizationCurrent(pod);
     const dataDir = process.env.DATA_DIR ?? path.join(process.cwd(), '.autopod-data');
     const artifactRoot = path.join(dataDir, 'artifacts', pod.id);
     if (
+      !checkedSource &&
       pod.finalization?.phase === 'preserving' &&
       pod.finalization.sourcePreservedAt &&
       pod.artifactsPath
@@ -111,8 +127,22 @@ export function createArtifactFinalizer(deps: ArtifactFinalizerDependencies): {
     podRepo.completionJournal?.mark(pod, 'preserving');
     emitActivityStatus(pod.id, 'Collecting artifacts…');
     try {
+      const containerManager = getContainerManager(pod.executionTarget);
       const artifactsPath = await collectArtifactSnapshot({
-        containerManager: getContainerManager(pod.executionTarget),
+        containerManager,
+        ...(checkedSource && {
+          verifySource: async () => {
+            assertArtifactFinalizationCurrent(pod);
+            const actual = await observeValidationSource(containerManager, pod);
+            assertArtifactFinalizationCurrent(pod);
+            if (actual?.head !== checkedSource.head || actual.tree !== checkedSource.tree)
+              throw new AutopodError(
+                'Workspace source no longer matches the checked commit and tree.',
+                'CHECKED_ARTIFACT_SOURCE_CHANGED',
+                409,
+              );
+          },
+        }),
         containerId: pod.containerId,
         artifactRoot,
         generation: pod.lifecycleGeneration,
@@ -131,8 +161,9 @@ export function createArtifactFinalizer(deps: ArtifactFinalizerDependencies): {
     } catch (err) {
       logger.error({ err, podId: pod.id }, 'Artifact preservation failed; source retained');
       if (ownsArtifactFinalization(pod)) {
-        const failureReason =
-          'Artifact preservation failed. Original container retained; retry collection before completing.';
+        const failureReason = checkedSource
+          ? 'Could not collect an artifact matching the checked source. Original container retained.'
+          : 'Artifact preservation failed. Original container retained; retry collection before completing.';
         podRepo.update(pod.id, { failureReason });
         emitActivityError(pod.id, failureReason, false);
       }
@@ -140,18 +171,29 @@ export function createArtifactFinalizer(deps: ArtifactFinalizerDependencies): {
     }
   }
 
-  async function finalizeArtifactPod(pod: Pod): Promise<void> {
+  async function finalizeArtifactPod(pod: Pod, checkedSource?: CheckedSource): Promise<void> {
     const podId = pod.id;
     if (!ownsArtifactFinalization(pod)) return;
     await syncSandboxSeriesHandover(podId);
     if (!ownsArtifactFinalization(pod)) return;
     deps.assertExecutionTerminationVerified(pod.id);
+    if (
+      checkedArtifactTask(pod) &&
+      (!checkedSource ||
+        pod.lastValidationResult?.overall !== 'pass' ||
+        !checkedArtifactFactsPassed(pod, pod.lastValidationResult))
+    )
+      throw new AutopodError(
+        'Cannot finalize checked artifacts without passing configured validation.',
+        'CHECKED_ARTIFACT_GATES_REQUIRED',
+        409,
+      );
     const findingsOnly = pod.completionPolicy === 'accept-findings';
     const profile = executionForPod(pod);
     const dataDir = process.env.DATA_DIR ?? path.join(process.cwd(), '.autopod-data');
     let artifactsPath: string;
     try {
-      artifactsPath = await preserveArtifacts(pod);
+      artifactsPath = await preserveArtifacts(pod, checkedSource);
     } catch {
       if (ownsArtifactFinalization(pod)) {
         transition(podRepo.getOrThrow(podId), 'failed');
@@ -225,6 +267,15 @@ export function createArtifactFinalizer(deps: ArtifactFinalizerDependencies): {
           transition(current, 'failed', { failureReason });
         });
         emitActivityError(podId, failureReason, true);
+        return;
+      }
+    }
+    if (checkedArtifactTask(current)) {
+      assertArtifactFinalizationCurrent(pod);
+      const pending = externalReviewPendingReason(current);
+      if (pending) {
+        transition(current, 'review_required', { failureReason: pending });
+        emitActivityStatus(podId, pending);
         return;
       }
     }

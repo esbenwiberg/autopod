@@ -131,7 +131,15 @@ export const VALID_STATUS_TRANSITIONS: Record<PodStatus, PodStatus[]> = {
   // to validated without re-running the agent or validation.
   awaiting_input: ['queued', 'running', 'validating', 'validated', 'killing', 'failed'],
   paused: ['queued', 'running', 'killing', 'failed'],
-  validating: ['validated', 'running', 'failed', 'review_required', 'killing', 'awaiting_input'],
+  validating: [
+    'validated',
+    'running',
+    'failed',
+    'review_required',
+    'killing',
+    'awaiting_input',
+    'complete',
+  ],
   // `awaiting_input` covers post-validation delivery failures (for example a
   // fix pod validated, then the daemon could not push its branch). Park rather
   // than spending another agent run.

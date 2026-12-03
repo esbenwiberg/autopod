@@ -17,6 +17,13 @@ import { AgentContinuationSupersededError } from './continuation-preflight.js';
 import { buildCorrectionMessage } from './correction-context.js';
 import { assertNoInfrastructureBlocker, persistEscalation } from './escalation-coordinator.js';
 import {
+  assertCheckedArtifactLaunch,
+  assertCheckedArtifactWorkerSettled,
+  checkedArtifactFactsPassed,
+  checkedArtifactTask,
+  externalReviewPendingReason,
+} from './external-check-policy.js';
+import {
   assertCodingNotHeld,
   heldValidationReason,
   unrelatedCorrectionHeld,
@@ -33,6 +40,7 @@ import {
 } from './validation-infrastructure.js';
 import { captureValidationOwnership, ValidationSupersededError } from './validation-ownership.js';
 import {
+  assertFailedValidationRecoverable,
   assertValidationExecutionSettled,
   assertValidationMutationSettled,
   captureValidationDispatchGuard,
@@ -119,6 +127,7 @@ export function createValidationTriggerWorkflow(
     claimValidation,
     maybeTriggerDependents,
     completeValidationPass,
+    finalizeCheckedArtifact,
   } = captured;
 
   async function triggerValidation(
@@ -134,6 +143,7 @@ export function createValidationTriggerWorkflow(
     options?: {
       force?: boolean;
       validationOnly?: boolean;
+      continueAttempts?: boolean;
       onReworkQueued?: (generation: number, mode?: 'retained-budget') => void;
     },
   ): Promise<void> {
@@ -141,6 +151,42 @@ export function createValidationTriggerWorkflow(
     assertNoInfrastructureBlocker(podRepo, podId);
     if (options?.force && !options.validationOnly) assertCodingNotHeld(podRepo, podId);
     let pod = podRepo.getOrThrow(podId);
+    const launch = deps.launchConfiguration?.read(podId);
+    const checkedArtifact = checkedArtifactTask(pod);
+    const checkedArtifactFailed =
+      checkedArtifact && ['failed', 'review_required'].includes(pod.status);
+    const checkedArtifactRework =
+      checkedArtifactFailed && options?.force && !options.validationOnly;
+    const checkedArtifactRetry = checkedArtifactFailed && options?.force && options.validationOnly;
+    if (checkedArtifact) {
+      if (
+        !launch ||
+        launch.digest !== pod.launchConfigDigest ||
+        !launch.work.contract?.externalChecks?.length
+      )
+        throw new AutopodError(
+          'Checked artifact task requires its exact frozen launch.',
+          'CONFIG_SNAPSHOT_UNAVAILABLE',
+          503,
+        );
+      assertCheckedArtifactLaunch(launch);
+      const externalPending = externalReviewPendingReason(pod);
+      if (externalPending && pod.failureReason === externalPending)
+        throw new AutopodError(externalPending, 'EXTERNAL_ACCEPTANCE_PENDING', 409);
+      if (checkedArtifactRework) {
+        this.assertCanRework(podId);
+      } else {
+        if (checkedArtifactRetry)
+          assertFailedValidationRecoverable(pod, podRepo.validationExecutions?.isSettled(pod));
+        else if (pod.status !== 'running')
+          throw new AutopodError(
+            'Use Retry checks or Rework for a failed checked artifact.',
+            'INVALID_STATE',
+            409,
+          );
+        assertCheckedArtifactWorkerSettled(pod, podRepo.taskExecutions);
+      }
+    }
     const isSavedHost = Boolean(podRepo.retainedCheckpoints?.latest(podId)?.savedHost);
     const savedHost = isSavedHost ? savedHostOwner?.() : undefined;
     if (isSavedHost && (!savedHost || !options?.validationOnly || options.force))
@@ -156,8 +202,8 @@ export function createValidationTriggerWorkflow(
         409,
       );
     assertValidationExecutionSettled(pod, podRepo.validationExecutions?.isSettled(pod));
-    if (deps.launchConfiguration?.read(podId)?.intent === 'goal') {
-      const goal = deps.launchConfiguration.goals?.get(podId);
+    if (launch?.intent === 'goal') {
+      const goal = deps.launchConfiguration?.goals?.get(podId);
       if (goal?.state !== 'achieved' || !goal.executionStopped)
         throw new AutopodError(
           'Native Goal must be achieved before the delivery validation pipeline',
@@ -181,7 +227,9 @@ export function createValidationTriggerWorkflow(
       assertAgentTurnNotInterrupted(podRepo, pod);
     }
     const validationOnly =
-      options?.validationOnly || pod.reworkReason === BUDGET_CONTINUATION_CHECKS_ONLY;
+      (checkedArtifact && !checkedArtifactRework) ||
+      options?.validationOnly ||
+      pod.reworkReason === BUDGET_CONTINUATION_CHECKS_ONLY;
 
     const triggerValidationFromUpdateIntent = () => {
       setImmediate(() =>
@@ -498,7 +546,7 @@ export function createValidationTriggerWorkflow(
     const { s1, attempt, validationSuite } = await startValidationAttempt(
       pod,
       profile,
-      fromTerminal,
+      fromTerminal && !(checkedArtifactRetry && options.continueAttempts),
     );
 
     const assertPreflight = captureValidationDispatchGuard(podRepo, s1);
@@ -722,6 +770,32 @@ export function createValidationTriggerWorkflow(
         const reason = `${holdReason}${validationSyncOk ? ' Source and checks retained.' : ' Source sync not verified; original resources and reports retained.'}`;
         transition(s2, 'failed', { failureReason: reason });
         emitActivityStatus(podId, reason);
+        return;
+      }
+
+      if (checkedArtifactTask(s2)) {
+        // Only this attempt's unmodified result can trigger artifact collection.
+        // Never feed an external execution gap back to the coding agent.
+        if (isValidationInfrastructureOnlyFailure(result)) {
+          await parkOnValidationInfrastructureFailure(s2, result);
+        } else if (isReviewInfrastructureOnlyFailure(result)) {
+          await parkOnReviewInfrastructureFailure(s2);
+        } else if (
+          result.overall === 'pass' &&
+          validationSyncOk &&
+          validationConfig.reviewSource &&
+          checkedArtifactFactsPassed(s2, result) &&
+          (!launch?.workflow.validationPhases.includes('review') ||
+            result.taskReview?.status === 'pass')
+        ) {
+          await finalizeCheckedArtifact(s2, validationConfig.reviewSource);
+        } else {
+          const reason = validationSyncOk
+            ? 'Configured artifact checks did not produce all required passing evidence. Original work retained.'
+            : 'Could not verify the checked artifact source. Original work retained.';
+          transition(s2, 'review_required', { failureReason: reason });
+          emitActivityStatus(podId, reason);
+        }
         return;
       }
 

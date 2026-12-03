@@ -41,6 +41,8 @@ export interface ReportBlockerPayload {
   prerequisiteBlocker?: import('../schemas/repair-continuation.schema.js').PrerequisiteBlockerV1;
   /** New reports are noninteractive; omitted legacy records retain their reply flow. */
   kind?: 'infrastructure' | 'expected-external-deferral';
+  /** Exact frozen task scope for a declared external NOT-RUN report. */
+  externalCheck?: import('./contract.js').ExternalCheckReference;
   /** A worker claim, never evidence that the check passed or may be waived. */
   deferral?: { check: string; expectedExecutor: string; requiredFactId?: string };
   owner?: 'autopod' | 'parent' | 'validation';

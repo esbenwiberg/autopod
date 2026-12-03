@@ -23,6 +23,7 @@ import type { AgentRunOutcome } from './agent-execution-contracts.js';
 import type { ApproveAllSkippedPod, ApproveSessionOptions } from './approval-contracts.js';
 import { rewriteConfiguration } from './approval-source-rewrite.js';
 import type { ArtifactResumeObservation } from './artifact-resume-observation.js';
+import { checkedArtifactTask } from './external-check-policy.js';
 import { assertCodingNotHeld } from './implementation-hold.js';
 import type { BudgetApprovalOptions, BudgetApprovalResult } from './operator-contracts.js';
 import { createValidationTriggerCalls } from './pod-facade-calls.js';
@@ -757,6 +758,7 @@ export function createPodManagerFacade(captured: PodFacadeOwners) {
       options?: {
         force?: boolean;
         validationOnly?: boolean;
+        continueAttempts?: boolean;
         onReworkQueued?: (generation: number, mode?: 'retained-budget') => void;
       },
     ): Promise<void> {
@@ -771,6 +773,18 @@ export function createPodManagerFacade(captured: PodFacadeOwners) {
       options?: { force?: boolean; checksOnly?: boolean; continueAttempts?: boolean },
     ): Promise<{ newCommits: boolean; result: 'pass' | 'fail' }> {
       if (!options?.continueAttempts) validationWorkflowControls.assertAttemptExtensionIdle(podId);
+      if (checkedArtifactTask(podRepo.getOrThrow(podId))) {
+        continuationControls.assertCanRetryValidation(podId);
+        await this.triggerValidation(podId, {
+          force: true,
+          validationOnly: true,
+          continueAttempts: options?.continueAttempts,
+        });
+        return {
+          newCommits: false,
+          result: podRepo.getOrThrow(podId).status === 'complete' ? 'pass' : 'fail',
+        };
+      }
       return validationRevalidationWorkflow.revalidateSession.call(
         { approveSession: (...args) => this.approveSession(...args) },
         podId,

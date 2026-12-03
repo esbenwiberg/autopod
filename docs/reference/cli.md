@@ -372,6 +372,47 @@ across facts is rejected unless it is narrowed with `--grep`, `-g`, or
 the artifact must still exist and the fact command must succeed. A copyable
 valid scaffold lives at `templates/series-contract-v1/`.
 
+#### Checks assigned to an external executor
+
+For an automatic, repository-backed **artifact** task using `deliver` or
+`approval`, opt in with `external_checks` when a separate runner owns some
+verification (for example, Docker-backed integration that the pod cannot run):
+
+```yaml
+external_checks:
+  - id: foundation
+    check: Run the Docker-backed repository foundation suite
+    expectedExecutor: Repository CI
+  - id: hosted-acceptance
+    check: Verify PostgreSQL transaction, restart and browser behavior
+    expectedExecutor: Integration runner with PostgreSQL 17 and Chromium
+    humanReviewId: hosted-transaction-and-browser
+```
+
+Omit `humanReviewId` for supplemental checks. If set, it must name an existing
+`human_review` item; that item requires actual external evidence, not the
+pod's diff review. Keep every runnable `required_fact` in the enabled Facts
+phase, enable independent review where required, and leave advisory browser QA
+off for this workflow. IDs are unique lowercase letters, digits or hyphens
+(up to 64 characters, alphanumeric first) and cannot reuse a Fact ID.
+
+The worker uses `report_blocker` with `externalCheckId` (instead of `deferral`
+or `prerequisiteBlocker`) and mirrors the result in
+`report_task_summary.deferredChecks`. Autopod binds the report to that
+declaration and records **not run**, without blocking unrelated checks. Genuine
+infrastructure failures still hold completion. After settled work, Autopod
+prepares the repository source and runs configured checks before collecting
+artifacts. Commit deliverables before settlement, especially in Azure: a
+checkpoint of dirty sandbox work preserves it but does not make it the
+committed source under test. For a failed configured check, Retry checks uses
+the retained worker and normal retry admission without pulling or publishing;
+explicit Rework remains available. A missing or failed configured gate cannot
+be bypassed. A linked
+external review item leaves the pod **Review required** even if its own checks
+pass; the artifact is retained and the external executor still owns sign-off.
+This workflow does not import external test receipts, approve/waive the
+criterion, start another runner, or change existing frozen pods.
+
 Add `purpose.md` and `design.md` at the spec root for context injected into every pod's CLAUDE.md. The full spec folder is also mounted read-only at `/autopod/spec`, while series handovers live at `/autopod/artifacts/handovers`. Brief frontmatter `acceptance_criteria` and markdown `## Acceptance Criteria` sections are no longer accepted for runnable specs; use `contract.yaml` scenarios, required facts, and human review items instead.
 
 ### Scheduled Jobs

@@ -21,6 +21,59 @@ function validDomainContract() {
   };
 }
 
+describe('external check scope', () => {
+  const declaration = {
+    id: 'hosted-lane',
+    check: 'Hosted acceptance',
+    expectedExecutor: 'PG17 runner',
+    humanReviewId: 'hosted',
+  };
+
+  it('retains the declared external check in YAML and preserves an absent field', () => {
+    const text = `contract_version: 1
+title: External work
+scenarios:
+  - { id: scenario, given: [state], when: [action], then: [result] }
+required_facts: []
+human_review:
+  - { id: hosted, covers: [scenario], criterion: Hosted evidence, reason: External runner }
+`;
+    expect(parseSpecContract(text)).not.toHaveProperty('externalChecks');
+    expect(
+      parseSpecContract(
+        text +
+          `
+external_checks:
+  - id: hosted-lane
+    check: Hosted acceptance
+    expectedExecutor: PG17 runner
+    humanReviewId: hosted
+`,
+      ).externalChecks,
+    ).toEqual([declaration]);
+  });
+
+  it('rejects duplicate IDs, nonexistent human review and collisions with executable Facts', () => {
+    const diagnostics = inspectSpecContract({
+      ...validDomainContract(),
+      externalChecks: [declaration, declaration, { ...declaration, id: 'fact' }],
+    }).diagnostics;
+    expect(diagnostics.map(({ code }) => code)).toEqual(
+      expect.arrayContaining([
+        'CONTRACT_DUPLICATE_ID',
+        'CONTRACT_UNKNOWN_HUMAN_REVIEW',
+        'CONTRACT_EXTERNAL_CHECK_FACT_CONFLICT',
+      ]),
+    );
+    expect(
+      inspectSpecContract({
+        ...validDomainContract(),
+        externalChecks: [{ ...declaration, status: 'passed' }],
+      }).contract,
+    ).toBeUndefined();
+  });
+});
+
 describe('parseSpecContract fact kinds', () => {
   it('aggregates independent Luumi contract diagnostics', () => {
     const result = inspectSpecContractYaml(`contract_version: 1

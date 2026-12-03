@@ -3878,11 +3878,20 @@ export function buildReviewPrompt(
   reviewContext?: ReviewContext,
 ): string {
   const contract = config.contract;
+  const externalReviewIds = new Set(
+    contract?.externalChecks?.flatMap((check) =>
+      check.humanReviewId ? [check.humanReviewId] : [],
+    ),
+  );
+  const pendingExternalReview =
+    contract?.humanReview.filter((item) => externalReviewIds.has(item.id)) ?? [];
   const diffReviewCriteria =
-    contract?.humanReview.map(
-      (item) =>
-        `[human_review:${item.id}] covers ${item.covers.join(', ')} — ${item.criterion} Reason: ${item.reason}`,
-    ) ?? [];
+    contract?.humanReview
+      .filter((item) => !externalReviewIds.has(item.id))
+      .map(
+        (item) =>
+          `[human_review:${item.id}] covers ${item.covers.join(', ')} — ${item.criterion} Reason: ${item.reason}`,
+      ) ?? [];
   const hasRequirements = diffReviewCriteria.length > 0;
 
   const noneSection =
@@ -3905,9 +3914,14 @@ export function buildReviewPrompt(
           .join('\n') || '- none'
       }\n\nHuman review items:\n${
         contract.humanReview
+          .filter((item) => !externalReviewIds.has(item.id))
           .map((item) => `- ${item.id} covers ${item.covers.join(', ')}: ${item.criterion}`)
           .join('\n') || '- none'
       }\n`
+    : '';
+
+  const externalReviewSection = pendingExternalReview.length
+    ? `\n## EXTERNAL ACCEPTANCE — SEPARATE FROM DIFF REVIEW\nThese criteria require real evidence from their declared external executors and remain pending in Autopod. Do not mark them met or include them in requirementsCheck:\n${pendingExternalReview.map((item) => `- ${item.id}: ${item.criterion}`).join('\n')}\n`
     : '';
 
   const planSection = config.plan
@@ -4006,7 +4020,7 @@ ${REVIEW_STAGE_INSTRUCTIONS}
 ## TASK
 
 ${config.task}
-${contractSection}${noneSection}${planSection}${taskSummarySection}${historicalDeferredChecksSection}${briefScopeSection}
+${contractSection}${noneSection}${externalReviewSection}${planSection}${taskSummarySection}${historicalDeferredChecksSection}${briefScopeSection}
 ${commitLogSection}${contextSection}## DIFF
 
 ${config.diff}
