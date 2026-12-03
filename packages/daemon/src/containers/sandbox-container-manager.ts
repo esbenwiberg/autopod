@@ -560,7 +560,10 @@ export class SandboxContainerManager implements ContainerManager {
       ...(config.beforeSandboxCreate && {
         allocationObserver: {
           beforeSend: config.beforeSandboxCreate,
-          accepted: (id: string) => config.onCreated?.(id),
+          accepted: (id: string) => {
+            config.onCreated?.(id);
+            this.egressPolicies.set(id, egressPolicy);
+          },
         },
       }),
       image: config.image,
@@ -569,7 +572,7 @@ export class SandboxContainerManager implements ContainerManager {
       env: config.env,
       podId: config.podId,
     });
-    this.egressPolicies.set(sandboxId, egressPolicy);
+    if (!config.beforeSandboxCreate) this.egressPolicies.set(sandboxId, egressPolicy);
 
     try {
       if (!config.beforeSandboxCreate) config.onCreated?.(sandboxId);

@@ -198,8 +198,9 @@ export interface ContainerManager {
   /** Credential-free exact provider namespace; required for durable sandbox recovery. */
   readonly executionResourceScope?: string;
   readonly readyDiskImageId?: string;
-  /** Available only when an exec can be recorded before start and inspected after daemon restart. */
+  /** Calls beforeSandboxCreate immediately before a single send, onCreated before readiness. */
   readonly supportsSandboxCreateBoundary?: boolean;
+  /** Available only when an exec can be recorded before start and inspected after daemon restart. */
   readonly supportsExecRecovery?: boolean;
   /** Exact backend/engine/region/group/resource namespace, never an owner label. */
   getResourceKey?(containerId: string): Promise<string>;

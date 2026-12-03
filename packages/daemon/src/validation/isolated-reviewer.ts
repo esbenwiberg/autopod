@@ -416,6 +416,8 @@ export class IsolatedReviewer {
       let failureKind: string | undefined;
       let operationDiagnostic: ValidationOperationDiagnostic | undefined;
       let allocationAttempted = false;
+      const observesCreate =
+        config.execution.target === 'sandbox' && manager.supportsSandboxCreateBoundary;
       const deadline = attempt.deadline;
       const bounded = async <T>(promise: Promise<T>): Promise<T> => {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -510,8 +512,6 @@ export class IsolatedReviewer {
           deps.runs.beginAllocation(id);
           allocationAttempted = true;
         };
-        const observesCreate =
-          config.execution.target === 'sandbox' && manager.supportsSandboxCreateBoundary;
         if (!observesCreate) beginAllocation();
         allocationPending = true;
         containerId = await bounded(
@@ -541,7 +541,10 @@ export class IsolatedReviewer {
             .then(
               async (created) => {
                 allocationPending = false;
-                if (expired) {
+                // An observed single create is owned by finalization or, for a
+                // late identity, exact-run reconciliation. A late readiness
+                // reply must not delete again or overwrite its cleanup receipt.
+                if (expired && !observesCreate) {
                   await manager.kill(created);
                   deps.runs.cleaned(id, false);
                 }
@@ -694,7 +697,9 @@ export class IsolatedReviewer {
         if (watch) clearInterval(watch);
         deps.runs.finish(id, dispatched, completed, result?.tokenUsage ?? failedUsage, failureKind);
         let clean =
-          !allocationPending &&
+          // The observed create has exactly one guarded send. After expiry
+          // it cannot start, and a pending readiness GET cannot create again.
+          (!allocationPending || observesCreate === true) &&
           (!allocationAttempted || !!containerId) &&
           (config.execution.target !== 'local' || deps.runs.bridgeQuiescent(id));
         try {
