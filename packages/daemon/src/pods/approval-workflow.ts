@@ -13,6 +13,7 @@ import {
   checkedDeliveryRequiredMessage,
   requiresCheckedDelivery,
 } from './checked-delivery-policy.js';
+import { assertNoArtifactCheckBypass } from './external-check-policy.js';
 import { assertOperatorTarget } from './operator-target.js';
 import { validateTransition } from './state-machine.js';
 import { validationSourceError } from './validation-source-evidence.js';
@@ -59,6 +60,7 @@ export function createApprovalWorkflow(captured: ApprovalEntryCaptured) {
         ? { type: 'automation' as const, id: 'auto-approve' }
         : { type: 'automation' as const, id: 'direct-pod-manager' });
     const pod = podRepo.getOrThrow(podId);
+    assertNoArtifactCheckBypass(pod);
     assertOperatorTarget(pod, options.expectedTarget);
     if (options.publishOnly) {
       const continuation = podRepo.retainedCheckpoints?.latest(podId);

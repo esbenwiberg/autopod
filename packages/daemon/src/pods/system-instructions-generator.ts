@@ -451,6 +451,18 @@ export function generateSystemInstructions(
       }
       lines.push('');
     }
+    if (pod.contract.externalChecks?.length) {
+      lines.push('### Checks assigned to another executor', '');
+      lines.push(
+        'These are not commands to run in this pod. If evidence is unavailable, use `report_blocker` with the declared `externalCheckId`, not a generic infrastructure blocker. Continue independent checks and summarize the external check as NOT RUN. Required Facts still run; neither a claim nor the omission of a report satisfies external review.',
+      );
+      for (const check of pod.contract.externalChecks) {
+        lines.push(
+          `- \`${check.id}\`: ${check.check} — executor: ${check.expectedExecutor}${check.humanReviewId ? ` (evidence for review item ${check.humanReviewId})` : ''}`,
+        );
+      }
+      lines.push('');
+    }
     if (pod.contract.humanReview.length > 0) {
       lines.push('### Human Review');
       lines.push('');

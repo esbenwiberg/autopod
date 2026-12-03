@@ -34,6 +34,21 @@ export interface HumanReviewItem {
   reason: string;
 }
 
+/** Work assigned outside the pod; never an executable gate or a passing receipt. */
+export interface ExternalCheck {
+  id: string;
+  check: string;
+  expectedExecutor: string;
+  /** A review criterion whose evidence must come from the external executor. */
+  humanReviewId?: string;
+}
+
+export interface ExternalCheckReference {
+  id: string;
+  launchDigest: string;
+  generation: number;
+}
+
 /** Explicit input manifest for deterministic checks. Unversioned external state is ineligible. */
 export interface ValidationEvidenceManifest {
   version: 1;
@@ -63,6 +78,7 @@ export type ExecutionRequirements = {
 export interface SpecContract {
   executionRequirements?: ExecutionRequirements;
   validationEvidence?: ValidationEvidenceManifest;
+  externalChecks?: ExternalCheck[];
   contractVersion: 1;
   title: string;
   dependsOn: string[];

@@ -1,6 +1,7 @@
 import {
   type ActionDefinition,
   deploymentRequestSchema,
+  externalCheckIdSchema,
   githubMutationSchema,
   githubReadSchema,
   inputPathSchema,
@@ -147,6 +148,7 @@ export function createEscalationMcpServer(deps: EscalationMcpDeps): {
   );
 
   const executionPrerequisites = bridge.getExecutionPrerequisites?.(podId);
+  const externalChecks = bridge.getDeclaredExternalChecks?.(podId);
   server.tool(
     'report_blocker',
     'Report a true executor/environment failure or missing required input; Autopod records a worker claim and holds completion. An owner scope hold or a check that ran and correctly failed is not an environment blocker. For an expected external check, supply explicit deferral context and record it in report_task_summary.deferredChecks. A deferral is not proof or a gate waiver; required runner failures remain blockers.',
@@ -164,6 +166,13 @@ export function createEscalationMcpServer(deps: EscalationMcpDeps): {
         .describe('Required repair or missing input; say when no supported recovery exists'),
       owner: z.enum(['autopod', 'parent', 'validation']).default('autopod'),
       phase: z.string().optional().describe('Failing execution or validation phase'),
+      externalCheckId: externalCheckIdSchema
+        .optional()
+        .describe(
+          externalChecks
+            ? `Record a frozen external check as NOT RUN without holding unrelated validation. Use its ID without deferral or prerequisiteBlocker: ${JSON.stringify(externalChecks.checks)}`
+            : 'No frozen external checks are declared for this worker; omit this field.',
+        ),
       deferral: z
         .object({
           check: z.string().trim().min(1).max(4000),
@@ -180,7 +189,7 @@ export function createEscalationMcpServer(deps: EscalationMcpDeps): {
         ),
     },
     async (input) => {
-      const response = await reportBlocker(podId, input, bridge, pendingRequests);
+      const response = await reportBlocker(podId, input, bridge, pendingRequests, externalChecks);
       return responseWithGuidance(response, 'report_blocker');
     },
   );

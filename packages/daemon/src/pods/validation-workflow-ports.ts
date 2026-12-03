@@ -329,7 +329,9 @@ export type ValidationTriggerCaptured = Pick<
   | 'claimValidation'
   | 'maybeTriggerDependents'
   | 'completeValidationPass'
->;
+> & {
+  finalizeCheckedArtifact: (pod: Pod) => Promise<void>;
+};
 
 export type RevalidationPassCaptured = Pick<
   ValidationWorkflowDependencies,

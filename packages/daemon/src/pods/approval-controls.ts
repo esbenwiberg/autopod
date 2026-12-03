@@ -17,6 +17,7 @@ import {
   assertValidationBypassAllowed,
   requiresCheckedDelivery,
 } from './checked-delivery-policy.js';
+import { assertNoArtifactCheckBypass } from './external-check-policy.js';
 import type { PodUpdates } from './pod-repository.js';
 
 export function createApprovalControls(captured: ApprovalControlsCaptured) {
@@ -67,6 +68,7 @@ export function createApprovalControls(captured: ApprovalControlsCaptured) {
     actor: OperatorActor = { type: 'automation', id: 'direct-pod-manager' },
   ): Promise<{ newCommits: boolean; result: 'pass' | 'fail' }> {
     const pod = podRepo.getOrThrow(podId);
+    assertNoArtifactCheckBypass(pod);
     const isSettled = pod.status === 'failed' || pod.status === 'review_required';
     const canRevalidateImmediately =
       isSettled &&
@@ -137,6 +139,7 @@ export function createApprovalControls(captured: ApprovalControlsCaptured) {
     actor: OperatorActor = { type: 'automation', id: 'direct-pod-manager' },
   ): Promise<void> {
     const pod = podRepo.getOrThrow(podId);
+    assertNoArtifactCheckBypass(pod);
     const pendingDecisionId = pod.finalization?.pendingDecisionId;
     // Repair only the legacy split state created by an earlier force-approval.
     // A fresh human override is required; a cached waiver is never itself a reply.

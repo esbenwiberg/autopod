@@ -22,6 +22,57 @@ describe('launch resolution and snapshots', () => {
   afterEach(() => {
     db.close();
   });
+  it('admits checked artifacts only with their required validation phases', async () => {
+    const { services, store } = createTestConfiguration(db);
+    const contract = {
+      contractVersion: 1,
+      title: 'Scoped validation',
+      dependsOn: [],
+      scenarios: [
+        // biome-ignore lint/suspicious/noThenProperty: contract scenario schema
+        { id: 'scenario', given: ['Source'], when: ['Tested'], then: ['Proven'] },
+      ],
+      requiredFacts: [
+        {
+          id: 'unit',
+          proves: ['scenario'],
+          kind: 'unit-test',
+          artifact: { path: 'test.js', change: 'update' },
+          command: 'node --test test.js',
+        },
+      ],
+      humanReview: [],
+      externalChecks: [{ id: 'foundation', check: 'Docker suite', expectedExecutor: 'CI' }],
+    };
+    const request = { repositoryId: 'repo-a', task: 'Validate this artifact', work: { contract } };
+    for (const workflow of [
+      { output: 'pr', validationPhases: ['facts'] },
+      { output: 'artifact', validationPhases: ['test'] },
+    ]) {
+      await expect(
+        resolveLaunch({ ...request, overrides: { workflow } }, services),
+      ).rejects.toMatchObject({
+        code: 'EXTERNAL_CHECK_WORKFLOW_UNSUPPORTED',
+      });
+    }
+    const config = await resolveLaunch(
+      {
+        ...request,
+        overrides: { workflow: { output: 'artifact', validationPhases: ['facts'] } },
+      },
+      services,
+    );
+    const snapshots = createLaunchSnapshotRepository(db, store);
+    snapshots.admit({
+      config,
+      requestDigest: 'external-check-scope',
+      createPod: () => insertConfigurationTestPod(db, 'external-check-scope'),
+    });
+    expect(snapshots.get('external-check-scope')?.work.contract?.externalChecks).toEqual(
+      contract.externalChecks,
+    );
+  });
+
   it('dependency-audit-acceptance freezes opt-in policies without defaulting old snapshots', async () => {
     const { services, store } = createTestConfiguration(db);
     const request = { repositoryId: 'repo-a', task: 'Check dependencies' };

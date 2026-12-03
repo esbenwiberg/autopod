@@ -1561,6 +1561,28 @@ human_review:
     expect(prompt).toContain('YOU ARE THE ONLY CHECK');
   });
 
+  it('separates external evidence from requirements the diff reviewer can verify', () => {
+    const prompt = buildReviewPrompt({
+      ...baseConfig,
+      contract: {
+        ...contract,
+        externalChecks: [
+          {
+            id: 'outside',
+            check: 'Hosted acceptance',
+            expectedExecutor: 'PostgreSQL runner',
+            humanReviewId: 'review-failure-count',
+          },
+        ],
+      },
+    });
+    expect(prompt).not.toContain('[human_review:review-failure-count]');
+    expect(prompt).not.toContain('DIFF VERIFICATION REQUIRED');
+    expect(prompt).toContain('EXTERNAL ACCEPTANCE — SEPARATE FROM DIFF REVIEW');
+    expect(prompt).toContain('ConsecutiveFailureCount increments on failure');
+    expect(prompt).toContain('fact-startup');
+  });
+
   it('omits diff-verification requirements when the contract has no human review items', () => {
     const noHumanReview = { ...contract, humanReview: [] };
     const prompt = buildReviewPrompt({ ...baseConfig, contract: noHumanReview });

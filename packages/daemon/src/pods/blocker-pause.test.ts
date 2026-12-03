@@ -1,14 +1,27 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { createEscalationMcpServer, PendingRequests } from '@autopod/escalation-mcp';
-import { AutopodError, type EscalationRequest } from '@autopod/shared';
+import { AutopodError, type EscalationRequest, type SpecContract } from '@autopod/shared';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { resolveLaunchAgentRoute } from '../configuration/agent-route-resolution.js';
+import { admitLaunch } from '../configuration/launch-admission.js';
+import { resolveLaunchExecutionSettings } from '../configuration/launch-execution-settings.js';
+import { createLaunchSnapshotRepository } from '../configuration/launch-snapshot.js';
+import { createProviderAccountStore } from '../provider-accounts/provider-account-store.js';
+import { createTestConfiguration } from '../test-utils/configuration-helpers.js';
 import {
   completeEvent,
+  createFailingValidationResult,
   createMockRuntime,
+  createPassingValidationResult,
   createTestContext,
   statusEvent,
 } from '../test-utils/mock-helpers.js';
+import { IsolatedReviewer } from '../validation/isolated-reviewer.js';
+import { ReviewerRunRepository } from '../validation/reviewer-run-repository.js';
 import { isBlockingEscalation, persistEscalation } from './escalation-coordinator.js';
 import { createSessionBridge } from './pod-bridge-impl.js';
 import { createPodManager } from './pod-manager.js';
@@ -520,4 +533,350 @@ it('keeps legacy blockers and explicit human questions blocking', () => {
   expect(
     isBlockingEscalation({ ...base, type: 'ask_human', payload: { question: 'Choose source' } }),
   ).toBe(true);
+});
+
+const externalReport = {
+  description: 'Docker/PG17 not available',
+  attempted: [],
+  needs: 'Run this lane separately',
+  externalCheckId: 'hosted-lane',
+};
+
+async function checkedArtifactFixture(
+  externalAcceptance = false,
+  checkOutcome: 'pass' | 'fail' | 'missing-fact' = 'pass',
+) {
+  const ctx = createTestContext({
+    validationResultFactory: ({ podId, attempt }) => {
+      if (checkOutcome === 'fail') return createFailingValidationResult(podId, attempt);
+      return {
+        ...createPassingValidationResult(podId, attempt),
+        factValidation:
+          checkOutcome === 'missing-fact'
+            ? null
+            : {
+                status: 'pass',
+                results: [
+                  {
+                    factId: 'component-suite',
+                    proves: ['component'],
+                    artifactPath: 'file.ts',
+                    command: 'node --test component.test.js',
+                    passed: true,
+                    status: 'pass',
+                    exitCode: 0,
+                    reasoning: 'Executed in fixture',
+                  },
+                ],
+              },
+        taskReview: {
+          status: 'pass',
+          reasoning: 'Diff reviewed',
+          issues: [],
+          model: 'fixture',
+          screenshots: [],
+          diff: '',
+        },
+      };
+    },
+  });
+  const dir = await mkdtemp(path.join(tmpdir(), 'autopod-external-check-'));
+  vi.stubEnv('DATA_DIR', dir);
+  const pending = new PendingRequests();
+  const client = new Client({ name: 'declared-external-check-fixture', version: '1' });
+  const close = async () => {
+    pending.cancelAll();
+    await client.close();
+    ctx.db.close();
+    vi.unstubAllEnvs();
+    await rm(dir, { recursive: true, force: true });
+  };
+  try {
+    const { store, services } = createTestConfiguration(ctx.db);
+    const snapshots = createLaunchSnapshotRepository(ctx.db, store);
+    const accounts = createProviderAccountStore(ctx.db);
+    accounts.create({
+      id: 'account',
+      name: 'Fixture',
+      provider: 'anthropic',
+      credentials: { provider: 'anthropic', apiKey: 'fixture-only' },
+    });
+    services.resolveAgentRoute = async (route) => resolveLaunchAgentRoute(route, accounts);
+    ctx.deps.providerAccountStore = accounts;
+    const image = `sha256:${'a'.repeat(64)}`;
+    const reviewer = new IsolatedReviewer({
+      runs: new ReviewerRunRepository(ctx.db),
+      accounts,
+      logger: ctx.deps.logger,
+      manager: () => ctx.containerManager,
+      image: () => image,
+      readPod: (id) => ctx.podRepo.getOrThrow(id),
+      assertAllowed: async () => {},
+    });
+    ctx.deps.launchConfiguration = {
+      read: snapshots.get,
+      executionSettings: (config) => resolveLaunchExecutionSettings(config, { image }),
+      assertCurrentCapabilities: async () => {},
+      prepareEnvironment: async () => image,
+      reviewer,
+    };
+    vi.mocked(ctx.containerManager.extractDirectoryFromContainer).mockImplementation(
+      async (_container, _source, destination) => {
+        await writeFile(path.join(destination, 'research-output.md'), 'Checked artifact');
+      },
+    );
+    const manager = createPodManager(ctx.deps);
+    const contract: SpecContract = {
+      contractVersion: 1,
+      title: 'Runnable unit checks and external hosted lane',
+      dependsOn: [],
+      scenarios: [
+        // biome-ignore lint/suspicious/noThenProperty: executable contract scenario schema
+        { id: 'component', given: ['Source'], when: ['Checked'], then: ['Preserved'] },
+      ],
+      requiredFacts: [
+        {
+          id: 'component-suite',
+          proves: ['component'],
+          kind: 'unit-test',
+          artifact: { path: './file.ts', change: 'update' },
+          command: 'node --test component.test.js',
+        },
+      ],
+      humanReview: externalAcceptance
+        ? [
+            {
+              id: 'hosted',
+              covers: ['component'],
+              criterion: 'Read actual PG17 evidence',
+              reason: 'External executor',
+            },
+          ]
+        : [],
+      externalChecks: [
+        {
+          id: 'hosted-lane',
+          check: 'Hosted transaction and browser lane',
+          expectedExecutor: 'PG17 and Chromium runner',
+          ...(externalAcceptance ? { humanReviewId: 'hosted' } : {}),
+        },
+      ],
+    };
+    const { podId } = await admitLaunch({
+      request: {
+        repositoryId: 'repo-a',
+        task: 'Preserve an independently checked artifact',
+        work: { contract },
+        overrides: {
+          workflow: {
+            output: 'artifact',
+            completion: 'deliver',
+            validationPhases: ['build', 'test', 'facts', 'review'],
+          },
+          ai: {
+            reviewer: {
+              mode: 'independent',
+              route: { providerAccountId: 'account', runtime: 'claude', model: 'claude-opus-4-6' },
+            },
+          },
+        },
+      },
+      actorId: 'operator',
+      services,
+      snapshots,
+      createPod: (config) => manager.createResolvedSession(config, 'operator').id,
+    });
+
+    const pod = () => ctx.podRepo.getOrThrow(podId);
+    ctx.podRepo.update(podId, { status: 'running', containerId: 'container', worktreePath: dir });
+    const journal = ctx.podRepo.completionJournal;
+    const executions = ctx.podRepo.taskExecutions;
+    if (!journal || !executions) throw new Error('Worker settlement evidence is unavailable');
+    journal.begin(pod());
+    const current = pod();
+    if (!current.finalization) throw new Error('Completion cycle is unavailable');
+    const run = executions.beginRun(
+      podId,
+      current.lifecycleGeneration,
+      current.finalization.cycle,
+      {
+        runtime: current.runtime,
+        model: current.model,
+        providerAccountId: current.providerAccountIdSnapshot,
+        resource: { containerId: current.containerId, executionTarget: current.executionTarget },
+      },
+    );
+    const bridge = createSessionBridge({
+      ...ctx.deps,
+      podManager: manager,
+      pendingRequestsByPod: new Map([[podId, pending]]),
+    });
+    const { server } = createEscalationMcpServer({ podId, bridge, pendingRequests: pending });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await server.connect(st);
+    await client.connect(ct);
+    const finish = async () => {
+      executions.finishRun(run, 'completed', null);
+      journal.settle(pod(), 'Worker settled');
+      await manager.handleCompletion(podId);
+    };
+    const report = (args: Record<string, unknown> = externalReport) =>
+      client.callTool({ name: 'report_blocker', arguments: args });
+    return { ctx, podId, pod, manager, finish, report, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+describe('declared external NOT-RUN checks', () => {
+  it('does not validate or collect while the coding worker is active', async () => {
+    const f = await checkedArtifactFixture();
+    try {
+      await expect(f.manager.triggerValidation(f.podId, { force: true })).rejects.toMatchObject({
+        code: 'CHECKED_ARTIFACT_WORKER_UNSETTLED',
+      });
+      expect(f.pod()).toMatchObject({ status: 'running', validationAttempts: 0 });
+      expect(f.ctx.validationEngine.validate).not.toHaveBeenCalled();
+      expect(f.ctx.containerManager.extractDirectoryFromContainer).not.toHaveBeenCalled();
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each([
+    { externalAcceptance: false, checkOutcome: 'pass', reportNotRun: true, status: 'complete' },
+    {
+      externalAcceptance: true,
+      checkOutcome: 'pass',
+      reportNotRun: true,
+      status: 'review_required',
+    },
+    {
+      externalAcceptance: true,
+      checkOutcome: 'pass',
+      reportNotRun: false,
+      status: 'review_required',
+    },
+    {
+      externalAcceptance: false,
+      checkOutcome: 'fail',
+      reportNotRun: true,
+      status: 'review_required',
+    },
+    {
+      externalAcceptance: false,
+      checkOutcome: 'missing-fact',
+      reportNotRun: true,
+      status: 'review_required',
+    },
+  ] as const)('runs configured validation rather than skipping it: $status/$reportNotRun/$checkOutcome', async ({
+    externalAcceptance,
+    checkOutcome,
+    reportNotRun,
+    status,
+  }) => {
+    const f = await checkedArtifactFixture(externalAcceptance, checkOutcome);
+    try {
+      if (reportNotRun) {
+        expect(await f.report()).toMatchObject({
+          content: [{ type: 'text', text: expect.stringContaining('NOT RUN') }],
+        });
+        expect(f.ctx.escalationRepo.listBySession(f.podId)).toEqual([
+          expect.objectContaining({
+            payload: expect.objectContaining({
+              kind: 'expected-external-deferral',
+              lifecycleGeneration: f.pod().lifecycleGeneration,
+              deferral: {
+                check: 'Hosted transaction and browser lane',
+                expectedExecutor: 'PG17 and Chromium runner',
+              },
+            }),
+          }),
+        ]);
+      }
+      expect(f.ctx.podRepo.hasInfrastructureBlocker(f.podId)).toBe(false);
+      await f.finish();
+      expect(f.ctx.validationEngine.validate).toHaveBeenCalledOnce();
+      expect(f.ctx.validationEngine.validate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          contract: expect.objectContaining({
+            requiredFacts: [expect.objectContaining({ id: 'component-suite' })],
+          }),
+          skipPhases: expect.not.arrayContaining(['facts']),
+          reviewerExecutor: expect.any(Function),
+        }),
+        expect.anything(),
+        expect.anything(),
+        expect.anything(),
+      );
+      expect(f.pod()).toMatchObject({
+        status,
+        validationAttempts: 1,
+        lastValidationResult: { overall: checkOutcome === 'fail' ? 'fail' : 'pass' },
+      });
+      if (checkOutcome !== 'pass') {
+        expect(f.pod().failureReason).toMatch(/did not produce all required passing evidence/);
+        expect(f.pod().artifactsPath).toBeNull();
+      }
+      if (externalAcceptance) {
+        expect(f.pod().failureReason).toMatch(
+          /External acceptance evidence is pending: hosted-lane/,
+        );
+        expect(f.pod().finalization?.sourcePreservedAt).toBeTruthy();
+        expect(f.ctx.containerManager.kill).not.toHaveBeenCalled();
+        await expect(f.manager.forceApprove(f.podId)).rejects.toMatchObject({
+          code: 'CHECKED_ARTIFACT_GATES_REQUIRED',
+        });
+        expect(() => f.manager.setSkipValidation(f.podId, true)).toThrow(
+          /External acceptance evidence is pending/,
+        );
+      }
+      expect(f.ctx.worktreeManager.pushBranch).not.toHaveBeenCalled();
+      expect(f.ctx.runtime.resume).not.toHaveBeenCalled();
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('refuses undeclared, conflicting and stale reports without a receipt', async () => {
+    const f = await checkedArtifactFixture();
+    try {
+      expect(await f.report({ ...externalReport, externalCheckId: 'not-declared' })).toMatchObject({
+        isError: true,
+      });
+      expect(
+        await f.report({
+          ...externalReport,
+          deferral: { check: 'Spoof', expectedExecutor: 'Other' },
+        }),
+      ).toMatchObject({ isError: true });
+      f.ctx.podRepo.incrementLifecycleGeneration(f.podId);
+      expect(await f.report()).toMatchObject({ isError: true });
+      expect(f.ctx.escalationRepo.listBySession(f.podId)).toEqual([]);
+      expect(f.pod().failureReason).toBeNull();
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('preserves a real infrastructure hold even when the launch declares an external lane', async () => {
+    const f = await checkedArtifactFixture();
+    try {
+      expect(
+        await f.report({
+          description: 'Required task executor failed',
+          attempted: ['configured check'],
+          needs: 'repair validation executor',
+        }),
+      ).toMatchObject({
+        content: [{ type: 'text', text: expect.stringContaining('will hold completion') }],
+      });
+      await f.finish();
+      expect(f.pod()).toMatchObject({ status: 'failed', validationAttempts: 0 });
+      expect(f.ctx.validationEngine.validate).not.toHaveBeenCalled();
+    } finally {
+      await f.close();
+    }
+  });
 });

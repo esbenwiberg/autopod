@@ -26,7 +26,12 @@ import type {
   Pod,
   ReviewFeedbackResponseItem,
 } from '@autopod/shared';
-import { AutopodError, generateId, MAX_DIFF_LENGTH } from '@autopod/shared';
+import {
+  AutopodError,
+  externalCheckReferenceSchema,
+  generateId,
+  MAX_DIFF_LENGTH,
+} from '@autopod/shared';
 import type { Logger } from 'pino';
 import { z } from 'zod';
 import type { ActionEngine } from '../actions/action-engine.js';
@@ -52,6 +57,7 @@ import { runValidationCommand } from '../validation/run-validation-command.js';
 import { isBlockingEscalation, persistEscalation } from './escalation-coordinator.js';
 import type { EscalationRepository } from './escalation-repository.js';
 import type { EventBus } from './event-bus.js';
+import { checkedArtifactTask } from './external-check-policy.js';
 import type { MemoryRepository } from './memory-repository.js';
 import type { MemoryUsageRepository } from './memory-usage-repository.js';
 import type { NudgeRepository } from './nudge-repository.js';
@@ -101,6 +107,19 @@ function mergeDeferredChecks(
   const incoming = deferredChecksSchema.parse(input);
   const merged = new Map((previous ?? []).map((check) => [check.id, check]));
   for (const check of incoming) {
+    const declared = pod.contract?.externalChecks?.find(({ id }) => id === check.id);
+    if (
+      declared &&
+      (check.check !== declared.check ||
+        check.expectedExecutor !== declared.expectedExecutor ||
+        check.requiredFactId)
+    ) {
+      throw new AutopodError(
+        'Deferred check does not match the declared label and executor.',
+        'INVALID_DEFERRED_CHECK',
+        400,
+      );
+    }
     if (
       check.requiredFactId &&
       !pod.contract?.requiredFacts.some((fact) => fact.id === check.requiredFactId)
@@ -308,8 +327,65 @@ export function createSessionBridge(deps: SessionBridgeDependencies): PodBridge 
           }
         : null;
     },
+    getDeclaredExternalChecks(podId) {
+      const pod = podRepo.getOrThrow(podId);
+      if (!checkedArtifactTask(pod)) return null;
+      const launch = launchForPod(pod);
+      const checks = launch?.work.contract?.externalChecks;
+      return launch && checks?.length
+        ? {
+            generation: pod.lifecycleGeneration,
+            launchDigest: launch.digest,
+            checks: structuredClone(checks),
+          }
+        : null;
+    },
     createEscalation(request: EscalationRequest): void {
       let escalation = request;
+      if (
+        request.type === 'report_blocker' &&
+        'externalCheck' in request.payload &&
+        request.payload.externalCheck !== undefined
+      ) {
+        const pod = podRepo.getOrThrow(request.podId);
+        const payload = request.payload;
+        const ref = externalCheckReferenceSchema.safeParse(payload.externalCheck);
+        const launch = podManager.getLaunchConfiguration?.(pod.id);
+        const check = ref.success
+          ? launch?.work.contract?.externalChecks?.find(({ id }) => id === ref.data.id)
+          : undefined;
+        if (
+          payload.kind !== 'expected-external-deferral' ||
+          payload.deferral !== undefined ||
+          payload.prerequisiteBlocker !== undefined ||
+          request.response !== null ||
+          pod.status !== 'running' ||
+          !checkedArtifactTask(pod) ||
+          !ref.success ||
+          ref.data.generation !== pod.lifecycleGeneration ||
+          ref.data.launchDigest !== pod.launchConfigDigest ||
+          ref.data.launchDigest !== launch?.digest ||
+          !check
+        ) {
+          throw new AutopodError(
+            'External check does not match the active frozen launch. No deferral recorded.',
+            'INVALID_EXTERNAL_CHECK_DEFERRAL',
+            409,
+          );
+        }
+        escalation = {
+          ...request,
+          payload: {
+            kind: 'expected-external-deferral',
+            externalCheck: ref.data,
+            deferral: { check: check.check, expectedExecutor: check.expectedExecutor },
+            description: payload.description,
+            attempted: payload.attempted,
+            needs: payload.needs,
+            phase: payload.phase,
+          },
+        };
+      }
       if (
         request.type === 'report_blocker' &&
         'prerequisiteBlocker' in request.payload &&

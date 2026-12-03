@@ -1018,6 +1018,7 @@ export function createPodManager(
       claimValidation,
       maybeTriggerDependents,
       completeValidationPass,
+      finalizeCheckedArtifact: finalizeArtifactPod,
     },
     () => checkpointRecovery?.savedHostChecks,
   );

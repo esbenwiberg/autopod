@@ -9,6 +9,7 @@ import {
 import { rewriteError } from './approval-source-rewrite-repository.js';
 import { assertBudgetCodingNotInterrupted } from './budget-stop.js';
 import { assertNoInfrastructureBlocker } from './escalation-coordinator.js';
+import { assertNoArtifactCheckBypass } from './external-check-policy.js';
 import { assertCodingNotHeld, heldValidationReason } from './implementation-hold.js';
 import { assertAgentTurnNotInterrupted } from './interrupted-turn.js';
 import { resolveReviewerModel, resolveReviewerProvider } from './runtime-resolver.js';
@@ -97,6 +98,7 @@ export function createValidationRevalidationWorkflow(
     },
   ): Promise<{ newCommits: boolean; result: 'pass' | 'fail' }> {
     const pod = podRepo.getOrThrow(podId);
+    assertNoArtifactCheckBypass(pod);
     if (!options?.adoptedSource) {
       assertBudgetCodingNotInterrupted(pod);
       assertAgentTurnNotInterrupted(podRepo, pod);

@@ -41,6 +41,8 @@ export type {
 } from './contract.js';
 export {
   CONTRACT_DIAGNOSTICS_VERSION,
+  externalCheckIdSchema,
+  externalCheckReferenceSchema,
   inspectSpecContract,
   inspectSpecContractYaml,
   parseSpecContract,
@@ -274,6 +276,8 @@ export * from './types/configuration-credential.js';
 export type {
   ContractScenario,
   ExecutionRequirements,
+  ExternalCheck,
+  ExternalCheckReference,
   FactArtifactChange,
   FactEvidence,
   HumanReviewItem,

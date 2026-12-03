@@ -11,6 +11,11 @@ import type { WorktreeManager } from '../interfaces/worktree-manager.js';
 import { collectArtifactSnapshot } from './artifact-preservation.js';
 import { verifyArtifactSnapshot } from './artifact-snapshot-receipt.js';
 import {
+  checkedArtifactFactsPassed,
+  checkedArtifactTask,
+  externalReviewPendingReason,
+} from './external-check-policy.js';
+import {
   captureArtifactPartialResearchReport,
   isPartialResearchPod,
 } from './partial-research-report.js';
@@ -22,7 +27,12 @@ const execFileAsync = promisify(execFile);
 interface ArtifactFinalizerDependencies {
   podRepo: Pick<PodRepository, 'getOrThrow' | 'update' | 'completionJournal' | 'atomically'>;
   getContainerManager(target: Pod['executionTarget']): ContainerManager;
-  ownsArtifactCompletion(pod: Pod, allowRemovedContainer?: boolean): boolean;
+  ownsArtifactCompletion(
+    pod: Pod,
+    allowRemovedContainer?: boolean,
+    allowQueuedGuidance?: boolean,
+    expectedStatus?: 'running' | 'validating',
+  ): boolean;
   executionForPod(pod: Pod): PodExecutionSettings;
   syncSandboxSeriesHandover(podId: string): Promise<void>;
   resolveGitCredential(profile: PodExecutionSettings): Promise<string | undefined>;
@@ -39,7 +49,7 @@ interface ArtifactFinalizerDependencies {
   assertExecutionTerminationVerified(podId: string): void;
   transition(
     pod: Pod,
-    to: 'failed' | 'complete' | 'research_ready',
+    to: 'failed' | 'complete' | 'research_ready' | 'review_required',
     updates?: Partial<PodUpdates>,
   ): Pod;
   logger: Pick<Logger, 'error' | 'warn' | 'info'>;
@@ -70,8 +80,12 @@ export function createArtifactFinalizer(deps: ArtifactFinalizerDependencies): {
   // Pause then Message can start a new worker cycle in the same generation/container.
   function ownsArtifactFinalization(pod: Pod, allowRemovedContainer = false): boolean {
     return (
-      ownsArtifactCompletion(pod, allowRemovedContainer) &&
-      (podRepo.getOrThrow(pod.id).finalization?.cycle ?? 0) === (pod.finalization?.cycle ?? 0)
+      ownsArtifactCompletion(
+        pod,
+        allowRemovedContainer,
+        false,
+        checkedArtifactTask(pod) ? 'validating' : 'running',
+      ) && (podRepo.getOrThrow(pod.id).finalization?.cycle ?? 0) === (pod.finalization?.cycle ?? 0)
     );
   }
 
@@ -146,6 +160,16 @@ export function createArtifactFinalizer(deps: ArtifactFinalizerDependencies): {
     await syncSandboxSeriesHandover(podId);
     if (!ownsArtifactFinalization(pod)) return;
     deps.assertExecutionTerminationVerified(pod.id);
+    if (
+      checkedArtifactTask(pod) &&
+      (pod.lastValidationResult?.overall !== 'pass' ||
+        !checkedArtifactFactsPassed(pod, pod.lastValidationResult))
+    )
+      throw new AutopodError(
+        'Cannot finalize checked artifacts without passing configured validation.',
+        'CHECKED_ARTIFACT_GATES_REQUIRED',
+        409,
+      );
     const findingsOnly = pod.completionPolicy === 'accept-findings';
     const profile = executionForPod(pod);
     const dataDir = process.env.DATA_DIR ?? path.join(process.cwd(), '.autopod-data');
@@ -225,6 +249,15 @@ export function createArtifactFinalizer(deps: ArtifactFinalizerDependencies): {
           transition(current, 'failed', { failureReason });
         });
         emitActivityError(podId, failureReason, true);
+        return;
+      }
+    }
+    if (checkedArtifactTask(current)) {
+      assertArtifactFinalizationCurrent(pod);
+      const pending = externalReviewPendingReason(current);
+      if (pending) {
+        transition(current, 'review_required', { failureReason: pending });
+        emitActivityStatus(podId, pending);
         return;
       }
     }

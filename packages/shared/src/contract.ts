@@ -119,6 +119,23 @@ const executionRequirementsV2Schema = z
     requiresImageBuild: z.literal(true).optional(),
   })
   .strict();
+export const externalCheckIdSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/);
+export const externalCheckReferenceSchema = z
+  .object({
+    id: externalCheckIdSchema,
+    launchDigest: z.string().regex(/^[a-f0-9]{64}$/),
+    generation: z.number().int().positive(),
+  })
+  .strict();
+const externalCheckSchema = z
+  .object({
+    id: externalCheckIdSchema,
+    check: text(500),
+    expectedExecutor: text(256),
+    humanReviewId: text(128).optional(),
+  })
+  .strict();
+
 /** Versioned canonical wire/domain schema. Unknown extension fields intentionally survive. */
 export const specContractV1Schema = z
   .object({
@@ -128,6 +145,7 @@ export const specContractV1Schema = z
     scenarios: list(scenarioSchema),
     requiredFacts: list(factSchema),
     humanReview: list(reviewSchema),
+    externalChecks: z.array(externalCheckSchema).min(1).max(16).optional(),
     executionRequirements: z
       .discriminatedUnion('version', [executionRequirementsV1Schema, executionRequirementsV2Schema])
       .optional(),
@@ -221,6 +239,35 @@ export function inspectSpecContract(input: unknown, source = 'contract'): Contra
   ids(scenarios, 'id', 'scenarios');
   ids(facts, 'id', 'requiredFacts');
   ids(reviews, 'id', 'humanReview');
+  const externalChecks = contract?.externalChecks ?? [];
+  ids(externalChecks, 'id', 'externalChecks');
+  externalChecks.forEach((check, index) => {
+    if (
+      check.humanReviewId &&
+      !contract?.humanReview.some((review) => review.id === check.humanReviewId)
+    ) {
+      diagnostics.push(
+        issue(
+          `externalChecks[${index}].humanReviewId`,
+          'CONTRACT_UNKNOWN_HUMAN_REVIEW',
+          `External check references unknown human review "${check.humanReviewId}".`,
+          'Use a declared human review id, or omit humanReviewId for supplemental work.',
+          source,
+        ),
+      );
+    }
+    if (contract?.requiredFacts.some((fact) => fact.id === check.id)) {
+      diagnostics.push(
+        issue(
+          `externalChecks[${index}].id`,
+          'CONTRACT_EXTERNAL_CHECK_FACT_CONFLICT',
+          'An external check cannot be an executable required fact.',
+          'Use a distinct id; keep all required facts executable in their configured validator.',
+          source,
+        ),
+      );
+    }
+  });
   const scenarioIds = new Set(
     scenarios.flatMap((value) => {
       if (!value || typeof value !== 'object') return [];
@@ -368,6 +415,7 @@ export function inspectSpecContractYaml(
           scenarios: raw.scenarios,
           requiredFacts: raw.required_facts,
           humanReview: raw.human_review ?? [],
+          ...(raw.external_checks !== undefined ? { externalChecks: raw.external_checks } : {}),
           ...(raw.validation_evidence ? { validationEvidence: raw.validation_evidence } : {}),
           ...(raw.execution_requirements
             ? { executionRequirements: raw.execution_requirements }
@@ -390,6 +438,7 @@ export function parseSpecContract(yamlText: string): SpecContract {
           const path = (d.path || 'contract.yaml')
             .replace(/^requiredFacts/, 'required_facts')
             .replace(/^humanReview/, 'human_review')
+            .replace(/^externalChecks/, 'external_checks')
             .replace(/^dependsOn/, 'depends_on')
             .replace(/\.(\d+)\./g, '[$1].');
           let message = d.message;

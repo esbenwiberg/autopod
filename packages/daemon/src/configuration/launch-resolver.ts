@@ -22,6 +22,7 @@ import {
   type ToolPack,
   workflowPresetSchema,
 } from '@autopod/shared';
+import { assertCheckedArtifactLaunch } from '../pods/external-check-policy.js';
 import { deriveFeedName } from '../pods/registry-injector.js';
 import {
   assertRouteAccountHealthy,
@@ -108,6 +109,7 @@ export async function resolveLaunch(
   }
   assertAnalysisWorkspace(config);
   assertFindingsWorkflow(config.workflow, config.intent);
+  assertCheckedArtifactLaunch(config);
   return config;
 }
 

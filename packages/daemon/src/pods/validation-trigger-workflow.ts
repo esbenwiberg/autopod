@@ -17,6 +17,11 @@ import { AgentContinuationSupersededError } from './continuation-preflight.js';
 import { buildCorrectionMessage } from './correction-context.js';
 import { assertNoInfrastructureBlocker, persistEscalation } from './escalation-coordinator.js';
 import {
+  assertCheckedArtifactLaunch,
+  checkedArtifactFactsPassed,
+  checkedArtifactTask,
+} from './external-check-policy.js';
+import {
   assertCodingNotHeld,
   heldValidationReason,
   unrelatedCorrectionHeld,
@@ -119,6 +124,7 @@ export function createValidationTriggerWorkflow(
     claimValidation,
     maybeTriggerDependents,
     completeValidationPass,
+    finalizeCheckedArtifact,
   } = captured;
 
   async function triggerValidation(
@@ -141,6 +147,39 @@ export function createValidationTriggerWorkflow(
     assertNoInfrastructureBlocker(podRepo, podId);
     if (options?.force && !options.validationOnly) assertCodingNotHeld(podRepo, podId);
     let pod = podRepo.getOrThrow(podId);
+    const launch = deps.launchConfiguration?.read(podId);
+    const checkedArtifact = checkedArtifactTask(pod);
+    if (checkedArtifact) {
+      if (
+        !launch ||
+        launch.digest !== pod.launchConfigDigest ||
+        !launch.work.contract?.externalChecks?.length
+      )
+        throw new AutopodError(
+          'Checked artifact task requires its exact frozen launch.',
+          'CONFIG_SNAPSHOT_UNAVAILABLE',
+          503,
+        );
+      assertCheckedArtifactLaunch(launch);
+      const settlement = pod.finalization;
+      const executions = podRepo.taskExecutions;
+      const run = executions?.latestRun?.(podId, pod.lifecycleGeneration);
+      if (
+        pod.status !== 'running' ||
+        !settlement?.agentSettledAt ||
+        settlement.generation !== pod.lifecycleGeneration ||
+        run?.cycle !== settlement.cycle ||
+        run.outcome !== 'completed' ||
+        !executions?.hasSettledRun?.(pod, settlement.cycle) ||
+        executions.hasActiveRun(podId)
+      ) {
+        throw new AutopodError(
+          'Checked artifact validation requires a completed worker on this exact lifecycle and container.',
+          'CHECKED_ARTIFACT_WORKER_UNSETTLED',
+          409,
+        );
+      }
+    }
     const isSavedHost = Boolean(podRepo.retainedCheckpoints?.latest(podId)?.savedHost);
     const savedHost = isSavedHost ? savedHostOwner?.() : undefined;
     if (isSavedHost && (!savedHost || !options?.validationOnly || options.force))
@@ -156,8 +195,8 @@ export function createValidationTriggerWorkflow(
         409,
       );
     assertValidationExecutionSettled(pod, podRepo.validationExecutions?.isSettled(pod));
-    if (deps.launchConfiguration?.read(podId)?.intent === 'goal') {
-      const goal = deps.launchConfiguration.goals?.get(podId);
+    if (launch?.intent === 'goal') {
+      const goal = deps.launchConfiguration?.goals?.get(podId);
       if (goal?.state !== 'achieved' || !goal.executionStopped)
         throw new AutopodError(
           'Native Goal must be achieved before the delivery validation pipeline',
@@ -181,7 +220,9 @@ export function createValidationTriggerWorkflow(
       assertAgentTurnNotInterrupted(podRepo, pod);
     }
     const validationOnly =
-      options?.validationOnly || pod.reworkReason === BUDGET_CONTINUATION_CHECKS_ONLY;
+      checkedArtifact ||
+      options?.validationOnly ||
+      pod.reworkReason === BUDGET_CONTINUATION_CHECKS_ONLY;
 
     const triggerValidationFromUpdateIntent = () => {
       setImmediate(() =>
@@ -722,6 +763,31 @@ export function createValidationTriggerWorkflow(
         const reason = `${holdReason}${validationSyncOk ? ' Source and checks retained.' : ' Source sync not verified; original resources and reports retained.'}`;
         transition(s2, 'failed', { failureReason: reason });
         emitActivityStatus(podId, reason);
+        return;
+      }
+
+      if (checkedArtifactTask(s2)) {
+        // Only this attempt's unmodified result can trigger artifact collection.
+        // Never feed an external execution gap back to the coding agent.
+        if (isValidationInfrastructureOnlyFailure(result)) {
+          await parkOnValidationInfrastructureFailure(s2, result);
+        } else if (isReviewInfrastructureOnlyFailure(result)) {
+          await parkOnReviewInfrastructureFailure(s2);
+        } else if (
+          result.overall === 'pass' &&
+          validationSyncOk &&
+          checkedArtifactFactsPassed(s2, result) &&
+          (!launch?.workflow.validationPhases.includes('review') ||
+            result.taskReview?.status === 'pass')
+        ) {
+          await finalizeCheckedArtifact(s2);
+        } else {
+          const reason = validationSyncOk
+            ? 'Configured artifact checks did not produce all required passing evidence. Original work retained.'
+            : 'Could not verify the checked artifact source. Original work retained.';
+          transition(s2, 'review_required', { failureReason: reason });
+          emitActivityStatus(podId, reason);
+        }
         return;
       }
 

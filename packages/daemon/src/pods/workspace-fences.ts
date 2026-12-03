@@ -41,13 +41,14 @@ export function createWorkspaceFences(captured: WorkspaceFencesCaptured) {
     pod: Pod,
     allowRemovedContainer = false,
     allowQueuedGuidance = false,
+    expectedStatus: 'running' | 'validating' = 'running',
   ): boolean {
     const current = podRepo.getOrThrow(pod.id);
     return (
       current.lifecycleGeneration === pod.lifecycleGeneration &&
       (current.containerId === pod.containerId ||
         (allowRemovedContainer && current.containerId === null)) &&
-      current.status === 'running' &&
+      current.status === expectedStatus &&
       current.pendingEscalation === null &&
       (allowQueuedGuidance || !nudgeRepo.hasPending(pod.id))
     );
