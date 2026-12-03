@@ -2091,16 +2091,18 @@ export function createPodManager(
     !checkpointRecovery?.isActive(id) &&
     !stalledWorkerRecovery?.isActive(id) &&
     !retainedFinalization?.isActive(id);
+  const isDisposalExecutionIdle = (id: string) =>
+    !controlOperations.isActive(id) &&
+    !activeAgentRuns.has(id) &&
+    areSandboxDisposalControlsIdle(id);
   return controlOperations.wrap(
     createPodManagerFacade({
       operatorDisposal: createOperatorDisposal({
         pods: podRepo,
         docker: deps.retainedCleanupDocker,
         sandbox: () => containerManagerFactory.get('sandbox'),
-        isSandboxIdle: (id) =>
-          !controlOperations.isActive(id) &&
-          !activeAgentRuns.has(id) &&
-          areSandboxDisposalControlsIdle(id),
+        isSandboxIdle: isDisposalExecutionIdle,
+        isDockerIdle: isDisposalExecutionIdle,
         areSandboxControlsIdle: (id) =>
           areSandboxDisposalControlsIdle(id) &&
           (activeAgentRuns.get(id)?.taskRunId

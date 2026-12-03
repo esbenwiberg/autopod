@@ -7,7 +7,12 @@ import type { PodRepository } from '../../pods/pod-repository.js';
 export function operatorDisposalRoutes(
   app: FastifyInstance,
   manager: Pick<PodManager, 'submitOperatorDisposal' | 'observeOperatorDisposal'> &
-    Partial<Pick<PodManager, 'previewAzureSandboxKill' | 'confirmAzureSandboxKill'>>,
+    Partial<
+      Pick<
+        PodManager,
+        'previewAzureSandboxKill' | 'confirmAzureSandboxKill' | 'observeOperatorExecutionClosure'
+      >
+    >,
   pods?: PodRepository,
 ) {
   const params = z.strictObject({ podId: z.string().min(1).max(128) });
@@ -60,5 +65,17 @@ export function operatorDisposalRoutes(
     reply.header('Cache-Control', 'no-store');
     const p = params.extend({ key: z.string().regex(/^[a-zA-Z0-9-]{1,64}$/) }).parse(req.params);
     return manager.observeOperatorDisposal(p.podId, p.key, human);
+  });
+  app.post('/pods/:podId/operator-disposal/:key/observe-execution', async (req, reply) => {
+    const human = actor(req);
+    reply.header('Cache-Control', 'no-store');
+    const p = params.extend({ key: z.string().regex(/^[a-zA-Z0-9-]{1,64}$/) }).parse(req.params);
+    if (!manager.observeOperatorExecutionClosure)
+      throw new AutopodError(
+        'Exact execution observation unavailable',
+        'DISPOSAL_OBSERVATION_UNAVAILABLE',
+        409,
+      );
+    return manager.observeOperatorExecutionClosure(p.podId, p.key, human);
   });
 }

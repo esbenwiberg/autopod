@@ -4,11 +4,22 @@ export const operatorDisposalRequestSchema = z
   .strictObject({
     requestKey: z.string().regex(/^[a-zA-Z0-9-]{1,64}$/),
     expectedGeneration: z.number().int().nonnegative(),
+    expectedContainerId: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .nullable()
+      .optional(),
     intent: z.enum(['kill', 'delete', 'azure-sandbox-kill']),
     acknowledgeDataLoss: z.literal(true).optional(),
     previewToken: z.uuid().optional(),
   })
   .superRefine((r, ctx) => {
+    if (r.expectedContainerId !== undefined && r.intent !== 'kill')
+      ctx.addIssue({
+        code: 'custom',
+        path: ['expectedContainerId'],
+        message: 'A Docker container selection is only valid for Kill.',
+      });
     if (r.intent !== 'kill' && !r.acknowledgeDataLoss)
       ctx.addIssue({
         code: 'custom',
@@ -51,6 +62,13 @@ export interface OperatorDisposalReceipt {
     observedBy: { type: 'human'; userId: string };
     scope: string;
     sandboxIds: string[];
+  };
+  dockerExecutionClosure?: {
+    proof: 'docker-containers-stopped';
+    observedAt: string;
+    observedBy: { type: 'human'; userId: string };
+    engineId: string;
+    containerIds: string[];
   };
   resources?: Array<{
     kind: string;

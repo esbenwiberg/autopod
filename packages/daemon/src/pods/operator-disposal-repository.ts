@@ -99,6 +99,8 @@ export function createOperatorDisposalRepository(db: Database.Database) {
     const closure = events.find(
       (e) => e.kind === (azure ? 'azure-sandbox-deletion-verified' : 'sandbox-execution-closed'),
     );
+    const executionClosure = closure && JSON.parse(closure.evidence);
+    const dockerClosure = events.find((e) => e.kind === 'docker-execution-closed');
     const sandboxUnsupported =
       !azure && !complete && !closure && JSON.parse(r.subject).execution_target === 'sandbox';
     const diagnostics = events
@@ -120,10 +122,19 @@ export function createOperatorDisposalRepository(db: Database.Database) {
             ? JSON.parse(complete.evidence).state
             : 'cleanup_pending',
       ...(sandboxUnsupported && { cleanupBlocker: 'sandbox_unsupported' as const }),
-      ...(closure && { executionClosure: JSON.parse(closure.evidence) }),
+      ...(executionClosure && {
+        executionClosure: {
+          proof: executionClosure.proof,
+          observedAt: executionClosure.observedAt,
+          observedBy: executionClosure.observedBy,
+          scope: executionClosure.scope,
+          sandboxIds: executionClosure.sandboxIds,
+        },
+      }),
       diagnostics: sandboxUnsupported
         ? [SANDBOX_CLEANUP_UNSUPPORTED, ...diagnostics.filter((m) => m !== LEGACY_UNSUPPORTED)]
         : diagnostics,
+      ...(dockerClosure && { dockerExecutionClosure: JSON.parse(dockerClosure.evidence) }),
       resources: targets.map((t) => ({
         kind: t.kind,
         id: t.id,
@@ -259,12 +270,45 @@ export function createOperatorDisposalRepository(db: Database.Database) {
     assertStopUnshared(id: string, containerId: string) {
       if (
         db
-          .prepare(`SELECT 1 FROM task_agent_runs WHERE pod_id<>? AND json_extract(binding,'$.resource.containerId')=?
+          .prepare(`SELECT 1 FROM retained_task_agent_runs WHERE pod_id<>? AND json_extract(binding,'$.resource.containerId')=?
+        UNION ALL SELECT 1 FROM retained_pods WHERE id<>? AND container_id=?
         UNION ALL SELECT 1 FROM retained_allocation_attempts a JOIN retained_allocation_facts f ON f.attempt_id=a.id
         WHERE a.pod_id<>? AND a.role='container' AND json_extract(f.evidence,'$.id')=?`)
-          .get(id, containerId, id, containerId)
+          .get(id, containerId, id, containerId, id, containerId)
       )
         conflict('A foreign historical worker or allocation claims this exact execution.');
+    },
+    assertDockerValidationHistory(id: string) {
+      if (
+        db
+          .prepare(`SELECT 1 FROM task_retry_attempts a
+          WHERE a.pod_id=? AND a.stage='validation' AND a.started_at IS NOT NULL AND (
+            a.outcome IS NULL OR a.outcome NOT IN ('pass','nonretryable','transient','cancelled') OR NOT EXISTS (
+              SELECT 1 FROM validation_dispatches d WHERE d.admission_id=a.id
+              AND d.pod_id=a.pod_id AND d.task_id=a.task_id AND d.generation=a.generation
+            )
+          ) LIMIT 1`)
+          .get(id)
+      )
+        conflict('Docker validation admission has incomplete execution history.');
+    },
+    dockerTargetClaims(id: string, generation: number) {
+      const evidence = db
+        .prepare(`SELECT e.kind,e.evidence FROM operator_disposal_events e
+        JOIN operator_disposal_intents i ON i.pod_id=e.pod_id AND i.request_key=e.request_key
+        WHERE e.pod_id=? AND i.generation=? AND
+          (e.kind='targets' OR e.kind LIKE 'stop:%' OR e.kind LIKE 'stopped:%')
+        ORDER BY e.sequence LIMIT 129`)
+        .all(id, generation) as { kind: string; evidence: string }[];
+      if (evidence.length > 128)
+        conflict('Docker disposal target history exceeds the observation limit.');
+      return evidence.flatMap((entry) => {
+        const value = JSON.parse(entry.evidence);
+        const targets = entry.kind === 'targets' ? value : [value.target];
+        return targets.filter(
+          (target: { kind?: string }) => target?.kind === 'docker_container',
+        ) as { id: string; namespace: string }[];
+      });
     },
     assertPublicationSettled(id: string) {
       if (
@@ -352,6 +396,11 @@ export function createOperatorDisposalRepository(db: Database.Database) {
           if (!pod) throw new PodNotFoundError(id);
           if (pod.lifecycle_generation !== request.expectedGeneration)
             conflict('Stale generation; refresh the exact pod.');
+          if (
+            request.expectedContainerId !== undefined &&
+            (pod.execution_target !== 'local' || pod.container_id !== request.expectedContainerId)
+          )
+            conflict('The previewed Docker container changed; refresh the exact pod.');
           const latest = receipt(id);
           if (request.intent === 'azure-sandbox-kill') {
             if (!azureAuthority) return conflict('Fresh exact Azure confirmation is required.');

@@ -31,6 +31,7 @@ export async function startHostedRestartObserver(
     | undefined,
   assertIdle: (podId: string) => boolean,
   observeInventory?: () => Promise<object>,
+  assertPhysicalIdle = assertIdle,
 ) {
   const directory = path.join(path.dirname(path.resolve(dbPath)), '.hosted-restart');
   await mkdir(directory, { mode: 0o700, recursive: true });
@@ -40,9 +41,10 @@ export async function startHostedRestartObserver(
 
   const activeDrain = db.prepare('SELECT expires_at FROM hosted_deploy_drain WHERE singleton=1');
   const candidate =
-    db.prepare(`SELECT 1 FROM pods p JOIN operator_disposal_intents i ON i.pod_id=p.id
+    db.prepare(`SELECT p.status,p.container_id,p.worktree_path,p.branch,i.request_key
+    FROM pods p JOIN operator_disposal_intents i ON i.pod_id=p.id
     WHERE p.id=? AND p.lifecycle_generation=? AND i.generation=p.lifecycle_generation
-    AND p.status='review_required' AND p.execution_target='sandbox'`);
+    AND p.execution_target='sandbox' ORDER BY i.rowid DESC LIMIT 1`);
   const resource = db.prepare(
     'SELECT 1 FROM sandbox_compute_cost WHERE pod_id=? AND resource_key=? AND sandbox_id=?',
   );
@@ -91,17 +93,15 @@ export async function startHostedRestartObserver(
           return check() ? { version: 2, startedAt, ...evidence } : null;
         }
         const { podId, generation, scope, ids, drain } = requestSchema.parse(request);
-        const check = () => {
-          return drainMatches(drain) && candidate.get(podId, generation) && assertIdle(podId);
-        };
-        if (
-          !manager ||
-          scope !== manager.executionResourceScope ||
-          new Set(ids).size !== ids.length ||
-          !ids.every((id) => resource.get(podId, JSON.stringify([scope, id]), id)) ||
-          !check()
-        )
-          return null;
+        const subject = candidate.get(podId, generation);
+        if (!manager || !subject || new Set(ids).size !== ids.length) return null;
+        const check = () =>
+          drainMatches(drain) &&
+          scope === manager.executionResourceScope &&
+          JSON.stringify(candidate.get(podId, generation)) === JSON.stringify(subject) &&
+          ids.every((id) => resource.get(podId, JSON.stringify([scope, id]), id)) &&
+          assertPhysicalIdle(podId);
+        if (!check()) return null;
         const evidence = await manager.observeHostedRestart(podId, ids, abort.signal);
         return evidence && check() ? { version: 1, ...evidence } : null;
       })()

@@ -15,6 +15,7 @@ import {
 import type { EventBus } from './event-bus.js';
 import { createAzureSandboxKill } from './operator-disposal-azure.js';
 import type { PodRepository } from './pod-repository.js';
+import { CleanupBlocked } from './retained-cleanup-proof.js';
 import { overlaps, type Target } from './retained-cleanup-repository.js';
 
 /** Intent admission never depends on physical cleanup eligibility. No PodStatus is rewritten. */
@@ -30,6 +31,7 @@ export function createOperatorDisposal(deps: {
     | 'dispatchSandboxDisposalDelete'
   >;
   isSandboxIdle?: (id: string) => boolean;
+  isDockerIdle?: (id: string) => boolean;
   areSandboxControlsIdle?: (id: string) => boolean;
   activeSandboxWorker?: (id: string) => { id: string; providerOrdinal?: number } | null | undefined;
   isGoal?: (id: string) => boolean;
@@ -69,6 +71,12 @@ export function createOperatorDisposal(deps: {
         pod.executionTarget !== 'sandbox' ||
         pod.linkedPodId ||
         pod.fixPodId ||
+        pod.seriesId ||
+        pod.dependsOnPodId ||
+        pod.dependsOnPodIds.length ||
+        pod.requireSidecars?.length ||
+        pod.testRunBranches?.length ||
+        pod.profileSnapshot?.testPipeline ||
         pod.recoveryWorktreePath ||
         Object.keys(pod.sidecarContainerIds ?? {}).length ||
         pods.sourceAdoptions?.taskPodIds(id).some((member) => member !== id) ||
@@ -78,7 +86,20 @@ export function createOperatorDisposal(deps: {
         pending('Additional execution or recovery custody requires its own reconciliation.');
       pods.assertFailureCloseoutSettled(id);
       pods.taskExecutions?.assertCanDelete(id);
-      pods.validationExecutions?.assertTaskSettled(id);
+      let validationBinding: string | null = null;
+      try {
+        pods.validationExecutions?.assertTaskSettled(id);
+      } catch (error) {
+        if (!(error instanceof AutopodError) || error.code !== 'VALIDATION_EXECUTION_UNVERIFIED')
+          throw error;
+        // This capture grants no deletion, result publication or retry authority.
+        // It identifies the original execution for an absence-only observation.
+        validationBinding = pod.containerId
+          ? pods.validationExecutions!.captureAbandonment(pod, pod.containerId, scope)
+          : null;
+        if (!validationBinding)
+          pending('Unverified validation has no immutable Azure execution binding.');
+      }
       pods.sandboxWakeups?.assertPodReleasable(id);
       const { observed, claims } = store.sandboxCandidates(id);
       if (!observed.length || observed.length > 32 || claims.length > 32)
@@ -90,25 +111,56 @@ export function createOperatorDisposal(deps: {
           candidate.resourceKey !== JSON.stringify([scope, candidate.id])
         )
           pending('A recorded sandbox has no exact binding to the configured Azure group.');
-        store.assertSandboxUnshared(id, candidate.id);
+        store.assertAzureUnshared(id, candidate.id);
+        pods.deliveryCleanupHolds?.assertResourceAvailable(candidate.id, 'sandbox');
         ids.add(candidate.id);
       }
       if (claims.some((candidate) => !candidate || !ids.has(candidate)))
         pending('A recorded Azure allocation or execution lacks independent identity evidence.');
-      return [...ids].sort();
+      store.azureClaims(id);
+      return { ids: [...ids].sort(), validationBinding };
     };
-    const ids = inspect();
+    const snapshot = inspect();
+    const { ids, validationBinding } = snapshot;
     // A GET on each exact ID provides absence evidence. The complete group list
     // also checks for label-owned allocations that never reached the pod row.
     const probes = async () => {
+      if (validationBinding) {
+        const proof = await manager.observeSandboxDisposalSet?.(
+          id,
+          ids,
+          AbortSignal.timeout(12_000),
+        );
+        if (
+          !proof ||
+          proof.inventory.length > 4096 ||
+          new Set(proof.inventory.map((entry) => entry.id.toLowerCase())).size !==
+            proof.inventory.length ||
+          proof.exact.length !== ids.length ||
+          JSON.stringify(proof.exact.map((entry) => entry.id).sort()) !== JSON.stringify(ids) ||
+          proof.exact.some((entry) => entry.state !== 'absent') ||
+          proof.inventory.some(
+            (entry) =>
+              ids.includes(entry.id.toLowerCase()) ||
+              entry.owner === id ||
+              (entry.managedBy === 'autopod' && !entry.owner),
+          )
+        )
+          pending(
+            'Unverified validation requires exact Azure absence and a consistent complete inventory.',
+          );
+        return;
+      }
       const absent = await Promise.all(ids.map((sandboxId) => observeAbsence(sandboxId)));
       if (absent.some((observed) => !observed))
         pending('At least one recorded sandbox still exists or Azure could not confirm absence.');
       const listed = await inventory();
       if (
+        listed.length > 4096 ||
+        new Set(listed.map((entry) => entry.id.toLowerCase())).size !== listed.length ||
         listed.some(
           (entry) =>
-            ids.includes(entry.id) ||
+            ids.includes(entry.id.toLowerCase()) ||
             entry.labels.podId === id ||
             (entry.labels.managedBy === 'autopod' && !entry.labels.podId),
         )
@@ -131,15 +183,154 @@ export function createOperatorDisposal(deps: {
       clearTimeout(timer);
     }
     pods.atomically(() => {
-      if (JSON.stringify(inspect()) !== JSON.stringify(ids))
+      if (JSON.stringify(inspect()) !== JSON.stringify(snapshot))
         pending('Recorded Azure allocation identities changed during observation.');
+      if (store.hasEvent(id, key, 'sandbox-execution-closed')) return;
       store.event(id, key, 'sandbox-execution-closed', {
         proof: 'azure-sandboxes-absent',
         observedAt: new Date().toISOString(),
         observedBy,
         scope,
         sandboxIds: ids,
+        ...(validationBinding && { validationBinding }),
       } satisfies NonNullable<OperatorDisposalReceipt['executionClosure']>);
+    });
+  }
+
+  async function observeDockerExecution(
+    receipt: OperatorDisposalReceipt,
+    guard: () => void,
+    actor?: OperatorActor,
+  ) {
+    const { podId: id, requestKey: key, generation } = receipt;
+    if (actor?.type !== 'human' || !actor.userId.trim())
+      return pending('An authenticated operator must observe Docker execution closure.');
+    const retained = pods.retainedCleanup;
+    if (!docker || !retained || !pods.retainedFinalizations || !pods.atomically)
+      return pending('Exact Docker history or scoped observation is unavailable.');
+    const inspect = () => {
+      guard();
+      const pod = pods.getOrThrow(id);
+      const history = retained.heldHistory(id);
+      const context = retained.context(id);
+      if (
+        !deps.isDockerIdle?.(id) ||
+        history.members.length !== 1 ||
+        history.extra.length ||
+        context.lineage.length ||
+        context.incompatible ||
+        context.unsettled ||
+        pod.linkedPodId ||
+        pod.fixPodId ||
+        pod.seriesId ||
+        pod.dependsOnPodId ||
+        pod.dependsOnPodIds.length ||
+        pod.requireSidecars?.length ||
+        Object.keys(pod.sidecarContainerIds ?? {}).length ||
+        pod.testRunBranches?.length ||
+        pod.recoveryWorktreePath ||
+        pod.profileSnapshot?.testPipeline
+      )
+        pending('An open operation or additional Docker execution custody remains unverified.');
+      pods.assertFailureCloseoutSettled(id);
+      pods.taskExecutions?.assertCanDelete(id);
+      pods.validationExecutions?.assertTaskSettled(id);
+      store.assertDockerValidationHistory(id);
+      const ids = new Set(pods.retainedFinalizations!.historicalClaims(id).resources);
+      if (!pod.containerId) return pending('Current Docker execution identity is missing.');
+      ids.add(pod.containerId);
+      const namespaces = new Map<string, string>();
+      const bind = (cid: string, namespace: string) => {
+        if (
+          typeof cid !== 'string' ||
+          typeof namespace !== 'string' ||
+          !namespace ||
+          (namespaces.has(cid) && namespaces.get(cid) !== namespace)
+        )
+          pending('Docker Engine history has conflicting identities.');
+        namespaces.set(cid, namespace);
+      };
+      for (const resource of store.dockerTargetClaims(id, generation)) {
+        ids.add(resource.id);
+        bind(resource.id, resource.namespace);
+      }
+      for (const { binding, generation: atGeneration } of history.workers) {
+        const { resource } = JSON.parse(binding);
+        if (
+          atGeneration !== generation ||
+          resource?.executionTarget !== 'local' ||
+          !resource.containerId
+        )
+          pending('Historical worker has no exact Docker binding.');
+        ids.add(resource.containerId);
+      }
+      for (const { binding } of history.dispatches) {
+        const dispatch = JSON.parse(binding);
+        const [kind, namespace, cid] = JSON.parse(dispatch.resourceScope);
+        if (
+          dispatch.generation !== generation ||
+          dispatch.executionTarget !== 'local' ||
+          dispatch.podId !== id ||
+          dispatch.taskId !== context.membership?.task_id ||
+          dispatch.worktreePath !== pod.worktreePath ||
+          kind !== 'docker' ||
+          cid !== dispatch.containerId
+        )
+          pending('Historical validation has no exact Docker binding.');
+        ids.add(cid);
+        bind(cid, namespace);
+      }
+      for (const allocation of history.allocations) {
+        if (
+          allocation.kind !== 'owned' ||
+          allocation.generation !== generation ||
+          !allocation.evidence
+        )
+          pending('Docker allocation history is incomplete.');
+        if (
+          allocation.role !== 'container' &&
+          allocation.role !== 'bridge' &&
+          allocation.role !== 'original-worktree'
+        )
+          pending('Docker allocation topology is unsupported.');
+        if (allocation.role !== 'container') continue;
+        const evidence = JSON.parse(allocation.evidence!);
+        ids.add(evidence.id);
+        bind(evidence.id, evidence.engineId);
+      }
+      const containerIds = [...ids].sort();
+      const engines = new Set(namespaces.values());
+      if (
+        containerIds.length > 32 ||
+        engines.size !== 1 ||
+        containerIds.some((cid) => !/^[a-f0-9]{64}$/.test(cid) || !namespaces.has(cid))
+      )
+        return pending('Docker execution history lacks a complete binding to one Engine.');
+      retained.assertForeignClaims(id, containerIds, []);
+      for (const cid of containerIds) {
+        store.assertStopUnshared(id, cid);
+        pods.validationExecutions?.assertResourceUnshared(id, cid);
+        pods.rewriteAbandonments?.assertUnshared(id, cid, []);
+      }
+      return { containerIds, engineId: engines.values().next().value!, history };
+    };
+    const before = inspect();
+    const timeout = AbortSignal.timeout(15_000);
+    await docker.observeOwnedStops(id, before.containerIds, before.engineId, () => {
+      guard();
+      if (timeout.aborted) pending('Scoped Docker execution observation timed out.');
+    });
+    pods.atomically(() => {
+      if (JSON.stringify(inspect()) !== JSON.stringify(before))
+        pending('Docker execution history changed during observation.');
+      if (store.hasEvent(id, key, 'docker-execution-closed')) return;
+      store.event(id, key, 'docker-execution-closed', {
+        proof: 'docker-containers-stopped',
+        observedAt: new Date().toISOString(),
+        observedBy: { type: 'human', userId: actor.userId },
+        engineId: before.engineId,
+        containerIds: before.containerIds,
+      } satisfies NonNullable<OperatorDisposalReceipt['dockerExecutionClosure']>);
     });
   }
 
@@ -147,9 +338,15 @@ export function createOperatorDisposal(deps: {
     id: string,
     key: string,
     actor?: OperatorActor,
+    closureOnly = false,
   ): Promise<OperatorDisposalReceipt> {
     const receipt = store.receipt(id, key) ?? pending('No disposal receipt exists.');
-    if (receipt.state !== 'cleanup_pending' || receipt.executionClosure) return receipt;
+    if (
+      receipt.state !== 'cleanup_pending' ||
+      receipt.executionClosure ||
+      (closureOnly && receipt.dockerExecutionClosure)
+    )
+      return receipt;
     if (receipt.cleanupBlocker === 'sandbox_unsupported' && !deps.sandbox) return receipt;
     const subject = store.subject(id, key);
     const guard = () => {
@@ -168,13 +365,23 @@ export function createOperatorDisposal(deps: {
         p.lifecycleGeneration !== receipt.generation ||
         p.executionTarget !== subject.execution_target ||
         p.containerId !== subject.container_id ||
-        p.worktreePath !== subject.worktree_path
+        p.worktreePath !== subject.worktree_path ||
+        p.branch !== subject.branch
       )
         pending('Exact subject identity changed; no replacement target is inferred.');
     };
     try {
       guard();
       const p = pods.getOrThrow(id);
+      if (closureOnly && p.executionTarget === 'local') {
+        await observeDockerExecution(receipt, guard, actor);
+        deps.eventBus?.emit({
+          type: 'pod.disposal_changed',
+          podId: id,
+          timestamp: new Date().toISOString(),
+        });
+        return store.receipt(id, key)!;
+      }
       if (p.executionTarget === 'sandbox') {
         await observeSandboxExecution(receipt, guard, actor);
         deps.eventBus?.emit({
@@ -184,6 +391,7 @@ export function createOperatorDisposal(deps: {
         });
         return store.receipt(id, key) ?? pending('Disposal receipt disappeared after observation.');
       }
+      if (closureOnly) pending('Execution closure is unsupported for this backend.');
       if (
         !docker ||
         !pods.retainedCleanup ||
@@ -448,7 +656,7 @@ export function createOperatorDisposal(deps: {
       }
     } catch (error) {
       const message =
-        error instanceof AutopodError
+        error instanceof AutopodError || (closureOnly && error instanceof CleanupBlocked)
           ? error.message
           : receipt.cleanupBlocker === 'sandbox_unsupported'
             ? 'Complete Azure absence observation failed or timed out.'
@@ -463,13 +671,13 @@ export function createOperatorDisposal(deps: {
     });
     return store.receipt(id, key)!;
   }
-  function observe(id: string, key: string, actor?: OperatorActor) {
+  function observe(id: string, key: string, actor?: OperatorActor, closureOnly = false) {
     if (store.receipt(id, key)?.intent === 'azure-sandbox-kill')
       return azure.observe(id, key, actor);
     const token = id + ':' + key;
     const running = flights.get(token);
     if (running) return running;
-    const promise = reconcile(id, key, actor).finally(() => flights.delete(token));
+    const promise = reconcile(id, key, actor, closureOnly).finally(() => flights.delete(token));
     flights.set(token, promise);
     return promise;
   }
@@ -500,5 +708,10 @@ export function createOperatorDisposal(deps: {
       return receipt;
     },
     observe,
+    observeExecution(id: string, key: string, actor: OperatorActor) {
+      if (actor.type !== 'human' || !actor.userId.trim())
+        throw new AutopodError('Authenticated operator required', 'UNAUTHORIZED', 401);
+      return observe(id, key, actor, true);
+    },
   };
 }

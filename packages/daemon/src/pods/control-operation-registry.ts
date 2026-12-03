@@ -27,6 +27,7 @@ export function createControlOperationRegistry(
           typeof value !== 'function' ||
           key === 'submitOperatorDisposal' ||
           key === 'observeOperatorDisposal' ||
+          key === 'observeOperatorExecutionClosure' ||
           key === 'previewAzureSandboxKill' ||
           key === 'confirmAzureSandboxKill' ||
           key === 'isHostedRestartIdle' ||

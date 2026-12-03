@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type {
   AgentActivityEvent,
   CompactPod,
@@ -10,6 +10,7 @@ import type {
   ValidationExecutionRecoveryState,
 } from '@autopod/shared';
 import {
+  AutopodError,
   describeBudgetPause,
   describeDockerNetworkCapacityWait,
   describeExecutionCapacityWait,
@@ -1401,6 +1402,7 @@ export function registerPodCommands(program: Command, getClient: () => AutopodCl
     previewToken?: string;
     acknowledgeDataLoss?: boolean;
   };
+  type AbandonOptions = KillOptions & { apply?: boolean; expectedSelection?: string };
   async function disposalAction(
     client: AutopodClient,
     id: string,
@@ -1492,6 +1494,217 @@ export function registerPodCommands(program: Command, getClient: () => AutopodCl
     .action(async (id: string, opts: { requestKey?: string }) =>
       disposalAction(getClient(), id, 'delete', opts.requestKey),
     );
+  program
+    .command('abandon <ids...>')
+    .description('Preview or abandon exact runs while preserving their history')
+    .option('--apply', 'Apply the reported action to the selected IDs')
+    .option('--expected-selection <sha256>', 'Exact batch selection digest printed by preview')
+    .option('--preview-token <token>', 'Azure Kill preview token for a single exact ID')
+    .option('--acknowledge-data-loss', 'Confirm permanent loss of sandbox-only files and reports')
+    .option('--request-key <key>', 'Idempotency key for a single exact ID')
+    .action(async (ids: string[], opts: AbandonOptions) => {
+      if (
+        ids.length > 16 ||
+        new Set(ids).size !== ids.length ||
+        ids.some((id) => !/^[a-zA-Z0-9_-]{1,128}$/.test(id))
+      )
+        throw new Error('Select up to 16 distinct exact pod IDs.');
+      if (
+        ((opts.previewToken || opts.acknowledgeDataLoss) &&
+          (!opts.apply || ids.length !== 1 || !opts.previewToken || !opts.acknowledgeDataLoss)) ||
+        (opts.requestKey && (!opts.apply || ids.length !== 1))
+      )
+        throw new Error(
+          'Azure confirmation requires --apply, one ID, a preview token and loss acknowledgement. A request key also requires --apply and one ID.',
+        );
+      if (
+        (opts.expectedSelection !== undefined && (!opts.apply || opts.previewToken)) ||
+        (opts.apply && !opts.previewToken && !/^[a-f0-9]{64}$/.test(opts.expectedSelection ?? ''))
+      )
+        throw new Error(
+          'Run Abandon preview first, then apply with its --expected-selection digest.',
+        );
+      const client = getClient();
+      async function inspectTarget(id: string) {
+        try {
+          const pod = await client.getSession(id);
+          if (pod.id !== id) throw new Error('Use the exact full pod ID.');
+          const { receipt } = await client.getOperatorDisposal(id);
+          if (receipt && (receipt.podId !== id || receipt.generation !== pod.lifecycleGeneration))
+            throw new Error('Disposal receipt does not bind this exact generation.');
+          if (pod.executionTarget !== 'local' && pod.executionTarget !== 'sandbox')
+            throw new Error('Unsupported execution backend.');
+          return { id, pod, receipt } as const;
+        } catch (error) {
+          return { id, reason: error instanceof Error ? error.message : String(error) } as const;
+        }
+      }
+      const targets = [];
+      for (const id of ids) targets.push(await inspectTarget(id));
+      const selectionDigest = createHash('sha256')
+        .update(
+          JSON.stringify([
+            'abandon-selection-v1',
+            targets.map((target) =>
+              target.pod
+                ? [
+                    target.id,
+                    target.pod.lifecycleGeneration,
+                    target.pod.executionTarget,
+                    target.pod.containerId ?? null,
+                    target.receipt?.requestKey ?? null,
+                    target.receipt?.intent ?? null,
+                  ]
+                : [target.id, 'refused'],
+            ),
+          ]),
+        )
+        .digest('hex');
+      if (opts.expectedSelection !== undefined && opts.expectedSelection !== selectionDigest)
+        throw new Error(
+          'Abandon targets changed; preview the exact batch again. No actions applied.',
+        );
+      const results = [];
+      for (const target of targets) {
+        const { id, pod } = target;
+        if (!pod) {
+          results.push({ id, outcome: 'refused', reason: target.reason });
+          continue;
+        }
+        let { receipt } = target;
+        try {
+          if (opts.previewToken && (receipt || pod.executionTarget !== 'sandbox'))
+            throw new Error('Azure confirmation requires an unfenced sandbox run.');
+          const action = receipt
+            ? 'observe'
+            : pod.executionTarget === 'sandbox'
+              ? 'azure-sandbox-kill'
+              : 'kill';
+          if (!receipt && action === 'azure-sandbox-kill' && !opts.previewToken) {
+            const preview = await client.previewAzureSandboxKill(id);
+            if (
+              preview.intent !== action ||
+              preview.podId !== id ||
+              preview.generation !== pod.lifecycleGeneration ||
+              !preview.scope ||
+              !preview.sandboxIds?.length ||
+              !preview.previewToken
+            )
+              throw new Error('The daemon did not return an exact Azure Kill preview.');
+            results.push({
+              id,
+              action,
+              preview,
+              outcome: opts.apply ? 'refused' : 'preview',
+              reason:
+                'Permanent loss of sandbox-only files and reports requires a separate single-ID confirmation.',
+            });
+            continue;
+          }
+          if (opts.apply) {
+            if (receipt) {
+              if (
+                !receipt.executionClosure &&
+                !receipt.dockerExecutionClosure &&
+                receipt.state === 'cleanup_pending'
+              ) {
+                let current: typeof receipt;
+                try {
+                  current = await client.observeOperatorExecutionClosure(id, receipt.requestKey);
+                } catch (error) {
+                  if (
+                    error instanceof AutopodError &&
+                    error.statusCode >= 400 &&
+                    error.statusCode < 500
+                  )
+                    throw error;
+                  results.push({
+                    id,
+                    action,
+                    receipt,
+                    outcome: 'pending',
+                    reason: 'Observation was not confirmed. Inspect the exact disposal receipt.',
+                  });
+                  continue;
+                }
+                if (current.requestKey !== receipt.requestKey || current.intent !== receipt.intent)
+                  throw new Error('The daemon did not return the exact observed receipt.');
+                receipt = current;
+              }
+            } else {
+              const requestKey = opts.requestKey ?? randomUUID();
+              try {
+                receipt = await client.requestOperatorDisposal(id, {
+                  requestKey,
+                  expectedGeneration: pod.lifecycleGeneration,
+                  ...(action === 'azure-sandbox-kill'
+                    ? {
+                        intent: action,
+                        previewToken: opts.previewToken!,
+                        acknowledgeDataLoss: true,
+                      }
+                    : { intent: 'kill', expectedContainerId: pod.containerId ?? null }),
+                });
+              } catch (error) {
+                if (
+                  error instanceof AutopodError &&
+                  error.statusCode >= 400 &&
+                  error.statusCode < 500
+                )
+                  throw error;
+                results.push({
+                  id,
+                  action,
+                  requestKey,
+                  outcome: 'pending',
+                  reason:
+                    'Submission was not confirmed. Inspect the exact disposal receipt before taking further action.',
+                });
+                continue;
+              }
+              if (receipt.requestKey !== requestKey || receipt.intent !== action)
+                throw new Error('The daemon did not return the exact submitted receipt.');
+            }
+          }
+          if (receipt && (receipt.podId !== id || receipt.generation !== pod.lifecycleGeneration))
+            throw new Error('The daemon did not return a receipt for the exact generation.');
+          const closed =
+            pod.executionTarget === 'sandbox'
+              ? receipt?.executionClosure?.proof === 'azure-sandboxes-absent' &&
+                !!receipt.executionClosure.scope &&
+                !!receipt.executionClosure.sandboxIds?.length
+              : receipt?.state === 'stopped' ||
+                receipt?.state === 'discarded' ||
+                (receipt?.dockerExecutionClosure?.proof === 'docker-containers-stopped' &&
+                  !!receipt.dockerExecutionClosure.engineId &&
+                  !!receipt.dockerExecutionClosure.containerIds?.length);
+          results.push({
+            id,
+            generation: pod.lifecycleGeneration,
+            status: pod.status,
+            executionTarget: pod.executionTarget,
+            containerId: pod.containerId,
+            action,
+            receipt,
+            outcome: closed ? 'verified' : opts.apply || receipt ? 'pending' : 'preview',
+            ...(!closed &&
+              receipt && {
+                reason:
+                  receipt.diagnostics?.at(-1) ?? 'Exact execution closure has not been recorded.',
+              }),
+          });
+        } catch (error) {
+          results.push({
+            id,
+            outcome: 'refused',
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      console.log(JSON.stringify({ selectionDigest, results }, null, 2));
+      if (opts.apply && results.some((result) => result.outcome !== 'verified'))
+        process.exitCode = 1;
+    });
   program
     .command('disposal <id>')
     .description('Read exact pod History/Recovery cleanup receipt; never retries effects')
