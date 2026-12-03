@@ -103,14 +103,16 @@ public struct ValidationInfrastructureFailureResponse: Codable, Sendable {
   public let message: String
   public let retryable: Bool
   public let execution: ValidationExecutionInterruptionResponse?
+  public let factOperation: String?
 
-  public init(phase: String, code: String, statusCode: Int?, message: String, retryable: Bool, execution: ValidationExecutionInterruptionResponse? = nil) {
+  public init(phase: String, code: String, statusCode: Int?, message: String, retryable: Bool, execution: ValidationExecutionInterruptionResponse? = nil, factOperation: String? = nil) {
     self.phase = phase
     self.code = code
     self.statusCode = statusCode
     self.message = message
     self.retryable = retryable
     self.execution = execution
+    self.factOperation = factOperation
   }
 
   public var executionSummary: String {

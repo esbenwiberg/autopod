@@ -118,6 +118,28 @@ import AutopodClient
     #expect(full.desktopBlockerEvidence == "Source preservation not verified")
   }
 
+  @Test func fleetFactsExitIdentifiesTheActualOperationBeforeAndAfterHydration() throws {
+    for (operation, label) in [
+      ("artifact-stat", "Facts artifact existence check"), ("artifact-hash", "Facts artifact hashing"),
+      ("command", "Facts command"), ("attachments", "Facts attachment listing")
+    ] {
+      let reason = "Validation interrupted; exit unverified during \(label): Azure sandbox returned a 403."
+      let brief = try compact(reason: reason, executionTarget: "sandbox")
+      var body = try fullBody(reason: nil, code: "EXEC_EXIT_UNVERIFIED", status: "review_required",
+        attempt: 2, currentAttempt: 1, infrastructurePhase: "facts", testStatus: "skip")
+      var validation = try #require(body["lastValidationResult"] as? [String: Any])
+      var failure = try #require(validation["infrastructureFailure"] as? [String: Any])
+      failure["factOperation"] = operation
+      validation["infrastructureFailure"] = failure
+      body["lastValidationResult"] = validation
+      let full = PodMapper.map(try JSONDecoder().decode(SessionResponse.self, from: JSONSerialization.data(withJSONObject: body)))
+      for pod in [brief, full] {
+        #expect(pod.desktopMilestoneNote == "\(label) exit unverified")
+        #expect(pod.desktopBlockerContext == "Inspect recovery before retrying.")
+      }
+    }
+  }
+
   @Test func fleetSASTGateAndAttemptTwoTestsWithoutRecordedReason() throws {
     let brief = try compact(reason: nil)
     #expect(brief.desktopMilestoneNote == "Open pod to inspect the blocker.")
