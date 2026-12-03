@@ -75,19 +75,24 @@ def seed_azure(db, mode, pid, path):
     task, execution = "task:" + pid, "execution:" + pid
     generation, request_key = 2, "kill"
     scope = AZURE_SCOPE if mode != "azure-scope" else AZURE_SCOPE.replace("sandbox-group", "other-group")
-    pod_status = "running" if mode.startswith("fresh-azure") else "review_required"
+    pod_status = ("running" if mode.startswith("fresh-azure") or mode in
+                  ("azure-stale", "azure-pointerless", "azure-modern-proven", "azure-validation-closure")
+                  else "review_required")
+    current = None if mode == "azure-pointerless" else AZURE_CURRENT
     db.execute("""INSERT INTO pods(id,profile_name,task,model,branch,user_id,status,
         container_id,worktree_path,execution_target,lifecycle_generation,profile_snapshot)
         VALUES (?,'fixture','synthetic work','fixture-model','fixture-branch','fixture-user',
         ?,?,?,'sandbox',?,'{"name":"fixture","executionTarget":"sandbox","testPipeline":null}')""",
-               (pid, pod_status, AZURE_CURRENT, path, generation))
+               (pid, pod_status, current, path, generation))
     db.execute("INSERT INTO logical_tasks VALUES (?,?,?)", (task, pid, NOW))
     db.execute("INSERT INTO task_executions VALUES (?,?,?,NULL,?)", (pid, execution, task, NOW))
     request = {"requestKey": request_key, "expectedGeneration": generation, "intent": "kill"}
-    if mode.endswith("-modern"):
+    if mode.endswith("-modern") or mode == "azure-modern-proven":
         request.update(intent="azure-sandbox-kill", acknowledgeDataLoss=True)
+    if mode == "azure-modern-proven":
+        request["previewToken"] = "20000000-0000-4000-8000-000000000001"
     subject = {"id": pid, "status": pod_status, "lifecycle_generation": generation,
-               "container_id": AZURE_CURRENT, "execution_target": "sandbox", "worktree_path": path,
+               "container_id": current, "execution_target": "sandbox", "worktree_path": path,
                "branch": "fixture-branch", "scope": "exact-pod-unpublished-resources"}
     if mode == "azure-fence":
         subject["lifecycle_generation"] -= 1
@@ -99,7 +104,16 @@ def seed_azure(db, mode, pid, path):
             VALUES (?,?,?,?,?)""", (pid, request_key, kind, compact(evidence), NOW))
 
     receipt = {"proof": "azure-sandboxes-absent", "scope": scope, "sandboxIds": [AZURE_CURRENT, AZURE_PRIOR]}
-    if mode.endswith(("-modern", "-selection")):
+    if mode == "azure-modern-proven":
+        actor = {"type": "human", "userId": "fixture-operator"}
+        event("azure-selection-v1", {"scope": scope, "sandboxIds": [AZURE_CURRENT, AZURE_PRIOR],
+                                     "podId": pid, "generation": generation, "liveIds": [AZURE_CURRENT],
+                                     "bindingHash": "1" * 64})
+        event("azure-delete:" + AZURE_CURRENT, {"sandboxId": AZURE_CURRENT, "scope": scope})
+        for sid in (AZURE_PRIOR, AZURE_CURRENT):
+            event("absent:" + sid, {"target": sid, "observedAt": NOW, "observedBy": actor})
+        event("azure-sandbox-deletion-verified", {**receipt, "observedAt": NOW, "observedBy": actor})
+    elif mode.endswith(("-modern", "-selection")):
         event("azure-selection-v1", {"scope": scope, "sandboxIds": [AZURE_CURRENT, AZURE_PRIOR],
                                      "podId": pid, "generation": generation, "liveIds": [AZURE_CURRENT]})
         if mode.endswith("-modern"):
@@ -108,7 +122,7 @@ def seed_azure(db, mode, pid, path):
             event("azure-sandbox-deletion-verified", {
                 **receipt, "observedAt": NOW, "observedBy": "fixture-operator",
             })
-    else:
+    elif mode != "azure-validation-closure":
         event("sandbox-execution-closed", receipt)
 
     def admission(admission_id, stage, attempt_generation, outcome="pass"):
@@ -145,16 +159,36 @@ def seed_azure(db, mode, pid, path):
                 NOW, None if mode == "azure-worker" else NOW))
     if mode != "azure-worker-admission":
         admission("azure-run", "worker", 1, "nonretryable")
+    if mode == "azure-pointerless":
+        db.execute("""INSERT INTO task_agent_runs(id,pod_id,generation,cycle,binding,started_at,ended_at,outcome)
+            VALUES ('current-run',?,2,1,?,?,?,'failed')""",
+                   (pid, compact({"resource": {"executionTarget": "sandbox", "containerId": AZURE_CURRENT}}),
+                    NOW, NOW))
+        admission("current-run", "worker", 2, "nonretryable")
+    validation_generation = generation if mode == "azure-validation-closure" else 1
     if mode != "azure-admission":
-        admission("azure-validation", "validation", 1, None if mode == "azure-open-validation" else "pass")
-    dispatch = {"podId": pid, "taskId": task, "generation": 1, "cycle": 1,
+        admission("azure-validation", "validation", validation_generation,
+                  None if mode == "azure-open-validation" else
+                  "nonretryable" if mode == "azure-validation-closure" else "pass")
+    dispatch = {"podId": pid, "taskId": task, "generation": validation_generation, "cycle": 1,
                 "admissionId": "azure-validation", "executionTarget": "sandbox", "worktreePath": path,
-                "containerId": AZURE_PRIOR, "resourceScope": scope}
-    db.execute("INSERT INTO validation_dispatches VALUES ('azure-dispatch',?,?,1,1,'azure-validation',?,?)",
-               (pid, task, compact(dispatch), NOW))
+                "containerId": AZURE_CURRENT if mode == "azure-validation-closure" else AZURE_PRIOR,
+                "resourceScope": scope}
+    db.execute("INSERT INTO validation_dispatches VALUES ('azure-dispatch',?,?,?,1,'azure-validation',?,?)",
+               (pid, task, validation_generation, compact(dispatch), NOW))
     if mode != "azure-no-result":
+        result = {"podId": pid, "overall": "pass", "timestamp": NOW}
+        if mode == "azure-validation-closure":
+            result.update(overall="fail", executionDispatchId="azure-dispatch",
+                          infrastructureFailure={"code": "EXEC_EXIT_UNVERIFIED"})
+            db.execute("UPDATE pods SET last_validation_result=? WHERE id=?", (compact(result), pid))
+            event("sandbox-execution-closed", {
+                **receipt, "observedAt": NOW, "observedBy": {"type": "human", "userId": "fixture-operator"},
+                "validationBinding": compact([{"id": "azure-dispatch", "binding": dispatch,
+                                               "hashes": {"result": "fixture", "outcome": None, "publication": None}}]),
+            })
         db.execute("INSERT INTO validation_dispatch_results VALUES ('azure-dispatch','fixture',?)",
-                   (compact({"podId": pid, "overall": "pass", "timestamp": NOW}),))
+                   (compact(result),))
     if mode == "azure-wake":
         resource = compact([scope, AZURE_CURRENT])
         db.execute("INSERT INTO sandbox_wakeup_baselines VALUES (?,?,?)", (resource, AZURE_CURRENT, NOW))
@@ -209,7 +243,8 @@ def seed(database, mode):
                 continue
             target = "sandbox" if mode == "sandbox" and index == 0 else "local"
             pod_status = ("failed" if mode == "fresh-failed" else
-                          "running" if mode.startswith("fresh") else "review_required")
+                          "running" if mode.startswith("fresh") or (mode == "ordinary-stale" and index == 0)
+                          else "review_required")
             db.execute("""INSERT INTO pods(id,profile_name,task,model,branch,user_id,status,
                 container_id,worktree_path,execution_target,profile_snapshot,require_sidecars)
                 VALUES (?,'fixture','synthetic work','fixture-model','fixture-branch','fixture-user',
@@ -226,6 +261,8 @@ def seed(database, mode):
             subject = {"id": pid, "status": pod_status, "lifecycle_generation": generation,
                        "container_id": cid, "execution_target": target, "worktree_path": path,
                        "branch": "fixture-branch", "scope": "exact-pod-unpublished-resources"}
+            if mode == "ordinary-stale" and index == 0:
+                subject["status"] = "review_required"
             if mode == "wrong-subject" and index == 0:
                 subject["worktree_path"] += "-stale"
             db.execute("INSERT INTO operator_disposal_intents VALUES (?,?,?,?,?,?,?,?)",
@@ -246,6 +283,12 @@ def seed(database, mode):
                     event("targets", [docker, {"kind": "docker_bridge", "id": "d" * 64, "namespace": ENGINE},
                                       {"kind": "host_worktree", "id": path, "namespace": "retained-fs"}])
                 event("diagnostic", {"message": "Exact ownership or physical closure observation failed."})
+                if mode == "ordinary-stale":
+                    event("docker-execution-closed", {
+                        "proof": "docker-containers-stopped", "engineId": ENGINE,
+                        "containerIds": [cid], "observedAt": NOW,
+                        "observedBy": {"type": "human", "userId": "fixture-operator"},
+                    })
             else:
                 previous = ("e" if index == 1 else "f") * 64
                 db.execute("""INSERT INTO task_agent_runs(id,pod_id,generation,cycle,binding,started_at,ended_at,outcome)
@@ -344,7 +387,9 @@ def serve(database, socket_path, state_path, mode):
                                 "Running": mode == "stale-live", "Paused": False, "Restarting": False, "Dead": False}}
                     elif cid not in inventory or not owner or mode == "inspect-error":
                         status = 404
-                        body = {}
+                        body = ({"message": "No such container: " + cid}
+                                if cid not in inventory and mode not in ("inspect-error", "current-missing")
+                                else {})
                     else:
                         running = inventory[cid] == "running"
                         body = {"Id": cid, "State": {"Status": inventory[cid], "Pid": 99 if running else 0,
@@ -474,12 +519,17 @@ def serve(database, socket_path, state_path, mode):
                     current = {"azure-exact-404": "absent", "azure-generic-404": "unknown",
                                "azure-running": "running", "azure-transitional": "unknown",
                                "azure-foreign": "unknown"}.get(state, "stopped")
+                    prior = "stopped"
+                    if state in ("azure-all-absent", "azure-contradictory"):
+                        current = prior = "absent"
+                        if state == "azure-all-absent":
+                            inventory = []
                     with Path(state_path + ".gets").open("a") as log:
                         for sid in request["ids"]:
                             print(request["drain"] or "preflight", sid, file=log)
                     evidence = {"version": 1, "inventory": inventory,
                                 "exact": [{"id": AZURE_CURRENT, "state": current},
-                                          {"id": AZURE_PRIOR, "state": "stopped"}]}
+                                          {"id": AZURE_PRIOR, "state": prior}]}
                     self.wfile.write(compact(evidence).encode() + b"\n")
 
             observer = socketserver.UnixStreamServer(str(address), Observer)

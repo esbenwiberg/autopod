@@ -407,6 +407,11 @@ export interface PodManager {
     key: string,
     actor: OperatorActor,
   ): Promise<import('@autopod/shared').OperatorDisposalReceipt>;
+  observeOperatorExecutionClosure(
+    podId: string,
+    key: string,
+    actor: OperatorActor,
+  ): Promise<import('@autopod/shared').OperatorDisposalReceipt>;
   completeSession(
     podId: string,
     options?: {

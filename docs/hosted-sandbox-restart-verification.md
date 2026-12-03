@@ -1,10 +1,10 @@
 # Hosted Azure sandbox restart verification
 
-Ordinary hosted deployment can exempt a standalone Azure task in
-`review_required` after an authenticated legacy operator Kill or Delete has fenced its
-exact current generation and the running daemon independently observes idle
-execution. Qualification preserves the pod, source and files. Kill and Delete
-retain their own outcome and cleanup policies.
+Ordinary hosted deployment can qualify a stale restart-blocking pod after an
+authenticated operator disposal has fenced its exact generation and fresh
+provider evidence confirms execution closure. Remaining file cleanup does not
+by itself prevent qualification. History, original outcomes and cleanup
+receipts stay in place.
 
 ## What the gate checks
 
@@ -14,8 +14,12 @@ retain their own outcome and cleanup policies.
   IDs against their startup admissions. The initial scope supports one
   unambiguous successful startup per allocation generation. A missing startup,
   an ambiguous same-generation replacement, a second unbound sandbox, or an
-  unsupported allocation journal blocks. Historical exact validation also
-  needs its published execution result and settled owning admission. Open
+  unsupported allocation journal blocks. A cleared current pointer can qualify
+  when durable scoped IDs are independently bound to settled executions and
+  startup admissions, and all selected sandboxes are independently absent.
+  Historical exact validation needs its settled owning admission and either
+  settled result evidence or a matching fenced absence receipt with fresh
+  absence. Open
   worker, validation, wake, publication and other conflicting custody block.
   Linked, recovered, managed and external auxiliary executions remain blocking.
 - A private Unix socket connects the gate to the systemd MainPID running with
@@ -31,6 +35,10 @@ retain their own outcome and cleanup policies.
   transitional state, inconsistent ownership and any extra allocation attributed
   to the pod block. A disposal receipt can identify historical targets. Those
   targets still need independent custody and a fresh exact GET.
+- Docker uses the live service's local Engine and all-state inventory, and
+  checks each durable current and predecessor ID. An omitted ID needs an exact
+  Docker absence response. An Engine mismatch, incomplete history, conflicting
+  inventory, or unverified auxiliary execution blocks qualification.
 - The same gate runs at preflight, after drain activation and beside the release
   switch. The two latter observations use the exact active drain. The gate
   checks PID, database identity and SQLite changes across observation and
@@ -47,11 +55,12 @@ release must supply the observer. The pre-change daemon at
 capability. It continues to report held Azure pods as named blockers. Missing
 historical admissions or ownership evidence remain blocking on newer releases.
 
-Modern Azure Kill (`azure-sandbox-kill` with an `azure-selection-v1` event)
-blocks qualification with `modern Azure Kill restart qualification unsupported`.
-The helper has no verifier for the modern selection and its effect settlement.
-Legacy Kill and Delete retain the existing checks for an exact disposal subject,
-legacy events, durable execution custody and fresh provider observations.
+Ordinary qualification supports modern Azure Kill when the immutable selection,
+scoped one-shot DELETE admissions, and verified absence receipts match the
+independently bound allocation history. Every selected ID still needs fresh
+provider absence. Unproven selections or incomplete effect history block
+qualification. Modern Azure Kill remains outside the fresh inventory gate's
+supported histories.
 
 1. Stage the observer-capable daemon in an ordinary maintenance window in which
    the existing gate permits a restart. Set

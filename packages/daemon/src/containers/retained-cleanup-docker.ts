@@ -429,6 +429,45 @@ export function createRetainedCleanupDocker(
       timeoutMs: 15_000,
     });
   }
+  function assertOwnedStopTarget(
+    live: Dockerode.ContainerInspectInfo | null,
+    id: string,
+    podId: string,
+  ) {
+    if (
+      !live ||
+      live.Id !== id ||
+      !live.Name ||
+      !live.Config?.Env?.includes('POD_ID=' + podId) ||
+      (live.Config.Labels?.['com.autopod.pod-id'] !== undefined &&
+        live.Config.Labels['com.autopod.pod-id'] !== podId) ||
+      !live.HostConfig ||
+      !live.State
+    )
+      block(
+        'IDENTITY_CHANGED',
+        'The exact present execution lacks positive managed pod ownership.',
+      );
+    const config = live!.HostConfig;
+    if (
+      config.Privileged ||
+      config.PidMode === 'host' ||
+      config.IpcMode === 'host' ||
+      config.PidMode?.startsWith('container:') ||
+      config.IpcMode?.startsWith('container:') ||
+      config.NetworkMode?.startsWith('container:') ||
+      (config.VolumesFrom?.length ?? 0) ||
+      !['no', '', undefined].includes(config.RestartPolicy?.Name)
+    )
+      block('UNSUPPORTED_TOPOLOGY', 'Execution uses shared namespaces or automatic restart.');
+    return live!;
+  }
+  const isStopped = (live: Dockerode.ContainerInspectInfo) =>
+    live.State.Running === false &&
+    live.State.Paused === false &&
+    live.State.Restarting === false &&
+    ['created', 'exited'].includes(live.State.Status);
+
   /** Stop-only custody does not require Git/file deletion eligibility. */
   async function stopOwned(
     podId: string,
@@ -471,36 +510,7 @@ export function createRetainedCleanupDocker(
       await engine(namespace, guard);
       const live = await inspect(docker.getContainer(id).inspect());
       guard();
-      if (
-        !live ||
-        live.Id !== id ||
-        !live.Name ||
-        !live.Config?.Env?.includes('POD_ID=' + podId) ||
-        (live.Config.Labels?.['com.autopod.pod-id'] !== undefined &&
-          live.Config.Labels['com.autopod.pod-id'] !== podId) ||
-        !live.HostConfig ||
-        !live.State
-      )
-        block(
-          'IDENTITY_CHANGED',
-          'The exact present execution lacks positive managed pod ownership.',
-        );
-      const hc = live!.HostConfig;
-      if (
-        hc.Privileged ||
-        hc.PidMode === 'host' ||
-        hc.IpcMode === 'host' ||
-        hc.PidMode?.startsWith('container:') ||
-        hc.IpcMode?.startsWith('container:') ||
-        hc.NetworkMode?.startsWith('container:') ||
-        (hc.VolumesFrom?.length ?? 0) ||
-        !['no', '', undefined].includes(hc.RestartPolicy?.Name)
-      )
-        block(
-          'UNSUPPORTED_TOPOLOGY',
-          'Execution uses shared namespaces or automatic restart; stop closure is unavailable.',
-        );
-      return live!;
+      return assertOwnedStopTarget(live, id, podId);
     }
     const before = await owned();
     const others = await observe(docker.listContainers({ all: true }));
@@ -524,11 +534,6 @@ export function createRetainedCleanupDocker(
       }
     }
     const target = { kind: 'docker_container' as const, id, namespace, name: before.Name.slice(1) };
-    const isStopped = (live: Awaited<ReturnType<typeof owned>>) =>
-      live.State.Running === false &&
-      live.State.Paused === false &&
-      live.State.Restarting === false &&
-      ['created', 'exited'].includes(live.State.Status);
     const current = await owned();
     if (!isStopped(current)) {
       guard();
@@ -546,6 +551,92 @@ export function createRetainedCleanupDocker(
     const after = await owned();
     return { ...target, stopped: isStopped(after) };
   }
-  return { proof, remove, discover, stopped, stop, stopOwned };
+  async function observeOwnedStops(
+    podId: string,
+    ids: string[],
+    namespace: string,
+    guard: () => void,
+  ): Promise<void> {
+    const socket = await engine(namespace, guard);
+    const count = async () => {
+      const info = await observe(docker.info());
+      guard();
+      if (info.ID !== namespace || !Number.isInteger(info.Containers) || info.Containers > 128)
+        block('OBSERVATION_UNAVAILABLE', 'Complete scoped Docker inventory is unavailable.');
+      return info.Containers;
+    };
+    const inventory = async () => {
+      const expected = await count();
+      const entries = await observe(docker.listContainers({ all: true }));
+      guard();
+      const byId = new Map(entries.map(({ Id, State }) => [Id, State]));
+      if (
+        entries.length !== expected ||
+        byId.size !== entries.length ||
+        entries.some(({ Id }) => !/^[a-f0-9]{64}$/.test(Id))
+      )
+        block('OBSERVATION_UNAVAILABLE', 'Complete Docker inventory disagrees with Engine info.');
+      return byId;
+    };
+    const listed = await inventory();
+    const names = new Set<string>();
+    for (const id of ids) {
+      const live = await inspect(docker.getContainer(id).inspect());
+      guard();
+      if (Boolean(live) !== listed.has(id))
+        block('OBSERVATION_UNAVAILABLE', 'Docker exact stop or absence conflicts with inventory.');
+      if (!live) continue;
+      const owned = assertOwnedStopTarget(live, id, podId);
+      if (
+        owned.State.Status !== listed.get(id) ||
+        !isStopped(owned) ||
+        owned.State.Pid !== 0 ||
+        owned.State.Dead !== false ||
+        owned.HostConfig.NetworkMode === 'host'
+      )
+        block('OBSERVATION_UNAVAILABLE', 'Docker exact stop is unverified.');
+      names.add(owned.Name.replace(/^\//, ''));
+    }
+    for (const id of listed.keys()) {
+      if (ids.includes(id)) continue;
+      const other = await inspect(docker.getContainer(id).inspect());
+      guard();
+      if (
+        !other ||
+        other.Id !== id ||
+        !other.Config ||
+        !other.HostConfig ||
+        other.Config.Env?.includes('POD_ID=' + podId) ||
+        other.Config.Labels?.['com.autopod.pod-id'] === podId
+      )
+        block('FOREIGN_ATTACHMENT', 'Docker inventory contains an unbound or unverified guest.');
+      for (const mode of [
+        other!.HostConfig.NetworkMode,
+        other!.HostConfig.PidMode,
+        other!.HostConfig.IpcMode,
+        ...(other!.HostConfig.VolumesFrom ?? []).map(
+          (value: string) => 'container:' + value.split(':')[0],
+        ),
+      ]) {
+        if (!mode?.startsWith('container:')) continue;
+        const ref = mode.slice(10).replace(/^\//, '');
+        if (
+          !ref ||
+          names.has(ref) ||
+          ids.some((cid) => cid.startsWith(ref)) ||
+          (names.size !== ids.length && !/^[a-f0-9]{64}$/.test(ref))
+        )
+          block('FOREIGN_ATTACHMENT', 'Another guest shares a selected Docker resource.');
+      }
+    }
+    const after = await inventory();
+    if (
+      after.size !== listed.size ||
+      [...after].some(([id, state]) => listed.get(id) !== state) ||
+      (await engine(namespace, guard)) !== socket
+    )
+      block('OBSERVATION_UNAVAILABLE', 'Docker scope or inventory changed during observation.');
+  }
+  return { proof, remove, discover, stopped, stop, stopOwned, observeOwnedStops };
 }
 export type RetainedCleanupDocker = ReturnType<typeof createRetainedCleanupDocker>;

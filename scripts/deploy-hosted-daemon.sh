@@ -245,10 +245,14 @@ RESTART_SAFETY_PY="$REPO_ROOT/scripts/hosted-restart-safety.py"
 RESTART_SAFETY_SOURCE="$(cat "$RESTART_SAFETY_PY")"
 RESTART_BLOCKING_QUERY="$(python3 "$RESTART_SAFETY_PY" statuses)"
 api_active_count() {
+  local api_mode=legacy
+  if [ "$FORCE" -eq 0 ] && [ "$RESTART_INVENTORY_MODE" != fresh ]; then
+    api_mode=ordinary
+  fi
   curl -sS --fail --max-time 10 --max-filesize 8388608 \
     "$DAEMON/pods?status=$RESTART_BLOCKING_QUERY&archive=include&compact=true&page=true" \
     -H "Authorization: Bearer $TOKEN" 2>/dev/null |
-    python3 "$RESTART_SAFETY_PY" api
+    python3 "$RESTART_SAFETY_PY" api "$api_mode"
 }
 
 # Stream the checked-out helper over Run Command. The Azure exception also
@@ -293,7 +297,7 @@ restart_safety
         /^RESTART_SAFETY=[0-9]+$/ { n++; sub(/^RESTART_SAFETY=/, ""); count=$0 }
         END { if (n == 1) print count; else print "?" }')"
     if [ "$count" != '?' ]; then
-      printf '%s\n' "$raw" | awk '/^Restart blocker: |^Azure qualification |^Fresh restart comparison: /' >&2
+      printf '%s\n' "$raw" | awk '/^Restart blocker: |^Restart qualification refused |^Azure qualification |^Fresh restart comparison: /' >&2
       printf '%s\n' "$count"
       return
     fi
@@ -323,6 +327,9 @@ active_count() {
       vm_db_active_count "" compare >/dev/null
     fi
     if [ -n "$FORCED_HOLDS" ] && [ "$count" != 0 ]; then vm_db_active_count ""; else echo "$count"; fi
+  elif [[ "$count" =~ ^subjects:[a-zA-Z0-9_,\-]+$ ]]; then
+    note "checking exact restart subjects against the live VM DB and execution backends" >&2
+    vm_db_active_count "$count"
   elif [[ "$count" =~ ^review:[a-zA-Z0-9_,\-]+$ ]]; then
     note "checking review-held pods against the live VM DB and configured execution backends" >&2
     vm_db_active_count "${count#review:}"

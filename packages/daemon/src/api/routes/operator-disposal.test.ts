@@ -36,6 +36,7 @@ async function fixture() {
   const manager = {
     submitOperatorDisposal: vi.fn(() => receipt),
     observeOperatorDisposal: vi.fn(async () => receipt),
+    observeOperatorExecutionClosure: vi.fn(async () => receipt),
   };
   operatorDisposalRoutes(app, manager);
   await app.ready();
@@ -114,4 +115,24 @@ it('binds observation to the authenticated operator and exact request', async ()
     type: 'human',
     userId: 'operator-oid',
   });
+});
+
+it('routes execution-only observation to the exact authenticated request without resuming cleanup', async () => {
+  const { app, manager } = await fixture();
+  const target = `${url}/request/observe-execution`;
+  const refused = await app.inject({
+    method: 'POST',
+    url: target,
+    headers: { authorization: 'Bearer app-only' },
+  });
+  expect(refused.statusCode).toBe(401);
+  expect(manager.observeOperatorExecutionClosure).not.toHaveBeenCalled();
+  const result = await app.inject({ method: 'POST', url: target, headers });
+  expect(result.statusCode).toBe(200);
+  expect(manager.observeOperatorExecutionClosure).toHaveBeenCalledExactlyOnceWith(
+    'exact-pod',
+    'request',
+    { type: 'human', userId: 'operator-oid' },
+  );
+  expect(manager.observeOperatorDisposal).not.toHaveBeenCalled();
 });

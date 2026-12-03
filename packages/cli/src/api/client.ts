@@ -1016,6 +1016,12 @@ export class AutopodClient {
       `/pods/${encodeURIComponent(id)}/operator-disposal/${encodeURIComponent(key)}/observe`,
     );
   }
+  async observeOperatorExecutionClosure(id: string, key: string): Promise<OperatorDisposalReceipt> {
+    return this.request(
+      'POST',
+      `/pods/${encodeURIComponent(id)}/operator-disposal/${encodeURIComponent(key)}/observe-execution`,
+    );
+  }
 
   async killSession(id: string): Promise<void> {
     await this.request<void>('POST', `/pods/${id}/kill`);

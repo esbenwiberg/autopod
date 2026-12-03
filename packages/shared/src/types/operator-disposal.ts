@@ -52,6 +52,13 @@ export interface OperatorDisposalReceipt {
     scope: string;
     sandboxIds: string[];
   };
+  dockerExecutionClosure?: {
+    proof: 'docker-containers-stopped';
+    observedAt: string;
+    observedBy: { type: 'human'; userId: string };
+    engineId: string;
+    containerIds: string[];
+  };
   resources?: Array<{
     kind: string;
     id: string;

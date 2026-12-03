@@ -1762,6 +1762,12 @@ const hostedRestartObserver =
               return podManager.isHostedRestartIdle(id);
             },
             observeHostedInventory,
+            (id) => {
+              // Version 1 supplies physical evidence to the DB-bound gate.
+              // Version 2 keeps its independent validation-settlement guard.
+              podRepo.assertFailureCloseoutSettled(id);
+              return podManager.isHostedRestartIdle(id);
+            },
           ),
         )
         .catch(() => {

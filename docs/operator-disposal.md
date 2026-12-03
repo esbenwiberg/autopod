@@ -1,4 +1,24 @@
-# Operator Kill and Delete
+# Operator Abandon run, Kill and Delete
+
+`ap abandon` accepts up to 16 distinct full pod IDs. Its default is a read-only
+preview of each target's generation, receipt and applicable action.
+
+```sh
+ap abandon exact-full-pod-id another-exact-pod-id
+ap abandon exact-full-pod-id another-exact-pod-id --apply
+ap abandon exact-azure-pod-id --apply --preview-token <token> --acknowledge-data-loss
+```
+
+Apply submits a stop for an unfenced Docker run and can record execution
+closure for an existing Docker or Azure receipt. Observation uses fresh
+provider evidence and preserves pending file cleanup. An unfenced Azure run requires a fresh preview and
+explicit confirmation for that single pod. Review the selected sandbox IDs
+before accepting permanent loss of sandbox-only files and reports.
+
+Each target reports verified closure, pending, or refusal independently. Apply
+exits nonzero if any target remains unverified. A pending submission includes
+its request key for receipt lookup. Read the receipt before resubmitting after
+a lost reply. Deployment makes its own fresh safety decision.
 
 An authenticated operator can request disposal for an **exact existing pod ID**.
 Docker Kill requests execution stop and retains files. Delete requests permanent discard
@@ -55,7 +75,17 @@ cleanup pending. Autopod requires a fresh `SandboxNotFound` per ID and a complet
 without any remaining matching sandbox. Missing or unsettled allocation evidence stays pending.
 `sandbox_deleted` confirms the selected Azure sandbox scope only. Legacy Azure receipts
 can still record read-only `executionClosure` after independently verified absence.
+For unverified Azure validation, this requires a matching immutable original
+dispatch in the selected pod and generation, no active admission or competing
+execution custody, exact provider absence, and consistent complete group inventory.
+The receipt records physical closure while cleanup remains pending. The
+original validation result, publication state and retained source custody remain
+in place.
 The hosted restart gate uses its own read-only qualification.
+`dockerExecutionClosure` records verified stopped or absent execution for a
+fenced Docker run with complete exact history in one Engine. Abandon uses
+`POST /pods/:podId/operator-disposal/:key/observe-execution` to reconcile
+closure. File cleanup and publication retain their original states.
 `stopped` means independent physical observation confirmed the
 recorded owned execution stopped; files remain. `discarded` means exact supported
 execution/network/worktree targets were independently observed absent. PRs, branches,

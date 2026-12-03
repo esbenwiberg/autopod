@@ -289,7 +289,7 @@ run_real_gate >"$tmp/real-gate-out" 2>&1 || { cat "$tmp/real-gate-out" >&2; exit
 grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
 [ "$(sha256sum "$fixture_db" "$fixture_db-wal")" = "$fixture_digest" ]
 
-for item in 'running:local Docker inventory contains non-exited work' 'current-missing:current container missing' \
+for item in 'running:local Docker inventory contains non-exited work' 'current-missing:Docker exact absence is unverified' \
   'stale-live:does not confirm exited execution' 'stale-missing:Docker GET failed' \
   'truncated-inventory:inventory count conflicts' 'duplicate-inventory:invalid or duplicate ID' \
   'inspect-error:Docker GET failed' 'inspect-conflict:does not confirm exited execution' \
@@ -318,8 +318,11 @@ DEPLOY_TEST_FINAL_DRAIN_CHANGED=1 refused_gate 'deployment drain changed or disa
 review_page='[]'
 start_gate_fixture fresh
 fixture_digest="$(sha256sum "$fixture_db" "$fixture_db-wal")"
-refused_gate 'final gate refused before the release switch' --restart-inventory-shadow
+reset_fixture
+run_real_gate --restart-inventory-shadow >"$tmp/real-gate-out" 2>&1 ||
+  { cat "$tmp/real-gate-out" >&2; exit 1; }
 grep -qF 'Fresh restart comparison: clear' "$tmp/real-gate-out"
+grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
 for state in idle foreign fresh-absent; do
   printf '%s\n' "$state" >"$fixture_state"
   : >"$fixture_state.gets"
@@ -652,7 +655,8 @@ for mode in wrong dirty missing unavailable; do
 done
 # A known pre-swap refusal can release the drain without opening a failed release.
 reset_fixture
-if DEPLOY_TEST_PODS_JSON='[{"id":"running-pod","status":"running"}]' run_deploy --verify-release >"$tmp/release-blocked-out" 2>&1; then exit 1; fi
+if DEPLOY_TEST_PODS_JSON='[{"id":"running-pod","status":"running"}]' \
+  DEPLOY_TEST_DB_ACTIVE=1 run_deploy --verify-release >"$tmp/release-blocked-out" 2>&1; then exit 1; fi
 [ ! -e "$tmp/restarted" ]
 echo 'Hosted deployment release verification tests passed.'
 
@@ -772,4 +776,25 @@ for mode in fresh-azure-modern fresh-azure-selection; do
 done
 start_gate_fixture azure-modern
 review_page='[{"id":"inventory-held","status":"review_required"}]'
-refused_gate 'modern Azure Kill restart qualification unsupported'
+refused_gate 'does not bind the current exact human subject'
+
+review_page='[{"id":"inventory-held","status":"running"}]'
+for mode in ordinary-stale azure-stale azure-pointerless azure-modern-proven azure-validation-closure; do
+  start_gate_fixture "$mode"
+  fixture_digest="$(sha256sum "$fixture_db" "$fixture_db-wal")"
+  if [ "$mode" != ordinary-stale ]; then
+    printf 'azure-all-absent\n' >"$fixture_state"
+  fi
+  reset_fixture
+  run_real_gate >"$tmp/real-gate-out" 2>&1 || { cat "$tmp/real-gate-out" >&2; exit 1; }
+  grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
+  [ "$(sha256sum "$fixture_db" "$fixture_db-wal")" = "$fixture_digest" ]
+  if [ "$mode" = ordinary-stale ]; then
+    DEPLOY_TEST_FINAL_DOCKER=running refused_gate 'local Docker inventory contains non-exited work'
+  else
+    [ "$(grep -cFx '2099-01-01T00:00:00.000Z 10000000-0000-0000-0000-000000000001' "$fixture_state.gets")" -eq 2 ]
+    DEPLOY_TEST_FINAL_DOCKER=azure-contradictory refused_gate 'extra, foreign or conflicting Azure sandbox'
+    printf 'azure-all-absent\n' >"$fixture_state"
+    DEPLOY_TEST_FINAL_DOCKER=azure-running refused_gate 'exact Azure execution is running'
+  fi
+done

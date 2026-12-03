@@ -4,9 +4,11 @@ import path from 'node:path';
 import type Dockerode from 'dockerode';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRetainedCleanupDocker } from '../containers/retained-cleanup-docker.js';
+import type { ContainerManager } from '../interfaces/container-manager.js';
 import { openTestDiskDatabase } from '../test-utils/disk-database.js';
 import { createTestDb, insertTestProfile } from '../test-utils/mock-helpers.js';
 import { fixtureGit } from '../test-utils/retained-cleanup-fixture.js';
+import { sandboxValidationAbandonmentFixture } from '../test-utils/sandbox-recovery-helpers.js';
 import { createRetainedCleanupHost } from '../worktrees/retained-cleanup-host.js';
 import { createOperatorDisposal } from './operator-disposal.js';
 import { assertNoAzureDisposalResource } from './operator-disposal-repository.js';
@@ -64,7 +66,14 @@ async function fixture(podId = 'ordinary-fixture') {
     Name: '/autopod-' + podId,
     Config: { Env: ['POD_ID=' + podId] },
     HostConfig: { NetworkMode: name, RestartPolicy: { Name: 'no' } },
-    State: { Running: true, Paused: false, Restarting: false, Status: 'running' },
+    State: {
+      Running: true,
+      Paused: false,
+      Restarting: false,
+      Status: 'running',
+      Pid: 42,
+      Dead: false,
+    },
     Mounts: [
       { Type: 'bind', Source: worktree, Destination: '/mnt/worktree' },
       { Type: 'bind', Source: bare, Destination: bare },
@@ -93,10 +102,11 @@ async function fixture(podId = 'ordinary-fixture') {
     throw Object.assign(new Error('fixture absent'), { statusCode: 404 });
   };
   const docker = createRetainedCleanupDocker({
-    info: async () => ({ ID: 'fixture-engine' }),
+    info: async () => ({ ID: 'fixture-engine', Containers: Number(present) + predecessors.size }),
     listContainers: async () =>
       [...(present ? [guest] : []), ...predecessors.values()].map((g) => ({
         ...g,
+        State: g.State.Status,
         Names: [g.Name],
       })),
     listNetworks: async () => (network ? [bridge] : []),
@@ -108,6 +118,7 @@ async function fixture(podId = 'ordinary-fixture') {
         const selected = cid === id ? guest : predecessors.get(cid)!;
         selected.State.Running = false;
         selected.State.Status = 'exited';
+        selected.State.Pid = 0;
       },
       remove: async () => {
         removes++;
@@ -130,6 +141,7 @@ async function fixture(podId = 'ordinary-fixture') {
     createOperatorDisposal({
       pods: repo,
       docker,
+      isDockerIdle: () => true,
       host: createRetainedCleanupHost(async () => [{ point: '/', root: '/', device: 'fixture' }]),
     });
   const request = (intent: 'kill' | 'delete' = 'kill', key = intent) => ({
@@ -508,6 +520,69 @@ describe('exact operator disposal', () => {
   describe('Azure execution closure', () => {
     const sandboxId = '98569aa8-8588-4254-8cc4-fd91bed3bcc8';
     const scope = JSON.stringify(['endpoint', 'subscription', 'group', 'sandbox-group']);
+    it('records fenced physical validation closure without changing the original result or custody', async () => {
+      const f = sandboxValidationAbandonmentFixture();
+      closes.push(() => {
+        f.db.close();
+      });
+      const before = f.pod();
+      const validationRows = f.db.prepare('SELECT * FROM validation_dispatch_results').all();
+      f.db
+        .prepare(
+          'INSERT INTO sandbox_compute_cost(resource_key,sandbox_id,pod_id,evidence) VALUES(?,?,?,?)',
+        )
+        .run(
+          JSON.stringify([f.cm.executionResourceScope, f.sandboxId]),
+          f.sandboxId,
+          before.id,
+          '{}',
+        );
+      const proof = vi.fn<NonNullable<ContainerManager['observeSandboxDisposalSet']>>(async () => ({
+        exact: [{ id: f.sandboxId, state: 'running' }],
+        inventory: [],
+      }));
+      const service = createOperatorDisposal({
+        pods: f.podRepo,
+        sandbox: () => ({
+          executionResourceScope: f.cm.executionResourceScope,
+          observeSandboxDisposalSet: proof,
+          observeSandboxDisposalAbsence: vi.fn(),
+          listSandboxDisposalInventory: vi.fn(),
+        }),
+        isSandboxIdle: () => true,
+      });
+      const request = {
+        requestKey: 'validation-abandon',
+        expectedGeneration: before.lifecycleGeneration,
+        intent: 'kill' as const,
+      };
+      service.submit(before.id, request, f.actor);
+      const observe = () => service.observe(before.id, request.requestKey, f.actor);
+      expect((await observe()).executionClosure).toBeUndefined();
+      proof.mockResolvedValueOnce({
+        exact: [{ id: f.sandboxId, state: 'absent' }],
+        inventory: [{ id: f.sandboxId, owner: before.id, managedBy: 'autopod', state: 'Stopped' }],
+      });
+      expect((await observe()).executionClosure).toBeUndefined();
+      proof.mockResolvedValue({
+        exact: [{ id: f.sandboxId, state: 'absent' }],
+        inventory: [],
+      });
+      const receipt = await observe();
+      expect(receipt).toMatchObject({
+        state: 'cleanup_pending',
+        executionClosure: { proof: 'azure-sandboxes-absent', sandboxIds: [f.sandboxId] },
+      });
+      expect(await observe()).toEqual(receipt);
+      expect(proof).toHaveBeenCalledTimes(3);
+      expect(f.pod()).toEqual({ ...before, operatorDisposal: receipt });
+      expect(f.db.prepare('SELECT * FROM validation_dispatch_results').all()).toEqual(
+        validationRows,
+      );
+      expect(() => f.validations.assertTaskSettled(before.id)).toThrow('termination is unverified');
+      expect(f.cm.kill).not.toHaveBeenCalled();
+      expect(f.cm.start).not.toHaveBeenCalled();
+    });
     async function azureFixture(hasContainer = false, recordedScope = scope) {
       const f = await fixture();
       f.db
@@ -806,6 +881,43 @@ describe('exact operator disposal', () => {
     expect(f.removes()).toBe(0);
     expect(f.db.prepare('SELECT 1 FROM source_publication_receipts').get()).toBeUndefined();
     expect(r.diagnostics.join(' ')).toMatch(/publication/);
+    const [closed, concurrent] = await Promise.all([
+      s.observeExecution(f.podId, 'delete', actor),
+      f.service().observeExecution(f.podId, 'delete', actor),
+    ]);
+    expect(closed).toMatchObject({
+      state: 'cleanup_pending',
+      dockerExecutionClosure: {
+        proof: 'docker-containers-stopped',
+        engineId: 'fixture-engine',
+        containerIds: [f.guest.Id, 'c'.repeat(64)],
+        observedBy: actor,
+      },
+    });
+    expect(await s.observeExecution(f.podId, 'delete', actor)).toEqual(closed);
+    expect(concurrent).toEqual(closed);
+    expect(
+      f.db
+        .prepare(
+          "SELECT count(*) AS count FROM operator_disposal_events WHERE kind='docker-execution-closed'",
+        )
+        .get(),
+    ).toEqual({ count: 1 });
+    expect(f.stops()).toBe(2);
+    expect(f.removes()).toBe(0);
+    expect(await readFile(path.join(f.worktree, 'README'), 'utf8')).toBe('unpublished fixture');
+  });
+  it('observes a pending Docker stop without sending another stop', async () => {
+    const f = await fixture();
+    f.loseStop();
+    const s = f.service();
+    s.submit(f.podId, f.request(), actor);
+    await s.observe(f.podId, 'kill');
+    const pending = await s.observeExecution(f.podId, 'kill', actor);
+    expect(pending.dockerExecutionClosure).toBeUndefined();
+    expect(pending.diagnostics.at(-1)).toContain('Docker exact stop');
+    expect(f.stops()).toBe(1);
+    expect(f.removes()).toBe(0);
   });
   it('never replays an uncertain Kill stop when explicitly upgrading to Delete', async () => {
     const f = await fixture();
@@ -885,6 +997,12 @@ describe('exact operator disposal', () => {
     s.submit(f.podId, f.request('delete'), actor);
     expect((await s.observe(f.podId, 'delete')).state).toBe('cleanup_pending');
     expect((await f.service().observe(f.podId, 'delete')).state).toBe('cleanup_pending');
+    expect(f.removes()).toBe(2);
+    const observed = await f.service().observeExecution(f.podId, 'delete', actor);
+    expect(observed).toMatchObject({
+      state: 'cleanup_pending',
+      dockerExecutionClosure: { containerIds: [f.guest.Id], engineId: 'fixture-engine' },
+    });
     expect(f.removes()).toBe(2);
     f.confirmNetworkAbsent();
     const r = await f.service().observe(f.podId, 'delete');
