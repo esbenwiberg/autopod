@@ -28,6 +28,7 @@ import type {
   ContainerSpawnConfig,
   ContainerStartOptions,
   DirectoryExtractionOptions,
+  DockerWorkerExitEvidence,
   ExecOptions,
   ExecResult,
   FileWriteOptions,
@@ -1511,6 +1512,13 @@ export class DockerContainerManager implements ContainerManager {
       if (!exec.id) throw new Error('Docker did not return a recoverable exec identity');
       options.onProcessCreated({ backend: 'docker', containerId, execId: exec.id, pidPath });
     }
+    const ownsObservation = options?.isDockerWorkerObservationCurrent;
+    let intentionallyStopped = false;
+    let observedUnexpectedExit = false;
+    const isObservationCurrent = () => !intentionallyStopped && ownsObservation?.() === true;
+    const baseline = ownsObservation
+      ? await this.sampleWorkerMemory(containerId, container, isObservationCurrent)
+      : undefined;
     const attachStdin = options?.stdin === true;
     options?.assertCurrent?.();
     const muxStream = await boundedDockerCall(exec.start({ hijack: true, stdin: attachStdin }), {
@@ -1590,6 +1598,11 @@ export class DockerContainerManager implements ContainerManager {
               containerId: containerIdForLog,
             });
             if (inspection.Running === false && isObservedExitCode(inspection.ExitCode)) {
+              observedUnexpectedExit =
+                Boolean(exec.id) &&
+                inspection.ExitCode !== 0 &&
+                inspection.ID === exec.id &&
+                inspection.ContainerID === containerId;
               resolve(inspection.ExitCode);
               return;
             }
@@ -1619,6 +1632,7 @@ export class DockerContainerManager implements ContainerManager {
     // in-flight termination instead of racing on the PID file.
     let killing: Promise<void> | undefined;
     const kill = (): Promise<void> => {
+      intentionallyStopped = true;
       killing ??= terminate().finally(() => {
         killing = undefined;
       });
@@ -1650,13 +1664,132 @@ export class DockerContainerManager implements ContainerManager {
 
     this.logger.info({ containerId, command: safeCommand }, 'Streaming exec started');
 
+    let observation: Promise<DockerWorkerExitEvidence | undefined> | undefined;
+    const observeUnexpectedExit = async () => {
+      if (!baseline || !observedUnexpectedExit || intentionallyStopped) return;
+      observation ??= this.sampleWorkerMemory(
+        containerId,
+        container,
+        isObservationCurrent,
+        baseline.incarnation,
+      )
+        .then((sample) => {
+          if (
+            !sample ||
+            sample.cgroup !== baseline.cgroup ||
+            sample.oomKills < baseline.oomKills ||
+            !isObservationCurrent()
+          )
+            return;
+          return {
+            oomKillDelta: sample.oomKills - baseline.oomKills,
+            allocatedMemoryBytes: sample.allocatedMemoryBytes,
+            lifetimePeakBytes: sample.lifetimePeakBytes,
+          };
+        })
+        .catch(() => undefined);
+      const evidence = await observation;
+      return isObservationCurrent() ? evidence : undefined;
+    };
     return {
       stdout: stdoutStream,
       stderr: stderrStream,
       ...(attachStdin && { stdin: muxStream as unknown as Writable }),
       exitCode,
       kill,
+      ...(ownsObservation && { observeUnexpectedExit }),
     };
+  }
+
+  private async sampleWorkerMemory(
+    containerId: string,
+    container: Dockerode.Container,
+    isCurrent: () => boolean,
+    expectedIncarnation?: string,
+  ): Promise<WorkerMemorySample | undefined> {
+    if (!isDockerNativeId(containerId)) return;
+    const deadline = AbortSignal.timeout(DOCKER_WORKER_MEMORY_TIMEOUT_MS);
+    const assertCurrent = () => {
+      deadline.throwIfAborted();
+      if (!isCurrent()) throw new Error('Worker memory observation superseded');
+      if (this.managedDatabase) {
+        assertDeliveryCleanupResourceAvailable(this.managedDatabase, containerId, 'local');
+        assertCheckpointResourceNotRetained(this.managedDatabase, containerId);
+      }
+    };
+    const inspectRunning = async () => {
+      assertCurrent();
+      const info = await container.inspect();
+      assertCurrent();
+      const state = info.State;
+      const hostConfig: Dockerode.HostConfig & { CgroupnsMode?: string } = info.HostConfig;
+      if (
+        info.Id !== containerId ||
+        state.Running !== true ||
+        state.Paused ||
+        state.Restarting ||
+        !(state.Pid > 0) ||
+        !state.StartedAt ||
+        hostConfig?.CgroupnsMode === 'host'
+      )
+        return;
+      return `${state.Pid}:${state.StartedAt}`;
+    };
+    const sample = async () => {
+      const incarnation = await inspectRunning();
+      if (
+        !incarnation ||
+        (expectedIncarnation !== undefined && incarnation !== expectedIncarnation)
+      )
+        return;
+      assertCurrent();
+      const probe = await container.exec({
+        Cmd: ['/bin/sh', '-c', DOCKER_WORKER_MEMORY_PROBE],
+        AttachStdout: true,
+        AttachStderr: true,
+      });
+      if (!probe.id) return;
+      assertCurrent();
+      const stream = await probe.start({ hijack: true, stdin: false });
+      let stdout: string;
+      try {
+        assertCurrent();
+        ({ stdout } = await collectDemuxedOutput(
+          stream,
+          this.docker,
+          DOCKER_WORKER_MEMORY_TIMEOUT_MS,
+          256,
+        ));
+      } finally {
+        stream.destroy();
+      }
+      // The attach stream may end before Docker publishes the exec exit.
+      // Keep the entire poll within the same probe deadline.
+      while (true) {
+        assertCurrent();
+        const exit = await probe.inspect();
+        if (exit.ID !== probe.id || exit.ContainerID !== containerId) return;
+        if (exit.Running === false && exit.ExitCode === 0) break;
+        if (exit.Running !== true) return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      if ((await inspectRunning()) !== incarnation) return;
+      const match = /^(\d+:\d+) (\d{1,20}) (max|-|\d{1,20}) (-|\d{1,20})\n$/.exec(stdout);
+      if (!match?.[1]) return;
+      const oomKills = parseMemorySampleNumber(match[2]);
+      if (oomKills === undefined) return;
+      return {
+        incarnation,
+        cgroup: match[1],
+        oomKills,
+        allocatedMemoryBytes: parseMemorySampleNumber(match[3]),
+        lifetimePeakBytes: parseMemorySampleNumber(match[4]),
+      };
+    };
+    return new Promise((resolve) => {
+      deadline.addEventListener('abort', () => resolve(undefined), { once: true });
+      void sample().then(resolve, () => resolve(undefined));
+    });
   }
 
   async terminateRecordedExec(identity: NativeGoalProcessIdentity): Promise<number> {
@@ -1843,6 +1976,41 @@ interface DemuxWriterContext {
 
 /** Ceiling for the in-container tree termination (two 2 s signal rounds plus /proc scans). */
 export const STREAMING_TERMINATION_TIMEOUT_MS = 15_000;
+
+const DOCKER_WORKER_MEMORY_TIMEOUT_MS = 750;
+
+interface WorkerMemorySample {
+  incarnation: string;
+  cgroup: string;
+  oomKills: number;
+  allocatedMemoryBytes?: number;
+  lifetimePeakBytes?: number;
+}
+
+// Support cgroup v2 with the container cgroup mounted at the namespace root.
+// Verify both PID 1 and this exec are direct members before reading local counts.
+const DOCKER_WORKER_MEMORY_PROBE = [
+  'exec 2>/dev/null',
+  'PATH=/usr/bin:/bin',
+  'cg=/sys/fs/cgroup',
+  '[ "$(stat -f -c %t "$cg")" = 63677270 ] || exit 1',
+  'grep -Fxq "0::/" "/proc/$$/cgroup" || exit 1',
+  'members=$(head -c 65536 "$cg/cgroup.procs") || exit 1',
+  'printf "%s\\n" "$members" | grep -Fxq 1 || exit 1',
+  'printf "%s\\n" "$members" | grep -Fxq "$$" || exit 1',
+  'identity=$(stat -Lc "%d:%i" "$cg") || exit 1',
+  'kills=$(awk \'$1 == "oom_kill" { print $2 }\' "$cg/memory.events.local") || exit 1',
+  'IFS= read -r limit < "$cg/memory.max" || limit=-',
+  'IFS= read -r peak < "$cg/memory.peak" || peak=-',
+  'printf "%s %s %s %s\\n" "$identity" "$kills" "$limit" "$peak"',
+].join('\n');
+
+function parseMemorySampleNumber(value: string | undefined): number | undefined {
+  if (!value || !/^\d+$/.test(value)) return;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
 /** Bounded re-inspection while Docker has not yet recorded a closed exec's exit. */
 const EXEC_EXIT_INSPECT_RETRIES = 10;
 const EXEC_EXIT_INSPECT_INTERVAL_MS = 250;

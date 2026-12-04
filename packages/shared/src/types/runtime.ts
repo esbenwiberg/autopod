@@ -205,6 +205,8 @@ export interface AgentErrorEvent {
   /** A trusted adapter detected an accounting gap; does not imply an execution-exit failure. */
   usageIncomplete?: true;
   codexFinalProofRefusal?: CodexFinalProofRefusal;
+  /** Bounded Docker worker diagnostic for status and activity, independent of provider outcome. */
+  workerExitDiagnostic?: string;
   /**
    * Trusted runtime adapter evidence, set only after verified process exit, that the
    * agent's turn ended unfinished (stopped mid-turn or while waiting on background

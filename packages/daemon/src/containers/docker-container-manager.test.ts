@@ -1603,6 +1603,164 @@ describe('DockerContainerManager', () => {
   // ─── execStreaming() ────────────────────────────────────
 
   describe('execStreaming()', () => {
+    function memoryProbeFixture(exitCode: number, before = '29:115 4 1048576 500000\n') {
+      const id = 'a'.repeat(64);
+      const state = { Running: true, Pid: 20, StartedAt: 'start-1', OOMKilled: true };
+      container.inspect.mockImplementation(async () => ({ Id: id, State: { ...state } }));
+      const makeProbe = (output: string, probeId: string) => ({
+        id: probeId,
+        start: vi.fn(async () => createMockMuxStream(output)),
+        inspect: vi.fn().mockResolvedValue({
+          ID: probeId,
+          ContainerID: id,
+          Running: false,
+          ExitCode: 0,
+        }),
+      });
+      const baseline = makeProbe(before, 'baseline');
+      const after = makeProbe('29:115 5 1048576 900000\n', 'after');
+      const mux = new PassThrough();
+      const worker = {
+        id: 'worker',
+        start: vi.fn(async () => mux),
+        inspect: vi.fn().mockResolvedValue({
+          ID: 'worker',
+          ContainerID: id,
+          Running: false,
+          ExitCode: exitCode,
+        }),
+      };
+      const isCurrent = vi.fn(() => true);
+      container.exec.mockImplementation(async ({ Cmd }: { Cmd: string[] }) => {
+        if (Cmd[0] === 'setsid') return worker;
+        return worker.start.mock.calls.length ? after : baseline;
+      });
+      return {
+        id,
+        state,
+        baseline,
+        after,
+        worker,
+        isCurrent,
+        launch: () =>
+          manager.execStreaming(id, ['codex'], {
+            isDockerWorkerObservationCurrent: isCurrent,
+          }),
+        finish: () => {
+          mux.resume();
+          mux.end();
+        },
+      };
+    }
+
+    it('observes a new local OOM kill at wrapper exit 9 after explicit opt-in', async () => {
+      const f = memoryProbeFixture(9);
+      const result = await f.launch();
+      expect(f.baseline.start).toHaveBeenCalledOnce();
+      expect(f.after.start).not.toHaveBeenCalled();
+      expect(await result.observeUnexpectedExit?.()).toBeUndefined();
+      f.finish();
+      await expect(result.exitCode).resolves.toBe(9);
+      expect(f.after.start).not.toHaveBeenCalled();
+      expect(await result.observeUnexpectedExit?.()).toEqual({
+        oomKillDelta: 1,
+        allocatedMemoryBytes: 1048576,
+        lifetimePeakBytes: 900000,
+      });
+      expect(container.exec.mock.calls[1]?.[0]).toMatchObject({
+        Cmd: ['/bin/sh', '-c', expect.stringContaining('memory.events.local')],
+        AttachStdout: true,
+        AttachStderr: true,
+      });
+    });
+
+    it('reports zero delta independently of an exit 137 and stale OOMKilled flag', async () => {
+      const f = memoryProbeFixture(137, '29:115 5 max -\n');
+      const result = await f.launch();
+      f.finish();
+      await expect(result.exitCode).resolves.toBe(137);
+      expect(await result.observeUnexpectedExit?.()).toMatchObject({ oomKillDelta: 0 });
+    });
+
+    it.each([
+      'unsupported',
+      'reset',
+      'cgroup changed',
+      'timeout',
+    ] as const)('keeps OOM evidence unavailable when the sample is %s', async (kind) => {
+      const f = memoryProbeFixture(137, kind === 'unsupported' ? '' : undefined);
+      if (kind === 'reset')
+        f.after.start.mockImplementation(async () => createMockMuxStream('29:115 0 max -\n'));
+      if (kind === 'cgroup changed')
+        f.after.start.mockImplementation(async () => createMockMuxStream('29:116 8 max -\n'));
+      const result = await f.launch();
+      let releaseProbe: (() => void) | undefined;
+      if (kind === 'timeout')
+        container.exec.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              releaseProbe = () => resolve(f.after);
+            }),
+        );
+      f.finish();
+      await expect(result.exitCode).resolves.toBe(137);
+      expect(await result.observeUnexpectedExit?.()).toBeUndefined();
+      if (kind === 'timeout') {
+        expect(releaseProbe).toEqual(expect.any(Function));
+        releaseProbe?.();
+        await Promise.resolve();
+        expect(f.after.start).not.toHaveBeenCalled();
+      }
+    });
+
+    it.each([
+      'superseded',
+      'restarted',
+      'stopped',
+      'wrong exec',
+      'success',
+      'kill',
+    ] as const)('skips post-exit probing for %s', async (kind) => {
+      const f = memoryProbeFixture(kind === 'success' ? 0 : 9);
+      if (kind === 'wrong exec')
+        f.worker.inspect.mockResolvedValue({
+          ID: 'different-exec',
+          ContainerID: f.id,
+          Running: false,
+          ExitCode: 9,
+        });
+      const result = await f.launch();
+      if (kind === 'kill') {
+        vi.spyOn(manager, 'execInContainer').mockResolvedValue({
+          stdout: '',
+          stderr: '',
+          exitCode: 0,
+        });
+        await result.kill();
+      } else {
+        f.finish();
+      }
+      await result.exitCode;
+      if (kind === 'superseded') f.isCurrent.mockReturnValue(false);
+      if (kind === 'restarted') f.state.StartedAt = 'start-2';
+      if (kind === 'stopped') f.state.Running = false;
+      expect(await result.observeUnexpectedExit?.()).toBeUndefined();
+      expect(f.after.start).not.toHaveBeenCalled();
+    });
+
+    it('checks run ownership again between probe creation and start', async () => {
+      const f = memoryProbeFixture(9);
+      const result = await f.launch();
+      f.finish();
+      await result.exitCode;
+      container.exec.mockImplementationOnce(async () => {
+        f.isCurrent.mockReturnValue(false);
+        return f.after;
+      });
+      expect(await result.observeUnexpectedExit?.()).toBeUndefined();
+      expect(f.after.start).not.toHaveBeenCalled();
+    });
+
     // 'still-running' polls the production exit-observation window (about 2.5 s) in real time.
     it.each(['inspection-failed', 'still-running', 'missing-code'] as const)(
       'does not fabricate an observed streaming exit when %s',

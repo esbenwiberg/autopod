@@ -139,6 +139,14 @@ export interface ExecOptions {
   onProcessStarted?: (identity: NativeGoalProcessIdentity) => void;
   /** Ordinary Sandbox Codex: verify the bound owner before and after independent child-exit proof. */
   assertObservedProcessOwner?: (identity: NativeGoalProcessIdentity) => void;
+  /** Opt in to best-effort local Docker memory observations while this invocation owns the resource. */
+  isDockerWorkerObservationCurrent?: () => boolean;
+}
+
+export interface DockerWorkerExitEvidence {
+  oomKillDelta: number;
+  allocatedMemoryBytes?: number;
+  lifetimePeakBytes?: number;
 }
 
 export interface StreamingExecResult {
@@ -147,6 +155,8 @@ export interface StreamingExecResult {
   stdin?: Writable;
   /** Resolves only for an observed process exit; missing/transport evidence rejects. */
   exitCode: Promise<number>;
+  /** Sample only after the runtime rules out completion and intentional stop. */
+  observeUnexpectedExit?: () => Promise<DockerWorkerExitEvidence | undefined>;
   /** Resolves only after verified termination; closing a transport is insufficient. */
   kill(): Promise<void>;
 }

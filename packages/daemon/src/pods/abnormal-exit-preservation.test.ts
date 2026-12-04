@@ -1,15 +1,18 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { WORKSPACE_PRESERVATION_FAILED } from '@autopod/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { RuntimeEvent } from '../interfaces/index.js';
+import type { Runtime, RuntimeEvent } from '../interfaces/index.js';
+import { CodexRuntime } from '../runtimes/codex-runtime.js';
 import {
   completeEvent,
   createMockRuntime,
   createTestContext,
   statusEvent,
 } from '../test-utils/mock-helpers.js';
+import { createEventRepository } from './event-repository.js';
 import { createPodManager } from './pod-manager.js';
 
 /**
@@ -36,10 +39,26 @@ const fatal = (
  * A pod whose container sync-back copies the container-only edits (a modified
  * tracked file and a new untracked file) into a real host worktree directory.
  */
-function setup(events: () => AsyncGenerator<RuntimeEvent>, syncFails = false) {
+function setup(events: Runtime['spawn'], syncFails = false, codex = false) {
   const worktree = fs.mkdtempSync(path.join(os.tmpdir(), 'abnormal-exit-'));
   cleanups.push(worktree);
   fs.writeFileSync(path.join(worktree, 'phase1.ts'), 'committed phase 1\n');
+  const workerTree = codex ? fs.mkdtempSync(path.join(os.tmpdir(), 'exited-worker-')) : null;
+  if (workerTree) {
+    cleanups.push(workerTree);
+    const git = (...args: string[]) =>
+      execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@localhost', ...args], {
+        cwd: workerTree,
+        stdio: 'pipe',
+      });
+    git('init', '--initial-branch=main');
+    fs.copyFileSync(path.join(worktree, 'phase1.ts'), path.join(workerTree, 'phase1.ts'));
+    git('add', 'phase1.ts');
+    git('commit', '-m', 'Baseline');
+    git('checkout', '--detach', 'HEAD');
+    fs.writeFileSync(path.join(workerTree, 'phase1.ts'), 'phase 1 + uncommitted edit\n');
+    fs.writeFileSync(path.join(workerTree, 'phase2-snapshot.ts'), 'untracked phase 2\n');
+  }
   const ctx = createTestContext({
     runtime: createMockRuntime({ spawn: vi.fn(events) }),
   });
@@ -55,8 +74,15 @@ function setup(events: () => AsyncGenerator<RuntimeEvent>, syncFails = false) {
       if (command[2]?.includes('.autopod-sync-')) {
         syncCalls.push(containerId);
         if (syncFails) return { stdout: '', stderr: 'disk full', exitCode: 1 };
-        fs.writeFileSync(path.join(worktree, 'phase1.ts'), 'phase 1 + uncommitted edit\n');
-        fs.writeFileSync(path.join(worktree, 'phase2-snapshot.ts'), 'untracked phase 2\n');
+        if (workerTree) {
+          const script = command[2]
+            .replaceAll('/mnt/worktree', worktree)
+            .replaceAll('/workspace', workerTree);
+          execFileSync('sh', ['-c', script], { stdio: 'pipe', timeout: 5_000 });
+        } else {
+          fs.writeFileSync(path.join(worktree, 'phase1.ts'), 'phase 1 + uncommitted edit\n');
+          fs.writeFileSync(path.join(worktree, 'phase2-snapshot.ts'), 'untracked phase 2\n');
+        }
         return { stdout: '', stderr: '', exitCode: 0 };
       }
       if (!defaultExec) return { stdout: '', stderr: '', exitCode: 0 };
@@ -69,10 +95,14 @@ function setup(events: () => AsyncGenerator<RuntimeEvent>, syncFails = false) {
     );
   const manager = createPodManager(ctx.deps);
   const pod = manager.createSession(
-    { profileName: 'test-profile', task: 'Implement phase 2' },
+    {
+      profileName: 'test-profile',
+      task: 'Implement phase 2',
+      ...(codex && { runtime: 'codex', model: 'gpt-5.4' }),
+    },
     'operator',
   );
-  return { ctx, manager, pod, worktree, syncCalls };
+  return { ctx, manager, pod, worktree, workerTree, syncCalls };
 }
 
 function expectPreservedTree(worktree: string): void {
@@ -85,6 +115,83 @@ function expectPreservedTree(worktree: string): void {
 }
 
 describe('workspace preservation on abnormal worker exit (#670)', () => {
+  it.each([
+    'delta',
+    'zero delta',
+    'diagnostic error',
+  ] as const)('retains failed Codex source and no retry authority after %s', async (diagnostic) => {
+    const observedOOM = diagnostic === 'delta';
+    const exitCode = observedOOM ? 9 : 137;
+    const observeUnexpectedExit = vi.fn(async () => {
+      if (diagnostic === 'diagnostic error') throw new Error('probe failed: raw backend detail');
+      return {
+        oomKillDelta: observedOOM ? 1 : 0,
+        allocatedMemoryBytes: 1048576,
+        lifetimePeakBytes: 900000,
+      };
+    });
+    let runtime: CodexRuntime;
+    const f = setup(
+      async function* (config) {
+        yield statusEvent('Writing phase 2');
+        yield* runtime.spawn(config);
+      },
+      false,
+      true,
+    );
+    runtime = new CodexRuntime(f.ctx.deps.logger, f.ctx.containerManager, f.ctx.podRepo);
+    vi.mocked(f.ctx.containerManager.execStreaming).mockImplementation(
+      async (_id, _command, options) => {
+        expect(options?.isDockerWorkerObservationCurrent?.()).toBe(true);
+        return {
+          stdout: Readable.from([]),
+          stderr: Readable.from([]),
+          exitCode: Promise.resolve(exitCode),
+          observeUnexpectedExit,
+          kill: vi.fn(),
+        };
+      },
+    );
+
+    const initialQueue = [...f.ctx.enqueuedSessions];
+    await f.manager.processPod(f.pod.id);
+    const failed = f.ctx.podRepo.getOrThrow(f.pod.id);
+    expect(observeUnexpectedExit).toHaveBeenCalledOnce();
+    expect(failed.status).toBe('failed');
+    expect(failed.failureReason).toContain(`Codex process exited with code ${exitCode}`);
+    expect(failed.failureReason).toContain('Worker exit cause unconfirmed');
+    if (observedOOM) {
+      expect(failed.failureReason).toContain('OOM kill observed in the worker container');
+      expect(failed.failureReason).toContain(
+        'Observed cgroup memory allocation limit 1048576 bytes',
+      );
+      expect(failed.failureReason).toContain('Observed cgroup lifetime memory peak 900000 bytes');
+    } else {
+      expect(failed.failureReason).not.toContain('OOM kill observed');
+      expect(failed.failureReason).not.toContain('raw backend detail');
+    }
+    expect(
+      createEventRepository(f.ctx.db).getForSession(f.pod.id, { type: 'pod.agent_activity' }),
+    ).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          payload: expect.objectContaining({
+            event: expect.objectContaining({ type: 'status', message: failed.failureReason }),
+          }),
+        }),
+      ]),
+    );
+    expectPreservedTree(f.worktree);
+    expect(f.workerTree).not.toBeNull();
+    if (f.workerTree) expectPreservedTree(f.workerTree);
+    expect(f.syncCalls).toEqual(['container-123']);
+    expect(failed.finalization?.sourcePreservedAt).toEqual(expect.any(String));
+    expect(failed.containerId).toBe('container-123');
+    expect(f.ctx.containerManager.kill).not.toHaveBeenCalled();
+    expect(f.ctx.containerManager.execStreaming).toHaveBeenCalledOnce();
+    expect(f.ctx.enqueuedSessions).toEqual(initialQueue);
+  });
+
   it.each([
     ['unknown runtime error', () => fatal('unknown')],
     ['non-definitive quota failure', () => fatal('quota_exhausted', "You've hit your limit")],
@@ -253,3 +360,5 @@ describe('workspace preservation on abnormal worker exit (#670)', () => {
     expect(f.ctx.podRepo.getOrThrow(f.pod.id).containerId).toBe('container-123');
   });
 });
+
+import { execFileSync } from 'node:child_process';

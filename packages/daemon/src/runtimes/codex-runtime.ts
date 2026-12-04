@@ -53,6 +53,7 @@ import {
   type CodexUsageConflictEvent,
   createCodexUsageAccumulator,
 } from './codex-stream-parser.js';
+import { dockerWorkerObservationScope } from './docker-worker-observation-scope.js';
 import { runtimeConfigInstallCommand } from './runtime-config-capability.js';
 import {
   awaitExitCodeBounded,
@@ -364,7 +365,16 @@ export class CodexRuntime implements Runtime {
       const handle = await this.containerManager.execStreaming(
         config.containerId,
         ['sh', shimPath, 'codex', ...args],
-        { cwd: config.workDir, env: config.env, ...invocation?.options },
+        {
+          cwd: config.workDir,
+          env: config.env,
+          ...invocation?.options,
+          ...this.dockerWorkerObservationOptions(
+            config.podId,
+            config.containerId,
+            config.executionTarget,
+          ),
+        },
       );
 
       this.handles.set(config.podId, handle);
@@ -505,6 +515,7 @@ export class CodexRuntime implements Runtime {
           cwd: '/workspace',
           ...(env ? { env } : {}),
           ...invocation?.options,
+          ...this.dockerWorkerObservationOptions(podId, containerId, pod.executionTarget),
         },
       );
 
@@ -541,6 +552,16 @@ export class CodexRuntime implements Runtime {
       return;
     }
     yield* this.recoverInterruptedTurn(podId, containerId, pod, env);
+  }
+
+  private dockerWorkerObservationOptions(
+    podId: string,
+    containerId: string,
+    target: ExecutionTarget,
+  ): Pick<ExecOptions, 'isDockerWorkerObservationCurrent'> | undefined {
+    const owner = dockerWorkerObservationScope.getStore();
+    if (target === 'local' && owner?.podId === podId && owner.containerId === containerId)
+      return { isDockerWorkerObservationCurrent: owner.isCurrent };
   }
 
   private assertNoSandboxExec(podId: string) {
@@ -885,6 +906,7 @@ export class CodexRuntime implements Runtime {
         !(exitError?.type === 'error' && exitError.executionTermination === 'unverified') &&
         !sawNonRecoverableFatal &&
         !intentionallyTerminated &&
+        !this.intentionalTerminations.has(handle) &&
         !outputState.sawComplete
       );
     } finally {
@@ -1566,11 +1588,45 @@ export class CodexRuntime implements Runtime {
         exitResult.code === 127
           ? 'Codex CLI not found in container image (exit 127)'
           : `Codex process exited with code ${exitResult.code}`;
+      let workerExitDiagnostic: string | undefined;
+      const owner = dockerWorkerObservationScope.getStore();
+      const ownsObservation = () =>
+        !outputState.sawComplete &&
+        !this.intentionalTerminations.has(handle) &&
+        this.handles.get(podId) === handle &&
+        owner?.podId === podId &&
+        owner.isCurrent();
+      if (handle.observeUnexpectedExit && ownsObservation()) {
+        const observation = await settlePromiseWithin(
+          Promise.resolve().then(() => handle.observeUnexpectedExit?.()),
+          1_000,
+        );
+        if (this.intentionalTerminations.has(handle)) return null;
+        if (ownsObservation()) {
+          const evidence = observation.status === 'fulfilled' ? observation.value : undefined;
+          const details = [];
+          if (evidence && evidence.oomKillDelta > 0)
+            details.push(
+              `OOM kill observed in the worker container (local cgroup oom_kill increased by ${evidence.oomKillDelta})`,
+            );
+          details.push('Worker exit cause unconfirmed');
+          if (evidence?.allocatedMemoryBytes !== undefined)
+            details.push(
+              `Observed cgroup memory allocation limit ${evidence.allocatedMemoryBytes} bytes`,
+            );
+          if (evidence?.lifetimePeakBytes !== undefined)
+            details.push(
+              `Observed cgroup lifetime memory peak ${evidence.lifetimePeakBytes} bytes`,
+            );
+          workerExitDiagnostic = details.join('. ');
+        }
+      }
       return {
         type: 'error',
         timestamp: new Date().toISOString(),
         message,
         fatal: true,
+        ...(workerExitDiagnostic && { workerExitDiagnostic }),
       };
     }
 
