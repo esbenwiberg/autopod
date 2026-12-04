@@ -50,9 +50,12 @@ describe('resource public preview controls', () => {
   }) => {
     vi.useFakeTimers();
     const f = createResourceFixture();
-    f.profiles.update('test-profile', { hasWebUi: true, startCommand });
+    f.db
+      .prepare("UPDATE profiles SET has_web_ui=1, start_command=? WHERE name='test-profile'")
+      .run(startCommand);
     f.podRepo.update('prepare', { previewUrl: 'http://127.0.0.1:12345' });
     vi.mocked(f.cm.getStatus).mockResolvedValue(status);
+    const info = vi.spyOn(f.deps.logger, 'info');
 
     await expect(f.controls.startPreview('prepare')).rejects.toMatchObject({
       code: 'PREVIEW_NOT_CONFIGURED',
@@ -63,6 +66,7 @@ describe('resource public preview controls', () => {
     expect(f.cm.start).not.toHaveBeenCalled();
     expect(f.cm.execInContainer).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
+    expect(info).not.toHaveBeenCalledWith(expect.anything(), 'Preview started');
   });
   it('reuses a live supervisor idempotently and schedules only its auto-stop', async () => {
     vi.useFakeTimers();
