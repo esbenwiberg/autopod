@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PrManager, PrMergeStatus } from '../interfaces/pr-manager.js';
 import {
+  createFailingValidationResult,
   createPassingValidationResult,
   createTestContext,
   mockBranchPublication,
@@ -17,6 +18,7 @@ import {
   assertPublicationMutationAllowed,
   assertSourceResourceReleasable,
 } from './source-custody-guards.js';
+import { createValidationRepository } from './validation-repository.js';
 
 const cleanup: Array<() => void> = [];
 const directories: string[] = [];
@@ -26,8 +28,9 @@ afterEach(async () => {
     await rm(directory, { recursive: true, force: true });
 });
 
-function fixture(prProvider: 'github' | 'ado' = 'github') {
+function fixture(prProvider: 'github' | 'ado' = 'github', recordChecks = false) {
   const ctx = createTestContext();
+  if (recordChecks) ctx.deps.validationRepo = createValidationRepository(ctx.db);
   ctx.db
     .prepare('UPDATE profiles SET pr_provider = ? WHERE name = ?')
     .run(prProvider, 'test-profile');
@@ -136,10 +139,16 @@ describe('composed delivery incidents', () => {
   });
 
   it.each([
-    false,
-    true,
-  ])('binds publication to actual Git source and refuses hidden drift (drift: %s)', async (drift) => {
-    const f = fixture();
+    ['clean', null],
+    ['untracked artifact', 'Workspace is dirty after checks'],
+    ['changed commit', 'Workspace source no longer matches'],
+    ['Git unavailable', 'Git source observation is unavailable after checks'],
+    ['hidden dirty file', 'Git source observation is unavailable after checks'],
+  ] as const)('hands passing checks for %s Git source to delivery', async (mode, detail) => {
+    const f = fixture('github', true);
+    const activity: string[] = [];
+    f.ctx.eventBus.subscribeToSession(f.pod.id, (event) => activity.push(JSON.stringify(event)));
+    let sourceProbeUnavailable = false;
     const root = await mkdtemp(path.join(os.tmpdir(), 'delivery-source-'));
     directories.push(root);
     const run = promisify(execFile);
@@ -169,6 +178,7 @@ describe('composed delivery incidents', () => {
     vi.mocked(f.ctx.containerManager.execInContainer).mockImplementation(
       async (id, args, options) => {
         if (!args[2]?.includes('autopod-validation-source-v1')) return exec(id, args, options);
+        if (sourceProbeUnavailable) throw new Error('private simulated Git transport failure');
         try {
           return { ...(await git(args.slice(args.indexOf('/usr/bin/git') + 3))), exitCode: 0 };
         } catch {
@@ -176,13 +186,14 @@ describe('composed delivery incidents', () => {
         }
       },
     );
-    vi.mocked(f.ctx.worktreeManager.inspectSource!).mockImplementation(async (_root, branch) => {
+    const { inspectSource, inspectSourceAdoption } = f.ctx.worktreeManager;
+    if (!inspectSource || !inspectSourceAdoption) throw new Error('Missing Git source inspector');
+    const inspect: NonNullable<typeof inspectSource> = async (_root, branch) => {
       const source = await inspectAdoptionGit(git, branch);
       return { branch, commitSha: source.head, treeSha: source.tree, worktreeClean: true };
-    });
-    const inspect = vi.mocked(f.ctx.worktreeManager.inspectSource!).getMockImplementation();
-    if (!inspect) throw new Error('Missing real Git source inspector');
-    vi.mocked(f.ctx.worktreeManager.inspectSourceAdoption!).mockImplementation(inspect);
+    };
+    vi.mocked(inspectSource).mockImplementation(inspect);
+    vi.mocked(inspectSourceAdoption).mockImplementation(inspect);
     vi.mocked(f.ctx.worktreeManager.pushBranch).mockImplementation(
       async (_root, branch, options) => {
         const source = await inspectAdoptionGit(git, branch);
@@ -200,29 +211,160 @@ describe('composed delivery incidents', () => {
         return receipt;
       },
     );
-    if (drift) {
-      const validate = vi.mocked(f.ctx.validationEngine.validate).getMockImplementation();
-      if (!validate) throw new Error('Missing validation mock');
-      vi.mocked(f.ctx.validationEngine.validate).mockImplementationOnce(async (...args) => {
-        const result = await validate(...args);
+    const artifact = 'private-untracked-fixture.pyc';
+    const validate = vi.mocked(f.ctx.validationEngine.validate).getMockImplementation();
+    if (!validate) throw new Error('Missing validation mock');
+    vi.mocked(f.ctx.validationEngine.validate).mockImplementationOnce(async (...args) => {
+      const result = await validate(...args);
+      result.test = { status: 'pass', duration: 200, stdout: 'Fixture tests passed' };
+      result.factValidation = {
+        status: 'pass',
+        results: [
+          {
+            factId: 'fixture-fact',
+            proves: ['fixture requirement'],
+            artifactPath: 'fixture-report',
+            command: 'fixture-proof',
+            passed: true,
+            status: 'pass',
+            exitCode: 0,
+            reasoning: 'Fixture required fact passed',
+          },
+        ],
+      };
+      result.taskReview = {
+        status: 'pass',
+        reasoning: 'Fixture review passed',
+        issues: [],
+        model: 'fixture',
+        screenshots: [],
+        diff: '',
+      };
+      if (mode === 'untracked artifact')
+        await writeFile(path.join(root, artifact), 'untracked bytes');
+      if (mode === 'changed commit') await git(['commit', '--allow-empty', '-m', 'after review']);
+      if (mode === 'Git unavailable') sourceProbeUnavailable = true;
+      if (mode === 'hidden dirty file') {
         await git(['update-index', '--assume-unchanged', 'checked.txt']);
         await writeFile(path.join(root, 'checked.txt'), 'unreviewed source\n');
-        return result;
-      });
-    }
+      }
+      return result;
+    });
     await f.process();
-    expect((await git(['rev-parse', 'HEAD'])).stdout.trim()).toBe(head);
+    const currentHead = (await git(['rev-parse', 'HEAD'])).stdout.trim();
+    if (mode === 'changed commit') expect(currentHead).not.toBe(head);
+    else expect(currentHead).toBe(head);
     expect(f.ctx.worktreeManager.mergeBranch).not.toHaveBeenCalled();
-    if (drift) {
+    expect(f.current().lastValidationResult).toMatchObject({
+      overall: 'pass',
+      smoke: { build: { status: 'pass' } },
+      test: { status: 'pass' },
+      factValidation: { status: 'pass', results: [{ factId: 'fixture-fact', passed: true }] },
+      taskReview: { status: 'pass' },
+    });
+    expect(f.ctx.deps.validationRepo?.getLatest(f.pod.id)?.result).toEqual(
+      f.current().lastValidationResult,
+    );
+    expect(
+      f.ctx.db
+        .prepare("SELECT outcome FROM task_retry_attempts WHERE pod_id=? AND stage='validation'")
+        .all(f.pod.id),
+    ).toEqual([{ outcome: 'pass' }]);
+    if (detail) {
+      const row = f.current();
+      expect(row.status).toBe('review_required');
+      expect(row.failureReason).toContain(`Checks passed; delivery blocked. ${detail}`);
+      expect(row.readinessReview?.summary).toBe(row.failureReason);
+      expect(activity.join('\n')).toContain(`Checks passed; delivery blocked. ${detail}`);
+      for (const privateText of [
+        artifact,
+        'private simulated Git transport failure',
+        'Validation failed before checks could complete',
+      ]) {
+        expect(row.failureReason).not.toContain(privateText);
+        // Existing Git events may name paths; the bounded handoff itself must not.
+        expect(
+          activity.find((entry) => entry.includes('Checks passed; delivery blocked.')),
+        ).not.toContain(privateText);
+      }
+      expect(count(f, 'validation_source_results')).toBe(0);
+      expect(count(f, 'source_publication_intents')).toBe(0);
       expect(count(f, 'source_publication_receipts')).toBe(0);
+      expect(f.ctx.worktreeManager.pushBranch).not.toHaveBeenCalled();
+      expect(f.ctx.worktreeManager.pushArtifactBranch).not.toHaveBeenCalled();
       expect(f.provider.createPr).not.toHaveBeenCalled();
-      expect(f.current().lastValidationResult?.overall).toBe('pass');
+      expect(f.ctx.containerManager.stop).not.toHaveBeenCalled();
+      expect(f.ctx.runtime.resume).not.toHaveBeenCalled();
+      if (mode === 'untracked artifact')
+        expect((await git(['status', '--porcelain'])).stdout).toContain(artifact);
     } else {
       expect(f.current().status).toBe('validated');
+      expect(f.ctx.worktreeManager.pushArtifactBranch).toHaveBeenCalledOnce();
+      expect(f.provider.createPr).toHaveBeenCalledOnce();
       expect(
         f.ctx.podRepo.sourcePublications?.latestConfirmedForMerge?.(f.current()),
       ).toMatchObject({ commitSha: head, treeSha: tree });
     }
+  });
+
+  it.each([
+    'dirty source',
+    'build failure',
+    'infrastructure failure',
+  ] as const)('revalidation routes %s without publication', async (mode) => {
+    const f = fixture('github', true);
+    f.ctx.podRepo.update(f.pod.id, {
+      status: 'failed',
+      worktreePath: '/tmp/owned-worktree',
+      containerId: 'original-container',
+    });
+    const exec = vi.mocked(f.ctx.containerManager.execInContainer).getMockImplementation();
+    if (!exec) throw new Error('Missing container mock');
+    let checksFinished = false;
+    vi.mocked(f.ctx.containerManager.execInContainer).mockImplementation(
+      async (id, args, options) => {
+        if (
+          checksFinished &&
+          args.includes('AUTOPOD_SOURCE_PROBE=autopod-validation-source-v1') &&
+          args.includes('--porcelain=v1')
+        )
+          return { stdout: '?? private-untracked-fixture.pyc\0', stderr: '', exitCode: 0 };
+        return exec(id, args, options);
+      },
+    );
+    vi.mocked(f.ctx.validationEngine.validate).mockImplementationOnce(
+      async ({ podId, attempt }) => {
+        checksFinished = true;
+        if (mode === 'build failure') return createFailingValidationResult(podId, attempt);
+        if (mode === 'infrastructure failure') throw new Error('Fixture engine interruption');
+        return createPassingValidationResult(podId, attempt);
+      },
+    );
+    const completed = await f.manager.revalidateSession(f.pod.id, { force: true });
+    const row = f.current();
+    const overall = mode === 'dirty source' ? 'pass' : 'fail';
+    expect(completed.result).toBe(overall);
+    expect(row.lastValidationResult?.overall).toBe(overall);
+    expect(f.ctx.deps.validationRepo?.getLatest(f.pod.id)?.result).toEqual(
+      row.lastValidationResult,
+    );
+    if (mode === 'dirty source') {
+      expect(row.status).toBe('review_required');
+      expect(row.failureReason).toContain('Checks passed; delivery blocked. Workspace is dirty');
+      expect(row.failureReason).not.toContain('private-untracked-fixture.pyc');
+      expect(f.ctx.containerManager.stop).not.toHaveBeenCalled();
+    } else {
+      expect(row.failureReason).not.toContain('Checks passed; delivery blocked.');
+      if (mode === 'infrastructure failure')
+        expect(row.lastValidationResult?.infrastructureFailure?.code).toBe(
+          'VALIDATION_ENGINE_TERMINATION_UNVERIFIED',
+        );
+    }
+    expect(count(f, 'source_publication_intents')).toBe(0);
+    expect(f.ctx.worktreeManager.pushBranch).not.toHaveBeenCalled();
+    expect(f.ctx.worktreeManager.pushArtifactBranch).not.toHaveBeenCalled();
+    expect(f.provider.createPr).not.toHaveBeenCalled();
+    expect(f.ctx.runtime.resume).not.toHaveBeenCalled();
   });
   it('records normal initial publication and completes ordinary delivery', async () => {
     const f = fixture();

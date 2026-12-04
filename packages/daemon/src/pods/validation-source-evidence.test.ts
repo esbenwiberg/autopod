@@ -83,6 +83,7 @@ describe('sandbox validation source observation', () => {
     await expect(inspectValidationSource(cm, pod)).resolves.toEqual({
       source: null,
       refusal: 'source_policy',
+      sourceState: 'dirty',
     });
   });
 
@@ -97,6 +98,7 @@ describe('sandbox validation source observation', () => {
     await expect(inspectValidationSource(cm, pod)).resolves.toEqual({
       source: null,
       refusal: 'source_policy',
+      sourceState: 'changed',
     });
     expect((await git('symbolic-ref', 'HEAD')).stdout.trim()).toBe('refs/heads/different');
     expect((await git('rev-parse', 'HEAD')).stdout).toBe(head);
@@ -134,6 +136,7 @@ describe('sandbox validation source observation', () => {
     await expect(inspectValidationSource(cm, pod)).resolves.toEqual({
       source: null,
       refusal: 'source_policy',
+      sourceState: 'dirty',
     });
     await expect(observeValidationSource(cm, pod)).resolves.toBeNull();
     await git('checkout', '--detach', '--force');

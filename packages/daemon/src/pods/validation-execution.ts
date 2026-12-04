@@ -41,9 +41,10 @@ import { requiresValidationSettlement } from './validation-recovery-policy.js';
 import { captureDockerValidationResourceScope } from './validation-resource-scope.js';
 import {
   type CheckedSource,
+  changedValidationSource,
   inspectValidationSource,
-  observeValidationSource,
   type ValidationSourceObservation,
+  validationSourceObservationBlock,
   validationSourceRefusals,
 } from './validation-source-evidence.js';
 
@@ -168,6 +169,7 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
     callbacks: Parameters<ValidationEngine['validate']>[3],
     logMessage: string,
     ownership: ReturnType<typeof captureValidationOwnership>,
+    onSourceCertificationBlocked?: (detail: string) => void,
   ): Promise<ValidationResult>;
 } {
   const {
@@ -193,6 +195,7 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
     callbacks: Parameters<ValidationEngine['validate']>[3],
     logMessage: string,
     ownership: ReturnType<typeof captureValidationOwnership>,
+    onSourceCertificationBlocked?: (detail: string) => void,
   ): Promise<ValidationResult> {
     const { podId, attempt } = validationConfig;
     const originalTestTimeout = validationConfig.testTimeout;
@@ -503,6 +506,7 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
         let engineStarted = false;
         let engineSettled = false;
         let sourceAdmission: string | undefined;
+        let sourceCertificationBlock: string | undefined;
         try {
           const assertPreparationCurrent = await deps.prepareValidationRepository?.(
             validationConfig,
@@ -749,18 +753,31 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
         if (sourceAdmission && !result.infrastructureFailure && ownership.isCurrent()) {
           try {
             const afterPod = ownership.assertCurrent();
-            const afterSource = await observeValidationSource(cm, afterPod);
-            if (afterSource && ownership.isCurrent())
-              podRepo.validationSources?.finish(
-                sourceAdmission,
-                ownership.assertCurrent(),
-                resolveEffectiveBoundProfile(afterPod),
-                afterSource,
-                result,
-              );
-          } catch (error) {
+            const after = await inspectValidationSource(cm, afterPod);
+            if (ownership.isCurrent()) {
+              const before = validationConfig.reviewSource;
+              if (!after.source) sourceCertificationBlock = validationSourceObservationBlock(after);
+              else if (
+                before &&
+                (before.head !== after.source.head || before.tree !== after.source.tree)
+              )
+                sourceCertificationBlock = changedValidationSource;
+              else if (
+                !podRepo.validationSources?.finish(
+                  sourceAdmission,
+                  ownership.assertCurrent(),
+                  resolveEffectiveBoundProfile(afterPod),
+                  after.source,
+                  result,
+                )
+              )
+                sourceCertificationBlock =
+                  'The passing result was not bound to the exact checked source.';
+            }
+          } catch {
+            sourceCertificationBlock = 'Exact-source certification could not be recorded.';
             logger.warn(
-              { err: error, podId },
+              { podId },
               'Validation source certification unavailable; original engine result retained without publication authority',
             );
           }
@@ -823,6 +840,12 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
           deps.publishValidationResult(podId, attempt, result, { intermediate: true });
         // Settle the exact historical admission before discarding a superseded result.
         ownership.assertCurrent();
+        if (
+          result.overall === 'pass' &&
+          !validationController.signal.aborted &&
+          sourceCertificationBlock
+        )
+          onSourceCertificationBlocked?.(sourceCertificationBlock);
         return result;
       } catch (err) {
         ownership.assertCurrent();

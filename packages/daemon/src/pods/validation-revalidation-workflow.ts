@@ -461,6 +461,7 @@ export function createValidationRevalidationWorkflow(
       };
 
       let result: Awaited<ReturnType<typeof validationEngine.validate>>;
+      let sourceCertificationBlock: string | undefined;
       const revalidateController = new AbortController();
       if (adopted) await adopted.verify();
       const baseOwnership = claimValidation(pod, revalidateController);
@@ -487,6 +488,9 @@ export function createValidationRevalidationWorkflow(
           buildPhaseEventCallbacks(podId, { config: validationConfig, profile }),
           'Revalidation engine threw unexpectedly',
           ownership,
+          (detail) => {
+            sourceCertificationBlock = detail;
+          },
         );
         if (options?.adoptedSource)
           podRepo.sourceAdoptions?.observeChecksResult(options.adoptedSource.operationId, result);
@@ -584,6 +588,7 @@ export function createValidationRevalidationWorkflow(
             newCommits,
             validationConfig,
             validationRecord,
+            sourceCertificationBlock,
             checksOnly: options?.checksOnly,
           }),
         );

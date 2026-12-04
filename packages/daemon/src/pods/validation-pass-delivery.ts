@@ -12,6 +12,7 @@ import {
 import { verifyApprovalRewriteSource } from './approval-source-rewrite.js';
 import { rewriteError, rewriteHash } from './approval-source-rewrite-repository.js';
 import { collectArtifactSnapshot } from './artifact-preservation.js';
+import { requiresCheckedDelivery } from './checked-delivery-policy.js';
 import { reportPrDescriptionFallback } from './pr-description-fallback.js';
 import {
   checkpointError,
@@ -19,11 +20,13 @@ import {
 } from './retained-checkpoint-repository.js';
 import { isTerminalState } from './state-machine.js';
 import { publishValidatedSource } from './validated-source-publication.js';
+import { retainChecksWithBlockedDelivery } from './validation-delivery-block.js';
 import { ValidationSupersededError } from './validation-ownership.js';
 import {
   assertValidationExecutionSettled,
   captureValidationDispatchGuard,
 } from './validation-recovery-policy.js';
+import { ValidationSourceError, validationSourceError } from './validation-source-evidence.js';
 import type {
   ValidationPassCaptured,
   ValidationPassContext,
@@ -64,6 +67,7 @@ export function createValidationPassDelivery(captured: ValidationPassCaptured) {
       attempt,
       validationConfig,
       validationRecord,
+      sourceCertificationBlock,
     }: ValidationPassContext,
   ): Promise<void> {
     assertValidationExecutionSettled({ ...s2, lastValidationResult: result });
@@ -114,28 +118,14 @@ export function createValidationPassDelivery(captured: ValidationPassCaptured) {
     let prUrl: string | null = s2.prUrl ?? null;
     const prManager = !deliveryHeld && prManagerFactory ? prManagerFactory(profile) : null;
     if (prManager && s2.worktreePath && s2.options.output === 'pr') {
-      // Publish screenshots to their own ref so the PR body can embed them
-      // without the reviewed branch carrying a file the agent never wrote.
-      // ADO pods skip this entirely — they upload PR attachments instead.
-      const screenshotPat = await resolveGitCredential(profile);
-      assertCurrent();
-      const screenshotBranch =
-        profile.prProvider === 'ado'
-          ? null
-          : await publishScreenshotArtifacts({
-              worktreeManager,
-              logger,
-              podId,
-              worktreePath: s2.worktreePath,
-              pat: screenshotPat,
-            });
-
       // Publish only the committed source actually checked. Dirty/changed source
       // cannot be auto-committed after review or admitted to the push ledger.
-      emitActivityStatus(podId, 'Branch validated — pushing…');
-      const pushPat = await resolveGitCredential(profile);
-      assertCurrent();
+      let pushPat: string | undefined;
       try {
+        if (sourceCertificationBlock) validationSourceError(sourceCertificationBlock);
+        emitActivityStatus(podId, 'Branch validated — pushing…');
+        pushPat = await resolveGitCredential(profile);
+        assertCurrent();
         await publishValidatedSource({
           pod: s2,
           podRepo,
@@ -146,7 +136,8 @@ export function createValidationPassDelivery(captured: ValidationPassCaptured) {
         });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        logger.warn({ err, podId }, 'Failed to push branch for PR');
+        if (!(err instanceof ValidationSourceError))
+          logger.warn({ err, podId }, 'Failed to push branch for PR');
         if (podRepo.sourcePublications?.pending?.(s2)) {
           const failureReason =
             'Source publication outcome is unconfirmed. Validated source and original resources are retained. Use human approval to observe the original publication before any PR creation or merge; no coding rerun or second push is authorized.';
@@ -175,10 +166,28 @@ export function createValidationPassDelivery(captured: ValidationPassCaptured) {
           }
           return;
         }
+        if (
+          err instanceof ValidationSourceError &&
+          retainChecksWithBlockedDelivery(captured, result, assertCurrent, err.detail)
+        )
+          return;
         emitActivityStatus(podId, `Branch push failed: ${message}`);
         throw err;
       }
 
+      assertCurrent();
+      // No auxiliary ref can publish ahead of the exact-source gate. ADO pods
+      // upload PR attachments later instead of publishing a screenshot ref.
+      const screenshotBranch =
+        profile.prProvider === 'ado'
+          ? null
+          : await publishScreenshotArtifacts({
+              worktreeManager,
+              logger,
+              podId,
+              worktreePath: s2.worktreePath,
+              pat: pushPat,
+            });
       assertCurrent();
       // Refresh presentation statistics after confirmed publication.
       try {
@@ -283,6 +292,12 @@ export function createValidationPassDelivery(captured: ValidationPassCaptured) {
       } else {
         emitActivityStatus(podId, `Carrying forward existing PR: ${prUrl}`);
       }
+    } else if (!deliveryHeld && requiresCheckedDelivery(s2) && sourceCertificationBlock) {
+      if (
+        retainChecksWithBlockedDelivery(captured, result, assertCurrent, sourceCertificationBlock)
+      )
+        return;
+      validationSourceError(sourceCertificationBlock);
     }
     assertCurrent();
     podRepo.update(podId, { lastCorrectionMessage: null });
