@@ -14,6 +14,7 @@ import { CodexSandboxStartRefusal } from '../containers/codex-sandbox-start-refu
 import { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
 import { atomicPodChange } from '../db/unit-of-work.js';
 import type { PodExecutionSettings } from '../interfaces/pod-execution-settings.js';
+import { observeDockerWorker } from '../runtimes/docker-worker-observation-scope.js';
 import { providerAccountUnavailableState } from '../runtimes/provider-error-classifier.js';
 import type {
   AgentConsumerCaptured,
@@ -428,7 +429,28 @@ export function createAgentEventConsumption(
       // arrived without changing status or reaching the automatic pause threshold.
       assertNoInfrastructureBlocker(podRepo, podId);
       assertCodingNotHeld(podRepo, podId);
-      for await (const event of events) {
+      const workerEvents =
+        !lifecycle?.nativeGoal &&
+        initialPod.runtime === 'codex' &&
+        initialPod.executionTarget === 'local' &&
+        initialPod.containerId
+          ? observeDockerWorker(events, {
+              podId,
+              containerId: initialPod.containerId,
+              isCurrent: () => {
+                try {
+                  return (
+                    ownsRun() &&
+                    !pauseIntents.has(podId) &&
+                    ['running', 'awaiting_input'].includes(podRepo.getOrThrow(podId).status)
+                  );
+                } catch {
+                  return false;
+                }
+              },
+            })
+          : events;
+      for await (const event of workerEvents) {
         workerEventObserved = true;
         const claudeUsage = event.type === 'claude_result_usage';
         if (!claudeUsage && event.type !== 'status' && event.type !== 'error')
@@ -925,7 +947,9 @@ export function createAgentEventConsumption(
             );
           if (canFail(pod.status) && !podRepo.hasInfrastructureBlocker?.(podId)) {
             const failureReason = sanitizeFailureReason(
-              event.message,
+              event.workerExitDiagnostic
+                ? `${event.message}. ${event.workerExitDiagnostic}`
+                : event.message,
               terminalClassification.category === 'auth'
                 ? PROVIDER_ACCOUNT_UNAVAILABLE
                 : 'Agent failed',
