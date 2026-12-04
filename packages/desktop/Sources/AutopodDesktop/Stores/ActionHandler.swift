@@ -1229,10 +1229,16 @@ public final class ActionHandler {
   }
 
   public func openLiveApp(_ podId: String) async {
+    let isSandbox = podStore.pods.first { $0.id == podId }?.executionTarget == "sandbox"
     do {
       let previewUrl = try await perform { try await api.startPreview(podId) }
+      if !isSandbox {
+        try await perform { try await api.waitForPreviewReachability(podId: podId) }
+      }
       guard let url = URL(string: previewUrl) else { return }
       NSWorkspace.shared.open(url)
+    } catch DaemonError.serverError(_, let message) where !isSandbox {
+      lastError = message
     } catch {
       lastError = error.localizedDescription
     }

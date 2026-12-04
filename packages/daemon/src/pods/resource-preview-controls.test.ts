@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createResourceFixture, result } from '../test-utils/resource-helpers.js';
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
@@ -25,6 +26,7 @@ describe('resource public preview controls', () => {
 
   it('rejects missing/removed containers before starting preview', async () => {
     const f = createResourceFixture();
+    f.profiles.update('test-profile', { startCommand: 'serve app' });
     f.podRepo.update('prepare', { containerId: null });
     await expect(f.controls.startPreview('prepare')).rejects.toMatchObject({
       code: 'INVALID_STATE',
@@ -38,6 +40,33 @@ describe('resource public preview controls', () => {
       code: 'INVALID_STATE',
     });
     expect(f.cm.start).not.toHaveBeenCalled();
+  });
+  it.each([
+    { status: 'running' as const, startCommand: null },
+    { status: 'stopped' as const, startCommand: '   ' },
+  ])('refuses an unconfigured Docker preview with a $status container', async ({
+    status,
+    startCommand,
+  }) => {
+    vi.useFakeTimers();
+    const f = createResourceFixture();
+    f.db
+      .prepare("UPDATE profiles SET has_web_ui=1, start_command=? WHERE name='test-profile'")
+      .run(startCommand);
+    f.podRepo.update('prepare', { previewUrl: 'http://127.0.0.1:12345' });
+    vi.mocked(f.cm.getStatus).mockResolvedValue(status);
+    const info = vi.spyOn(f.deps.logger, 'info');
+
+    await expect(f.controls.startPreview('prepare')).rejects.toMatchObject({
+      code: 'PREVIEW_NOT_CONFIGURED',
+      statusCode: 409,
+      message: expect.stringContaining('add a start command'),
+    });
+    expect(f.cm.getStatus).not.toHaveBeenCalled();
+    expect(f.cm.start).not.toHaveBeenCalled();
+    expect(f.cm.execInContainer).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(info).not.toHaveBeenCalledWith(expect.anything(), 'Preview started');
   });
   it('reuses a live supervisor idempotently and schedules only its auto-stop', async () => {
     vi.useFakeTimers();

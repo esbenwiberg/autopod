@@ -77,6 +77,31 @@ import AutopodUI
   #expect(try await api.startPreview("web") == "https://assigned.example.invalid")
 }
 
+@Test func dockerPreviewWaitsForReachabilityEvenWhenSupervisorIsRunning() async throws {
+  var probes = 0
+  try await DaemonAPI.waitForPreviewReachability(interval: .zero) { _ in
+    probes += 1
+    return PreviewStatus(
+      running: true, reachable: probes == 2, restartCount: 0, lastError: nil, previewUrl: nil
+    )
+  }
+  #expect(probes == 2)
+}
+
+@Test func dockerPreviewReportsSupervisorErrorAtDeadline() async {
+  do {
+    try await DaemonAPI.waitForPreviewReachability(timeout: .milliseconds(500)) { _ in
+      PreviewStatus(
+        running: false, reachable: false, restartCount: 1,
+        lastError: "Start command exited", previewUrl: nil
+      )
+    }
+    Issue.record("An unreachable preview must not be opened")
+  } catch {
+    #expect(error.localizedDescription == "Start command exited")
+  }
+}
+
 // MARK: - Response decoding tests
 
 @Test func partialPodOptionsDeriveResolvedDefaults() throws {

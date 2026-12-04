@@ -43,6 +43,14 @@ export function createResourcePreviewControls(captured: ResourcePreviewControlsC
     }
 
     if (pod.executionTarget === 'sandbox') return startSandboxPreview(pod, profile);
+    const startCommand = profile.startCommand;
+    if (!startCommand?.trim()) {
+      throw new AutopodError(
+        'App preview is not configured for this repository setup: add a start command.',
+        'PREVIEW_NOT_CONFIGURED',
+        409,
+      );
+    }
     const retainedContainerId = pod.containerId;
     if (!pod.previewUrl) {
       throw new AutopodError(`Pod ${podId} has no preview URL`, 'INVALID_STATE', 409);
@@ -64,48 +72,45 @@ export function createResourcePreviewControls(captured: ResourcePreviewControlsC
       // Container is running. Check if the supervisor is already alive — if so
       // return immediately without re-spawning (idempotent against a second
       // startPreview call while validation is running the supervisor).
-      if (profile.startCommand) {
-        const supervisorAlive = await (async () => {
-          try {
-            const pidResult = await cm.execInContainer(
-              retainedContainerId,
-              ['sh', '-c', 'cat /tmp/autopod-supervisor.pid 2>/dev/null'],
-              { assertCurrent },
-            );
-            assertCurrent();
-            const pid = pidResult.stdout.trim();
-            if (!pid) return false;
-            const liveness = await cm.execInContainer(
-              retainedContainerId,
-              ['sh', '-c', `kill -0 ${pid} 2>/dev/null && echo 1 || echo 0`],
-              { assertCurrent },
-            );
-            assertCurrent();
-            return liveness.stdout.trim() === '1';
-          } catch {
-            return false;
-          }
-        })();
-
-        assertCurrent();
-        if (supervisorAlive) {
-          const previewUrl = pod.previewUrl;
+      const supervisorAlive = await (async () => {
+        try {
+          const pidResult = await cm.execInContainer(
+            retainedContainerId,
+            ['sh', '-c', 'cat /tmp/autopod-supervisor.pid 2>/dev/null'],
+            { assertCurrent },
+          );
           assertCurrent();
-          schedulePreviewAutoStop(podId, pod.containerId, pod.executionTarget);
-          logger.info({ podId }, 'Supervisor already running — reusing existing preview');
-          return { previewUrl };
+          const pid = pidResult.stdout.trim();
+          if (!pid) return false;
+          const liveness = await cm.execInContainer(
+            retainedContainerId,
+            ['sh', '-c', `kill -0 ${pid} 2>/dev/null && echo 1 || echo 0`],
+            { assertCurrent },
+          );
+          assertCurrent();
+          return liveness.stdout.trim() === '1';
+        } catch {
+          return false;
         }
+      })();
 
+      assertCurrent();
+      if (supervisorAlive) {
+        const previewUrl = pod.previewUrl;
         assertCurrent();
-        // Supervisor is dead — (re)spawn it
-        cm.execInContainer(
-          pod.containerId,
-          ['sh', '-c', buildSupervisorCommand(profile.startCommand)],
-          { cwd: '/workspace', assertCurrent },
-        ).catch((err) => {
-          logger.warn({ err, podId }, 'Preview supervisor start errored');
-        });
+        schedulePreviewAutoStop(podId, pod.containerId, pod.executionTarget);
+        logger.info({ podId }, 'Supervisor already running — reusing existing preview');
+        return { previewUrl };
       }
+
+      assertCurrent();
+      // Supervisor is dead — (re)spawn it
+      cm.execInContainer(pod.containerId, ['sh', '-c', buildSupervisorCommand(startCommand)], {
+        cwd: '/workspace',
+        assertCurrent,
+      }).catch((err) => {
+        logger.warn({ err, podId }, 'Preview supervisor start errored');
+      });
 
       const previewUrl = pod.previewUrl;
       assertCurrent();
@@ -121,42 +126,39 @@ export function createResourcePreviewControls(captured: ResourcePreviewControlsC
     const previewUrl = pod.previewUrl;
 
     // Re-run the start command under the supervisor and wait for health check
-    if (profile.startCommand) {
+    assertCurrent();
+    cm.execInContainer(pod.containerId, ['sh', '-c', buildSupervisorCommand(startCommand)], {
+      cwd: '/workspace',
+      assertCurrent,
+    }).catch((err) => {
+      logger.warn(
+        { err, podId },
+        'Preview supervisor start command errored (may be expected for long-running processes)',
+      );
+    });
+
+    // Poll for health
+    const healthUrl = previewUrl + profile.healthPath;
+    const timeoutMs = (profile.healthTimeout ?? 30) * 1_000;
+    const pollIntervalMs = 2_000;
+    const start = Date.now();
+
+    while (Date.now() - start < timeoutMs) {
       assertCurrent();
-      cm.execInContainer(
-        pod.containerId,
-        ['sh', '-c', buildSupervisorCommand(profile.startCommand)],
-        { cwd: '/workspace', assertCurrent },
-      ).catch((err) => {
-        logger.warn(
-          { err, podId },
-          'Preview supervisor start command errored (may be expected for long-running processes)',
-        );
-      });
-
-      // Poll for health
-      const healthUrl = previewUrl + profile.healthPath;
-      const timeoutMs = (profile.healthTimeout ?? 30) * 1_000;
-      const pollIntervalMs = 2_000;
-      const start = Date.now();
-
-      while (Date.now() - start < timeoutMs) {
-        assertCurrent();
-        try {
-          const response = await fetch(healthUrl, {
-            signal: AbortSignal.timeout(5_000),
-          });
-          if (response.status === 200) {
-            logger.info({ podId, healthUrl }, 'Preview health check passed');
-            break;
-          }
-        } catch {
-          // Health check not ready yet
+      try {
+        const response = await fetch(healthUrl, {
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (response.status === 200) {
+          logger.info({ podId, healthUrl }, 'Preview health check passed');
+          break;
         }
-        const remaining = timeoutMs - (Date.now() - start);
-        if (remaining > 0) {
-          await new Promise<void>((r) => setTimeout(r, Math.min(pollIntervalMs, remaining)));
-        }
+      } catch {
+        // Health check not ready yet
+      }
+      const remaining = timeoutMs - (Date.now() - start);
+      if (remaining > 0) {
+        await new Promise<void>((r) => setTimeout(r, Math.min(pollIntervalMs, remaining)));
       }
     }
 

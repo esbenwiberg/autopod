@@ -912,6 +912,46 @@ public actor DaemonAPI {
     try await request("GET", "/pods/\(podId)/preview/status")
   }
 
+  public func waitForPreviewReachability(podId: String) async throws {
+    try await Self.waitForPreviewReachability { timeout in
+      try await self.request(
+        "GET", "/pods/\(podId)/preview/status", timeout: timeout,
+        cachePolicy: .reloadIgnoringLocalCacheData
+      )
+    }
+  }
+
+  static func waitForPreviewReachability(
+    timeout: Duration = .seconds(30),
+    interval: Duration = .seconds(1),
+    isolation: isolated (any Actor)? = #isolation,
+    status: (TimeInterval) async throws -> PreviewStatus
+  ) async throws {
+    let clock = ContinuousClock()
+    let deadline = clock.now + timeout
+    var lastError: String?
+    while clock.now < deadline {
+      try Task.checkCancellation()
+      let remaining = (deadline - clock.now).components
+      let requestTimeout = Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18
+      guard requestTimeout > 0 else { break }
+      let current: PreviewStatus
+      do {
+        current = try await status(requestTimeout)
+      } catch DaemonError.networkError(_) where clock.now >= deadline {
+        try Task.checkCancellation()
+        break
+      }
+      try Task.checkCancellation()
+      if current.reachable { return }
+      if let message = current.lastError, !message.isEmpty { lastError = message }
+      try await clock.sleep(until: min(deadline, clock.now + interval))
+    }
+    throw PreviewUnreachableError(
+      errorDescription: lastError ?? "The preview app is not responding. Check the start command."
+    )
+  }
+
   public func revalidateSession(_ id: String) async throws -> RevalidateResponse {
     try await request("POST", "/pods/\(id)/revalidate")
   }
@@ -2230,6 +2270,10 @@ public struct KickResponse: Codable, Sendable {
 
 struct PreviewResponse: Codable {
   let previewUrl: String
+}
+
+struct PreviewUnreachableError: LocalizedError {
+  let errorDescription: String?
 }
 
 public struct PreviewStatus: Decodable, Sendable {
