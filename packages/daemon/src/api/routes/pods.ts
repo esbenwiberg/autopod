@@ -2078,13 +2078,41 @@ export function podRoutes(
 
     const previewUrl = status.previewUrl;
     const targetUrl = targetUrlForRequest(previewUrl);
-    const upstream = await fetch(targetUrl, {
+    const signal = AbortSignal.timeout(30_000);
+    const options: RequestInit = {
       method: request.method,
       headers: proxyRequestHeaders(request.headers),
       body: proxyRequestBody(request.method, request.body),
       redirect: 'manual',
-      signal: AbortSignal.timeout(30_000),
-    });
+      signal,
+    };
+    let upstream: Response;
+    let body: Buffer;
+    try {
+      upstream = await fetch(targetUrl, options);
+      body = Buffer.from(await upstream.arrayBuffer());
+    } catch (err) {
+      const cause = err instanceof TypeError ? err.cause : undefined;
+      const code = cause && typeof cause === 'object' && 'code' in cause ? cause.code : undefined;
+      if (
+        !(signal.aborted && err === signal.reason) &&
+        code !== 'ECONNREFUSED' &&
+        code !== 'ECONNRESET' &&
+        code !== 'EPIPE' &&
+        code !== 'UND_ERR_SOCKET' &&
+        code !== 'ETIMEDOUT' &&
+        code !== 'UND_ERR_CONNECT_TIMEOUT' &&
+        code !== 'UND_ERR_HEADERS_TIMEOUT' &&
+        code !== 'UND_ERR_BODY_TIMEOUT'
+      ) {
+        throw err;
+      }
+      request.log.warn({ err, podId }, 'Preview upstream is unreachable');
+      return reply.status(502).send({
+        error: 'PREVIEW_UNREACHABLE',
+        message: 'The preview app is not responding. Start the preview or check the start command.',
+      });
+    }
 
     reply.status(upstream.status);
     const setCookies = [previewCookie(podId)];
@@ -2102,7 +2130,7 @@ export function podRoutes(
       reply.header(name, value);
     });
     reply.header('set-cookie', setCookies);
-    return reply.send(Buffer.from(await upstream.arrayBuffer()));
+    return reply.send(body);
   }
 
   async function proxyPreviewRequest(request: FastifyRequest, reply: FastifyReply) {

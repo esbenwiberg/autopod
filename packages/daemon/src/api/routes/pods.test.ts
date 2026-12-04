@@ -3358,6 +3358,25 @@ describe('GET /pods/:podId/preview/status', () => {
     db.close();
   });
 
+  it('returns a useful 409 when the Docker preview has no start command', async () => {
+    db.prepare("UPDATE profiles SET start_command=NULL WHERE name='test-profile'").run();
+    db.prepare(
+      "UPDATE pods SET container_id='c-1', preview_url='http://127.0.0.1:15000' WHERE id='pod-abc'",
+    ).run();
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/pods/pod-abc/preview',
+      headers: authHeaders,
+    });
+
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({
+      error: 'PREVIEW_NOT_CONFIGURED',
+      message: expect.stringContaining('add a start command'),
+    });
+  });
+
   it('returns running=true, reachable=true for a healthy supervised pod', async () => {
     mockPreviewStatus.mockResolvedValue({
       running: true,
@@ -3426,6 +3445,31 @@ describe('GET /pods/:podId/preview/status', () => {
     } finally {
       fetcher.mockRestore();
     }
+  });
+
+  it.each([
+    'ECONNREFUSED',
+    'ECONNRESET',
+    'UND_ERR_SOCKET',
+    'UND_ERR_CONNECT_TIMEOUT',
+  ])('returns a safe 502 when the Docker preview upstream fails with %s', async (code) => {
+    mockPreviewStatus.mockResolvedValue({
+      running: false,
+      reachable: false,
+      restartCount: 0,
+      lastError: null,
+      previewUrl: 'http://127.0.0.1:15000',
+    });
+    const cause = Object.assign(new Error('Connection to 127.0.0.1:15000 failed'), { code });
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('fetch failed', { cause })));
+
+    const res = await app.inject({ method: 'GET', url: '/pods/pod-abc/preview/proxy/' });
+
+    expect(res.statusCode).toBe(502);
+    expect(res.json()).toEqual({
+      error: 'PREVIEW_UNREACHABLE',
+      message: 'The preview app is not responding. Start the preview or check the start command.',
+    });
   });
 
   it('proxies browser preview requests to the internal preview URL without auth headers', async () => {
