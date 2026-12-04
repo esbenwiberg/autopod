@@ -1,10 +1,16 @@
-import type { Pod } from '@autopod/shared';
+import { AutopodError, type Pod } from '@autopod/shared';
 import type { PodExecutionSettings } from '../interfaces/pod-execution-settings.js';
 import type { WorktreeManager } from '../interfaces/worktree-manager.js';
 import { inspectCheckpointSource } from '../worktrees/checkpoint-source-identity.js';
 import { publishSource } from '../worktrees/durable-source-publication.js';
+import { RetainedSourceInspectionError } from '../worktrees/source-inspection-diagnostic.js';
 import type { PodRepository } from './pod-repository.js';
-import { validationSourceError } from './validation-source-evidence.js';
+import {
+  changedValidationSource,
+  dirtyValidationSource,
+  unavailableValidationSource,
+  validationSourceError,
+} from './validation-source-evidence.js';
 
 /** The sole push replaces the old commit-and-push helper. Checked bytes never change here. */
 export async function publishValidatedSource(input: {
@@ -29,15 +35,39 @@ export async function publishValidatedSource(input: {
     checkpoints: [],
   };
   if (pod.executionTarget === 'sandbox') {
-    publishable = await inspectCheckpointSource({
-      podId: pod.id,
-      worktreePath: pod.worktreePath ?? '',
-      branch: pod.branch,
-      head: checked.head,
-      tree: checked.tree,
-      worktreeManager,
-      assertCurrent,
-    });
+    if (!worktreeManager.inspectSourceAdoption) validationSourceError(unavailableValidationSource);
+    try {
+      publishable = await inspectCheckpointSource({
+        podId: pod.id,
+        worktreePath: pod.worktreePath ?? '',
+        branch: pod.branch,
+        head: checked.head,
+        tree: checked.tree,
+        worktreeManager,
+        assertCurrent,
+      });
+    } catch (error) {
+      assertCurrent();
+      // Classify only the local, read-only source gate. Publication or ownership
+      // errors must still follow their own recovery paths.
+      if (error instanceof RetainedSourceInspectionError) {
+        switch (error.diagnostic.code) {
+          case 'dirty_worktree':
+            return validationSourceError(dirtyValidationSource);
+          case 'wrong_branch':
+          case 'head_changed':
+          case 'tree_changed':
+            return validationSourceError(changedValidationSource);
+          default:
+            return validationSourceError(unavailableValidationSource);
+        }
+      }
+      if (error instanceof AutopodError && error.code === 'CHECKPOINT_SOURCE_CHANGED')
+        validationSourceError(changedValidationSource);
+      if (error instanceof AutopodError && error.code === 'SOURCE_ADOPTION_BLOCKED')
+        validationSourceError('The retained checkpoint did not satisfy Git source policy.');
+      throw error;
+    }
   }
   const boundLedger = {
     ...ledger,
@@ -62,13 +92,13 @@ export async function publishValidatedSource(input: {
     (source) => {
       assertCurrent();
       podRepo.validationSources?.checked(pod, profile);
+      if (!source.worktreeClean) validationSourceError(dirtyValidationSource);
       if (
         source.commitSha !== publishable.head ||
         source.treeSha !== publishable.tree ||
-        source.branch !== pod.branch ||
-        !source.worktreeClean
+        source.branch !== pod.branch
       )
-        validationSourceError('Source changed after checks; publication was not admitted.');
+        validationSourceError(changedValidationSource);
     },
   );
   assertCurrent();

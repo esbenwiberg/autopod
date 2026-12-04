@@ -4,6 +4,7 @@ import { seedCheckedValidationSource } from '../test-utils/validation-source-hel
 import { findingId } from '../validation/finding-fingerprint.js';
 import { applyOverrides } from '../validation/override-applicator.js';
 import { GitCredentialError } from '../worktrees/local-worktree-manager.js';
+import { inspectionError } from '../worktrees/source-inspection-diagnostic.js';
 import { createValidationPassDelivery } from './validation-pass-delivery.js';
 
 describe('validation successful delivery lifetime', () => {
@@ -195,6 +196,47 @@ describe('validation successful delivery lifetime', () => {
     }
     expect(f.cm.stop).not.toHaveBeenCalled();
     expect(f.calls.approveSession).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['dirty checkpoint', 'Workspace is dirty after checks'],
+    ['changed checkpoint', 'Workspace source no longer matches'],
+    ['Git unavailable', 'Git source observation is unavailable after checks'],
+  ] as const)('retains a pass if the sandbox host has %s', async (mode, detail) => {
+    const f = createDeliveryFixture();
+    f.validating();
+    const containerId = f.pod().containerId;
+    f.podRepo.update('prepare', { containerId: null });
+    f.podRepo.update('prepare', { executionTarget: 'sandbox', autoApprove: true });
+    f.podRepo.update('prepare', { containerId });
+    const context = f.passContext();
+    const inspect = f.worktreeManager.inspectSourceAdoption;
+    if (!inspect) throw new Error('Missing checkpoint inspector');
+    if (mode === 'changed checkpoint')
+      vi.mocked(inspect).mockResolvedValueOnce({
+        branch: context.s2.branch,
+        commitSha: 'a'.repeat(40),
+        treeSha: 'd'.repeat(40),
+        worktreeClean: true,
+      });
+    else
+      vi.mocked(inspect).mockRejectedValueOnce(
+        inspectionError(
+          mode === 'dirty checkpoint' ? 'dirty_worktree' : 'git_inspection_failed',
+          'status',
+        ),
+      );
+    await f.pass().completeValidationPass.call(f.calls, context);
+    expect(f.pod()).toMatchObject({
+      status: 'review_required',
+      lastValidationResult: context.result,
+      failureReason: expect.stringContaining(detail),
+    });
+    expect(f.worktreeManager.pushBranch).not.toHaveBeenCalled();
+    expect(f.worktreeManager.pushArtifactBranch).not.toHaveBeenCalled();
+    expect(f.provider.createPr).not.toHaveBeenCalled();
+    expect(f.passCaptured.maybeTriggerDependents).not.toHaveBeenCalled();
+    expect(f.calls.approveSession).not.toHaveBeenCalled();
+    expect(f.cm.stop).not.toHaveBeenCalled();
   });
   it('parks credential failure and halts before validated/readiness effects', async () => {
     const f = createDeliveryFixture();

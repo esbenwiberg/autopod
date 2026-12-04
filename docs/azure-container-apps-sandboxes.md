@@ -370,6 +370,92 @@ requests, or unavailable worker filesystem primitives leaves the target
 unqualified. The canary does not exercise daemon restart or production Facts
 enrollment.
 
+### Supervised lint exit: offline qualification
+
+Ordinary Sandbox `runLint` still uses buffered exec (120 seconds by default).
+A lost or timed-out response is not a lint exit. The Facts qualifier above
+proves a fixed artifact read, not completion of a general lint command.
+
+The [lint fixture](../spikes/aca-sandbox/qualify-lint-exit.test.mjs) uses the
+shipped `sandboxGoalSupervisor` unchanged. The local shim forwards one real
+`--detach`, then drops the successful launch acknowledgement. The same fixed
+lint program checks a relative file in a synthetic `/workspace` subdir and exits
+0 or 7. It verifies UID/GID 1000, no supplementary groups, the admitted cwd and
+fixture environment, workspace write access, and denial of access to the
+root-private receipt directory. Separate observer processes read only the
+recorded identity and `state.json`, recovering the same exit and receipt hash.
+Missing, nonterminal, malformed, oversized, unstarted, or wrong-owner evidence
+stays unknown. The fixture does not run the Azure adapter or a daemon.
+
+Run only in a fresh disposable guest, with locked dependencies available in
+this checkout and a locally cached Node 22.18+ Linux image with Python 3 and
+Linux pidfd support. The fixture creates `/workspace` and private directories
+under `/run` as guest root. Do not mount credentials or a real workspace.
+
+```bash
+# From the repo root, after installing locked dependencies in this checkout.
+docker run --rm --init --pull=never --network none --user 0:0 \
+  --mount "type=bind,src=$PWD,dst=/fixture,readonly" --workdir /fixture \
+  --entrypoint node node:22-bookworm \
+  --test --test-timeout=20000 spikes/aca-sandbox/qualify-lint-exit.test.mjs
+```
+
+The fixture gives the child a 10 s budget, captures at most 512 combined
+stdout/stderr bytes, and caps each local receipt read at 1 KiB. A separate
+regression demonstrates a blocker: the existing supervisor checks the deadline
+**after** `Popen`. An expired detached request can start a child before it is
+stopped. The test rejects that timeout receipt as a lint verdict; it does not
+make late starts safe. Do not enroll lint on this evidence.
+
+#### Future disposable Azure canary (not implemented or run here)
+
+1. With separate authorization, use a dedicated, exclusively reserved empty
+   Sandbox Group and one newly owned deny-egress sandbox on
+   `2026-02-01-preview`. Reuse the Facts qualifier's target selection, ARM and
+   inventory checks, ownership guard and exact-ID cleanup pattern, not its
+   Facts probe as proof. Pin the source revision, API/region, group identity,
+   ready disk image and immutable ACR digest. Require ARM read and scoped
+   data-plane create/read/exec/files/delete access and the existing image-pull
+   identity. Validate Python, procfs, pidfd/subreaping, private `/run` and
+   writable `/workspace` under the actual image; use no real repo or secrets.
+2. Before sending, persist an immutable join from the exact resource instance
+   and owner epoch to the fresh exec ID, validation dispatch/admission and
+   generation, lint step, command/config/source fingerprints, UID/GID, cwd and
+   deadline. Require a pre-spawn late-start fence, not just a request timeout;
+   verify planned execution, cleanup and observation budgets separately.
+   Compare the actual lint shell/argv, environment (including any secret-file
+   shim), privileges and workspace behavior with ordinary lint before proposing
+   enrollment. The offline fixture has only a fixed Python command and no
+   credential setup.
+3. For each fixed 0/7 case, send one bounded, fenced, nonredirecting detach
+   request. Discard its success at the client after the send and restart the
+   observer while the same sandbox remains owned. Reopen the dispatch binding
+   and read only `state.json` via a separately budgeted, resource-scoped files
+   GET (see strict `readChildExit` in `azure-sandbox-api-client.ts`). Bound the
+   entire request, including auth and response body (start with 5 s per read,
+   1 KiB receipt plus bounded wire envelope, and a finite polling window).
+   Qualify file access to the private path and the returned shape on that exact
+   backend; no fallback to another launch or to a mutating helper. Recheck
+   ownership before and after the read. Compare receipt hashes across observer
+   restarts and count launches and actual child starts. Test real transport
+   abort as well as injected acknowledgement loss; if the supervisor or receipt
+   does not survive, the result stays unknown. Test delayed launch, missing,
+   rebound, non-start, signal and cancel cases; cleanup evidence is not a normal
+   lint verdict. Process restart is not sandbox reboot or receipt retention
+   across replacement; do not assume any of those preserve the binding.
+4. Keep a private run receipt with exact target, revision, safe request IDs,
+   send count, receipt fingerprints, results and cleanup disposition. Release
+   only the canary's verified resource after evidence capture and record deletion
+   by exact-ID 404. On uncertainty retain the receipt and reconcile ownership;
+   do not replay, touch existing holds or enroll production.
+
+An exit receipt answers how this child exited. Even with supervisor descendant
+cleanup it does not prove all workspace writers are stopped or that exact final
+source and ignored report bytes were captured immutably. That separate proof
+would need custody, quiescence and final-byte capture tested against a late
+writer. Neither the fixture nor the proposed canary authorizes recovery,
+override, publication or deletion of original work.
+
 ## Native Port Exposure
 
 Desktop offers app preview for a composed sandbox launch only when its frozen repository setup declares a web UI and a nonblank start command. A stored host port is not a running app. For an ineligible setup, the detail and fleet views omit the preview URL and Start returns `409 PREVIEW_NOT_CONFIGURED` without waking the sandbox. Editing the repository setup later does not change an existing launch.

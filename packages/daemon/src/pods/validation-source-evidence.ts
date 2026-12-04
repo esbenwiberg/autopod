@@ -109,7 +109,11 @@ class ValidationSourceProbeError extends Error {
 
 export type ValidationSourceObservation =
   | { source: CheckedSource; refusal?: never }
-  | ({ source: null; refusal: SourceRefusal } & ProbeFailureEvidence);
+  | ({
+      source: null;
+      refusal: SourceRefusal;
+      sourceState?: 'dirty' | 'changed';
+    } & ProbeFailureEvidence);
 
 /** An unavailable observation grants no publication or historical delivery authority. */
 export async function inspectValidationSource(
@@ -119,6 +123,8 @@ export async function inspectValidationSource(
   if (!pod.containerId || !pod.worktreePath)
     return { source: null, refusal: 'resource_unrecorded' };
   const containerId = pod.containerId;
+  let dirty = false;
+  let wrongBranch = false;
   try {
     const source = await inspectAdoptionGit(async (args) => {
       const sandbox = pod.executionTarget === 'sandbox';
@@ -183,20 +189,23 @@ export async function inspectValidationSource(
       const stdout = sandbox ? result.stdout.slice(0, -trailer.length) : result.stdout;
       if (Buffer.byteLength(stdout) > SOURCE_PROBE_MAX_BYTES)
         throw new ValidationSourceProbeError('output_limit', evidence);
+      // Record only bounded facts from complete observations, never paths or argv.
+      if (gitOperation === 'status') dirty ||= stdout.length > 0;
+      if (gitOperation === 'symbolic-ref')
+        wrongBranch ||= stdout.trim() !== `refs/heads/${pod.branch}`;
       return { stdout, stderr: result.stderr };
     }, pod.branch);
     return { source };
   } catch (error) {
-    return {
-      source: null,
-      ...(error instanceof ValidationSourceProbeError && error.evidence),
-      refusal:
-        error instanceof ValidationSourceProbeError
-          ? error.reason
-          : error instanceof AutopodError && error.code === 'SOURCE_ADOPTION_BLOCKED'
-            ? 'source_policy'
-            : 'unclassified',
-    };
+    if (error instanceof ValidationSourceProbeError)
+      return { source: null, refusal: error.reason, ...error.evidence };
+    if (error instanceof AutopodError && error.code === 'SOURCE_ADOPTION_BLOCKED')
+      return {
+        source: null,
+        refusal: 'source_policy',
+        ...(dirty ? { sourceState: 'dirty' } : wrongBranch ? { sourceState: 'changed' } : {}),
+      };
+    return { source: null, refusal: 'unclassified' };
   }
 }
 
@@ -207,12 +216,32 @@ export async function observeValidationSource(
   return (await inspectValidationSource(cm, pod)).source;
 }
 
+export const dirtyValidationSource =
+  'Workspace is dirty after checks (tracked or untracked changes).';
+export const changedValidationSource =
+  'Workspace source no longer matches the checked commit, tree, or branch.';
+export const unavailableValidationSource = 'Git source observation is unavailable after checks.';
+
+export function validationSourceObservationBlock(
+  observation: Extract<ValidationSourceObservation, { source: null }>,
+): string {
+  if (observation.sourceState === 'dirty') return dirtyValidationSource;
+  if (observation.sourceState === 'changed') return changedValidationSource;
+  return `${unavailableValidationSource} ${validationSourceRefusals[observation.refusal]}`;
+}
+
+export class ValidationSourceError extends AutopodError {
+  constructor(readonly detail: string) {
+    super(
+      `Exact validation-source evidence unavailable. ${detail} Retain source and reports; inspect source-recovery and the owning validation/rewrite operation. A coding rerun is not delivery proof.`,
+      'SOURCE_PUBLICATION_RECONCILIATION_REQUIRED',
+      409,
+    );
+  }
+}
+
 export function validationSourceError(detail: string): never {
-  throw new AutopodError(
-    `Exact validation-source evidence unavailable. ${detail} Retain source and reports; inspect source-recovery and the owning validation/rewrite operation. A coding rerun is not delivery proof.`,
-    'SOURCE_PUBLICATION_RECONCILIATION_REQUIRED',
-    409,
-  );
+  throw new ValidationSourceError(detail);
 }
 export function createValidationSourceEvidence(db: Database.Database) {
   const binding = (pod: Pod, profile: Pick<PodExecutionSettings, 'repoUrl' | 'defaultBranch'>) => {
@@ -259,7 +288,7 @@ export function createValidationSourceEvidence(db: Database.Database) {
       profile: PodExecutionSettings,
       source: CheckedSource,
       result: ValidationResult,
-    ) {
+    ): boolean {
       const row = db.prepare('SELECT binding FROM validation_source_intents WHERE id=?').get(id) as
         | { binding: string }
         | undefined;
@@ -268,7 +297,7 @@ export function createValidationSourceEvidence(db: Database.Database) {
         !row ||
         configurationDigest(saved) !== configurationDigest({ ...binding(pod, profile), source })
       )
-        return;
+        return false;
       const started = db
         .prepare(
           "SELECT 1 FROM task_retry_attempts WHERE id=? AND pod_id=? AND generation=? AND stage='validation' AND started_at IS NOT NULL AND ended_at IS NULL",
@@ -281,13 +310,14 @@ export function createValidationSourceEvidence(db: Database.Database) {
         (result.taskReview?.reviewBatch &&
           result.taskReview.reviewBatch.reviewedHead !== source.head)
       )
-        return;
+        return false;
       db.prepare('INSERT INTO validation_source_results VALUES(?,?,?,?)').run(
         id,
         recoveryCheckHash(result),
         JSON.stringify(result),
         new Date().toISOString(),
       );
+      return true;
     },
     /** Append a NEW native adjudication witness; never rewrite the failed check or its accounting. */
     adjudicate(

@@ -661,6 +661,7 @@ export function createValidationTriggerWorkflow(
       const { validationConfig, previousValidation } = preparedInputs;
 
       let result: Awaited<ReturnType<typeof validationEngine.validate>>;
+      let sourceCertificationBlock: string | undefined;
       const validationController = new AbortController();
       const ownership = claimValidation(pod, validationController);
       // A status-only terminal change does not erase already completed local
@@ -678,6 +679,9 @@ export function createValidationTriggerWorkflow(
           buildPhaseEventCallbacks(podId, { config: validationConfig, profile }),
           'Validation engine threw unexpectedly',
           ownership,
+          (detail) => {
+            sourceCertificationBlock = detail;
+          },
         );
         ownership.assertCurrent();
         emitActivityStatus(podId, 'Validation checks finished — finalizing result…');
@@ -1230,6 +1234,7 @@ export function createValidationTriggerWorkflow(
           attempt,
           validationConfig,
           validationRecord,
+          sourceCertificationBlock,
         });
       } else if (force || attempt < s2.maxValidationAttempts) {
         if (tryConsumeUpdateIntent()) return;

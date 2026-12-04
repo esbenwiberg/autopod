@@ -248,6 +248,7 @@ export interface ValidationPassContext {
   attempt: number;
   validationConfig: Parameters<ValidationEngine['validate']>[0];
   validationRecord: ReturnType<ValidationWorkflowDependencies['publishValidationResult']>;
+  sourceCertificationBlock?: string;
 }
 export type RevalidationPassContext = Omit<
   ValidationPassContext,

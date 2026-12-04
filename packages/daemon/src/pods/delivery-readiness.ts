@@ -1,5 +1,6 @@
 import type { Pod, ReadinessFinding, ReadinessReview } from '@autopod/shared';
 import type { MergeJournal } from './merge-journal.js';
+import { validationDeliveryBlockedPrefix } from './validation-delivery-block.js';
 
 /** Read-only delivery evidence. An open PR never releases an admitted unknown merge. */
 export function deliveryReadinessBlock(pod: Pod, journal?: MergeJournal): string | null {
@@ -17,6 +18,7 @@ export function deliveryReadinessBlock(pod: Pod, journal?: MergeJournal): string
   }
   if (pod.mergeBlockReason) return pod.mergeBlockReason;
   if (
+    pod.failureReason?.startsWith(validationDeliveryBlockedPrefix) ||
     pod.failureReason?.startsWith('Approval delivery failed.') ||
     pod.failureReason?.startsWith('Branch preservation failed.') ||
     pod.failureReason?.startsWith('Workspace preservation failed.')
