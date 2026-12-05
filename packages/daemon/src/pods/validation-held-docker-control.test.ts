@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import type { ValidationInfrastructureFailure } from '@autopod/shared';
 import type Dockerode from 'dockerode';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createRetainedCleanupDocker } from '../containers/retained-cleanup-docker.js';
@@ -10,6 +11,7 @@ import { fixtureGit } from '../test-utils/retained-cleanup-fixture.js';
 import { createRetainedCleanupHost } from '../worktrees/retained-cleanup-host.js';
 import { createPodRepository } from './pod-repository.js';
 import { createRetainedCleanup } from './retained-cleanup.js';
+import { validationProviderBinding } from './validation-execution-ledger.js';
 import { createValidationHeldDockerControl } from './validation-held-docker-control.js';
 import { assertValidationMutationSettled } from './validation-recovery-policy.js';
 
@@ -191,7 +193,105 @@ async function fixture() {
     },
   };
 }
+function recordInterruptedTest(
+  f: Awaited<ReturnType<typeof fixture>>,
+  options: {
+    cause?: 'cancelled';
+    phase?: 'facts';
+    engine?: string;
+    omitExactResult?: boolean;
+  } = {},
+) {
+  const pod = f.pods.getOrThrow(f.podId);
+  const taskId = f.pods.taskExecutions?.snapshot(f.podId).taskId;
+  const ledger = f.pods.validationExecutions;
+  if (!taskId || !ledger || !pod.lastValidationResult) throw new Error('Missing fixture evidence');
+  const dispatchId = 'interrupted-test-dispatch';
+  const binding = {
+    podId: f.podId,
+    taskId,
+    generation: pod.lifecycleGeneration,
+    cycle: 0,
+    attempt: 1,
+    admissionId: 'interrupted-test-admission',
+    executionTarget: 'local',
+    containerId: f.guest.Id,
+    worktreePath: f.worktree,
+    resourceScope: JSON.stringify(['docker', options.engine ?? 'fixture-engine', f.guest.Id]),
+    providerBinding: validationProviderBinding(pod),
+  };
+  const infrastructureFailure: ValidationInfrastructureFailure = {
+    code: 'EXEC_INTERRUPTED',
+    phase: options.phase ?? 'test',
+    retryable: false,
+    message: 'Test interrupted with cleanup unverified',
+    execution: {
+      cause: options.cause ?? 'timeout',
+      timeoutMs: 600_000,
+      cleanup: 'unverified',
+      observedExitCode: 15,
+    },
+  };
+  const result = {
+    ...pod.lastValidationResult,
+    podId: f.podId,
+    attempt: binding.attempt,
+    timestamp: new Date().toISOString(),
+    executionDispatchId: dispatchId,
+    infrastructureFailure,
+  };
+  f.db
+    .prepare('INSERT INTO validation_dispatches VALUES (?,?,?,?,?,?,?,?)')
+    .run(
+      dispatchId,
+      f.podId,
+      taskId,
+      binding.generation,
+      binding.cycle,
+      binding.admissionId,
+      JSON.stringify(binding),
+      result.timestamp,
+    );
+  if (!options.omitExactResult) {
+    ledger.recordOutcome(result, dispatchId);
+    ledger.recordResult(result);
+  }
+  f.db
+    .prepare('UPDATE pods SET last_validation_result=? WHERE id=?')
+    .run(JSON.stringify(result), f.podId);
+  return result;
+}
+
 describe('exact validation-held Docker human controls', () => {
+  it('stops an exactly bound Docker test timeout with an observed exit without settling validation', async () => {
+    const f = await fixture();
+    const result = recordInterruptedTest(f);
+    const request = await f.request();
+    expect(f.stops()).toBe(0);
+    expect(await f.service().submit(f.podId, request, actor)).toMatchObject({ state: 'stopped' });
+    expect(f.pods.getOrThrow(f.podId)).toMatchObject({
+      status: 'review_required',
+      lastValidationResult: result,
+      prUrl: null,
+    });
+    expect(() => assertValidationMutationSettled(f.pods, f.podId)).toThrow();
+    expect(f.stops()).toBe(1);
+    expect(f.removes()).toBe(0);
+  });
+  it.each([
+    { label: 'a cancellation', options: { cause: 'cancelled' }, code: 'UNSUPPORTED_TOPOLOGY' },
+    { label: 'a facts phase', options: { phase: 'facts' }, code: 'UNSUPPORTED_TOPOLOGY' },
+    { label: 'no exact result', options: { omitExactResult: true }, code: 'UNSUPPORTED_HISTORY' },
+    { label: 'a different Engine', options: { engine: 'other' }, code: 'UNSUPPORTED_HISTORY' },
+  ] as const)('rejects interrupted execution with $label', async ({ options, code }) => {
+    const f = await fixture();
+    recordInterruptedTest(f, options);
+    expect(await f.service().inspect(f.podId)).toMatchObject({
+      state: 'blocked',
+      blockers: [{ code }],
+    });
+    expect(f.stops()).toBe(0);
+  });
   it.each([
     'facts',
     'pages',

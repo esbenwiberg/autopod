@@ -36,12 +36,15 @@ branches and PRs are not reclaimed. Validation evidence and both receipts remain
 
 ## Exact limits
 
-Only ordinary automatic local Docker PR/branch tasks at `review_required` with
-`EXEC_EXIT_UNVERIFIED` in an ordinary in-container setup/lint/SAST/build/test
-phase are qualified. Azure, Goals, linked/dependent tasks, retained continuations,
-rewrites, recovery forks, external test pipelines, sidecars, unknown host/browser
-or reviewer execution topology and conflicting source/delivery custody block.
-The facts phase is excluded because browser facts may execute on the host.
+Only ordinary automatic local Docker PR/branch tasks at `review_required` qualify:
+`EXEC_EXIT_UNVERIFIED` in an in-container setup/lint/SAST/build/test phase, or an
+in-container test timeout recorded as `EXEC_INTERRUPTED` with an observed exit,
+unverified cleanup, and a matching immutable published dispatch on the exact
+Docker Engine and container. The observed exit is not cleanup or settlement.
+Azure, Goals, linked/dependent tasks, retained continuations, rewrites, recovery
+forks, external test pipelines, sidecars, unknown host/browser or reviewer
+execution topology and conflicting source/delivery custody block. The facts
+phase is excluded because browser facts may execute on the host.
 
 Legacy qualification does not invent an old validation dispatch. It requires the
 recorded full Docker ID **present on the observed Linux local-socket Engine**,

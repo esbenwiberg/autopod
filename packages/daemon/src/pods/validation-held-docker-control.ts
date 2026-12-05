@@ -5,6 +5,7 @@ import {
   type ValidationHeldStopView,
   validationHeldStopRequestSchema,
 } from '@autopod/shared';
+import { isObservedExitCode } from '../containers/exec-exit-evidence.js';
 import type { RetainedCleanupDocker } from '../containers/retained-cleanup-docker.js';
 import { gitWorktreeIdentity } from '../worktrees/allocation-identity.js';
 import { qualifyRetainedGit } from '../worktrees/retained-cleanup-host.js';
@@ -15,7 +16,7 @@ import { finalizationHash } from './retained-finalization-repository.js';
 import { requiresValidationSettlement } from './validation-recovery-policy.js';
 
 const retainedMessage =
-  'Execution stopped; worktree, reports, card and validation hold retained. Historical command exit remains unknown. Discard requires a separate preview and data-loss confirmation.';
+  'Execution stopped; worktree, reports, card and validation hold retained. Historical validation remains incomplete and unsettled. Discard requires a separate preview and data-loss confirmation.';
 const publicResources = (targets: Target[]) =>
   targets.map(({ kind, role, id, namespace }) => ({ kind, role, id, namespace }));
 type HeldEvidence = { kind: 'validation-held-docker'; source: string; targets: Target[] };
@@ -92,14 +93,32 @@ export function createValidationHeldDockerControl(deps: {
         'NOT_SETTLED',
         'A worker, admission, reviewer, control or pending decision owns this task.',
       );
-    const failure = p.lastValidationResult?.infrastructureFailure;
-    if (
-      failure?.code !== 'EXEC_EXIT_UNVERIFIED' ||
-      !['setup', 'lint', 'sast', 'build', 'test'].includes(failure.phase)
-    )
+    const result = p.lastValidationResult;
+    const failure = result?.infrastructureFailure;
+    // Docker can observe the test command exit during timeout cleanup without
+    // proving its descendants stopped. Treat that as held, not as settlement.
+    const observedDockerTestTimeout =
+      failure?.code === 'EXEC_INTERRUPTED' &&
+      failure.phase === 'test' &&
+      failure.execution?.cause === 'timeout' &&
+      failure.execution.cleanup === 'unverified' &&
+      isObservedExitCode(failure.execution.observedExitCode);
+    const unknownOrdinaryExit =
+      failure?.code === 'EXEC_EXIT_UNVERIFIED' &&
+      ['setup', 'lint', 'sast', 'build', 'test'].includes(failure.phase);
+    if (!unknownOrdinaryExit && !observedDockerTestTimeout)
       block(
         'UNSUPPORTED_TOPOLOGY',
-        'The unknown execution is not qualified as an ordinary in-container validation command; host/browser/reviewer or unknown topology needs separate evidence.',
+        'The interrupted execution is not qualified as an ordinary in-container validation command; host/browser/reviewer or unknown topology needs separate evidence.',
+      );
+    if (
+      observedDockerTestTimeout &&
+      (!result?.executionDispatchId ||
+        pods.validationExecutions?.find(p)?.id !== result.executionDispatchId)
+    )
+      block(
+        'UNSUPPORTED_HISTORY',
+        'The interrupted Docker test has no exact published validation dispatch binding.',
       );
     try {
       pods.taskExecutions!.assertCanDelete(podId);
