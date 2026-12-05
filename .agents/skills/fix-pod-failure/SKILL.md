@@ -19,7 +19,7 @@ Autopod defects, so classification comes before any code change.
 - **Run steps 1–3 from an operator session on a host with an authenticated
   `ap`.** Inside an Autopod worker container there is no host daemon access (see
   the safeguards in `CLAUDE.md`); a worker starts at step 4 from the evidence
-  already written into its task.
+  and contract already written into its task, and skips steps 5 and 7.
 - **Evidence can contain other repositories' task text, logs and paths.** Keep
   raw captures in the gitignored `investigations/` folder. Quote only the
   minimum needed in commits, PRs and issues, and never copy secrets, tokens or
@@ -47,7 +47,8 @@ reason seen once, in one repository, usually points at that repository's setup
 or the task itself.
 
 Check `investigations/*/bug.md` for the same signature before starting a new
-investigation.
+investigation. The folder is gitignored, so it exists only in the checkout where
+it was written (normally the primary one), not in a fresh worktree.
 
 ## 2. Capture the evidence
 
@@ -56,22 +57,23 @@ the pod being recovered or deleted.
 
 | Command | What it answers |
 | --- | --- |
-| `ap status <id> --json` | The whole record. Start with `failureReason`, `infrastructureFailure`, `lastValidationResult`, `lastCorrectionMessage`, `validationAttempts`, `providerAttempts`, `finalization`, `recordDiagnostics`, `lifecycleGeneration`, `tokenBudget`. |
+| `ap status <id> --json` | The whole record. Start with `failureReason`, `infrastructureFailure`, `lastValidationResult`, `lastCorrectionMessage`, `validationAttempts`, `providerAttempts`, `finalization`, `lifecycleGeneration`, `tokenBudget`. |
 | `ap logs <id>` | The agent event stream: what the worker did and said last. Add `--show-reasoning` when the worker's own reasoning matters, `--build` for build output. |
-| `ap execution-provenance <id> --json` | Runtime, image, resources, repository preparation and command preflight that actually ran. |
+| `ap execution-provenance <id> --json` | Runtime, image, resources, repository preparation and command preflight that actually ran, plus the daemon release that ran the pod (`release.commitSha`). |
 | `ap retry-state <id> --json` | Stage admissions and retry authorizations: why a retry did or did not happen. |
 | `ap dispatch-preflight <id> --json` | Base freshness and equivalent-work evidence at launch. |
 | `ap cost <id> --json` | Token and cost accounting per provider attempt. |
 | `ap diff <id>` / `ap files <id>` | What the worker produced, without waking it. |
 | `ap disposal <id>` | Cleanup and History/Recovery receipt. |
-| `ap health --json` | Daemon release, previous-run record (crash or restart) and Docker network readiness. |
+| `ap health --json` | The daemon release live now, its previous-run record (crash or restart) and Docker network readiness. |
 
 `lastValidationResult` holds one entry per phase (`setup`, `lint`, `sast`,
 `smoke`, `test`, `factValidation`, `taskReview`); the first one whose status is
 not a pass is where to read. Earlier attempts are at `GET /pods/:podId/validations`.
 
-Record the daemon release from `ap health` and the pod's `startCommitSha`. A
-failure on a release that predates a known fix is not a new bug.
+Record the daemon release that ran the pod (from execution provenance, not the
+one live now) and the pod's `startCommitSha`, the target repository commit it
+started from. A failure on a release that predates a known fix is not a new bug.
 
 Daemon process logs on the hosted VM are only reachable through
 `az vm run-command invoke`; see `/deploy-hosted-daemon` for the access path.
@@ -80,19 +82,23 @@ Daemon process logs on the hosted VM are only reachable through
 
 Ask one question: **would a correct Autopod have behaved differently?**
 
+Emitters are under `packages/daemon/src/pods/`.
+
 | Failure reason starts with | Emitted by | Usually means | Read |
 | --- | --- | --- | --- |
-| `Pod setup failed before the agent could finish` | `completion-diagnostics.ts` (`operatorErrorMessage`, phase `setup`) | Provisioning, checkout or repository preparation failed | `docs/repository-preparation.md`, `docs/dispatch-preflight.md` |
+| `Pod setup failed before the agent could finish` | `completion-diagnostics.ts` (`operatorErrorMessage`, phase `setup`) | Provisioning, checkout or repository preparation failed | `docs/repository-preparation.md` |
 | `Pod could not start (HOST_NETWORK_CAPACITY)` | same | Host is out of Docker networks | `docs/hosted-daemon-docker-networks.md` |
 | `Pod failed while the agent was running` | same, phase `agent` | Runtime stream, provider or accounting error | `docs/codex-usage-accounting.md`, `docs/claude-session-telemetry-recovery.md` |
 | `Pod failed during validation` | same, phase `validation` | The validation pipeline itself broke, as opposed to a check failing | `docs/validation-execution-reliability.md`, `docs/validation-recovery.md` |
 | `Pod failed while finalizing after the agent run` | same, phase `completion` | Preservation, push or PR delivery failed | `docs/external-delivery-recovery.md`, `docs/merge-operator-recovery.md` |
-| `Worker reported an infrastructure blocker` | `pod-bridge-impl.ts` | The worker called `report_blocker`: a tool, service, feed or credential is missing from its container | `docs/actionable-input-and-infrastructure-blockers.md`, `docs/package-feeds.md`, `docs/fresh-validation-setup.md` |
-| `Token budget exceeded` | `budget-stop.ts` | Task too large for its budget, or the worker looped | `ap cost`, `ap budget` |
+| `Worker reported an infrastructure blocker` | `pod-bridge-impl.ts`, `completion-human-gate.ts` | The worker called `report_blocker`: a tool, service, feed or credential is missing from its container. The reason includes the worker's claimed responsible system; treat that as a claim to check, not a finding | `docs/actionable-input-and-infrastructure-blockers.md`, `docs/package-feeds.md`, `docs/fresh-validation-setup.md` |
+| `Token budget exceeded` | `agent-event-consumption.ts`, handled in `budget-stop.ts` | Task too large for its budget, or the worker looped | `ap cost`, `ap budget` |
 | `Task token accounting incomplete` | `task-execution-ledger.ts` | A provider attempt ended without measured usage | `docs/codex-usage-accounting.md` |
 
 The table is a starting point, not a complete list. For any other reason, grep
-its fixed prefix under `packages/daemon/src` to find the emitter.
+its fixed prefix under `packages/daemon/src` to find the emitter. A pod from an
+older release can carry a reason the current source no longer emits; find it
+with `git log -S"<prefix>" -- packages`.
 
 Then put the failure in one class. The class decides where the fix goes.
 
@@ -124,7 +130,8 @@ evidence, and the concrete configuration or task change needed.
    `processPod()`, validation engine, runtimes, containers) and the doc from the
    table above.
 3. Date it: `git log --oneline -20 -- <file>` and `git blame` on the faulty
-   lines. Compare against the daemon release that ran the pod.
+   lines. Read the code at the daemon release that ran the pod, not only at
+   `main`.
 4. Establish blast radius: which runtimes, execution targets (`local`,
    `sandbox`) and pod types share the path.
 

@@ -18,7 +18,7 @@ edit the canonical files in `.agents/skills/` rather than creating parallel copi
 Generic planning, investigation, triage, and pod-operations workflows are
 user-global skills, not repository-bundled skills. `fix-pod-failure` is bundled
 because it encodes Autopod's own evidence commands, failure reasons, and proof
-standard; it hands generic planning back to those global workflows. Global skills are not daemon
+standard. Global skills are not daemon
 builtins or automatically available in worker containers. Existing tool packs
 referencing removed builtin names need explicit reconfiguration; repository
 changes do not rewrite frozen launches.
