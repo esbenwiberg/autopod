@@ -1,14 +1,16 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, readlink, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { buildSync } from 'esbuild';
+import pino from 'pino';
 import { pack } from 'tar-stream';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SandboxApiClient } from './sandbox-api-client.js';
+import { SandboxContainerManager } from './sandbox-container-manager.js';
 import { exportSandboxWorkspace } from './sandbox-workspace-export.js';
 
 describe('export failure process isolation', () => {
@@ -86,7 +88,7 @@ function clientFor(content: Buffer) {
     parts.push(content.subarray(offset, offset + 8 * 1024 * 1024));
   }
   const exec = vi.fn().mockResolvedValue({ stdout: '', stderr: '', exitCode: 0 });
-  const read = vi.fn(async (_id: string, name: string) => {
+  const read = vi.fn(async (_id: string, name: string, _signal?: AbortSignal) => {
     const part = parts[Number(name.split('part-').at(-1))];
     if (!part) throw new Error('Missing chunk');
     return part;
@@ -101,7 +103,7 @@ function clientFor(content: Buffer) {
   return { client, exec, read };
 }
 
-it('streams multiple bounded chunks and preserves executable modes and dependency symlinks', async () => {
+it('workspace export cancellation control completes ordered read-ahead and preserves modes and symlinks', async () => {
   const content = randomBytes(9 * 1024 * 1024);
   const fake = clientFor(
     await archive([
@@ -149,6 +151,124 @@ it('streams multiple bounded chunks and preserves executable modes and dependenc
   expect(await readlink(join(root, 'node_modules/dependency'))).toBe('.pnpm/dependency');
   expect((await stat(join(root, 'run.sh'))).mode & 0o777).toBe(0o755);
   expect(fake.exec.mock.calls.at(-1)?.[1]).toEqual(expect.arrayContaining(['rm', '-rf', '--']));
+});
+
+describe('workspace export cancellation', () => {
+  it.each([
+    'deadline',
+    'out-of-order failure',
+    'unpack failure',
+  ] as const)('settles sibling reads before cleaning only owned staging on %s', async (mode) => {
+    const source = join(root, 'source');
+    const destination = join(root, 'destination');
+    const otherStaging = join(root, '.autopod-owned-extract-other');
+    await Promise.all([mkdir(source), mkdir(destination), mkdir(otherStaging)]);
+    await writeFile(join(source, 'report'), 'source');
+    await writeFile(join(destination, 'report'), 'previous');
+    await writeFile(join(otherStaging, 'report'), 'another export');
+    const data = await archive([
+      {
+        header: { name: mode === 'unpack failure' ? '../escape' : 'report' },
+        content: Buffer.from('new'),
+      },
+    ]);
+    const abort = new AbortController();
+    const primary = new Error(mode);
+    let rejectPart!: (reason: Error) => void;
+    const failingPart = new Promise<Buffer>((_resolve, reject) => {
+      rejectPart = reject;
+    });
+    let releaseSibling!: () => void;
+    const siblingCanSettle = new Promise<void>((resolve) => {
+      releaseSibling = resolve;
+    });
+    const reads = new Set<number>();
+    const cancelled = new Set<number>();
+    const fake = clientFor(data);
+    const client: SandboxApiClient = Object.assign(fake.client, {
+      resume: vi.fn(),
+      listFiles: async () => ({
+        entries: [0, 1, 2, 3].map((i) => ({ name: `part-0000000${i}` })),
+      }),
+    });
+    fake.read.mockImplementation(async (_id, name, signal) => {
+      const index = Number(name.at(-1));
+      if (index === 0 && mode !== 'out-of-order failure') return data.subarray(0, -8);
+      if (index === 2 && mode === 'out-of-order failure') return failingPart;
+      reads.add(index);
+      try {
+        await new Promise<void>((resolve) =>
+          signal?.addEventListener('abort', () => resolve(), { once: true }),
+        );
+        cancelled.add(index);
+        await siblingCanSettle;
+        throw new Error('sibling cancelled');
+      } finally {
+        reads.delete(index);
+      }
+    });
+    fake.exec.mockImplementation(async (_id, command) => {
+      if (command[0] === 'rm') {
+        expect(reads.size).toBe(0);
+        throw new Error('remote cleanup failed');
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    });
+    const logger = pino({ level: 'silent' });
+    const warn = vi.spyOn(logger, 'warn');
+    const manager = new SandboxContainerManager(client, logger);
+    const result = manager
+      .extractDirectoryFromContainer('sandbox', '/workspace', destination, undefined, {
+        signal: abort.signal,
+      })
+      .catch((err) => err);
+    try {
+      await vi.waitFor(() => expect(fake.read).toHaveBeenCalledTimes(4));
+      if (mode === 'deadline') {
+        await vi.waitFor(async () => {
+          const own = (await readdir(root)).find(
+            (name) =>
+              name.startsWith('.autopod-owned-extract-') && name !== '.autopod-owned-extract-other',
+          );
+          expect(own).toBeDefined();
+          expect(await readFile(join(root, own ?? '', 'report'), 'utf8')).toBe('new');
+        });
+        abort.abort(primary);
+      } else if (mode === 'out-of-order failure') {
+        rejectPart(primary);
+      }
+      await vi.waitFor(() => expect(cancelled.size).toBe(3));
+      expect(fake.exec).toHaveBeenCalledTimes(1);
+      releaseSibling();
+      if (mode === 'unpack failure') {
+        expect(await result).toEqual(new Error('Unsafe sandbox archive entry path'));
+      } else {
+        expect(await result).toBe(primary);
+      }
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({ err: new Error('remote cleanup failed') }),
+        'Sandbox export temporary archive cleanup failed',
+      );
+      expect(fake.exec).toHaveBeenCalledTimes(2);
+      expect(fake.exec.mock.calls[1]?.[1]).toEqual([
+        'rm',
+        '-rf',
+        '--',
+        fake.exec.mock.calls[0]?.[1][5],
+      ]);
+      expect((await readdir(root)).sort()).toEqual([
+        '.autopod-owned-extract-other',
+        'destination',
+        'source',
+      ]);
+      expect(await readFile(join(source, 'report'), 'utf8')).toBe('source');
+      expect(await readFile(join(destination, 'report'), 'utf8')).toBe('previous');
+      expect(await readFile(join(otherStaging, 'report'), 'utf8')).toBe('another export');
+    } finally {
+      abort.abort(primary);
+      releaseSibling();
+    }
+  });
 });
 
 it.each([

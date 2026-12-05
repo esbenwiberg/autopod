@@ -1069,7 +1069,11 @@ for root in sys.argv[1:]:
       options?.onExportStep?.('host mirror');
       mirrorStagedDirectory(stagingPath, hostPath, excludes, options ? undefined : stagingBase);
     } finally {
-      rmSync(stagingPath, { recursive: true, force: true });
+      try {
+        rmSync(stagingPath, { recursive: true, force: true });
+      } catch (err) {
+        this.logger.warn({ err, stagingPath }, 'Sandbox extraction staging cleanup failed');
+      }
     }
   }
 

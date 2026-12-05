@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { request as httpsRequest } from 'node:https';
+import { setTimeout as abortableSleep } from 'node:timers/promises';
 import {
   AutopodError,
   CONTAINER_HOME_DIR,
@@ -1616,10 +1617,20 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     });
   }
 
-  async readFile(sandboxId: string, path: string): Promise<Buffer> {
-    return this.requestDataBuffer('GET', `${this.sandboxPath(sandboxId)}/files`, {
-      params: { path },
-    });
+  async readFile(sandboxId: string, path: string, signal?: AbortSignal): Promise<Buffer> {
+    try {
+      const content = await this.requestDataBuffer('GET', `${this.sandboxPath(sandboxId)}/files`, {
+        params: { path },
+        signal,
+        abortTokenAcquisition: true,
+      });
+      signal?.throwIfAborted();
+      return content;
+    } catch (error) {
+      // Fetch body readers can report their own AbortError, even with a custom reason.
+      signal?.throwIfAborted();
+      throw error;
+    }
   }
 
   async listFiles(sandboxId: string, path: string): Promise<SandboxDirListing> {
@@ -2638,7 +2649,9 @@ export class AzureSandboxApiClient implements SandboxApiClient {
       plane === 'arm' ? ARM_SCOPE : DATA_SCOPE,
       `${plane} access token`,
       'AZURE_AUTH',
-      options.boundedJsonBytes === undefined ? undefined : options.signal,
+      options.abortTokenAcquisition || options.boundedJsonBytes !== undefined
+        ? options.signal
+        : undefined,
     );
 
     options.signal?.throwIfAborted();
@@ -2656,6 +2669,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     // after one transient rejection. Non-empty 403s and ARM 403s remain
     // deterministic failures.
     for (let attempt = 1; ; attempt++) {
+      options.signal?.throwIfAborted();
       const headers = new Headers(options.headers);
       headers.set('Authorization', `Bearer ${token.token}`);
       if (options.json !== undefined) {
@@ -2728,7 +2742,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
           { plane, method, url, attempt, maxAttempts: this.retryMaxAttempts, waitMs },
           'Azure Sandboxes data plane rate-limited (429) — backing off and retrying',
         );
-        await sleep(waitMs);
+        await waitForRequestRetry(waitMs, response, options.signal);
         continue;
       }
 
@@ -2754,7 +2768,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
           },
           'Azure Sandboxes data plane returned an empty 403 — retrying through retry budget',
         );
-        await sleep(waitMs);
+        await waitForRequestRetry(waitMs, response, options.signal);
         continue;
       }
 
@@ -2796,7 +2810,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
           },
           'Azure Sandboxes data-plane GET gateway failure — backing off and retrying',
         );
-        await sleep(waitMs);
+        await waitForRequestRetry(waitMs, response, options.signal);
         continue;
       }
 
@@ -2910,6 +2924,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
 
 interface RequestOptions {
   signal?: AbortSignal;
+  abortTokenAcquisition?: boolean;
   /** Synchronous admission recheck after token acquisition, immediately before transport. */
   beforeSend?: () => void;
   beforeObserve?: () => void;
@@ -3338,6 +3353,13 @@ function isAbortError(err: unknown): boolean {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function waitForRequestRetry(ms: number, response: Response, signal?: AbortSignal): Promise<void> {
+  if (!signal) return sleep(ms);
+  // A retry can use headers alone. Release any discarded response body.
+  if (!response.bodyUsed) void response.body?.cancel().catch(() => {});
+  return abortableSleep(ms, undefined, { signal });
 }
 
 /**
