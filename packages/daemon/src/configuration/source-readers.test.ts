@@ -116,7 +116,12 @@ describe('daemon configuration source readers', () => {
         skillRoots: [],
       });
       const builtinNames = (await listBuiltinSkills()).map((skill) => skill.name);
-      for (const name of ['add-pod-state', 'add-profile-field', 'deploy-hosted-daemon']) {
+      for (const name of [
+        'add-pod-state',
+        'add-profile-field',
+        'deploy-hosted-daemon',
+        'fix-pod-failure',
+      ]) {
         const canonical = await resolveBuiltinSkillPath(name);
         expect(canonical).toContain(`${path.sep}.agents${path.sep}skills${path.sep}`);
         const content = await readFile(canonical, 'utf8');
@@ -134,7 +139,12 @@ describe('daemon configuration source readers', () => {
           readers.skillContent({ name, source: { type: 'local', path: alias } }),
         ).resolves.toBe(content);
       }
-      expect(builtinNames).toEqual(['add-pod-state', 'add-profile-field', 'deploy-hosted-daemon']);
+      expect(builtinNames).toEqual([
+        'add-pod-state',
+        'add-profile-field',
+        'deploy-hosted-daemon',
+        'fix-pod-failure',
+      ]);
       for (const name of ['plan-feature', 'prep', 'podsitter', 'triage', 'investigate-bug']) {
         await expect(
           readers.skillContent({ name, source: { type: 'builtin' } }),

@@ -11,12 +11,14 @@ working in this repository. Follow the applicable area instructions as well:
 - [Daemon](packages/daemon/CLAUDE.md)
 - [End-to-end tests](e2e/AGENTS.md)
 
-The shared `add-pod-state`, `add-profile-field`, and `deploy-hosted-daemon` skills
-live in `.agents/skills/`. Their `.claude/skills/` entries are relative symlinks;
+The shared `add-pod-state`, `add-profile-field`, `deploy-hosted-daemon`, and
+`fix-pod-failure` skills live in `.agents/skills/`. Their `.claude/skills/` entries are relative symlinks;
 edit the canonical files in `.agents/skills/` rather than creating parallel copies.
 
-High-level planning, investigation, triage, and pod-operations workflows are
-user-global skills, not repository-bundled skills. Global skills are not daemon
+Generic planning, investigation, triage, and pod-operations workflows are
+user-global skills, not repository-bundled skills. `fix-pod-failure` is bundled
+because it encodes Autopod's own evidence commands, failure reasons, and proof
+standard; it hands generic planning back to those global workflows. Global skills are not daemon
 builtins or automatically available in worker containers. Existing tool packs
 referencing removed builtin names need explicit reconfiguration; repository
 changes do not rewrite frozen launches.
