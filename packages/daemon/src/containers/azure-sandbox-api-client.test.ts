@@ -725,6 +725,99 @@ function makeClient(
   };
 }
 
+describe('workspace export cancellation', () => {
+  it('cancels token acquisition before dispatching a file GET', async () => {
+    const abort = new AbortController();
+    const reason = new Error('export deadline');
+    const getToken = vi.fn(() => new Promise<never>(() => {}));
+    const { client, requests } = makeClient([], { credential: { getToken } });
+    const outcome = client.readFile('sandbox', '/tmp/part-00000000', abort.signal);
+    abort.abort(reason);
+    expect(getToken).toHaveBeenCalledWith(expect.any(String), { abortSignal: abort.signal });
+    await expect(outcome).rejects.toBe(reason);
+    expect(requests).toHaveLength(0);
+  });
+
+  it.each([
+    'headers',
+    'body',
+    'retry response body',
+  ] as const)('aborts a file GET stalled at %s', async (stage) => {
+    const abort = new AbortController();
+    const reason = new Error('export deadline');
+    let entered!: () => void;
+    const stalled = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const fetch = vi.fn(async (_url, init?: RequestInit) => {
+      const signal = init?.signal;
+      if (stage === 'headers') {
+        return new Promise<Response>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+          entered();
+        });
+      }
+      return new Response(
+        new ReadableStream(
+          {
+            start(body) {
+              body.enqueue(new Uint8Array([1]));
+              signal?.addEventListener('abort', () => body.error(signal.reason), { once: true });
+            },
+            pull() {
+              entered();
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+        { status: stage === 'retry response body' ? 429 : 200 },
+      );
+    });
+    const { client } = makeClient([], { fetch });
+    const outcome = client
+      .readFile('sandbox', '/tmp/part-00000000', abort.signal)
+      .catch((err) => err);
+    await stalled;
+    abort.abort(reason);
+    expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    expect(await outcome).toBe(reason);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts empty 403 backoff without dispatching another file GET', async () => {
+    vi.useFakeTimers();
+    const warning = vi.spyOn(logger, 'warn');
+    try {
+      const { client, requests } = makeClient([
+        { status: 403, headers: { 'Retry-After': '10' } },
+        { status: 200, rawText: 'unexpected retry' },
+      ]);
+      const abort = new AbortController();
+      const reason = new Error('export deadline');
+      let outcome: unknown;
+      const reading = client.readFile('sandbox', '/tmp/part-00000000', abort.signal).then(
+        (bytes) => {
+          outcome = bytes;
+        },
+        (err) => {
+          outcome = err;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(warning).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('empty 403'));
+      abort.abort(reason);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(outcome).toBe(reason);
+      await vi.runAllTimersAsync();
+      await reading;
+      expect(requests).toHaveLength(1);
+    } finally {
+      warning.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+});
+
 class MockWebSocket implements WebSocketLike {
   sent: string[] = [];
   closed = false;

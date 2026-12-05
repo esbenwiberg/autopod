@@ -141,8 +141,8 @@ export async function collectArtifactSnapshot(options: {
       await options.verifySource();
     }
   });
-  // A timeout cannot cancel the adapter's copy. Remove its staging directory only
-  // after it actually settles, and never publish it or delete the source container.
+  // An adapter may still be unwinding after the timeout. Remove its staging only
+  // once it settles, and never publish it or delete the source container.
   void copy
     .then(
       () => (expired ? rm(staging, { recursive: true, force: true }) : undefined),

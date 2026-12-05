@@ -269,7 +269,7 @@ export interface SandboxApiClient {
     content: Buffer,
     options?: SandboxFileWriteOptions,
   ): Promise<void>;
-  readFile(sandboxId: string, path: string): Promise<Buffer>;
+  readFile(sandboxId: string, path: string, signal?: AbortSignal): Promise<Buffer>;
   listFiles(sandboxId: string, path: string): Promise<SandboxDirListing>;
   statFile?(sandboxId: string, path: string): Promise<SandboxFileInfo>;
   mkdir?(sandboxId: string, path: string): Promise<void>;

@@ -128,37 +128,46 @@ export async function exportSandboxWorkspace(
       pendingEntries.add(entry);
       void entry.then(() => pendingEntries.delete(entry));
     });
+    const reads = new AbortController();
+    const signal = options?.signal ? AbortSignal.any([options.signal, reads.signal]) : reads.signal;
+    const pending = new Map<number, Promise<Buffer>>();
+    const abortReads = (error: unknown) => reads.abort(error);
     async function* chunks() {
       // Pipeline in archive order, with bounded read-ahead to overlap Azure
       // request latency with unpacking. Observe errors even for out-of-order reads.
-      const pending = new Map<number, Promise<Buffer>>();
       const enqueue = (index: number) => {
         const part = parts[index];
         if (part === undefined) return;
+        signal.throwIfAborted();
         assertDirectoryExtractionCurrent(options);
-        const read = client.readFile(sandboxId, `${remote}/${part}`);
+        const read = client.readFile(sandboxId, `${remote}/${part}`, signal);
         pending.set(index, read);
-        void read.catch(() => {});
+        void read.catch(abortReads);
       };
-      try {
-        for (let i = 0; i < CHUNK_PREFETCH; i++) enqueue(i);
-        for (let i = 0; i < parts.length; i++) {
-          const content = await pending.get(i);
-          assertDirectoryExtractionCurrent(options);
-          if (!content || content.length === 0 || content.length > CHUNK_BYTES) {
-            throw new Error('Invalid sandbox archive chunk size');
-          }
-          yield content;
-          pending.delete(i);
-          enqueue(i + CHUNK_PREFETCH);
+      for (let i = 0; i < CHUNK_PREFETCH; i++) enqueue(i);
+      for (let i = 0; i < parts.length; i++) {
+        const content = await pending.get(i);
+        signal.throwIfAborted();
+        assertDirectoryExtractionCurrent(options);
+        if (!content || content.length === 0 || content.length > CHUNK_BYTES) {
+          throw new Error('Invalid sandbox archive chunk size');
         }
-      } finally {
-        await Promise.allSettled(pending.values());
+        yield content;
+        pending.delete(i);
+        enqueue(i + CHUNK_PREFETCH);
       }
     }
+    const gunzip = createGunzip();
+    // A downstream failure must unblock the generator even when it is awaiting a GET.
+    gunzip.once('error', abortReads);
+    unpack.once('error', abortReads);
     try {
-      await pipeline(Readable.from(chunks()), createGunzip(), unpack);
+      await pipeline(Readable.from(chunks()), gunzip, unpack, { signal });
+    } catch (error) {
+      abortReads(error);
+      throw signal.reason;
     } finally {
+      await Promise.allSettled(pending.values());
       // Pipeline destruction can precede an entry's pending mkdir/write/chmod.
       // Do not let a caller remove staging while those callbacks still own it.
       await Promise.all(pendingEntries);

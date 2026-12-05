@@ -64,6 +64,10 @@ Activity distinguishes preparation, waking the retained sandbox, and preserving
 workspace reports. Wakeup has a 150-second preservation budget (Azure resume
 reconciliation is bounded at 145 seconds); approval report export then gets its own
 300 seconds. Archive parts download in order with bounded read-ahead.
+If the deadline expires during download, the daemon cancels outstanding part
+reads and waits for them to settle before attempting to remove that export's
+temporary archive and staging. A failed export retains the source sandbox and
+previous complete snapshot.
 The existing desktop request budget remains 300 seconds, which also includes
 readiness and publication. These are stage bounds, not a promise that all delivery
 work fits inside the desktop request budget.

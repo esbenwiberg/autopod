@@ -167,6 +167,10 @@ describe('artifact snapshot publication', () => {
     'export',
   ] as const)('attributes %s timeout and discards a late rejection without replacing a good receipt', async (stage) => {
     const config = options();
+    const extract = vi.mocked(config.containerManager.extractDirectoryFromContainer);
+    extract.mockImplementationOnce(async (_id, _src, target) => {
+      await writeFile(path.join(target, 'partial.txt'), 'previous complete report');
+    });
     const previous = await collectArtifactSnapshot(config);
     const receipt = await readFile(`${previous}.receipt.json`, 'utf8');
     let started!: () => void;
@@ -177,17 +181,15 @@ describe('artifact snapshot publication', () => {
     const delayed = new Promise<void>((_, reject) => {
       failLate = reject;
     });
-    vi.mocked(config.containerManager.extractDirectoryFromContainer).mockImplementation(
-      async (_id, _src, target, _exclude, extraction) => {
-        await writeFile(path.join(target, 'partial.txt'), 'unpublished');
-        if (stage === 'export') {
-          extraction?.onExportStarted?.();
-          extraction?.onExportStep?.('download and unpack');
-        }
-        started();
-        await delayed;
-      },
-    );
+    extract.mockImplementation(async (_id, _src, target, _exclude, extraction) => {
+      await writeFile(path.join(target, 'partial.txt'), 'unpublished');
+      if (stage === 'export') {
+        extraction?.onExportStarted?.();
+        extraction?.onExportStep?.('download and unpack');
+      }
+      started();
+      await delayed;
+    });
     vi.useFakeTimers();
     const result = expect(
       collectArtifactSnapshot({ ...config, wakeupTimeoutMs: 50, timeoutMs: 50 }),
@@ -200,6 +202,7 @@ describe('artifact snapshot publication', () => {
     await ready;
     await vi.advanceTimersByTimeAsync(50);
     await result;
+    expect(extract.mock.calls.at(-1)?.[4]?.signal?.aborted).toBe(true);
     failLate(new Error('late extraction rejection'));
     vi.useRealTimers();
     await vi.waitFor(async () =>
@@ -208,7 +211,11 @@ describe('artifact snapshot publication', () => {
       ),
     );
     expect(await readFile(`${previous}.receipt.json`, 'utf8')).toBe(receipt);
+    expect(await readFile(path.join(previous, 'partial.txt'), 'utf8')).toBe(
+      'previous complete report',
+    );
     expect(config.containerManager.kill).not.toHaveBeenCalled();
+    expect(config.containerManager.stop).not.toHaveBeenCalled();
   });
 
   it('does not emit preparation progress after ownership changes during staging setup', async () => {
