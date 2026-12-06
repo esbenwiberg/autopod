@@ -414,7 +414,9 @@ export function createAgentEventConsumption(
           },
           checkpoint: (terminal) => {
             if (processHealthRunOpen) {
-              deps.eventRepo.insertProcessHealthEvidence(podId, { kind: 'observation_checkpoint' });
+              deps.eventRepo?.insertProcessHealthEvidence(podId, {
+                kind: 'observation_checkpoint',
+              });
               if (terminal) terminalObservationSeen = true;
             }
           },
@@ -517,7 +519,7 @@ export function createAgentEventConsumption(
         }
 
         if (!processHealthRunOpen) {
-          deps.eventRepo.insertProcessHealthEvidence(podId, { kind: 'run_started' });
+          deps.eventRepo?.insertProcessHealthEvidence(podId, { kind: 'run_started' });
           processHealthRunOpen = true;
         }
         if (event.type === 'complete') {
@@ -538,14 +540,14 @@ export function createAgentEventConsumption(
             mutation?.callId && JSON.stringify([mutation.source, mutation.callId, mutation.path]);
           const previousAction = key ? recordedMutations.get(key) : undefined;
           if (previousAction === undefined) {
-            deps.eventRepo.insertProcessHealthEvidence(podId, evidence);
+            deps.eventRepo?.insertProcessHealthEvidence(podId, evidence);
             if (key && mutation) recordedMutations.set(key, mutation.action);
           } else if (previousAction !== mutation?.action) {
-            deps.eventRepo.insertProcessHealthEvidence(podId, { kind: 'opaque_write' });
+            deps.eventRepo?.insertProcessHealthEvidence(podId, { kind: 'opaque_write' });
           }
         } else if (event.type === 'file_change' && event.source !== 'workspace') {
           // Legacy runtime file notices can represent a tool attempt.
-          deps.eventRepo.insertProcessHealthEvidence(podId, { kind: 'opaque_write' });
+          deps.eventRepo?.insertProcessHealthEvidence(podId, { kind: 'opaque_write' });
         } else if (
           event.type === 'tool_use' &&
           event.output === undefined &&
@@ -553,7 +555,7 @@ export function createAgentEventConsumption(
             event.tool,
           )
         ) {
-          deps.eventRepo.insertProcessHealthEvidence(podId, { kind: 'opaque_write' });
+          deps.eventRepo?.insertProcessHealthEvidence(podId, { kind: 'opaque_write' });
         }
         if (event.type === 'file_change' && fileObserver?.active) {
           // One authoritative observed event per changed path per snapshot,
@@ -1080,7 +1082,7 @@ export function createAgentEventConsumption(
       } else if (pauseIntents.has(podId) && !finalProofRefused) outcome = 'paused';
       if (processHealthRunOpen && ownsRun()) {
         try {
-          deps.eventRepo.insertProcessHealthEvidence(podId, {
+          deps.eventRepo?.insertProcessHealthEvidence(podId, {
             kind: 'run_finished',
             observationComplete:
               terminalObservationSeen &&
