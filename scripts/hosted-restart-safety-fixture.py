@@ -142,7 +142,7 @@ def seed_azure(db, mode, pid, path):
             (id,pod_id,task_id,generation,result_hash,binding,seconds,actor,reason,created_at,expires_at)
             VALUES ('historical-budget',?,?,1,'fixture','{}',60,'{}','fixture',
                     '2026-01-01T00:00:00Z','2026-01-01T00:01:00Z')""", (pid, task))
-    elif mode != "azure-validation-closure":
+    elif mode not in ("azure-validation-closure", "azure-retained"):
         event("sandbox-execution-closed", receipt)
 
     def admission(admission_id, stage, attempt_generation, outcome="pass"):
@@ -470,7 +470,7 @@ def serve(database, socket_path, state_path, mode):
                     # The gate closes failed HTTP responses without consuming the body.
                     pass
 
-        if fresh or (mode.startswith("azure-") and not mode.endswith("-old")):
+        if fresh or os.environ.get("AUTOPOD_HOSTED_RESTART_AZURE") == "1":
             directory = Path(database).parent / ".hosted-restart"
             directory.mkdir(mode=0o700, exist_ok=True)
             address = directory / (str(os.getpid()) + ".sock")
@@ -570,6 +570,12 @@ def serve(database, socket_path, state_path, mode):
                     if state == "azure-list-running":
                         inventory[0]["state"] = "Running"
                     if state == "azure-unavailable":
+                        self.wfile.write(b"null\n")
+                        return
+                    if state == "azure-disposal-in-flight":
+                        # The exact provider state is still azure-all-absent.
+                        # MainPID refuses before querying it because a legacy
+                        # disposal observation holds an unpersisted flight.
                         self.wfile.write(b"null\n")
                         return
                     if state == "azure-db-drift":
