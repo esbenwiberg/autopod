@@ -17,6 +17,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
+const start = Date.now();
+const clockStart = Number(process.hrtime.bigint() / 1000000n);
 const root = fs.realpathSync('.');
 const gitOptions = {
   encoding: 'utf8', timeout: 4000, maxBuffer: 8 * 1024 * 1024,
@@ -113,14 +115,35 @@ for (const p of dirty) {
 }
 if (initialHead !== git('rev-parse', 'HEAD').trim()) throw new Error('HEAD changed during snapshot');
 if (files.size > 30000) throw new Error('Snapshot file limit');
-const result = JSON.stringify({ version: 1, files: [...files].map(([p, [hash, id]]) => [p, hash, id]), complete: true });
+const filesOutput = [...files].map(([p, [hash, id]]) => [p, hash, id]);
+const capture = { start, end: Date.now(), clockStart, clockEnd: Number(process.hrtime.bigint() / 1000000n) };
+const result = JSON.stringify({ version: 1, files: filesOutput, complete: true, capture });
 if (Buffer.byteLength(result) > 4 * 1024 * 1024) throw new Error('Snapshot output limit');
 process.stdout.write(result);
 `;
 
 type Manifest = Map<string, { fingerprint: string; identity?: string }>;
 
-function parseManifest(stdout: string): Manifest {
+export interface WorkspaceCapture {
+  start: number;
+  end: number;
+  clockStart: number;
+  clockEnd: number;
+}
+
+function parseCapture(value: unknown): WorkspaceCapture | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const { start, end, clockStart, clockEnd } = value as WorkspaceCapture;
+  if (
+    ![start, end, clockStart, clockEnd].every((n) => Number.isSafeInteger(n) && n > 0) ||
+    end < start ||
+    clockEnd < clockStart
+  )
+    return undefined;
+  return { start, end, clockStart, clockEnd };
+}
+
+function parseManifest(stdout: string): { files: Manifest; capture?: WorkspaceCapture } {
   if (Buffer.byteLength(stdout) > MAX_MANIFEST_BYTES) throw new Error('Manifest too large');
   const value: unknown = JSON.parse(stdout);
   if (!value || typeof value !== 'object') throw new Error('Invalid manifest');
@@ -147,7 +170,7 @@ function parseManifest(stdout: string): Manifest {
       throw new Error('Invalid manifest entry');
     files.set(entry[0], { fingerprint: entry[1], identity: entry[2] });
   }
-  return files;
+  return { files, capture: parseCapture(record.capture) };
 }
 
 export interface WorkspaceFileObserverOptions {
@@ -157,6 +180,7 @@ export interface WorkspaceFileObserverOptions {
   emit(event: AgentFileChangeEvent): void;
   /** Bounds which operations can account for the snapshot delta. */
   checkpoint?(terminal: boolean): void;
+  capture?(bounds: WorkspaceCapture | undefined, terminal: boolean): void;
   /** Log a bounded diagnostic, not remote stdout/stderr or source contents. */
   unavailable(): void;
 }
@@ -188,10 +212,11 @@ export function createWorkspaceFileObserver(options: WorkspaceFileObserverOption
       );
       if (!current()) return;
       if (result.exitCode !== 0) throw new Error('Snapshot failed');
-      const next = parseManifest(result.stdout);
+      const { files: next, capture } = parseManifest(result.stdout);
       const previous = baseline;
       if (!previous) {
         baseline = next;
+        options.capture?.(capture, false);
         return;
       }
       const timestamp = new Date().toISOString();
@@ -225,7 +250,10 @@ export function createWorkspaceFileObserver(options: WorkspaceFileObserverOption
           });
       }
       baseline = next;
-      if (current()) options.checkpoint?.(terminal);
+      if (current()) {
+        options.capture?.(capture, terminal);
+        options.checkpoint?.(terminal);
+      }
     } catch {
       if (current() && !warned) {
         warned = true;

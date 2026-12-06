@@ -36,8 +36,9 @@ import { claudeResultCost } from './claude-cost-cursor.js';
 import { assertNoInfrastructureBlocker, isBlockingEscalation } from './escalation-coordinator.js';
 import { assertCodingNotHeld } from './implementation-hold.js';
 import { TURN_INTERRUPTED_FAILURE_CATEGORY } from './interrupted-turn.js';
+import { trackPaginatedWorkspace } from './paginated-workspace-reconciliation.js';
 import type { PodUpdates } from './pod-repository.js';
-import { getOperationEvidence } from './process-health-evidence.js';
+import { getOperationEvidence, getPaginatedTurn } from './process-health-evidence.js';
 import { nativeSessionId } from './provider-attempt-policy.js';
 import { ProviderAttemptSupersededError } from './provider-attempt-repository.js';
 import { waitForRetryBackoff } from './retry-backoff-wait.js';
@@ -228,6 +229,9 @@ export function createAgentEventConsumption(
     let observationFailed = false;
     let terminalObservationSeen = false;
     let processHealthRunOpen = false;
+    const paginatedWorkspace =
+      initialPod.runtime === 'codex' ? trackPaginatedWorkspace() : undefined;
+    let qualityCompletion: Extract<AgentEvent, { type: 'complete' }> | undefined;
     const recordedMutations = new Map<string, string>();
     try {
       const initialized = atomicPodChange(podRepo, () => {
@@ -409,9 +413,11 @@ export function createAgentEventConsumption(
             return status === 'running' || status === 'awaiting_input';
           },
           emit: (event) => {
+            paginatedWorkspace?.change(event);
             observeQuestionActivity(event.timestamp);
             eventBus.emit({ type: 'pod.agent_activity', timestamp: event.timestamp, podId, event });
           },
+          capture: paginatedWorkspace?.capture,
           checkpoint: (terminal) => {
             if (processHealthRunOpen) {
               deps.eventRepo?.insertProcessHealthEvidence(podId, {
@@ -529,6 +535,7 @@ export function createAgentEventConsumption(
             outcome = 'paused';
             continue;
           }
+          qualityCompletion = event;
         }
         const evidence = getOperationEvidence(event);
         if (evidence) {
@@ -1082,13 +1089,19 @@ export function createAgentEventConsumption(
       } else if (pauseIntents.has(podId) && !finalProofRefused) outcome = 'paused';
       if (processHealthRunOpen && ownsRun()) {
         try {
+          const observationComplete =
+            terminalObservationSeen &&
+            !observationFailed &&
+            outcome === 'completed' &&
+            !executionTerminationUnverified;
+          const paginatedTurn = qualityCompletion && getPaginatedTurn(qualityCompletion);
           deps.eventRepo?.insertProcessHealthEvidence(podId, {
             kind: 'run_finished',
-            observationComplete:
-              terminalObservationSeen &&
-              !observationFailed &&
-              outcome === 'completed' &&
-              !executionTerminationUnverified,
+            observationComplete,
+            ...(paginatedTurn &&
+              paginatedWorkspace && {
+                paginated: paginatedWorkspace.reconcile(paginatedTurn, observationComplete),
+              }),
           });
         } catch (error) {
           // An unclosed evidence run remains partial. Continue settling the worker.
