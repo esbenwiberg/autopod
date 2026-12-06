@@ -104,6 +104,29 @@ export function hasMeasuredReviewerUsage(
     usage.outputTokens >= 0
   );
 }
+
+function isMeasuredCleanupHold(run: ReviewerRunRecord): boolean {
+  return (
+    (run.state === 'completed' || run.state === 'failed') &&
+    run.cleanup === 'uncertain' &&
+    run.usageBasis === null &&
+    run.inputTokens !== null &&
+    run.outputTokens !== null &&
+    hasMeasuredReviewerUsage({ inputTokens: run.inputTokens, outputTokens: run.outputTokens })
+  );
+}
+
+export function measuredReviewerCleanupHold(run: ReviewerRunRecord): string {
+  const resource = isExactReviewerResource(run.containerId)
+    ? ` (${run.executionTarget === 'sandbox' ? 'sandbox' : 'container'} ${run.containerId})`
+    : '';
+  return `Reviewer cleanup is unconfirmed for measured reviewer run ${run.id}${resource}`;
+}
+
+function isExactReviewerResource(id: string | null): id is string {
+  return id !== null && /^[a-zA-Z0-9_-]+$/.test(id);
+}
+
 export class ReviewerRunRepository {
   constructor(
     private readonly db: Database.Database,
@@ -258,6 +281,12 @@ export class ReviewerRunRepository {
       .run(JSON.stringify(diagnostic), id);
   }
 
+  recordCleanupFailure(id: string, diagnostic: ValidationOperationDiagnostic): void {
+    this.db
+      .prepare('UPDATE isolated_reviewer_runs SET operation_diagnostic=? WHERE id=?')
+      .run(JSON.stringify(diagnostic), id);
+  }
+
   attach(id: string, containerId: string): void {
     if (
       this.db
@@ -307,10 +336,55 @@ export class ReviewerRunRepository {
       );
   }
 
-  cleaned(id: string, confirmed: boolean): void {
+  cleaned(id: string, confirmed: boolean, onlyIfUncertain = false): void {
     this.db
-      .prepare('UPDATE isolated_reviewer_runs SET cleanup=?,updated_at=? WHERE id=?')
-      .run(confirmed ? 'clean' : 'uncertain', new Date().toISOString(), id);
+      .prepare(
+        "UPDATE isolated_reviewer_runs SET cleanup=?,updated_at=? WHERE id=? AND (?=0 OR cleanup='uncertain')",
+      )
+      .run(
+        confirmed ? 'clean' : 'uncertain',
+        new Date().toISOString(),
+        id,
+        Number(onlyIfUncertain),
+      );
+  }
+
+  soleMeasuredCleanupBlocker(pod: Pod, digest: string) {
+    const row = this.db
+      .prepare(`SELECT ${RECORD_COLUMNS} FROM isolated_reviewer_runs AS r
+        WHERE pod_id=? AND lifecycle_generation=? AND configuration_digest=?
+        AND execution_target='sandbox' AND state='completed' AND cleanup='uncertain'
+        AND reconciled_at IS NULL AND allocation_attempted=1
+        AND container_id IS NOT NULL AND container_id!='' AND container_id IS NOT ?
+        AND NOT EXISTS (SELECT 1 FROM isolated_reviewer_runs AS other
+          WHERE other.id!=r.id AND other.execution_target='sandbox'
+          AND other.container_id=r.container_id)
+        AND (SELECT count(*) FROM isolated_reviewer_runs
+          WHERE pod_id=? AND ${UNRECONCILED_REVIEWER_RUN})=1`)
+      .get(pod.id, pod.lifecycleGeneration, digest, pod.containerId, pod.id) as
+      | ReviewerRunSqlRecord
+      | undefined;
+    if (!row || !isExactReviewerResource(row.containerId)) return null;
+    const run = decodeReviewerRun(row);
+    return isMeasuredCleanupHold(run) ? { ...run, containerId: row.containerId } : null;
+  }
+
+  settleMeasuredCleanup(
+    assertCurrent: () => Pod,
+    digest: string,
+    expected: ReviewerRunRecord,
+  ): boolean {
+    return this.db
+      .transaction(() => {
+        const current = this.soleMeasuredCleanupBlocker(assertCurrent(), digest);
+        if (!current || JSON.stringify(current) !== JSON.stringify(expected)) return false;
+        return (
+          this.db
+            .prepare("UPDATE isolated_reviewer_runs SET cleanup='clean',updated_at=? WHERE id=?")
+            .run(new Date().toISOString(), current.id).changes === 1
+        );
+      })
+      .immediate();
   }
 
   pending(): ReviewerRunRow[] {
@@ -342,10 +416,14 @@ export class ReviewerRunRepository {
   retryBlocker(podId: string): string | null {
     const row = this.db
       .prepare(
-        `SELECT id FROM isolated_reviewer_runs WHERE pod_id=? AND ${UNRECONCILED_REVIEWER_RUN} ORDER BY created_at DESC LIMIT 1`,
+        `SELECT ${RECORD_COLUMNS} FROM isolated_reviewer_runs WHERE pod_id=? AND ${UNRECONCILED_REVIEWER_RUN} ORDER BY created_at DESC LIMIT 1`,
       )
-      .get(podId) as { id: string } | undefined;
-    return row ? `reviewer run ${row.id} requires reconciliation` : null;
+      .get(podId) as ReviewerRunSqlRecord | undefined;
+    if (!row) return null;
+    const run = decodeReviewerRun(row);
+    return isMeasuredCleanupHold(run)
+      ? measuredReviewerCleanupHold(run)
+      : `reviewer run ${row.id} requires reconciliation`;
   }
 
   /**

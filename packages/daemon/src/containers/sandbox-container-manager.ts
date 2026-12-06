@@ -732,6 +732,13 @@ for root in sys.argv[1:]:
     return (await this.client.observeDisposalAbsence?.(sandboxId)) ?? false;
   }
 
+  async observeExactSandbox(sandboxId: string, signal: AbortSignal) {
+    return (
+      (await this.client.observeInventorySandbox?.(sandboxId, signal)) ??
+      ({ kind: 'unverified' } as const)
+    );
+  }
+
   async listSandboxDisposalInventory(): Promise<SandboxDescriptor[]> {
     if (!this.client.listSandboxes) throw new Error('Sandbox inventory unavailable');
     return this.client.listSandboxes({ requireComplete: true });

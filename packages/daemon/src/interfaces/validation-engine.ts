@@ -32,6 +32,8 @@ export interface ValidationEngineConfig {
   beforeReviewerLaunch?: BeforeReviewerLaunch;
   /** Trusted synchronous ownership fence for host/API reviewer dispatch and tool turns. */
   assertReviewerCurrent?: () => void;
+  /** Installed only by the owner of the in-progress final validation. */
+  confirmPriorReviewerCleanup?: () => Promise<string | null>;
   /** Trusted receipt writer for the selected profile API client, before each request. */
   recordReviewerApiDispatch?: (dispatchModel: string) => void;
   /** Legacy daemon API-key path; provider/account identity is not established. */

@@ -10,6 +10,7 @@ changes future admission, not the historical reason for the refusal.
 | Condition | Result and operator action |
 | --- | --- |
 | Active, uncertain/unreconciled, or uncleaned reviewer | `REVIEWER_RECONCILIATION_REQUIRED`: inspect reviewer runs; wait for active work to finish, confirm cleanup, and reconcile uncertain reviewer usage. This guard applies to hard, soft and unlimited task budgets. |
+| Completed Azure reviewer with measured usage and unconfirmed cleanup | During the in-progress final Review, Autopod makes one bounded exact sandbox read if this is the sole reviewer hold for the same pod, lifecycle and launch. An exact Azure sandbox-not-found response confirms cleanup. The pending Review then uses ordinary admission, including all budget limits. |
 | Finite hard task cap, incomplete accounting | `REVIEWER_RECONCILIATION_REQUIRED`: reports the ledger's accounting reason, effective hard limit, recorded tokens and unknown final usage. Wait for active execution to settle and refresh accounting; unresolved execution/phase telemetry requires reconciliation. No new reviewer was started. |
 | Task budget source unavailable | `REVIEWER_RECONCILIATION_REQUIRED`: reports the missing source; restore task budget provenance and refresh accounting. A missing budget source is not proof of an explicitly unlimited budget. |
 | Finite hard task cap, complete recorded total below cap | Admitted, subject to reviewer guards/cap. Future provider spend is not reserved by this check. |
@@ -38,6 +39,15 @@ the resource ID is missing, neither startup recovery nor reconciliation can
 confirm cleanup on the current adapter. Retain the run; an absent ID is not a
 negative inventory. The optional operation diagnostic records the failing
 stage and model-dispatch evidence for that run, not the current cleanup state.
+
+The final Review check reads only the recorded sandbox ID. A generic 404, a
+list omission, a timeout or transport failure leaves cleanup unconfirmed.
+Review stays required, with the exact run and sandbox in the hold guidance.
+This check issues no DELETE, starts no reviewer, and replays no completed
+validation phases. It changes only cleanup evidence. Pre-submit, advisor and
+memory requests and already parked tasks do not invoke this check. A typed
+cleanup exception is retained on the exact run with safe cause fields. If an
+earlier operation failed, its cause stays in place alongside the cleanup cause.
 
 For local Docker reviews, bridge creation precedes container allocation. A missing network while its create is outstanding (or its settlement is unknown) is not proof of cleanup. Inspect the run again; do not reconcile on the strength of a 404. A definitive subnet refusal with verified absence is a capacity failure, not a cleanup or review verdict.
 

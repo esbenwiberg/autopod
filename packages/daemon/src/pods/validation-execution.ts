@@ -14,7 +14,7 @@ import { configurationDigest } from '../configuration/configuration-digest.js';
 import { atomicPodChange } from '../db/unit-of-work.js';
 import type { ContainerManager } from '../interfaces/container-manager.js';
 import type { PodExecutionSettings } from '../interfaces/pod-execution-settings.js';
-import { REVIEW_RETRY_BLOCKED } from '../interfaces/reviewer-executor.js';
+import { REVIEW_ADMISSION_BLOCKED, REVIEW_RETRY_BLOCKED } from '../interfaces/reviewer-executor.js';
 import type {
   ValidationEngine,
   ValidationEngineConfig,
@@ -901,10 +901,15 @@ export function createValidationExecution(deps: ValidationExecutionDependencies)
           `${result.infrastructureFailure.message} Automatic review replay is blocked; checks require a separate eligible request.`,
         );
       } else if (isReviewInfrastructureOnlyFailure(result)) {
+        const reason = result.reviewSkipReason ?? '';
+        const hold = Math.max(
+          reason.lastIndexOf(`${REVIEW_ADMISSION_BLOCKED}: `),
+          reason.lastIndexOf(`${REVIEW_RETRY_BLOCKED}: `),
+        );
         emitActivityStatus(
           podId,
-          result.reviewSkipReason?.includes(REVIEW_RETRY_BLOCKED)
-            ? `${reviewInfrastructureFailureLabel(result)} — Review not retried until reviewer usage is reconciled (ap reviewer-runs ${podId}) — needs human review`
+          hold >= 0
+            ? `${reason.slice(hold)} — needs human review`
             : `${reviewInfrastructureFailureLabel(result)} after one Review retry — needs human review`,
         );
       }

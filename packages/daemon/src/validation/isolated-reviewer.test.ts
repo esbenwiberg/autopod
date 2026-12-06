@@ -7,7 +7,9 @@ import pino from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveLaunchAgentRoute } from '../configuration/agent-route-resolution.js';
 import { resolveLaunch } from '../configuration/launch-resolver.js';
+import { AzureSandboxApiClient } from '../containers/azure-sandbox-api-client.js';
 import { DockerNetworkManager } from '../containers/docker-network-manager.js';
+import { SandboxContainerManager } from '../containers/sandbox-container-manager.js';
 import { InputBundleStore } from '../inputs/input-bundle-store.js';
 import { createPodRepository } from '../pods/pod-repository.js';
 import { createProviderAccountStore } from '../provider-accounts/provider-account-store.js';
@@ -947,6 +949,209 @@ describe('isolated reviewer execution', () => {
     });
     expect(f.manager.spawn).not.toHaveBeenCalled();
     expect(f.manager.kill).not.toHaveBeenCalled();
+  });
+
+  it('retains a safe typed cause for measured reviewer cleanup', async () => {
+    const f = await fixture();
+    f.config.execution.target = 'sandbox';
+    vi.mocked(f.manager.kill).mockRejectedValueOnce(
+      new AutopodError('private provider response', 'AZURE_SANDBOX_HTTP_ERROR', 503),
+    );
+    await expect(f.execute({ prompt: 'Review', timeout: 5000 })).rejects.toMatchObject({
+      code: 'REVIEWER_CLEANUP_UNCONFIRMED',
+    });
+    const [run] = f.runs.list('pod');
+    expect(run).toMatchObject({
+      state: 'completed',
+      cleanup: 'uncertain',
+      inputTokens: 7,
+      outputTokens: 3,
+      operationDiagnostic: {
+        reviewerRunId: run?.id,
+        stage: 'cleanup',
+        cause: { code: 'AZURE_SANDBOX_HTTP_ERROR', statusCode: 503 },
+      },
+    });
+    expect(JSON.stringify(run)).not.toContain('private provider response');
+  });
+
+  it('keeps the first operation cause alongside cleanup failure for measured reviewer cleanup diagnostics', async () => {
+    const f = await fixture();
+    f.config.execution.target = 'sandbox';
+    const earlier = new AutopodError('private exec response', 'EXEC_INTERRUPTED', 409);
+    const cleanup = new AutopodError('private delete response', 'AZURE_SANDBOX_TIMEOUT', 504);
+    vi.mocked(f.manager.execInContainer).mockRejectedValueOnce(earlier);
+    vi.mocked(f.manager.kill).mockRejectedValueOnce(cleanup);
+    await expect(f.execute({ prompt: 'Review', timeout: 5000 })).rejects.toMatchObject({
+      code: 'REVIEWER_CLEANUP_UNCONFIRMED',
+    });
+    const [run] = f.runs.list('pod');
+    expect(run?.operationDiagnostic).toMatchObject({
+      reviewerRunId: run?.id,
+      stage: 'runtime home setup',
+      cause: { code: 'EXEC_INTERRUPTED', statusCode: 409 },
+      cleanupCause: { code: 'AZURE_SANDBOX_TIMEOUT', statusCode: 504 },
+    });
+    expect(JSON.stringify(run)).not.toContain('private');
+  });
+
+  it.each([
+    'absent',
+    'present',
+    'unverified',
+    'transport',
+    'stale',
+    'changed',
+    'unknown',
+    'active',
+    'no-id',
+    'malformed-id',
+    'unknown-allocation',
+    'wrong-launch',
+    'new-blocker',
+  ] as const)('checks only exact eligible measured reviewer cleanup (%s)', async (outcome) => {
+    const f = await fixture();
+    f.config.execution.target = 'sandbox';
+    vi.mocked(f.manager.kill).mockRejectedValueOnce(new Error('cleanup unavailable'));
+    await expect(f.execute({ prompt: 'Prior review', timeout: 5000 })).rejects.toMatchObject({
+      code: 'REVIEWER_CLEANUP_UNCONFIRMED',
+    });
+    const [run] = f.runs.list('pod');
+    if (!run) throw new Error('Missing prior reviewer');
+    const invalid = {
+      unknown: 'input_tokens=NULL',
+      active: "state='running'",
+      'no-id': 'container_id=NULL',
+      'malformed-id': "container_id='..'",
+      'unknown-allocation': 'allocation_attempted=NULL',
+      'wrong-launch': "configuration_digest='other-launch'",
+    };
+    const ineligible = Object.hasOwn(invalid, outcome);
+    if (ineligible)
+      f.db
+        .prepare(
+          `UPDATE isolated_reviewer_runs SET ${invalid[outcome as keyof typeof invalid]} WHERE id=?`,
+        )
+        .run(run.id);
+    f.setPod({ status: 'validating' });
+    const fetch = vi.fn(async (_input: string | URL, _init?: RequestInit) => {
+      if (outcome === 'stale') f.setPod({ lifecycleGeneration: f.pod().lifecycleGeneration + 1 });
+      if (outcome === 'transport') throw new Error('ordinary 404');
+      if (outcome === 'changed')
+        f.db
+          .prepare('UPDATE isolated_reviewer_runs SET container_id=? WHERE id=?')
+          .run('different-id', run.id);
+      if (outcome === 'new-blocker') {
+        f.runs.cleaned(run.id, true);
+        f.runs.reserve('new-blocker', f.pod(), f.config, f.config.ai.main);
+        f.runs.cleaned(run.id, false);
+      }
+      if (outcome === 'present') return Response.json({ id: 'review-container', state: 'Stopped' });
+      return Response.json(
+        {
+          title: outcome === 'unverified' ? 'SandboxGroupNotFound' : 'SandboxNotFound',
+          status: 404,
+        },
+        { status: 404 },
+      );
+    });
+    const azure = new SandboxContainerManager(
+      new AzureSandboxApiClient(
+        {
+          subscriptionId: 'test-subscription',
+          resourceGroup: 'test-group',
+          location: 'swedencentral',
+          credential: {
+            getToken: async () => ({
+              token: 'test-token',
+              expiresOnTimestamp: Date.now() + 60_000,
+            }),
+          },
+          fetch,
+        },
+        f.options.logger,
+      ),
+      f.options.logger,
+    );
+    f.manager.observeExactSandbox = azure.observeExactSandbox.bind(azure);
+    const before = f.runs.get('pod', run.id);
+    const finalReviewer = f.service.executor(f.pod(), f.config, f.config.ai.main);
+    const confirm = finalReviewer.confirmPriorReviewerCleanup;
+    if (!confirm) throw new Error('Missing final cleanup observer');
+    const check = confirm(() => {}, new AbortController().signal);
+    if (outcome === 'stale')
+      await expect(check).rejects.toMatchObject({ code: 'REVIEWER_SUPERSEDED' });
+    else if (outcome === 'absent') {
+      await expect(check).resolves.toBeNull();
+      f.config.workflow.reviewerTokenBudget = 10;
+      await expect(finalReviewer({ prompt: 'Final review', timeout: 5000 })).rejects.toMatchObject({
+        code: 'REVIEWER_BUDGET_EXHAUSTED',
+        recordedTokens: 10,
+      });
+      expect(f.runs.list('pod')).toHaveLength(1);
+    } else
+      await expect(check).resolves.toContain(outcome === 'new-blocker' ? 'new-blocker' : run.id);
+    expect(fetch).toHaveBeenCalledTimes(ineligible ? 0 : 1);
+    if (!ineligible) {
+      const [input, init] = fetch.mock.calls[0] ?? [];
+      expect(new URL(String(input)).pathname).toMatch(/\/sandboxes\/review-container$/);
+      expect(init?.method).toBe('GET');
+    }
+    expect(f.manager.kill).toHaveBeenCalledExactlyOnceWith('review-container');
+    expect(f.manager.spawn).toHaveBeenCalledOnce();
+    expect(f.manager.execStreaming).toHaveBeenCalledOnce();
+    expect(f.runs.get('pod', run.id)).toMatchObject({
+      ...before,
+      ...(outcome === 'changed' && { containerId: 'different-id' }),
+      updatedAt: expect.any(String),
+      cleanup: outcome === 'absent' ? 'clean' : 'uncertain',
+      requiresReconciliation: outcome !== 'absent',
+    });
+  });
+
+  it('bounds concurrent measured reviewer cleanup and discards late absence after timeout', async () => {
+    const f = await fixture();
+    f.config.execution.target = 'sandbox';
+    vi.mocked(f.manager.kill).mockRejectedValueOnce(new Error('cleanup unavailable'));
+    await expect(f.execute({ prompt: 'Prior review', timeout: 5000 })).rejects.toMatchObject({
+      code: 'REVIEWER_CLEANUP_UNCONFIRMED',
+    });
+    f.setPod({ status: 'validating' });
+    const confirm = f.service.executor(
+      f.pod(),
+      f.config,
+      f.config.ai.main,
+    ).confirmPriorReviewerCleanup;
+    if (!confirm) throw new Error('Missing final cleanup observer');
+    const transport = deferred<{ kind: 'absent' }>();
+    const started = deferred();
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+    const observe = vi.fn(async (_id: string, _signal: AbortSignal) => {
+      started.resolve();
+      return transport.promise;
+    });
+    f.manager.observeExactSandbox = observe;
+    const signal = new AbortController().signal;
+    try {
+      const first = confirm(() => {}, signal);
+      await started.promise;
+      expect(timeout).toHaveBeenCalledExactlyOnceWith(5000);
+      await expect(confirm(() => {}, signal)).resolves.toContain('cleanup is unconfirmed');
+      deadline.abort();
+      await expect(first).resolves.toContain('cleanup is unconfirmed');
+      await expect(confirm(() => {}, signal)).resolves.toContain('cleanup is unconfirmed');
+      transport.resolve({ kind: 'absent' });
+      await transport.promise;
+      expect(observe).toHaveBeenCalledOnce();
+      expect(observe.mock.calls[0]?.[1].aborted).toBe(true);
+      expect(f.runs.list('pod')[0]?.cleanup).toBe('uncertain');
+      expect(f.manager.kill).toHaveBeenCalledOnce();
+      expect(f.manager.spawn).toHaveBeenCalledOnce();
+      expect(f.manager.execStreaming).toHaveBeenCalledOnce();
+    } finally {
+      timeout.mockRestore();
+    }
   });
 
   it('retains cleanup failure and requires confirmed reaping before another invocation', async () => {

@@ -49,6 +49,8 @@ export type ValidationOperationDiagnostic = {
       allocation: ValidationTargetDispatch;
       modelDispatch: ValidationTargetDispatch;
       cause?: ValidationSafeCause;
+      /** Cleanup failure observed after a separate operation had already failed. */
+      cleanupCause?: ValidationSafeCause;
     }
   | {
       operation: 'reviewer_budget';
