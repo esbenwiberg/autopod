@@ -1,15 +1,38 @@
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import type { AgentCompleteEvent, CodexFinalProofRefusal } from '@autopod/shared';
+import type { PaginatedTurnEvidence } from '../pods/process-health-evidence.js';
+import { collectCodexPaginatedTurn } from './codex-paginated-evidence.js';
 import { checkedCodexUsage } from './codex-stream-parser.js';
 
 interface Boundary {
   notBefore?: number;
   offset?: number;
+  /** Quality needs a proven append boundary on resume, including for Sandbox. */
+  qualityOffset?: number | null;
 }
-function selection(sessionId: string, completion: AgentCompleteEvent, boundary: Boundary) {
+export interface NativeCompletionSnapshot {
+  native: boolean;
+  lines?: string;
+  refusal?: CodexFinalProofRefusal;
+  paginated?: true;
+  processHealth?: PaginatedTurnEvidence;
+  projections?: string[];
+}
+function selection(
+  sessionId: string,
+  completion: AgentCompleteEvent,
+  boundary: Boundary,
+  retainQualityOnAccountingError = false,
+) {
   const responses: unknown[] = [];
+  const quality = collectCodexPaginatedTurn(sessionId, {
+    offset: boundary.qualityOffset ?? boundary.offset,
+    notBefore: boundary.qualityOffset === undefined ? boundary.notBefore : undefined,
+  });
+  let qualityIncomplete = boundary.qualityOffset === null;
   let native = false;
+  let invalidAccounting = false;
   let terminal = false;
   let offset = 0;
   return {
@@ -19,6 +42,7 @@ function selection(sessionId: string, completion: AgentCompleteEvent, boundary: 
       if (!line.trim()) return;
       // Large application/tool bodies are not accounting metadata. Never retain or replay them.
       if (line.length > 2 * 1024 * 1024) {
+        qualityIncomplete = true;
         const type = line.slice(0, 1024).match(/"type"\s*:\s*"([^"\\]*)"/)?.[1];
         if (type && !['session_meta', 'token_usage_record', 'event_msg'].includes(type)) return;
         throw new Error('Codex metadata record exceeds bounded line size');
@@ -26,6 +50,12 @@ function selection(sessionId: string, completion: AgentCompleteEvent, boundary: 
       const env = JSON.parse(line);
       if (!env || typeof env !== 'object' || Array.isArray(env))
         throw new Error('Invalid Codex rollout record');
+      try {
+        quality.append(env, start);
+      } catch {
+        // A quality-only parser failure cannot change the accounting selector.
+        qualityIncomplete = true;
+      }
       const payload = env.payload ?? env.msg ?? env;
       if (env.type === 'session_meta') {
         const version = String(payload.cli_version ?? '').match(/^(\d+)\.(\d+)\./);
@@ -38,7 +68,11 @@ function selection(sessionId: string, completion: AgentCompleteEvent, boundary: 
         if (!Number.isFinite(time) || time < boundary.notBefore) return;
       }
       if (env.type === 'token_usage_record') {
-        if (payload.thread_id !== sessionId) throw new Error('Foreign Codex usage thread');
+        if (payload.thread_id !== sessionId) {
+          if (!retainQualityOnAccountingError) throw new Error('Foreign Codex usage thread');
+          invalidAccounting = true;
+          return;
+        }
         const usage = checkedCodexUsage(payload.usage);
         if (
           !usage ||
@@ -48,8 +82,12 @@ function selection(sessionId: string, completion: AgentCompleteEvent, boundary: 
           typeof payload.turn_id !== 'string' ||
           !payload.turn_id ||
           payload.turn_id.length > 256
-        )
-          throw new Error('Invalid Codex response usage metadata');
+        ) {
+          if (!retainQualityOnAccountingError)
+            throw new Error('Invalid Codex response usage metadata');
+          invalidAccounting = true;
+          return;
+        }
         responses.push({
           type: 'token_usage_record',
           timestamp: env.timestamp,
@@ -65,12 +103,19 @@ function selection(sessionId: string, completion: AgentCompleteEvent, boundary: 
       } else if (payload.type === 'task_complete') terminal = true;
       else if (payload.type === 'task_started' || payload.type === 'turn_aborted') terminal = false;
     },
-    result(): { native: boolean; lines?: string; refusal?: CodexFinalProofRefusal } {
-      if (!native) return { native };
-      if (responses.length === 0) return { native, refusal: 'missing_response' };
-      if (!terminal) return { native, refusal: 'missing_terminal' };
-      return {
+    result(): NativeCompletionSnapshot {
+      const { paginated, processHealth, projections } = quality.result();
+      const base: NativeCompletionSnapshot = {
         native,
+        ...(paginated && { paginated: true }),
+        ...(!qualityIncomplete && processHealth && { processHealth, projections }),
+      };
+      if (!native) return base;
+      if (invalidAccounting) return { ...base, refusal: 'invalid_metadata' };
+      if (responses.length === 0) return { ...base, refusal: 'missing_response' };
+      if (!terminal) return { ...base, refusal: 'missing_terminal' };
+      return {
+        ...base,
         lines: [
           ...responses,
           {
@@ -107,7 +152,7 @@ export async function readNativeCompletionUsage(
   boundary: Boundary,
   deadline: number,
 ) {
-  const selected = selection(sessionId, completion, boundary);
+  const selected = selection(sessionId, completion, boundary, true);
   if (size === 0) return selected.result();
   const input = createReadStream(path, {
     end: size - 1,

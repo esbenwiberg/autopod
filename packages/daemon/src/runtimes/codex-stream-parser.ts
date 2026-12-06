@@ -758,6 +758,7 @@ async function* parse(
   logger: Logger,
   modelHint?: string,
   usageState: CodexUsageAccumulator = createCodexUsageAccumulator(),
+  observeFrame?: (frame: CodexEnvelope) => void,
 ): AsyncIterable<CodexParserEvent> {
   const rl = createInterface({ input: stream });
   let latestModel: string | null = modelHint && modelHint !== 'auto' ? modelHint : null;
@@ -790,6 +791,7 @@ async function* parse(
     try {
       env = JSON.parse(trimmed);
     } catch {
+      observeFrame?.({});
       logger.warn({
         component: 'codex-stream-parser',
         podId,
@@ -797,6 +799,7 @@ async function* parse(
       });
       continue;
     }
+    observeFrame?.(env);
 
     const sessionId =
       env.type === 'session_meta'

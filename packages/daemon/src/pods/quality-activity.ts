@@ -144,12 +144,15 @@ function hasShellMeta(argument: string): boolean {
 export function nativeInspection(
   command: unknown,
   cwd: unknown,
+  paginated = false,
 ): { paths: string[] | null } | null {
   if (!Array.isArray(command) || !command.every((argument) => typeof argument === 'string'))
     return null;
   const [program, flag, script] = command;
   if (!program) return null;
-  const shell = ['bash', '/bin/bash', 'sh', '/bin/sh'].includes(program);
+  const shell =
+    ['bash', '/bin/bash', 'sh', '/bin/sh'].includes(program) ||
+    (paginated && program === '/bin/zsh');
   // Backslashes inside double quotes have shell-specific semantics. Reject
   // them here instead of interpreting them with the display parser.
   const tokens = shell
@@ -165,7 +168,7 @@ export function nativeInspection(
   const [reader] = tokens;
   if (!['cat', 'head', 'tail', 'sed'].includes(reader ?? '')) return null;
   const directory = typeof cwd === 'string' && posix.isAbsolute(cwd) ? posix.normalize(cwd) : null;
-  const inspection = inspectedTokensEvidence(tokens, directory);
+  const inspection = inspectedTokensEvidence(tokens, directory, paginated);
   // sed may execute a shell or write a file. Only its explicit display form
   // qualifies, independent of whether the operand resolves to a repo path.
   if (reader === 'sed' && sedOperands(tokens.slice(1)).length !== 1) return null;
@@ -683,6 +686,7 @@ function classifyOperandPath(rawPath: string, cwd: string | null): OperandPath {
 function inspectedTokensEvidence(
   tokens: string[],
   cwd: string | null,
+  strictPaths = false,
 ): ShellEvidence & { resolved: boolean } {
   if (tokens.length < 2) return { paths: [], ambiguous: false, resolved: false };
   const [program, ...args] = tokens;
@@ -713,6 +717,15 @@ function inspectedTokensEvidence(
   if (operands.length === 0 || operands.some((operand) => operand === '-')) {
     return { paths: [], ambiguous: isInspectionProgram(program), resolved: false };
   }
+  if (
+    strictPaths &&
+    operands.some(
+      (operand) =>
+        /[\\\p{Cc}\ufffd]/u.test(operand) ||
+        operand.split('/').some((part) => part === '..' || part === '.git'),
+    )
+  )
+    return { paths: [], ambiguous: true, resolved: false };
   const classified = operands.map((operand) => classifyOperandPath(operand, cwd));
   if (classified.some((operand) => operand.kind === 'unknown')) {
     return { paths: [], ambiguous: true, resolved: false };
@@ -734,7 +747,12 @@ function looksLikeInspectionStage(stage: string): boolean {
   return INSPECTION_STAGE.test(text) || SHELL_LOGIN_INSPECTION.test(text);
 }
 
-function tokenizeShell(command: string): string[] | null {
+/** Decode a bounded display projection for comparison with native argv only. */
+export function quotedDisplayArgv(command: string): string[] | null {
+  return command.length <= 8192 ? tokenizeShell(command, true) : null;
+}
+
+function tokenizeShell(command: string, strictQuotes = false): string[] | null {
   const tokens: string[] = [];
   let token = '';
   let quote: "'" | '"' | null = null;
@@ -743,6 +761,7 @@ function tokenizeShell(command: string): string[] | null {
 
   for (const character of command) {
     if (escaped) {
+      if (strictQuotes && quote === '"' && !['\\', '"', '$', '`'].includes(character)) return null;
       token += character;
       active = true;
       escaped = false;

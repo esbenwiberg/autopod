@@ -73,6 +73,16 @@ export function computeQualitySignals(podId: string, deps: QualitySignalsDeps): 
   // Throws PodNotFoundError if the id is unknown — let routes/callers surface it.
   const pod = deps.podRepo.getOrThrow(podId);
   const events = deps.eventRepo.getForSession(podId, { includeProcessHealthEvidence: true });
+  const paginatedRunStarts = new Set<number>();
+  let startId: number | undefined;
+  for (const stored of events) {
+    const evidence = stored.processHealthEvidence;
+    if (evidence?.kind === 'run_started') startId = stored.id;
+    if (evidence?.kind === 'run_finished') {
+      if (evidence.paginated && startId !== undefined) paginatedRunStarts.add(startId);
+      startId = undefined;
+    }
+  }
 
   const qualityActivities: QualityActivity[] = [];
   const textSamples: string[] = [];
@@ -83,6 +93,7 @@ export function computeQualitySignals(podId: string, deps: QualitySignalsDeps): 
   let hasUnresolvedWrite = false;
   let hasTrackedRun = false;
   let hasHistoricalActivity = false;
+  let paginatedRun = false;
   let run: {
     pendingInspections: Map<string, boolean>;
     requestedOperations: Set<string>;
@@ -109,8 +120,11 @@ export function computeQualitySignals(podId: string, deps: QualitySignalsDeps): 
   for (const stored of events) {
     const evidence = stored.processHealthEvidence;
     if (evidence) {
+      if (paginatedRun && evidence.kind !== 'run_finished' && evidence.kind !== 'run_started')
+        continue;
       switch (evidence.kind) {
         case 'run_started':
+          paginatedRun = paginatedRunStarts.has(stored.id);
           if (run || hasHistoricalActivity) hasUnresolvedWrite = true;
           if (!hasTrackedRun) qualityActivities.length = 0;
           hasHistoricalActivity = false;
@@ -127,6 +141,13 @@ export function computeQualitySignals(podId: string, deps: QualitySignalsDeps): 
           settleObservations();
           break;
         case 'run_finished':
+          if (paginatedRun && run && evidence.paginated) {
+            qualityActivities.push(...evidence.paginated.activities);
+            hasUnresolvedWrite ||=
+              evidence.paginated.unresolvedWrite || !evidence.observationComplete;
+            if (evidence.paginated.ambiguousInspection) ambiguousInspectionCount += 1;
+          }
+          paginatedRun = false;
           if (!run || !evidence.observationComplete || run.requestedOperations.size > 0)
             hasUnresolvedWrite = true;
           settleObservations();
@@ -182,7 +203,7 @@ export function computeQualitySignals(podId: string, deps: QualitySignalsDeps): 
     const activity = stored.payload as AgentActivityEvent;
     const event = activity.event;
 
-    if (event.type === 'file_change' && event.source === 'workspace') {
+    if (!paginatedRun && event.type === 'file_change' && event.source === 'workspace') {
       const path = canonicalRepositoryPath(event.path);
       if (run && path) run.observed.push(JSON.stringify([path, event.action]));
       else hasUnresolvedWrite = true;

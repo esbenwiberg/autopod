@@ -21,6 +21,8 @@ import { operatorErrorMessage } from '../pods/completion-diagnostics.js';
 import type { EventBus } from '../pods/event-bus.js';
 import type { PodRepository } from '../pods/pod-repository.js';
 import { createPodRepository } from '../pods/pod-repository.js';
+import { getPaginatedTurn } from '../pods/process-health-evidence.js';
+import { codexFixtureJsonl, codexPaginatedFixture } from '../test-utils/codex-paginated-fixture.js';
 import { openTestDiskDatabase } from '../test-utils/disk-database.js';
 import { createTestDb, insertTestProfile } from '../test-utils/mock-helpers.js';
 import { CodexRuntime } from './codex-runtime.js';
@@ -173,6 +175,115 @@ function restoreEnv(name: string, previous: string | undefined): void {
 describe('CodexRuntime', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it.each([
+    'covered',
+    'sandbox snapshot',
+    'public only',
+    'missing ordinal',
+    'foreign turn',
+    'foreign session',
+    'extra stdout',
+    'mismatched stdout',
+    'late stdout',
+    'rollout first',
+    'quoted stdout',
+  ] as const)('paginated process health keeps accounting and completion independent with %s', async (mode) => {
+    const saved = process.env.AUTOPOD_CODEX_STATE_DIR;
+    const savedPoll = process.env.AUTOPOD_CODEX_ROLLOUT_POLL_MS;
+    const dir = await mkdtemp(join(tmpdir(), 'autopod-paginated-runtime-'));
+    process.env.AUTOPOD_CODEX_STATE_DIR = dir;
+    const { thread, records, publicStart, publicItems, publicEnd } = codexPaginatedFixture(
+      Date.now(),
+    );
+    const publicRead = publicItems[0];
+    if (!publicRead) throw new Error('Missing fixture command');
+    const handle = createMockHandle();
+    const cm = createMockContainerManager(handle);
+    const sandbox = mode === 'sandbox snapshot';
+    const rolloutFirst = mode === 'rollout first';
+    if (rolloutFirst) process.env.AUTOPOD_CODEX_ROLLOUT_POLL_MS = '5';
+    const executionTarget = sandbox ? 'sandbox' : 'local';
+    const runtime = new CodexRuntime(logger, cm, createMockPodRepo(null, { executionTarget }));
+    const podId = 'paginated-runtime';
+    try {
+      await mkdir(join(dir, podId));
+      if (mode === 'missing ordinal') records.splice(4, 1);
+      if (mode === 'foreign turn') Object.assign(records[3]?.payload ?? {}, { turn_id: 'foreign' });
+      if (mode === 'foreign session') Object.assign(records[0]?.payload ?? {}, { id: 'foreign' });
+      if (mode === 'quoted stdout') {
+        const read = records[3];
+        if (!read) throw new Error('Missing fixture command record');
+        (read.payload as { item: Record<string, unknown> }).item.command = [
+          '/bin/bash',
+          '-lc',
+          "sed -n '1,1p' sample.txt",
+        ];
+        Object.assign(publicRead, {
+          command: `/bin/bash -lc "sed -n '1,1p' sample.txt"`,
+        });
+      }
+      if (sandbox) {
+        vi.mocked(cm.extractDirectoryFromContainer).mockImplementation(
+          async (_id, _from, to, _, options) => {
+            options?.assertCurrent?.();
+            await writeFile(join(to, `rollout-${thread}.jsonl`), codexFixtureJsonl(records));
+          },
+        );
+      } else if (mode !== 'public only') {
+        await writeFile(join(dir, podId, `rollout-${thread}.jsonl`), codexFixtureJsonl(records));
+      }
+      const items = publicItems.map((item) => ({ type: 'item.completed', item }));
+      if (mode === 'extra stdout') {
+        items.push({ type: 'item.completed', item: { ...publicRead, id: 'item_extra' } });
+      }
+      if (mode === 'mismatched stdout')
+        Object.assign(items[0]?.item ?? {}, { command: 'cat extra.txt' });
+      const extra =
+        mode === 'late stdout'
+          ? [{ type: 'item.completed', item: { ...publicRead, id: 'item_late' } }]
+          : [];
+      (handle.stdout as PassThrough).write(
+        codexFixtureJsonl([...publicStart, ...items, ...(rolloutFirst ? [] : publicEnd), ...extra]),
+      );
+      if (!rolloutFirst) handle.finish();
+      const completions = [];
+      for await (const event of runtime.spawn({
+        podId,
+        task: 'Fixture',
+        model: 'gpt-5.5',
+        reasoningEffort: 'auto',
+        workDir: '/workspace',
+        containerId: 'container-123',
+        env: {},
+        executionTarget,
+      })) {
+        if (event.type === 'complete') {
+          completions.push(event);
+          if (rolloutFirst) {
+            (handle.stdout as PassThrough).write(codexFixtureJsonl(publicEnd));
+            handle.finish();
+          }
+        }
+      }
+      expect(completions).toHaveLength(1);
+      const completion = completions[0];
+      if (!completion) throw new Error('Missing terminal event');
+      expect(completion).toMatchObject({
+        result: 'Done',
+        totalInputTokens: 20,
+        totalOutputTokens: 10,
+      });
+      const covered = mode === 'covered' || sandbox || rolloutFirst || mode === 'quoted stdout';
+      expect(getPaginatedTurn(completion)?.operations.length ?? 0).toBe(covered ? 5 : 0);
+      expect(getPaginatedTurn(completion)?.unresolvedWrite ?? true).toBe(!covered);
+      if (sandbox) expect(cm.extractDirectoryFromContainer).toHaveBeenCalled();
+    } finally {
+      restoreEnv('AUTOPOD_CODEX_STATE_DIR', saved);
+      restoreEnv('AUTOPOD_CODEX_ROLLOUT_POLL_MS', savedPoll);
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it.each([

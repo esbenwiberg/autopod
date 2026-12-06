@@ -3,6 +3,8 @@ import type { AgentEvent } from '@autopod/shared';
 import pino from 'pino';
 import { describe, expect, it } from 'vitest';
 import { getOperationEvidence } from '../pods/process-health-evidence.js';
+import { codexFixtureJsonl, codexPaginatedFixture } from '../test-utils/codex-paginated-fixture.js';
+import { nativeCompletionUsage } from './codex-completion-usage.js';
 import { CodexStreamParser, createCodexUsageAccumulator } from './codex-stream-parser.js';
 
 const logger = pino({ level: 'silent' });
@@ -17,6 +19,94 @@ function envelope(type: string, fields: Record<string, unknown> = {}, id = 'sub-
 }
 
 describe('CodexStreamParser', () => {
+  it.each(['/bin/bash', '/bin/zsh'])('collects paginated process health for %s', (shell) => {
+    const time = 1796587672645;
+    const timestamp = new Date(time).toISOString();
+    const turn = { turn_id: 'turn-fixture', root_turn_id: 'turn-fixture' };
+    const records = [
+      { type: 'session_meta', payload: { id: 'thread-fixture', history_mode: 'paginated' } },
+      { type: 'event_msg', payload: { type: 'task_started', ...turn } },
+      {
+        type: 'event_msg',
+        payload: {
+          type: 'item_completed',
+          ...turn,
+          thread_id: 'thread-fixture',
+          started_at_ms: time - 1,
+          completed_at_ms: time,
+          item: {
+            type: 'CommandExecution',
+            id: 'exec-fixture-read',
+            command: [shell, '-lc', 'cat sample.txt'],
+            cwd: 'file:///workspace',
+            status: 'completed',
+            exit_code: 0,
+          },
+        },
+      },
+      { type: 'event_msg', payload: { type: 'task_complete', ...turn } },
+    ];
+    const result = nativeCompletionUsage(
+      records
+        .map((record, ordinal) =>
+          JSON.stringify({
+            ...record,
+            timestamp: new Date(time + ordinal - 2).toISOString(),
+            ordinal,
+          }),
+        )
+        .join('\n'),
+      'thread-fixture',
+      { type: 'complete', timestamp, result: '' },
+    );
+    expect(result).toHaveProperty('processHealth.operations.0.activities.0.path', 'sample.txt');
+  });
+
+  it.each([
+    'failed',
+    'no-op',
+    'bad hunk',
+    'move',
+    'replay',
+    'conflicting replay',
+  ] as const)('paginated process health only credits a real completed patch (%s)', (mode) => {
+    const { thread, records } = codexPaginatedFixture(Date.now());
+    const patch = records[4]?.payload as {
+      item: {
+        status: string;
+        changes: Record<string, { unified_diff: string; move_path: string | null }>;
+      };
+    };
+    const change = patch.item.changes['/workspace/sample.txt'];
+    if (!change) throw new Error('Missing fixture patch');
+    if (mode === 'failed') patch.item.status = 'failed';
+    if (mode === 'no-op') change.unified_diff = '@@ -1 +1 @@\n-a\n+a\n';
+    if (mode === 'bad hunk') change.unified_diff = '@@ -1,2 +1 @@\n-a\n+b\n';
+    if (mode === 'move') change.move_path = '/workspace/different.txt';
+    if (mode === 'replay' || mode === 'conflicting replay') {
+      const row = records[4];
+      if (!row) throw new Error('Missing fixture row');
+      const duplicate = structuredClone(row);
+      if (mode === 'conflicting replay')
+        Object.assign(duplicate.payload, { completed_at_ms: Date.now() });
+      records.splice(5, 0, duplicate);
+    }
+    const result = nativeCompletionUsage(
+      codexFixtureJsonl(records.map((row, ordinal) => ({ ...row, ordinal }))),
+      thread,
+      { type: 'complete', timestamp: new Date().toISOString(), result: 'Done' },
+    );
+    expect(result.lines).toBeDefined();
+    if (mode === 'conflicting replay') expect(result.processHealth).toBeUndefined();
+    else {
+      expect(result.processHealth?.unresolvedWrite).toBe(mode !== 'replay');
+      expect(
+        result.processHealth?.operations
+          .flatMap((operation) => operation.activities)
+          .filter((activity) => activity.kind === 'mutation'),
+      ).toHaveLength(mode === 'replay' ? 4 : 3);
+    }
+  });
   it('process-health-read-evidence leaves public display wrappers and opaque calls uncredited', async () => {
     const item = {
       id: 'item_13',

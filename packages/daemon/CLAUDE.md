@@ -514,12 +514,20 @@ contents or diffs are emitted by the observer. Repository `.gitignore` owns excl
 untracked build output; nonignored generated files are workspace changes, not proof the agent
 personally wrote them.
 
-Workspace observations cannot establish edit operation counts or read-before-write ordering.
-Quality normalization excludes them from edit/churn counts and marks inspection-derived metrics
-unavailable (`unresolved_write`) when they occur, even if some native read/edit evidence exists.
-This deliberately avoids falsely scoring incomplete timing evidence. Historical native events
-without `source` keep their existing quality semantics. No database migration or desktop filter
-change is needed; persisted REST replay and live events retain the `file_change` type.
+Workspace observations supply net changes, while confirmed runtime operations supply edit counts
+and inspection evidence. Codex paginated history uses the invocation's bounded completion snapshot
+to select a contiguous native turn. It verifies successful read-only commands and completed patches
+from native `item_completed` records. The daemon checks stdout command and patch projections against
+that turn without equating their IDs. Code Mode calls to `exec` and `wait` provide no edit or read
+credit by themselves.
+
+Paginated runs reconcile each net workspace delta with native operations strictly between adjacent
+captures in the guest clock domain. Captures bracket file sampling and use guest monotonic time to
+detect clock steps. A read must finish before the edit starts. Missing boundaries, ambiguous timing,
+unmatched changes, or opaque activity leave Process Health partial. The daemon stores bounded
+normalized activities and coverage before settling the coding run. A quality-proof miss preserves
+the terminal decision, usage accounting, and validation path. Public File rows and historical scoring
+semantics are unchanged.
 
 ## Validation Engine (`src/validation/local-validation-engine.ts`)
 

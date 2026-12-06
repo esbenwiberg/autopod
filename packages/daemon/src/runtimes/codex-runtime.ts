@@ -36,12 +36,20 @@ import type {
 import type { EventBus } from '../pods/event-bus.js';
 import type { PodRepository } from '../pods/pod-repository.js';
 import {
+  attachPaginatedTurn,
+  type PaginatedTurnEvidence,
+} from '../pods/process-health-evidence.js';
+import {
   CODEX_FOUNDRY_PROVIDER,
   foundryCodexProviderSettings,
 } from '../providers/foundry-endpoint.js';
-import { readNativeCompletionUsage } from './codex-completion-usage.js';
+import {
+  type NativeCompletionSnapshot,
+  readNativeCompletionUsage,
+} from './codex-completion-usage.js';
 import { CodexGoalRuntimeSession } from './codex-goal-runtime-session.js';
 import { inspectCodexGoalThreadUsage } from './codex-goal-thread-usage.js';
+import { collectCodexPublicOperations } from './codex-paginated-evidence.js';
 import { admitCodexRecovery } from './codex-recovery-admission.js';
 import { type CodexSandboxRollout, createCodexSandboxRollout } from './codex-sandbox-rollout.js';
 import { singleAgentGoalCliArgs } from './codex-single-agent-goal.js';
@@ -100,6 +108,12 @@ interface OutputState {
   nonStatusEvents: number;
   sawComplete: boolean;
   sawFatal: boolean;
+}
+
+interface CodexQualityCompletionProof {
+  operations: ReturnType<typeof collectCodexPublicOperations>;
+  ownsInvocation(): boolean;
+  accept(snapshot: NativeCompletionSnapshot, session: string): void;
 }
 
 interface SandboxRolloutRecovery {
@@ -749,6 +763,7 @@ export class CodexRuntime implements Runtime {
         ? { path: rolloutTail.path, offset: rolloutTail.offset, notBefore: rolloutTail.notBefore }
         : { path: null, offset: 0 },
     );
+    let readQuality: (() => PaginatedTurnEvidence | undefined) | undefined;
     const enriched = this.parseWithRolloutFallback(
       handle,
       podId,
@@ -756,6 +771,9 @@ export class CodexRuntime implements Runtime {
       modelHint,
       recovery,
       rolloutTail,
+      (read) => {
+        readQuality = read;
+      },
     );
     let interrupted = false;
     let sawNonRecoverableFatal = false;
@@ -851,9 +869,12 @@ export class CodexRuntime implements Runtime {
         } else if (event.type === 'complete') {
           if (terminalUsage) continue;
           terminalUsage = true;
-          yield emittedUsage || event.usageSegmentId === 'codex-parser'
-            ? { ...event, usageSegmentId }
-            : event;
+          const completion =
+            emittedUsage || event.usageSegmentId === 'codex-parser'
+              ? { ...event, usageSegmentId }
+              : event;
+          attachPaginatedTurn(completion, () => readQuality?.());
+          yield completion;
         } else {
           yield event;
         }
@@ -1067,6 +1088,7 @@ export class CodexRuntime implements Runtime {
     modelHint?: string,
     summaryRecovery?: SandboxRolloutRecovery,
     rolloutTail: RolloutTailState = { path: null, offset: 0, carry: Buffer.alloc(0) },
+    setQualityReader?: (read: () => PaginatedTurnEvidence) => void,
   ): AsyncIterable<AgentEvent> {
     const seen = new Set<string>();
     const abortLiveRollout = new AbortController();
@@ -1075,6 +1097,21 @@ export class CodexRuntime implements Runtime {
     const stopRolloutPolling = new AbortController();
     const expected = structuredClone(this.podRepo.getOrThrow(podId));
     const namespace = this.podRepo.retainedCoding?.sessionNamespace(podId) ?? podId;
+    const ownsInvocation = () => {
+      try {
+        const current = this.podRepo.getOrThrow(podId);
+        return (
+          this.handles.get(podId) === handle &&
+          !this.intentionalTerminations.has(handle) &&
+          current.lifecycleGeneration === expected.lifecycleGeneration &&
+          current.containerId === expected.containerId &&
+          (current.status === 'running' || current.status === 'awaiting_input') &&
+          (this.podRepo.retainedCoding?.sessionNamespace(podId) ?? podId) === namespace
+        );
+      } catch {
+        return false;
+      }
+    };
     const sandboxRollout = summaryRecovery
       ? createCodexSandboxRollout({
           containerManager: this.containerManager,
@@ -1084,16 +1121,7 @@ export class CodexRuntime implements Runtime {
           signal: abortSandboxRollout.signal,
           sessionId: () => this.codexSessionIds.get(podId),
           assertCurrent: () => {
-            const current = this.podRepo.getOrThrow(podId);
-            if (
-              this.handles.get(podId) !== handle ||
-              this.intentionalTerminations.has(handle) ||
-              current.lifecycleGeneration !== expected.lifecycleGeneration ||
-              current.containerId !== expected.containerId ||
-              (current.status !== 'running' && current.status !== 'awaiting_input') ||
-              (this.podRepo.retainedCoding?.sessionNamespace(podId) ?? podId) !== namespace
-            )
-              throw new Error('Codex sandbox invocation was superseded');
+            if (!ownsInvocation()) throw new Error('Codex sandbox invocation was superseded');
           },
         })
       : undefined;
@@ -1123,6 +1151,22 @@ export class CodexRuntime implements Runtime {
       sandboxRollout,
       false,
       sandboxRollout ? trackStdoutFinalProof : undefined,
+      {
+        operations: collectCodexPublicOperations(),
+        ownsInvocation,
+        accept(snapshot, session) {
+          if (!snapshot.paginated || !ownsInvocation()) return;
+          // Public evidence may continue to drain after terminal acceptance.
+          // Resolve the private verdict at settlement, using the whole stream.
+          setQualityReader?.(() =>
+            snapshot.processHealth &&
+            snapshot.projections &&
+            this.operations.matches(session, snapshot.projections)
+              ? snapshot.processHealth
+              : { operations: [], unresolvedWrite: true, ambiguousInspection: false },
+          );
+        },
+      },
     )[Symbol.asyncIterator]();
     const rolloutIterator = this.pollLatestRollout(
       podId,
@@ -1695,19 +1739,12 @@ export class CodexRuntime implements Runtime {
       }
       const revision = rollout.path + ':' + rollout.size + ':' + rollout.mtimeMs;
       if (revision !== observed) {
-        const boundary = this.usageBoundaries.get(podId);
-        const appendOnly =
-          this.podRepo.getOrThrow(podId).executionTarget !== 'sandbox' &&
-          boundary?.path === rollout.path &&
-          boundary.offset >= 0 &&
-          rollout.size >= boundary.offset;
         try {
-          snapshot = await readNativeCompletionUsage(
-            rollout.path,
-            rollout.size,
+          snapshot = await this.readCompletionSnapshot(
+            podId,
             sessionId,
+            rollout,
             completion,
-            appendOnly ? { offset: boundary.offset } : { notBefore: boundary?.notBefore },
             deadline,
           );
         } catch (error) {
@@ -1733,7 +1770,63 @@ export class CodexRuntime implements Runtime {
         native: true,
         refusal: refreshRefusal ?? ('missing_rollout' as const),
       };
-    return { native, refusal: snapshot.refusal ?? ('timeout' as const) };
+    return { ...snapshot, native, refusal: snapshot.refusal ?? ('timeout' as const) };
+  }
+
+  private readCompletionSnapshot(
+    podId: string,
+    sessionId: string,
+    rollout: RolloutCandidate,
+    completion: AgentCompleteEvent,
+    deadline: number,
+  ) {
+    const boundary = this.usageBoundaries.get(podId);
+    const hasAppendBoundary =
+      boundary?.path === rollout.path && boundary.offset >= 0 && rollout.size >= boundary.offset;
+    const appendOnly =
+      hasAppendBoundary && this.podRepo.getOrThrow(podId).executionTarget !== 'sandbox';
+    return readNativeCompletionUsage(
+      rollout.path,
+      rollout.size,
+      sessionId,
+      completion,
+      {
+        ...(appendOnly ? { offset: boundary.offset } : { notBefore: boundary?.notBefore }),
+        qualityOffset:
+          boundary?.notBefore === undefined ? 0 : hasAppendBoundary ? boundary.offset : null,
+      },
+      deadline,
+    );
+  }
+
+  private async checkAlreadyAcceptedCompletion(
+    podId: string,
+    completion: AgentCompleteEvent,
+    proof: CodexQualityCompletionProof,
+  ) {
+    const session = this.codexSessionIds.get(podId);
+    if (!session || !proof.ownsInvocation()) return;
+    const deadline = Date.now() + 1000;
+    try {
+      // The rollout already won the race to finality. Reuse its mounted or
+      // mirrored bytes. Do not start a second remote snapshot or usage drain.
+      const rollout = await findLatestCodexRollout(
+        codexStateDirForPod(this.podRepo.retainedCoding?.sessionNamespace(podId) ?? podId),
+        session,
+      );
+      if (rollout && Date.now() < deadline && proof.ownsInvocation()) {
+        const snapshot = await this.readCompletionSnapshot(
+          podId,
+          session,
+          rollout,
+          completion,
+          deadline,
+        );
+        proof.accept(snapshot, session);
+      }
+    } catch {
+      // Quality cannot override an accepted terminal record.
+    }
   }
 
   private async *parseCodexLines(
@@ -1745,10 +1838,15 @@ export class CodexRuntime implements Runtime {
     sandboxRollout?: CodexSandboxRollout,
     finalProofDrain = false,
     trackFinalProof?: () => () => void,
+    publicProof?: CodexQualityCompletionProof,
   ): AsyncGenerator<AgentEvent, ParseStats, void> {
-    const iterator = this.parseCodexLinesRaw(lines, podId, modelHint, sandboxRollout)[
-      Symbol.asyncIterator
-    ]();
+    const iterator = this.parseCodexLinesRaw(
+      lines,
+      podId,
+      modelHint,
+      sandboxRollout,
+      publicProof?.operations.append,
+    )[Symbol.asyncIterator]();
     for (;;) {
       const next = await iterator.next();
       if (next.done) return next.value;
@@ -1760,13 +1858,19 @@ export class CodexRuntime implements Runtime {
 
       const event = next.value;
       const key = dedupeKey(event);
-      if (shouldSkipMergedEvent(event, key, seen, outputState)) continue;
+      if (shouldSkipMergedEvent(event, key, seen, outputState)) {
+        if (event.type === 'complete' && publicProof && outputState.sawComplete)
+          await this.checkAlreadyAcceptedCompletion(podId, event, publicProof);
+        continue;
+      }
       if (event.type === 'complete' && event.usageSegmentId !== 'codex-parser') {
         let refusal: CodexUsageConflictEvent['codexFinalProofRefusal'];
         const finishProof = trackFinalProof?.();
         try {
           const native = await this.nativeUsageAtCompletion(podId, event, sandboxRollout);
           sandboxRollout?.assertCurrent();
+          const session = this.codexSessionIds.get(podId);
+          if (session) publicProof?.accept(native, session);
           if (native.native) {
             if (!native.lines) {
               refusal = native.refusal ?? 'missing_response';
@@ -1833,6 +1937,7 @@ export class CodexRuntime implements Runtime {
     podId: string,
     modelHint?: string,
     sandboxRollout?: CodexSandboxRollout,
+    observeFrame?: Parameters<typeof CodexStreamParser.parse>[5],
   ): AsyncGenerator<AgentEvent, ParseStats, void> {
     const stats: ParseStats = { events: 0, nonStatusEvents: 0, sawComplete: false };
 
@@ -1842,6 +1947,7 @@ export class CodexRuntime implements Runtime {
       this.logger,
       modelHint,
       this.usageAccumulators.get(podId),
+      observeFrame,
     )) {
       stats.events += 1;
       if (event.type !== 'status' && event.type !== 'usage') stats.nonStatusEvents += 1;

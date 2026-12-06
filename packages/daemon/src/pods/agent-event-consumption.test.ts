@@ -1,16 +1,20 @@
 import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import type { AgentEvent } from '@autopod/shared';
 import pino from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CodexRuntime } from '../runtimes/codex-runtime.js';
 import { CodexStreamParser } from '../runtimes/codex-stream-parser.js';
 import {
   agentEvents,
   createAgentExecutionFixture,
   syntheticComplete,
 } from '../test-utils/agent-execution-helpers.js';
+import { codexFixtureJsonl, codexPaginatedFixture } from '../test-utils/codex-paginated-fixture.js';
 import { createAgentEventConsumption } from './agent-event-consumption.js';
 import { createQualityScoreRecorder } from './quality-score-recorder.js';
 import { createQualityScoreRepository } from './quality-score-repository.js';
@@ -30,6 +34,196 @@ afterEach(() => {
 });
 
 describe('agent event consumption owner', () => {
+  it.each([
+    'covered',
+    'failed read',
+    'opaque command',
+    'clock step',
+    'read overlap',
+    'unmatched later write',
+    'write crossing capture',
+    'failed observation',
+  ] as const)('settles paginated process health after a workspace checkpoint with %s', async (mode) => {
+    const f = fixture(true);
+    f.accounts.create({
+      id: 'fixture-openai',
+      name: 'Codex fixture',
+      provider: 'openai',
+      credentials: { provider: 'openai', authJson: '{"OPENAI_API_KEY":"synthetic-fixture"}' },
+    });
+    f.profiles.update('test-profile', {
+      modelProvider: 'openai',
+      providerAccountId: 'fixture-openai',
+    });
+    f.podRepo.update('prepare', {
+      runtime: 'codex',
+      model: 'gpt-5.5',
+      providerAccountIdSnapshot: 'fixture-openai',
+      providerIdSnapshot: 'openai',
+    });
+    f.running();
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const dir = await mkdtemp(join(tmpdir(), 'autopod-paginated-consumer-'));
+    vi.stubEnv('AUTOPOD_CODEX_STATE_DIR', dir);
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const runtime = new CodexRuntime(pino({ level: 'silent' }), f.cm, f.podRepo);
+    const now = Date.now();
+    const { thread, records, publicItems, publicStart, publicEnd } = codexPaginatedFixture(now);
+    const publicRead = publicItems[0];
+    if (!publicRead) throw new Error('Missing fixture command');
+    const read = records[3]?.payload as { completed_at_ms: number; item: Record<string, unknown> };
+    const third = records[6]?.payload as { started_at_ms: number; completed_at_ms: number };
+    if (mode === 'failed read') {
+      Object.assign(read.item, { status: 'failed', exit_code: 1 });
+      Object.assign(publicRead, { status: 'failed', exit_code: 1 });
+    }
+    if (mode === 'opaque command') {
+      read.item.command = ['/bin/bash', '-lc', 'echo x > sample.txt'];
+      Object.assign(publicRead, { command: "/bin/bash -lc 'echo x > sample.txt'" });
+    }
+    if (mode === 'read overlap') read.completed_at_ms = now + 31;
+    if (mode === 'unmatched later write') {
+      third.started_at_ms = now + 45;
+      third.completed_at_ms = now + 46;
+    }
+    if (mode === 'write crossing capture') {
+      third.started_at_ms = now + 53;
+    }
+    const snapshot = (start: number, sample: string, blind: string) => ({
+      exitCode: 0,
+      stderr: '',
+      stdout: JSON.stringify({
+        version: 1,
+        complete: true,
+        files: [
+          ['sample.txt', `100644:${sample.repeat(40)}`],
+          ['blind.txt', `100644:${blind.repeat(40)}`],
+        ],
+        capture: {
+          start: now + start,
+          end: now + start + 5,
+          clockStart: 10_000 + start + (mode === 'clock step' && start > 0 ? 20 : 0),
+          clockEnd: 10_005 + start + (mode === 'clock step' && start > 0 ? 20 : 0),
+        },
+      }),
+    });
+    vi.mocked(f.cm.execInContainer)
+      .mockResolvedValueOnce(snapshot(0, 'a', 'a'))
+      .mockResolvedValueOnce(
+        mode === 'failed observation'
+          ? { stdout: '', stderr: '', exitCode: 1 }
+          : snapshot(50, 'c', 'a'),
+      )
+      .mockResolvedValueOnce(snapshot(200, 'd', 'b'));
+    vi.mocked(f.cm.execStreaming).mockResolvedValue({
+      stdout,
+      stderr,
+      exitCode: Promise.resolve(0),
+      kill: vi.fn(async () => {}),
+    });
+    const live: AgentEvent[] = [];
+    f.deps.eventBus.subscribe((event) => {
+      if (event.type === 'pod.agent_activity') live.push(event.event);
+    });
+    const run = runtime.spawn({
+      podId: 'prepare',
+      task: 'Fixture',
+      model: 'gpt-5.5',
+      reasoningEffort: 'auto',
+      workDir: '/workspace',
+      containerId: 'container-123',
+      env: {},
+    });
+    const items = publicItems.map((item) => ({ type: 'item.completed', item }));
+    stdout.write(codexFixtureJsonl([...publicStart, ...items]));
+    const stream = (async function* () {
+      let advanced = false;
+      for await (const event of run) {
+        yield event;
+        if (!advanced && event.type === 'tool_use' && event.tool === 'Bash') {
+          advanced = true;
+          await vi.advanceTimersByTimeAsync(15_000);
+          expect(f.cm.execInContainer).toHaveBeenCalledTimes(2);
+          const namespace = f.podRepo.retainedCoding?.sessionNamespace('prepare') ?? 'prepare';
+          await mkdir(join(dir, namespace), { recursive: true });
+          await writeFile(
+            join(dir, namespace, `rollout-${thread}.jsonl`),
+            codexFixtureJsonl(records),
+          );
+          stdout.end(codexFixtureJsonl(publicEnd));
+        }
+      }
+    })();
+
+    try {
+      expect(await f.consumer.consumeAgentEvents('prepare', stream)).toBe('completed');
+      expect(live.filter((event) => event.type === 'complete')).toHaveLength(1);
+      expect(live.filter((event) => event.type === 'file_change')).toHaveLength(
+        mode === 'failed observation' ? 2 : 3,
+      );
+      expect(live.filter((event) => event.type === 'file_change')).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ source: 'workspace', path: 'blind.txt' }),
+        ]),
+      );
+      f.reopen();
+      const covered = mode === 'covered';
+      const qualityScoreRepo = createQualityScoreRepository(f.db);
+      const qualityDeps = { ...f.deps, qualityScoreRepo };
+      expect(computeQualitySignals('prepare', qualityDeps)).toMatchObject({
+        readCount: covered ? 1 : null,
+        editCount: 4,
+        readEditRatio: covered ? 1 / 4 : null,
+        editsWithoutPriorRead: covered ? 1 : null,
+        editChurnCount: 1,
+        inspectionAvailability: covered ? 'available' : 'unavailable',
+        tokens: { input: 20, output: 10 },
+        score: null,
+      });
+      const privateRows = f.deps.eventRepo
+        .getForSession('prepare', { includeProcessHealthEvidence: true })
+        .flatMap((row) => (row.processHealthEvidence ? [row.processHealthEvidence] : []));
+      expect(JSON.stringify(privateRows)).not.toMatch(/unified_diff|cat sample\.txt|echo x/);
+      const readiness = createReadinessService(qualityDeps);
+      expect(
+        readiness.computePodReadiness('prepare').areas.find(({ area }) => area === 'quality')
+          ?.summary,
+      ).toMatch(covered ? /Provisional process health is low \(55\)/ : /unavailable/);
+      const recorder = createQualityScoreRecorder(qualityDeps);
+      recorder.start();
+      try {
+        f.deps.eventBus.emit({
+          type: 'pod.completed',
+          timestamp: new Date().toISOString(),
+          podId: 'prepare',
+          finalStatus: 'complete',
+          summary: {
+            id: 'prepare',
+            profileName: 'test-profile',
+            task: 'Fixture',
+            status: 'complete',
+            model: f.pod().model,
+            runtime: 'codex',
+            duration: 1000,
+            filesChanged: 2,
+            createdAt: new Date().toISOString(),
+          },
+        });
+        expect(qualityScoreRepo.get('prepare')).toMatchObject({ score: covered ? 55 : null });
+      } finally {
+        recorder.stop();
+      }
+      f.reopen();
+      expect(createQualityScoreRepository(f.db).get('prepare')?.score).toBe(covered ? 55 : null);
+    } finally {
+      stdout.destroy();
+      stderr.destroy();
+      vi.unstubAllEnvs();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     'covered rollout',
     'failed patch',
