@@ -158,11 +158,13 @@ export function createOperatorDisposalRepository(db: Database.Database) {
     event,
     assertProviderAccountingFenced(id: string) {
       const attempt = db
-        .prepare(`SELECT a.ordinal,
-        julianday(a.started_at) <= julianday(i.accepted_at) AS preceded_fence
-        FROM provider_attempts a JOIN operator_disposal_intents i ON i.pod_id=a.pod_id
-        WHERE a.pod_id=? AND a.ended_at IS NULL ORDER BY i.rowid LIMIT 1`)
-        .get(id) as { ordinal: number; preceded_fence: number | null } | undefined;
+        .prepare(`SELECT ordinal,
+        julianday(started_at) <= julianday((
+          SELECT accepted_at FROM operator_disposal_intents WHERE pod_id=@id ORDER BY rowid LIMIT 1
+        )) AS preceded_fence
+        FROM provider_attempts WHERE pod_id=@id AND ended_at IS NULL
+        ORDER BY preceded_fence, ordinal LIMIT 1`)
+        .get({ id }) as { ordinal: number; preceded_fence: number | null } | undefined;
       if (attempt && attempt.preceded_fence !== 1)
         conflict(
           `Provider attempt ${attempt.ordinal} postdates the disposal fence or lacks a valid start time.`,

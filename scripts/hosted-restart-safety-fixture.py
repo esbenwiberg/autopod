@@ -363,8 +363,13 @@ def seed(database, mode):
         if mode.startswith("ordinary-stale"):
             db.execute("""INSERT INTO provider_attempts(pod_id,ordinal,provider,runtime,model,
                 profile_reference,profile_snapshot,started_at)
-                VALUES ('inventory-held',12,'fixture','codex','fixture-model','fixture','{}',?)""",
-                       ("2026-12-31T00:00:00Z" if mode == "ordinary-stale-late" else NOW,))
+                VALUES ('inventory-held',11,'fixture','codex','fixture-model','fixture','{}',?)""", (NOW,))
+            if mode == "ordinary-stale-late":
+                db.execute("DROP INDEX provider_attempts_one_active_per_pod")
+                db.execute("""INSERT INTO provider_attempts(pod_id,ordinal,provider,runtime,model,
+                    profile_reference,profile_snapshot,started_at)
+                    VALUES ('inventory-held',12,'fixture','codex','fixture-model','fixture','{}',?)""",
+                           ("2026-12-31T00:00:00Z",))
         if mode == "force-open-provider-linked":
             db.execute("UPDATE task_executions SET parent_pod_id='legacy-replaced-one' WHERE pod_id='inventory-held'")
         if mode in ("reviewer", "external-reviewer"):

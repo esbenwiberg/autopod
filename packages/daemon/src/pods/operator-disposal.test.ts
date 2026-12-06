@@ -672,11 +672,14 @@ describe('exact operator disposal', () => {
 
     it('refuses to observe a provider attempt started after the disposal fence', async () => {
       const f = await azureFixture(true);
+      // Exercise contradictory legacy history independently of the current admission constraint.
+      f.db.exec('DROP INDEX provider_attempts_one_active_per_pod');
       f.db
         .prepare(`INSERT INTO provider_attempts(pod_id,ordinal,provider,runtime,model,
           profile_reference,profile_snapshot,started_at)
-          VALUES (?,12,'fixture','codex','fixture-model','fixture','{}','2099-01-01')`)
-        .run(f.podId);
+          VALUES (?,11,'fixture','codex','fixture-model','fixture','{}','2026-01-01'),
+            (?,12,'fixture','codex','fixture-model','fixture','{}','2099-01-01')`)
+        .run(f.podId, f.podId);
       const receipt = await f.service.observe(f.podId, f.receipt.requestKey);
       expect(receipt.executionClosure).toBeUndefined();
       expect(receipt.diagnostics.at(-1)).toContain(
