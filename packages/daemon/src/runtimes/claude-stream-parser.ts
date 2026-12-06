@@ -2,6 +2,8 @@ import { createInterface } from 'node:readline';
 import type { Readable } from 'node:stream';
 import type { AgentEvent, ClaudeResultUsageEvent, RuntimeEvent } from '@autopod/shared';
 import type { Logger } from 'pino';
+import { withOperationEvidence } from '../pods/process-health-evidence.js';
+import { canonicalRepositoryPath } from '../pods/quality-activity.js';
 import { classifyProviderError } from './provider-error-classifier.js';
 import { isReferenceInput, toolInputSummary, toolResultSummary } from './tool-result-summary.js';
 
@@ -154,6 +156,7 @@ export class ClaudeStreamParser {
   ): AsyncIterable<RuntimeEvent> {
     const rl = createInterface({ input: stream });
     const referenceReads = new Set<string>();
+    const pendingReads = new Map<string, string | null>();
     const resultIds = new Set<string>();
     let sessionId = resumedSessionId;
 
@@ -213,7 +216,18 @@ export class ClaudeStreamParser {
             if (block.type === 'tool_use' && block.id && isReferenceInput(block.input ?? {}))
               referenceReads.add(block.id);
             const mapped = ClaudeStreamParser.mapContentBlock(block, ts);
-            if (mapped) yield mapped;
+            if (!mapped) continue;
+            if (block.type === 'tool_use' && block.name === 'Read' && block.id) {
+              const path = block.input?.file_path;
+              pendingReads.set(
+                block.id,
+                typeof path === 'string' && path.startsWith('/')
+                  ? canonicalRepositoryPath(path)
+                  : null,
+              );
+              withOperationEvidence(mapped, { kind: 'inspection_started', callId: block.id });
+            }
+            yield mapped;
           }
         }
         continue;
@@ -228,7 +242,22 @@ export class ClaudeStreamParser {
             referenceReads.delete(block.tool_use_id),
         );
       const mapped = ClaudeStreamParser.mapEvent(event, podId, logger, referenceContent);
-      if (mapped) yield mapped;
+      if (!mapped) continue;
+      if (event.type === 'user') {
+        const result = event.message?.content?.find((block) => block.type === 'tool_result');
+        const callId = result?.tool_use_id;
+        if (callId && pendingReads.has(callId)) {
+          const path = pendingReads.get(callId);
+          pendingReads.delete(callId);
+          withOperationEvidence(mapped, {
+            kind: 'inspection_finished',
+            callId,
+            paths: result.is_error !== true && result.content !== undefined && path ? [path] : null,
+            source: 'native-tool',
+          });
+        }
+      }
+      yield mapped;
     }
   }
 

@@ -2,7 +2,8 @@ import { Readable } from 'node:stream';
 import type { AgentEvent } from '@autopod/shared';
 import pino from 'pino';
 import { describe, expect, it } from 'vitest';
-import { CodexStreamParser } from './codex-stream-parser.js';
+import { getOperationEvidence } from '../pods/process-health-evidence.js';
+import { CodexStreamParser, createCodexUsageAccumulator } from './codex-stream-parser.js';
 
 const logger = pino({ level: 'silent' });
 
@@ -16,6 +17,87 @@ function envelope(type: string, fields: Record<string, unknown> = {}, id = 'sub-
 }
 
 describe('CodexStreamParser', () => {
+  it('process-health-read-evidence leaves public display wrappers and opaque calls uncredited', async () => {
+    const item = {
+      id: 'item_13',
+      type: 'command_execution',
+      command: "/bin/bash -lc 'sed -n 1,20p src/a.ts'",
+    };
+    const lines = [
+      JSON.stringify({ type: 'item.started', item }),
+      envelope('function_call', {
+        name: 'exec_command',
+        call_id: 'call_opaque',
+        arguments: JSON.stringify({ cmd: 'exec "$@"', workdir: '/workspace' }),
+      }),
+      JSON.stringify({
+        type: 'item.completed',
+        item: { ...item, exit_code: 0, status: 'completed', aggregated_output: 'source' },
+      }),
+    ];
+    const events = [];
+    for await (const event of CodexStreamParser.parse(createMockStream(lines), 'pod-1', logger))
+      events.push(event);
+    expect(events).toMatchObject([
+      { tool: 'Bash', input: { call_id: 'item_13', command: item.command } },
+      { tool: 'Bash', input: { call_id: 'call_opaque' } },
+      { tool: 'Bash', input: { call_id: 'item_13' }, output: 'source (exit 0)' },
+    ]);
+    expect(events.map(getOperationEvidence)).toEqual([
+      { kind: 'opaque_write' },
+      { kind: 'operation_requested', operation: 'command', callId: 'call_opaque' },
+      { kind: 'opaque_write' },
+    ]);
+  });
+
+  it('process-health-read-evidence pairs rollout argv and cwd with the exact successful result across deltas', async () => {
+    const state = createCodexUsageAccumulator();
+    const rollout = (type: string, fields: Record<string, unknown>) =>
+      JSON.stringify({ type: 'event_msg', payload: { type, ...fields } });
+    const begin = [
+      rollout('exec_command_begin', {
+        call_id: 'read-17',
+        command: ['/bin/bash', '-lc', 'sed -n 1,20p a.ts'],
+        cwd: '/workspace/packages/web',
+      }),
+      rollout('exec_command_begin', { call_id: 'unknown-cwd', command: ['cat', 'a.ts'] }),
+      rollout('exec_command_begin', {
+        call_id: 'failed-read',
+        command: ['cat', '/workspace/a.ts'],
+      }),
+    ];
+    const end = [
+      rollout('exec_command_end', { call_id: 'other', exit_code: 0 }),
+      rollout('exec_command_end', { call_id: 'read-17', exit_code: 0 }),
+      rollout('exec_command_end', { call_id: 'unknown-cwd', exit_code: 0 }),
+      rollout('exec_command_end', { call_id: 'failed-read', exit_code: 1 }),
+    ];
+    for await (const event of CodexStreamParser.parse(
+      createMockStream(begin),
+      'pod-1',
+      logger,
+      undefined,
+      state,
+    )) {
+      expect(getOperationEvidence(event)).toMatchObject({ kind: 'inspection_started' });
+    }
+    const results = [];
+    for await (const event of CodexStreamParser.parse(
+      createMockStream(end),
+      'pod-1',
+      logger,
+      undefined,
+      state,
+    ))
+      results.push(getOperationEvidence(event));
+    expect(results).toEqual([
+      { kind: 'opaque_write' },
+      { kind: 'inspection_finished', callId: 'read-17', paths: ['packages/web/a.ts'] },
+      { kind: 'inspection_finished', callId: 'unknown-cwd', paths: null },
+      { kind: 'inspection_finished', callId: 'failed-read', paths: null },
+    ]);
+  });
+
   describe('mapEvent — single events (real Codex EventMsg shapes)', () => {
     it('maps session_configured to a status event', () => {
       const e = CodexStreamParser.mapEvent(

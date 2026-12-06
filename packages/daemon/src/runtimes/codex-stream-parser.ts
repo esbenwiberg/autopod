@@ -3,6 +3,8 @@ import type { Readable } from 'node:stream';
 import type { AgentErrorEvent, RuntimeEvent as AgentEvent } from '@autopod/shared';
 import { canonicalModelKey, computeCostWithCache } from '@autopod/shared';
 import type { Logger } from 'pino';
+import { getOperationEvidence, withOperationEvidence } from '../pods/process-health-evidence.js';
+import { canonicalRepositoryPath, nativeInspection } from '../pods/quality-activity.js';
 import { classifyProviderError } from './provider-error-classifier.js';
 import { isReferenceInput, toolInputSummary, toolResultSummary } from './tool-result-summary.js';
 
@@ -56,6 +58,7 @@ export interface CodexUsageAccumulator {
   nativeTurnId?: string;
   nativeTurnUsage?: CodexTokenUsage;
   usageIncomplete?: boolean;
+  inspectionCalls: Map<string, { paths: string[] | null; command: unknown; cwd: unknown }>;
 }
 
 export function createCodexUsageAccumulator(): CodexUsageAccumulator {
@@ -65,6 +68,7 @@ export function createCodexUsageAccumulator(): CodexUsageAccumulator {
     callCount: 0,
     nativeResponses: new Map(),
     nativeUsage: {},
+    inspectionCalls: new Map(),
   };
 }
 
@@ -321,20 +325,23 @@ function publicItemEvents(
       const command = commandInput(item.command);
       return Object.keys(command).length > 0
         ? [
-            {
-              type: 'tool_use',
-              timestamp,
-              tool: 'Bash',
-              input: {
-                call_id: callId,
-                ...command,
-                ...(typeof item.workdir === 'string' ? { workdir: item.workdir } : {}),
-                ...(typeof item.cwd === 'string' ? { cwd: item.cwd } : {}),
-                ...(typeof item.cwd !== 'string' && typeof item.workdir === 'string'
-                  ? { cwd: item.workdir }
-                  : {}),
+            withOperationEvidence(
+              {
+                type: 'tool_use',
+                timestamp,
+                tool: 'Bash',
+                input: {
+                  call_id: callId,
+                  ...command,
+                  ...(typeof item.workdir === 'string' ? { workdir: item.workdir } : {}),
+                  ...(typeof item.cwd === 'string' ? { cwd: item.cwd } : {}),
+                  ...(typeof item.cwd !== 'string' && typeof item.workdir === 'string'
+                    ? { cwd: item.workdir }
+                    : {}),
+                },
               },
-            },
+              { kind: 'opaque_write' },
+            ),
           ]
         : [];
     }
@@ -344,13 +351,16 @@ function publicItemEvents(
     );
     const exit = typeof item.exit_code === 'number' ? ` (exit ${item.exit_code})` : '';
     return [
-      {
-        type: 'tool_use',
-        timestamp,
-        tool: 'Bash',
-        input: { call_id: callId },
-        output: truncate(`${output}${exit}`, MAX_OUTPUT_LEN) ?? '',
-      },
+      withOperationEvidence(
+        {
+          type: 'tool_use',
+          timestamp,
+          tool: 'Bash',
+          input: { call_id: callId },
+          output: truncate(`${output}${exit}`, MAX_OUTPUT_LEN) ?? '',
+        },
+        { kind: 'opaque_write' },
+      ),
     ];
   }
 
@@ -390,13 +400,26 @@ function publicItemEvents(
   }
 
   if (itemType === 'file_change' && completed && Array.isArray(item.changes)) {
+    if (item.status === 'failed' || item.status === 'declined') {
+      return [
+        withOperationEvidence(
+          { type: 'tool_use', timestamp, tool: 'apply_patch', input: { call_id: callId } },
+          { kind: 'opaque_write' },
+        ),
+      ];
+    }
     return item.changes.flatMap((rawChange) => {
       if (!rawChange || typeof rawChange !== 'object') return [];
       const change = rawChange as Record<string, unknown>;
       if (typeof change.path !== 'string') return [];
       const action: 'create' | 'modify' | 'delete' =
         change.kind === 'add' ? 'create' : change.kind === 'delete' ? 'delete' : 'modify';
-      return [{ type: 'file_change', timestamp, path: change.path, action }];
+      return [
+        withOperationEvidence(
+          { type: 'file_change', timestamp, path: change.path, action },
+          { kind: 'opaque_write' },
+        ),
+      ];
     });
   }
 
@@ -440,10 +463,23 @@ function mapFunctionCall(msg: { [key: string]: unknown }, ts: string): AgentEven
     if (typeof input.workdir === 'string' && typeof input.cwd !== 'string') {
       input.cwd = input.workdir;
     }
-    return { type: 'tool_use', timestamp: ts, tool: 'Bash', input };
+    return withOperationEvidence(
+      { type: 'tool_use', timestamp: ts, tool: 'Bash', input },
+      callId
+        ? { kind: 'operation_requested', operation: 'command', callId }
+        : { kind: 'opaque_write' },
+    );
   }
 
-  return { type: 'tool_use', timestamp: ts, tool: name, input: toolInputSummary(name, input) };
+  const event = {
+    type: 'tool_use' as const,
+    timestamp: ts,
+    tool: name,
+    input: toolInputSummary(name, input),
+  };
+  return name === 'apply_patch' && callId
+    ? withOperationEvidence(event, { kind: 'operation_requested', operation: 'patch', callId })
+    : event;
 }
 
 function mapFunctionOutput(msg: { [key: string]: unknown }, ts: string): AgentEvent {
@@ -737,11 +773,13 @@ async function* parse(
       event.output !== undefined &&
       (reference || (callId !== undefined && referenceCalls.has(callId)));
     if (privateOutput && callId) referenceCalls.delete(callId);
-    return {
+    const presented = {
       ...event,
       input: toolInputSummary(event.tool, input),
       ...(privateOutput ? { output: toolResultSummary(event.output, true) } : {}),
     };
+    const evidence = getOperationEvidence(event);
+    return evidence ? withOperationEvidence(presented, evidence) : presented;
   };
 
   for await (const line of rl) {
@@ -773,6 +811,7 @@ async function* parse(
         usageState.nativeUsage = {};
         usageState.nativeTurnId = undefined;
         usageState.nativeTurnUsage = undefined;
+        usageState.inspectionCalls.clear();
       }
       usageState.sessionId = sessionId;
     }
@@ -951,14 +990,54 @@ async function* parse(
     }
 
     if (msg.type === 'patch_apply_end') {
-      const changes = msg.changes as Record<string, { type?: string }> | undefined;
-      if (changes) {
+      const changes = parseJsonObject(msg.changes);
+      const callId = typeof msg.call_id === 'string' && msg.call_id ? msg.call_id : null;
+      if (msg.success === false || !changes) {
+        // A failed patch can have partial side effects. Keep failure evidence
+        // without claiming a File mutation.
+        yield withOperationEvidence(
+          {
+            type: 'tool_use',
+            timestamp: tsOf(env),
+            tool: 'apply_patch',
+            input: { call_id: callId },
+          },
+          { kind: 'opaque_write' },
+        );
+      } else {
         const ts = tsOf(env);
-        for (const [filePath, change] of Object.entries(changes)) {
+        for (const [filePath, rawChange] of Object.entries(changes)) {
+          const change = parseJsonObject(rawChange);
           const ct = change?.type;
           const action: 'create' | 'modify' | 'delete' =
-            ct === 'create' ? 'create' : ct === 'delete' ? 'delete' : 'modify';
-          yield { type: 'file_change', timestamp: ts, path: filePath, action };
+            ct === 'add' || ct === 'create' ? 'create' : ct === 'delete' ? 'delete' : 'modify';
+          const path = filePath.startsWith('/') ? canonicalRepositoryPath(filePath) : null;
+          if (
+            msg.success === true &&
+            ct === 'update' &&
+            change?.unified_diff === '' &&
+            !change.move_path
+          )
+            continue;
+          const proven =
+            msg.success === true &&
+            path &&
+            callId &&
+            (ct === 'delete' ||
+              (ct === 'update' &&
+                !change?.move_path &&
+                typeof change?.unified_diff === 'string' &&
+                /^@@ .* @@/m.test(change.unified_diff)));
+          yield withOperationEvidence(
+            { type: 'file_change', timestamp: ts, path: filePath, action },
+            proven && path && callId
+              ? {
+                  kind: 'activity',
+                  codexPatch: true,
+                  activity: { kind: 'mutation', source: 'file-change', path, action, callId },
+                }
+              : { kind: 'opaque_write' },
+          );
         }
       }
       continue;
@@ -1012,7 +1091,41 @@ async function* parse(
     }
 
     const mapped = mapEvent(env, podId, logger);
-    if (mapped) yield activity(mapped);
+    if (!mapped) continue;
+    const callId = typeof msg.call_id === 'string' && msg.call_id ? msg.call_id : null;
+    if (msg.type === 'exec_command_begin') {
+      const cwd = msg.cwd ?? msg.workdir;
+      const inspection = nativeInspection(msg.command, cwd);
+      if (callId && inspection && !usageState.inspectionCalls.has(callId)) {
+        usageState.inspectionCalls.set(callId, { ...inspection, command: msg.command, cwd });
+        withOperationEvidence(mapped, { kind: 'inspection_started', callId });
+      } else {
+        withOperationEvidence(mapped, { kind: 'opaque_write' });
+      }
+    } else if (msg.type === 'exec_command_end') {
+      const inspection = callId ? usageState.inspectionCalls.get(callId) : undefined;
+      if (callId) usageState.inspectionCalls.delete(callId);
+      if (inspection && callId) {
+        const cwd = msg.cwd ?? msg.workdir;
+        const consistent =
+          (msg.command === undefined ||
+            JSON.stringify(msg.command) === JSON.stringify(inspection.command)) &&
+          (cwd === undefined || cwd === inspection.cwd);
+        withOperationEvidence(
+          mapped,
+          consistent
+            ? {
+                kind: 'inspection_finished',
+                callId,
+                paths: msg.exit_code === 0 ? inspection.paths : null,
+              }
+            : { kind: 'opaque_write' },
+        );
+      } else {
+        withOperationEvidence(mapped, { kind: 'opaque_write' });
+      }
+    }
+    yield activity(mapped);
   }
 }
 

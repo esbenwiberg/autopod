@@ -155,6 +155,8 @@ export interface WorkspaceFileObserverOptions {
   containerId: string;
   isCurrent(): boolean;
   emit(event: AgentFileChangeEvent): void;
+  /** Bounds which operations can account for the snapshot delta. */
+  checkpoint?(terminal: boolean): void;
   /** Log a bounded diagnostic, not remote stdout/stderr or source contents. */
   unavailable(): void;
 }
@@ -176,7 +178,7 @@ export function createWorkspaceFileObserver(options: WorkspaceFileObserverOption
   const assertCurrent = () => {
     if (!current()) throw new Error('File observation superseded');
   };
-  const observe = async (): Promise<void> => {
+  const observe = async (terminal: boolean): Promise<void> => {
     if (!current()) return;
     try {
       const result = await options.containerManager.execInContainer(
@@ -223,6 +225,7 @@ export function createWorkspaceFileObserver(options: WorkspaceFileObserverOption
           });
       }
       baseline = next;
+      if (current()) options.checkpoint?.(terminal);
     } catch {
       if (current() && !warned) {
         warned = true;
@@ -234,9 +237,9 @@ export function createWorkspaceFileObserver(options: WorkspaceFileObserverOption
       }
     }
   };
-  const reconcile = (): Promise<void> => {
+  const reconcile = (terminal = false): Promise<void> => {
     if (pending) return pending;
-    pending = observe().finally(() => {
+    pending = observe(terminal).finally(() => {
       pending = undefined;
     });
     return pending;
@@ -260,7 +263,7 @@ export function createWorkspaceFileObserver(options: WorkspaceFileObserverOption
       // An in-flight periodic scan can predate the last tool's changes. Drain
       // it, then take a fresh terminal snapshot before validation can begin.
       await pending;
-      if (baseline && current()) await reconcile();
+      if (baseline && current()) await reconcile(true);
       stopped = true;
     },
     async stop(): Promise<void> {

@@ -1,14 +1,21 @@
 import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import type { AgentEvent } from '@autopod/shared';
+import pino from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CodexStreamParser } from '../runtimes/codex-stream-parser.js';
 import {
   agentEvents,
   createAgentExecutionFixture,
   syntheticComplete,
 } from '../test-utils/agent-execution-helpers.js';
 import { createAgentEventConsumption } from './agent-event-consumption.js';
+import { createQualityScoreRecorder } from './quality-score-recorder.js';
+import { createQualityScoreRepository } from './quality-score-repository.js';
+import { computeQualitySignals } from './quality-signals.js';
+import { createReadinessService } from './readiness-review.js';
 
 const fixtures: ReturnType<typeof createAgentExecutionFixture>[] = [];
 function fixture(disk = false) {
@@ -23,6 +30,197 @@ afterEach(() => {
 });
 
 describe('agent event consumption owner', () => {
+  it.each([
+    'covered rollout',
+    'failed patch',
+    'display-only read',
+    'missing observer',
+  ])('process-health-edit-evidence retains native edits with %s', async (mode) => {
+    const f = fixture(true);
+    f.running();
+    const supported = mode === 'covered rollout';
+    const missingObserver = mode === 'missing observer';
+    if (missingObserver) f.podRepo.update('prepare', { containerId: null });
+    const snapshot = (hash: string) => ({
+      exitCode: 0,
+      stderr: '',
+      stdout: JSON.stringify({
+        version: 1,
+        complete: true,
+        files: [['src/a.ts', `100644:${hash.repeat(40)}`]],
+      }),
+    });
+    vi.mocked(f.cm.execInContainer)
+      .mockResolvedValueOnce(snapshot('a'))
+      .mockResolvedValueOnce(snapshot('b'));
+    const live: AgentEvent[] = [];
+    f.deps.eventBus.subscribe((event) => {
+      if (event.type === 'pod.agent_activity') live.push(event.event);
+    });
+    const rollout = (payload: Record<string, unknown>) => ({ type: 'event_msg', payload });
+    const rolloutRead = [
+      {
+        type: 'function_call',
+        call_id: 'read-1',
+        name: 'exec_command',
+        arguments: JSON.stringify({ cmd: 'sed -n 1,20p a.ts', workdir: '/workspace/src' }),
+      },
+      {
+        type: 'exec_command_begin',
+        call_id: 'read-1',
+        command: ['/bin/bash', '-lc', 'sed -n 1,20p a.ts'],
+        cwd: '/workspace/src',
+      },
+      { type: 'exec_command_end', call_id: 'read-1', exit_code: 0, stdout: 'old' },
+    ].map(rollout);
+    const item = {
+      id: 'item_13',
+      type: 'command_execution',
+      command: "/bin/bash -lc 'sed -n 1,20p src/a.ts'",
+    };
+    const displayRead = [
+      { type: 'item.started', item },
+      rollout({
+        type: 'function_call',
+        call_id: 'call_opaque',
+        name: 'exec_command',
+        arguments: JSON.stringify({ cmd: 'exec "$@"', workdir: '/workspace' }),
+      }),
+      {
+        type: 'item.completed',
+        item: { ...item, exit_code: 0, status: 'completed', aggregated_output: 'old' },
+      },
+    ];
+    const edits = [
+      ...['edit-1', 'edit-2', 'edit-3'].flatMap((call_id) => [
+        { type: 'custom_tool_call', name: 'apply_patch', call_id },
+        {
+          type: 'patch_apply_end',
+          call_id,
+          success: true,
+          changes: {
+            '/workspace/src/a.ts': {
+              type: 'update',
+              unified_diff: `@@ -1 +1 @@\n-old\n+${call_id}\n`,
+            },
+          },
+        },
+      ]),
+      {
+        type: 'patch_apply_end',
+        call_id: 'no-op',
+        success: true,
+        changes: { '/workspace/src/a.ts': { type: 'update', unified_diff: '' } },
+      },
+      ...(mode === 'failed patch'
+        ? [
+            {
+              type: 'patch_apply_end',
+              call_id: 'failed',
+              success: false,
+              changes: { '/workspace/phantom.ts': { type: 'add', content: 'never applied' } },
+            },
+          ]
+        : []),
+    ].map(rollout);
+    const lines = [...(mode === 'display-only read' ? displayRead : rolloutRead), ...edits];
+    const stream = (async function* () {
+      yield* CodexStreamParser.parse(
+        Readable.from(lines.map((line) => `${JSON.stringify(line)}\n`)),
+        'prepare',
+        pino({ level: 'silent' }),
+      );
+      yield syntheticComplete;
+    })();
+    expect(await f.consumer.consumeAgentEvents('prepare', stream)).toBe('completed');
+    f.reopen();
+    expect(live.filter((event) => event.type === 'file_change')).toMatchObject(
+      missingObserver
+        ? Array.from({ length: 3 }, () => ({ action: 'modify', path: '/workspace/src/a.ts' }))
+        : [{ source: 'workspace', action: 'modify', path: 'src/a.ts' }],
+    );
+    const stored = f.deps.eventRepo.getForSession('prepare', { type: 'pod.agent_activity' });
+    expect(stored.map((row) => row.payload)).toMatchObject(live.map((event) => ({ event })));
+    expect(f.deps.eventRepo.getSince(0).every((row) => !row.processHealthEvidence)).toBe(true);
+    const visible = f.deps.eventRepo.getForSession('prepare');
+    const diagnostic = Object.assign(vi.fn(), {
+      budget: { remainingRows: visible.length, remainingBytes: 32_000 },
+    });
+    expect(
+      f.deps.eventRepo.getForSession('prepare', { includeRetained: true, diagnostic }),
+    ).toEqual(visible);
+    expect(diagnostic).not.toHaveBeenCalled();
+    const evidence = f.deps.eventRepo.getForSession('prepare', {
+      includeProcessHealthEvidence: true,
+    });
+    if (mode === 'display-only read') {
+      expect(
+        live.filter((event) => event.type === 'tool_use' && event.input.call_id === item.id),
+      ).toMatchObject([
+        { tool: 'Bash', input: { call_id: item.id, command: item.command } },
+        { tool: 'Bash', input: { call_id: item.id }, output: 'old (exit 0)' },
+      ]);
+      expect(
+        evidence.some((row) => row.processHealthEvidence?.kind === 'inspection_finished'),
+      ).toBe(false);
+    }
+    expect(
+      evidence.flatMap((row) => {
+        const item = row.processHealthEvidence;
+        return item?.kind === 'activity' ? [item.activity] : [];
+      }),
+    ).toMatchObject(
+      ['edit-1', 'edit-2', 'edit-3'].map((callId) => ({ source: 'file-change', callId })),
+    );
+    const qualityScoreRepo = createQualityScoreRepository(f.db);
+    const qualityDeps = { ...f.deps, qualityScoreRepo };
+    expect(computeQualitySignals('prepare', qualityDeps)).toMatchObject({
+      inspectionAvailability: supported ? 'available' : 'unavailable',
+      inspectionUnavailableReason: supported ? null : 'unresolved_write',
+      readCount: supported ? 1 : null,
+      editCount: 3,
+      readEditRatio: supported ? 1 / 3 : null,
+      editsWithoutPriorRead: supported ? 0 : null,
+      editChurnCount: 1,
+      score: null,
+    });
+    const readiness = createReadinessService(qualityDeps);
+    const qualityArea = () =>
+      readiness.computePodReadiness('prepare').areas.find(({ area }) => area === 'quality');
+    expect(qualityArea()?.summary).toMatch(
+      supported ? /Provisional process health is 63/ : /unavailable/,
+    );
+
+    const recorder = createQualityScoreRecorder(qualityDeps);
+    recorder.start();
+    try {
+      f.deps.eventBus.emit({
+        type: 'pod.completed',
+        timestamp: syntheticComplete.timestamp,
+        podId: 'prepare',
+        finalStatus: 'complete',
+        summary: {
+          id: 'prepare',
+          profileName: 'test-profile',
+          task: 'Fixture task',
+          status: 'complete',
+          model: f.pod().model,
+          runtime: f.pod().runtime,
+          duration: 1_000,
+          filesChanged: 1,
+          createdAt: syntheticComplete.timestamp,
+        },
+      });
+      expect(qualityScoreRepo.get('prepare')).toMatchObject({
+        score: supported ? 63 : null,
+        inspectionUnavailableReason: supported ? null : 'unresolved_write',
+      });
+      expect(qualityArea()?.summary).toMatch(supported ? /^Process health is 63/ : /unavailable/);
+    } finally {
+      recorder.stop();
+    }
+  });
+
   it('rechecks a report arriving during persisted cooldown before starting another worker', async () => {
     const f = fixture();
     f.running();

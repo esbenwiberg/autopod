@@ -12,7 +12,11 @@ import type { EscalationRepository } from './escalation-repository.js';
 import type { EventRepository } from './event-repository.js';
 import type { PodRepository } from './pod-repository.js';
 import type { ProviderAttemptRepository } from './provider-attempt-repository.js';
-import { normalizeQualityActivityEvidence, type QualityActivity } from './quality-activity.js';
+import {
+  canonicalRepositoryPath,
+  normalizeQualityActivityEvidence,
+  type QualityActivity,
+} from './quality-activity.js';
 import { computeProcessHealthScore } from './quality-score.js';
 import {
   QUALITY_SCORE_ALGORITHM_VERSION,
@@ -68,7 +72,7 @@ const HUMAN_INTERRUPT_TYPES: EscalationType[] = [
 export function computeQualitySignals(podId: string, deps: QualitySignalsDeps): QualitySignals {
   // Throws PodNotFoundError if the id is unknown — let routes/callers surface it.
   const pod = deps.podRepo.getOrThrow(podId);
-  const events = deps.eventRepo.getForSession(podId);
+  const events = deps.eventRepo.getForSession(podId, { includeProcessHealthEvidence: true });
 
   const qualityActivities: QualityActivity[] = [];
   const textSamples: string[] = [];
@@ -76,18 +80,120 @@ export function computeQualitySignals(podId: string, deps: QualitySignalsDeps): 
   let browserTotalChecks = 0;
   let browserPassedChecks = 0;
   let ambiguousInspectionCount = 0;
-  let hasWorkspaceObservation = false;
+  let hasUnresolvedWrite = false;
+  let hasTrackedRun = false;
+  let hasHistoricalActivity = false;
+  let run: {
+    pendingInspections: Map<string, boolean>;
+    requestedOperations: Set<string>;
+    observedOperations: Set<string>;
+    mutations: Map<string, number>;
+    observed: string[];
+  } | null = null;
+  const settleObservations = () => {
+    if (!run) return;
+    for (const observation of run.observed) {
+      const remaining = run.mutations.get(observation) ?? 0;
+      if (remaining === 0) hasUnresolvedWrite = true;
+      else run.mutations.set(observation, remaining - 1);
+    }
+    run.observed.length = 0;
+    run.mutations.clear();
+  };
+  const observeOperation = (operation: 'command' | 'patch', callId: string) => {
+    const key = `${operation}:${callId}`;
+    run?.observedOperations.add(key);
+    run?.requestedOperations.delete(key);
+  };
 
   for (const stored of events) {
+    const evidence = stored.processHealthEvidence;
+    if (evidence) {
+      switch (evidence.kind) {
+        case 'run_started':
+          if (run || hasHistoricalActivity) hasUnresolvedWrite = true;
+          if (!hasTrackedRun) qualityActivities.length = 0;
+          hasHistoricalActivity = false;
+          hasTrackedRun = true;
+          run = {
+            pendingInspections: new Map(),
+            requestedOperations: new Set(),
+            observedOperations: new Set(),
+            mutations: new Map(),
+            observed: [],
+          };
+          break;
+        case 'observation_checkpoint':
+          settleObservations();
+          break;
+        case 'run_finished':
+          if (!run || !evidence.observationComplete || run.requestedOperations.size > 0)
+            hasUnresolvedWrite = true;
+          settleObservations();
+          ambiguousInspectionCount += run?.pendingInspections.size ?? 0;
+          run = null;
+          break;
+        case 'opaque_write':
+          hasUnresolvedWrite = true;
+          break;
+        case 'operation_requested': {
+          const key = `${evidence.operation}:${evidence.callId}`;
+          if (run && !run.observedOperations.has(key)) run.requestedOperations.add(key);
+          break;
+        }
+        case 'activity': {
+          const activity = evidence.activity;
+          if (evidence.codexPatch && activity.callId) observeOperation('patch', activity.callId);
+          qualityActivities.push(activity);
+          if (run && activity.kind === 'mutation') {
+            // A read still in flight cannot establish read-before-edit order.
+            for (const callId of run.pendingInspections.keys())
+              run.pendingInspections.set(callId, true);
+            const key = JSON.stringify([activity.path, activity.action]);
+            run.mutations.set(key, (run.mutations.get(key) ?? 0) + 1);
+          }
+          break;
+        }
+        case 'inspection_started':
+          run?.pendingInspections.set(evidence.callId, false);
+          observeOperation('command', evidence.callId);
+          break;
+        case 'inspection_finished': {
+          const overlapsEdit = run?.pendingInspections.get(evidence.callId);
+          run?.pendingInspections.delete(evidence.callId);
+          if (overlapsEdit !== false || evidence.paths === null) {
+            ambiguousInspectionCount += 1;
+          } else {
+            for (const path of evidence.paths) {
+              qualityActivities.push({
+                kind: 'inspection',
+                source: evidence.source ?? 'shell-command',
+                path,
+                callId: evidence.callId,
+              });
+            }
+          }
+          break;
+        }
+      }
+      continue;
+    }
     if (stored.type !== 'pod.agent_activity') continue;
     const activity = stored.payload as AgentActivityEvent;
     const event = activity.event;
 
-    if (event.type === 'file_change' && event.source === 'workspace')
-      hasWorkspaceObservation = true;
-    const activityEvidence = normalizeQualityActivityEvidence(event);
-    qualityActivities.push(...activityEvidence.activities);
-    if (activityEvidence.ambiguousInspection) ambiguousInspectionCount += 1;
+    if (event.type === 'file_change' && event.source === 'workspace') {
+      const path = canonicalRepositoryPath(event.path);
+      if (run && path) run.observed.push(JSON.stringify([path, event.action]));
+      else hasUnresolvedWrite = true;
+    }
+    if (!hasTrackedRun) {
+      const activityEvidence = normalizeQualityActivityEvidence(event);
+      qualityActivities.push(...activityEvidence.activities);
+      if (activityEvidence.ambiguousInspection) ambiguousInspectionCount += 1;
+      if (activityEvidence.activities.length > 0 || activityEvidence.ambiguousInspection)
+        hasHistoricalActivity = true;
+    }
 
     if (event.type === 'tool_use') {
       const tool = event as AgentToolUseEvent;
@@ -118,9 +224,9 @@ export function computeQualitySignals(podId: string, deps: QualitySignalsDeps): 
 
   let readCount = 0;
   let editCount = 0;
-  // Even with some native activity, snapshots leave mutation timing/counts
-  // unknown. Do not give a misleading process-health score for partial evidence.
-  let inspectionEvidenceComplete = !hasWorkspaceObservation;
+  // An unclosed run or unmatched observation never implies measured zero
+  // churn. Numeric wire counters remain counts of proven evidence only.
+  let inspectionEvidenceComplete = !hasUnresolvedWrite && run === null;
   const readPaths = new Set<string>();
   const blindPaths = new Set<string>();
   const fileModifyCounts = new Map<string, number>();
@@ -161,11 +267,10 @@ export function computeQualitySignals(podId: string, deps: QualitySignalsDeps): 
   const hasVerifiedInspection = correlatedActivities.some(
     (activity) => activity.kind === 'inspection',
   );
-  // Ambiguous shell activity remains diagnostic, but it must not erase independent reads and
-  // resolved file changes. Keep failing closed when ambiguity is the only inspection evidence.
+  // Keep independently verified churn even when missing reads prevent a score.
   const inspectionUnavailableReason = !inspectionEvidenceComplete
     ? 'unresolved_write'
-    : ambiguousInspectionCount > 0 && !hasVerifiedInspection
+    : ambiguousInspectionCount > 0 && (hasTrackedRun || !hasVerifiedInspection)
       ? 'ambiguous_inspection'
       : correlatedActivities.length === 0
         ? 'no_activity'
