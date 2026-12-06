@@ -112,10 +112,48 @@ supported histories.
 
 At the reported `963947557f89f004dbe0c10ba1fe6a6dd2d35784` incumbent,
 the Azure observer flag is off and ordinary preflight has Azure blockers.
-The first observer-enabled restart is still blocked under those conditions.
-Re-run ordinary preflight against the incumbent after any separately authorized
-change in conditions. The candidate cannot supply evidence for its own switch.
-The parent operator owns fresh per-ID hosted evidence and any rollout decision.
+The first observer-enabled restart is blocked under those conditions. A host
+read-only Azure identity would supply provider state, but it would have no
+access to the incumbent's in-memory operation ownership.
+
+The incumbent's private observer checks `isHostedRestartIdle` before and after
+the provider calls. That check includes the in-process facade control registry,
+active agents, validation and recovery controllers, and disposal flights.
+The authenticated deployment drain blocks new pod inserts. The disposal intent
+fences ordinary pod creation and wake dispatch, and original sandbox recovery
+checks disposal through deletion ownership. Those checks leave the authenticated
+disposal observation route available. In particular, for a legacy fence without
+an execution-closure receipt, `operator-disposal.ts` registers a flight and
+awaits exact Azure observations before it writes closure or a diagnostic.
+That flight can begin under a valid drain and stay in memory while SQLite,
+MainPID, and the complete Azure list and exact GETs remain unchanged. The
+private observer refuses during the flight. The drain also leaves Azure Kill
+confirmation available for an eligible held pod with a legacy fence. That
+handler awaits provider ownership checks before it admits the modern selection
+and registers the dispatch flight. Repeated reads of the same ledger cannot
+establish that these operation paths are idle.
+
+For a read-only live preflight, the authorized hosted operator should stream
+the reviewed helper through the approved VM Run Command channel and use the
+live service account. Verify the running release identity against the
+expected incumbent before running the probe. In the host shell, with the
+helper source on standard input, run the following. Record only the resulting
+count and sanitized diagnostics.
+
+```sh
+gate_pid=$(systemctl show autopod-daemon --property=MainPID --value) || exit 1
+gate_result=$(timeout 45s sudo -n -u ewi -H -- python3 -I -B - "$gate_pid" \
+  /data/autopod/autopod.db /var/run/docker.sock '' '' preflight '' legacy) || exit 1
+[ "$(systemctl show autopod-daemon --property=MainPID --value)" = "$gate_pid" ] || exit 1
+printf '%s\n' "$gate_result"
+```
+
+Only `RESTART_SAFETY=0` clears that observation. An unavailable observer or a
+nonzero count leaves the rollout blocked. The parent operator owns any
+separately approved change to hosted conditions and a fresh preflight
+afterward. When the ordinary gate can clear, the approved rollout can enable
+the startup observer and must still pass the ordinary deploy checks under the
+exact drain and again just before the switch.
 
 ## Forced restart without historical local disposal qualification
 

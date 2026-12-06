@@ -236,6 +236,10 @@ start_gate_fixture() {
     cd /
     settings=(PATH="$PATH" DB_PATH="$fixture_db")
     if [ "$mode" = remote-host ]; then settings+=(DOCKER_HOST=tcp://remote.example:2376); fi
+    case "$mode" in
+      azure-*-old|azure-old) settings+=(AUTOPOD_HOSTED_RESTART_AZURE=0) ;;
+      azure-*) settings+=(AUTOPOD_HOSTED_RESTART_AZURE=1) ;;
+    esac
     exec env -i "${settings[@]}" python3 "$gate_fixture" serve "$fixture_db" "$fixture_socket" "$fixture_state" "$mode"
   ) &
   fixture_pid=$!
@@ -835,9 +839,27 @@ refused_gate 'historical container has no durable binding to the observed Docker
 start_gate_fixture ordinary-stale-pending
 refused_gate 'stalled worker recovery has open or conflicting Docker custody'
 start_gate_fixture azure-stale-old
+fixture_digest="$(sha256sum "$fixture_db" "$fixture_db-wal")"
+printf 'azure-all-absent\n' >"$fixture_state"
 refused_gate 'compatible live Azure restart observer unavailable'
+[ ! -e "$fixture_state.gets" ]
+[ "$(sha256sum "$fixture_db" "$fixture_db-wal")" = "$fixture_digest" ]
+[ ! -e "$tmp/drain-removed" ]
+
 start_gate_fixture azure-stale
 printf 'azure-omitted-stopped\n' >"$fixture_state"
 refused_gate 'exact Azure absence is required for the selected history'
 printf 'azure-all-absent\n' >"$fixture_state"
 DEPLOY_TEST_FINAL_DRAIN_CHANGED=1 refused_gate 'deployment drain changed or disappeared'
+
+# The same exact provider absence and durable history cannot establish idle
+# when an in-process disposal operation begins before the final observation.
+start_gate_fixture azure-retained
+review_page='[{"id":"inventory-held","status":"review_required"}]'
+fixture_digest="$(sha256sum "$fixture_db" "$fixture_db-wal")"
+printf 'azure-all-absent\n' >"$fixture_state"
+DEPLOY_TEST_FINAL_DOCKER=azure-disposal-in-flight refused_gate \
+  'live Azure restart observer could not prove idle execution in the exact subject and scope'
+grep -qF 'final gate refused before the release switch' "$tmp/real-gate-out"
+[ "$(grep -cF '10000000-0000-0000-0000-000000000001' "$fixture_state.gets")" -eq 2 ]
+[ "$(sha256sum "$fixture_db" "$fixture_db-wal")" = "$fixture_digest" ]
