@@ -140,13 +140,15 @@ public struct LogStreamView: View {
             HStack(spacing: 3) {
                 Image(systemName: filter.icon)
                     .font(.system(size: 9))
+                    .foregroundStyle(filter.color)
+                    .accessibilityHidden(true)
                 Text(filter.label)
+                    .foregroundStyle(isActive ? Color.primary : Color.secondary)
             }
             .font(.system(.caption2).weight(isActive ? .semibold : .regular))
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
             .background(isActive ? filter.color.opacity(0.15) : Color.clear)
-            .foregroundStyle(isActive ? filter.color : .secondary)
             .clipShape(RoundedRectangle(cornerRadius: 4))
             .overlay(
                 RoundedRectangle(cornerRadius: 4)
@@ -157,6 +159,7 @@ public struct LogStreamView: View {
             )
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
     // MARK: - Copy
@@ -320,7 +323,30 @@ public struct LogStreamView: View {
     }
 }
 
-private extension LogEventFilter {
+private extension LogToolCategory {
+    var color: Color {
+        switch self {
+        case .readSearch: Self.searchColor
+        case .checks: Self.checksColor
+        case .git: Self.gitColor
+        case .shell: Self.shellColor
+        }
+    }
+
+    static let searchColor = adaptiveColor(light: 0x1261AD, dark: 0x72BAFF)
+    static let checksColor = adaptiveColor(light: 0x26764A, dark: 0x71D49B)
+    static let gitColor = adaptiveColor(light: 0x6246AF, dark: 0xBDABFF)
+    static let shellColor = adaptiveColor(light: 0x52647A, dark: 0xAAB8C8)
+
+    static func adaptiveColor(light: UInt32, dark: UInt32) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            DesktopPaletteColors.native(
+                appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light)
+        })
+    }
+}
+
+extension LogEventFilter {
     var label: String {
         switch self {
         case .eventType(let type): type.label
@@ -341,9 +367,14 @@ private extension LogEventFilter {
         switch self {
         case .eventType(let type): type.color
         case .mcp: .teal
-        case .category: .purple
+        case .category(let category): category.color
         }
     }
+}
+
+extension LogActivityRow {
+    var displayIcon: String { category?.icon ?? event.displayIcon }
+    var displayColor: Color { category?.color ?? event.displayColor }
 }
 
 // MARK: - Event row
@@ -365,9 +396,10 @@ struct LogEventRow: View {
                     .frame(width: 55, alignment: .trailing)
 
                 // Type indicator
-                Image(systemName: event.displayIcon)
+                Image(systemName: row.displayIcon)
                     .font(.system(size: 10))
-                    .foregroundStyle(row.isMuted ? Color.secondary : event.displayColor)
+                    .foregroundStyle(row.isMuted ? Color.secondary : row.displayColor)
+                    .accessibilityLabel(categoryLabel)
                     .frame(width: 16)
 
                 // Content
@@ -409,11 +441,15 @@ struct LogEventRow: View {
             .contentShape(Rectangle())
             .background(
                 isExpanded
-                    ? event.displayColor.opacity(0.04)
+                    ? row.displayColor.opacity(0.04)
                     : (event.type == .error ? Color.red.opacity(0.04) : Color.clear)
             )
         }
         .buttonStyle(.plain)
+    }
+
+    private var categoryLabel: String {
+        row.category?.rawValue ?? (row.event.isMCPToolCall ? "MCP" : row.event.type.label)
     }
 }
 
