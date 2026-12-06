@@ -1,6 +1,8 @@
 import type { Readable } from 'node:stream';
 import type { AgentEvent } from '@autopod/shared';
 import type { Logger } from 'pino';
+import { withOperationEvidence } from '../pods/process-health-evidence.js';
+import { canonicalRepositoryPath } from '../pods/quality-activity.js';
 import {
   classifyProviderError,
   classifySettledPiProviderError,
@@ -470,13 +472,37 @@ function mapNativeToolExecution(
     record.result !== undefined
       ? truncate(toolResultSummary(record.result, isReferenceInput(retainedArgs)), MAX_OUTPUT)
       : undefined;
-  return {
+  const event: AgentEvent = {
     type: 'tool_use',
     timestamp,
     tool,
     input: toolInputSummary(tool, { ...retainedArgs, call_id: callId }),
     ...(output !== undefined && { output }),
   };
+  const rawPath = retainedArgs.path;
+  const path = typeof rawPath === 'string' ? canonicalRepositoryPath(rawPath) : null;
+  if (tool === 'read') {
+    return path
+      ? withOperationEvidence(event, {
+          kind: 'activity',
+          activity: { kind: 'inspection', source: 'native-tool', path, callId },
+        })
+      : event;
+  }
+  const result = objectField(record, 'result');
+  const details = result && objectField(result, 'details');
+  if (
+    tool === 'edit' &&
+    path &&
+    typeof details?.diff === 'string' &&
+    /^[+-]\d/m.test(details.diff)
+  ) {
+    return withOperationEvidence(event, {
+      kind: 'activity',
+      activity: { kind: 'mutation', source: 'native-tool', path, action: 'modify', callId },
+    });
+  }
+  return withOperationEvidence(event, { kind: 'opaque_write' });
 }
 
 function malformedEvent(message: string, options: PiRpcParseOptions): AgentEvent {

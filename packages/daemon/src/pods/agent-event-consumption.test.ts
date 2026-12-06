@@ -1,14 +1,18 @@
 import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import type { AgentEvent } from '@autopod/shared';
+import pino from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CodexStreamParser } from '../runtimes/codex-stream-parser.js';
 import {
   agentEvents,
   createAgentExecutionFixture,
   syntheticComplete,
 } from '../test-utils/agent-execution-helpers.js';
 import { createAgentEventConsumption } from './agent-event-consumption.js';
+import { computeQualitySignals } from './quality-signals.js';
 
 const fixtures: ReturnType<typeof createAgentExecutionFixture>[] = [];
 function fixture(disk = false) {
@@ -23,6 +27,90 @@ afterEach(() => {
 });
 
 describe('agent event consumption owner', () => {
+  it('process-health-edit-evidence retains ordered native edits alongside one observed File row', async () => {
+    const f = fixture(true);
+    f.running();
+    const snapshot = (hash: string) => ({
+      exitCode: 0,
+      stderr: '',
+      stdout: JSON.stringify({
+        version: 1,
+        complete: true,
+        files: [['src/a.ts', `100644:${hash.repeat(40)}`]],
+      }),
+    });
+    vi.mocked(f.cm.execInContainer)
+      .mockResolvedValueOnce(snapshot('a'))
+      .mockResolvedValueOnce(snapshot('b'));
+    const live: AgentEvent[] = [];
+    f.deps.eventBus.subscribe((event) => {
+      if (event.type === 'pod.agent_activity') live.push(event.event);
+    });
+    const lines = [
+      {
+        type: 'exec_command_begin',
+        call_id: 'read-1',
+        command: ['/bin/bash', '-lc', 'sed -n 1,20p a.ts'],
+        cwd: '/workspace/src',
+      },
+      { type: 'exec_command_end', call_id: 'read-1', exit_code: 0, stdout: 'old' },
+      ...['edit-1', 'edit-2', 'edit-3'].map((call_id) => ({
+        type: 'patch_apply_end',
+        call_id,
+        success: true,
+        changes: {
+          '/workspace/src/a.ts': {
+            type: 'update',
+            unified_diff: `@@ -1 +1 @@\n-old\n+${call_id}\n`,
+          },
+        },
+      })),
+      {
+        type: 'patch_apply_end',
+        call_id: 'no-op',
+        success: true,
+        changes: { '/workspace/src/a.ts': { type: 'update', unified_diff: '' } },
+      },
+    ];
+    const stream = (async function* () {
+      yield* CodexStreamParser.parse(
+        Readable.from(
+          lines.map((payload) => `${JSON.stringify({ type: 'event_msg', payload })}\n`),
+        ),
+        'prepare',
+        pino({ level: 'silent' }),
+      );
+      yield syntheticComplete;
+    })();
+    expect(await f.consumer.consumeAgentEvents('prepare', stream)).toBe('completed');
+    expect(live.filter((event) => event.type === 'file_change')).toMatchObject([
+      { source: 'workspace', action: 'modify', path: 'src/a.ts' },
+    ]);
+    const stored = f.deps.eventRepo.getForSession('prepare', { type: 'pod.agent_activity' });
+    expect(stored.map((row) => row.payload)).toMatchObject(live.map((event) => ({ event })));
+    expect(f.deps.eventRepo.getSince(0).every((row) => !row.processHealthEvidence)).toBe(true);
+    const evidence = f.deps.eventRepo.getForSession('prepare', {
+      includeProcessHealthEvidence: true,
+    });
+    expect(
+      evidence.flatMap((row) => {
+        const item = row.processHealthEvidence;
+        return item?.kind === 'activity' ? [item.activity] : [];
+      }),
+    ).toMatchObject(
+      ['edit-1', 'edit-2', 'edit-3'].map((callId) => ({ source: 'file-change', callId })),
+    );
+    expect(computeQualitySignals('prepare', f.deps)).toMatchObject({
+      inspectionAvailability: 'available',
+      readCount: 1,
+      editCount: 3,
+      readEditRatio: 1 / 3,
+      editsWithoutPriorRead: 0,
+      editChurnCount: 1,
+      score: null,
+    });
+  });
+
   it('rechecks a report arriving during persisted cooldown before starting another worker', async () => {
     const f = fixture();
     f.running();

@@ -37,6 +37,7 @@ import { assertNoInfrastructureBlocker, isBlockingEscalation } from './escalatio
 import { assertCodingNotHeld } from './implementation-hold.js';
 import { TURN_INTERRUPTED_FAILURE_CATEGORY } from './interrupted-turn.js';
 import type { PodUpdates } from './pod-repository.js';
+import { getOperationEvidence } from './process-health-evidence.js';
 import { nativeSessionId } from './provider-attempt-policy.js';
 import { ProviderAttemptSupersededError } from './provider-attempt-repository.js';
 import { waitForRetryBackoff } from './retry-backoff-wait.js';
@@ -224,6 +225,9 @@ export function createAgentEventConsumption(
     let workerStartedAt: number | undefined;
     let workerNotBefore: string | undefined;
     let fileObserver: ReturnType<typeof createWorkspaceFileObserver> | undefined;
+    let observationComplete = true;
+    let processHealthRunOpen = false;
+    const recordedMutations = new Set<string>();
     try {
       const initialized = atomicPodChange(podRepo, () => {
         assertNoInfrastructureBlocker(podRepo, podId);
@@ -408,6 +412,7 @@ export function createAgentEventConsumption(
             eventBus.emit({ type: 'pod.agent_activity', timestamp: event.timestamp, podId, event });
           },
           unavailable: () => {
+            observationComplete = false;
             logger.warn({ podId }, 'Workspace file observation unavailable or incomplete');
             emitActivityStatus(
               podId,
@@ -504,6 +509,10 @@ export function createAgentEventConsumption(
           seenCompleteEvents.add(completeKey);
         }
 
+        if (!processHealthRunOpen) {
+          deps.eventRepo.insertProcessHealthEvidence(podId, { kind: 'run_started' });
+          processHealthRunOpen = true;
+        }
         if (event.type === 'complete') {
           await fileObserver?.finish();
           if (!ownsRun()) return 'stopped';
@@ -511,6 +520,28 @@ export function createAgentEventConsumption(
             outcome = 'paused';
             continue;
           }
+        }
+        const evidence = getOperationEvidence(event);
+        if (evidence) {
+          const mutation =
+            evidence.kind === 'activity' && evidence.activity.kind === 'mutation'
+              ? evidence.activity
+              : null;
+          const key =
+            mutation?.callId && JSON.stringify([mutation.source, mutation.callId, mutation.path]);
+          if (!key || !recordedMutations.has(key)) {
+            deps.eventRepo.insertProcessHealthEvidence(podId, evidence);
+            if (key) recordedMutations.add(key);
+          }
+        } else if (event.type === 'file_change' && event.source !== 'workspace') {
+          // Legacy runtime file notices can represent a tool attempt.
+          deps.eventRepo.insertProcessHealthEvidence(podId, { kind: 'opaque_write' });
+        } else if (
+          event.type === 'tool_use' &&
+          event.output === undefined &&
+          /^(bash|shell|exec_command|apply_patch|edit|write)$/i.test(event.tool)
+        ) {
+          deps.eventRepo.insertProcessHealthEvidence(podId, { kind: 'opaque_write' });
         }
         if (event.type === 'file_change' && fileObserver?.active) {
           // One authoritative observed event per changed path per snapshot,
@@ -1035,6 +1066,13 @@ export function createAgentEventConsumption(
         // No terminal event was accepted for this run after it lost ownership.
         outcome = 'stopped';
       } else if (pauseIntents.has(podId) && !finalProofRefused) outcome = 'paused';
+      if (processHealthRunOpen && ownsRun()) {
+        deps.eventRepo.insertProcessHealthEvidence(podId, {
+          kind: 'run_finished',
+          observationComplete:
+            observationComplete && outcome === 'completed' && !executionTerminationUnverified,
+        });
+      }
       // An accepted old completion is historical evidence even when control
       // must stop before touching a replacement lifecycle.
       const recordedOutcome = superseded ? (observedTerminalOutcome ?? outcome) : outcome;

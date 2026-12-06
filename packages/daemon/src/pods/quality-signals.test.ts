@@ -159,6 +159,62 @@ function validationResult(overall: 'pass' | 'fail'): ValidationResult {
 }
 
 describe('computeQualitySignals', () => {
+  it.each([
+    ['covered', 'available', null, 3, 1],
+    ['snapshot only', 'unavailable', 'unresolved_write', 0, 0],
+    ['uncovered path', 'unavailable', 'unresolved_write', 3, 1],
+    ['same path with opaque writer', 'unavailable', 'unresolved_write', 3, 1],
+    ['ambiguous reads', 'unavailable', 'ambiguous_inspection', 3, 1],
+  ] as const)('process-health-coverage handles %s evidence', (mode, availability, reason, edits, churn) => {
+    podRepo.insert(basePod({ runtime: 'codex' }));
+    eventRepo.insertProcessHealthEvidence(POD_ID, { kind: 'run_started' });
+    eventRepo.insertProcessHealthEvidence(POD_ID, { kind: 'inspection_started', callId: 'read' });
+    eventRepo.insertProcessHealthEvidence(POD_ID, {
+      kind: 'inspection_finished',
+      callId: 'read',
+      paths: mode === 'ambiguous reads' ? null : ['src/a.ts'],
+    });
+    for (let index = 0; index < edits; index++) {
+      eventRepo.insertProcessHealthEvidence(POD_ID, {
+        kind: 'activity',
+        activity: {
+          kind: 'mutation',
+          source: 'file-change',
+          path: 'src/a.ts',
+          action: 'modify',
+          callId: `edit-${index}`,
+        },
+      });
+    }
+    if (mode === 'same path with opaque writer')
+      eventRepo.insertProcessHealthEvidence(POD_ID, { kind: 'opaque_write' });
+    const observed = mode === 'uncovered path' ? 'src/b.ts' : 'src/a.ts';
+    const observation = fileChange(observed, 'modify');
+    eventRepo.insert({
+      ...observation,
+      event: { ...(observation.event as AgentFileChangeEvent), source: 'workspace' },
+    });
+    eventRepo.insertProcessHealthEvidence(POD_ID, {
+      kind: 'run_finished',
+      observationComplete: true,
+    });
+
+    const signals = computeQualitySignals(POD_ID, deps);
+    expect(signals).toMatchObject({
+      inspectionAvailability: availability,
+      inspectionUnavailableReason: reason,
+      readCount: availability === 'available' ? 1 : null,
+      editCount: edits,
+      readEditRatio: availability === 'available' ? 1 / 3 : null,
+      editsWithoutPriorRead: availability === 'available' ? 0 : null,
+      editChurnCount: churn,
+      score: null,
+    });
+    expect(isQualityScoreEligible({ signals, hasPiAttempt: false, hasNonPiAttempt: true })).toBe(
+      availability === 'available',
+    );
+  });
+
   let db: ReturnType<typeof createTestDb>;
   let podRepo: PodRepository;
   let eventRepo: EventRepository;

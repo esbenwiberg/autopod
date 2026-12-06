@@ -140,6 +140,33 @@ function hasShellMeta(argument: string): boolean {
   return [...argument].some((character) => SHELL_META.has(character));
 }
 
+/** Classify a bounded, read-only invocation from the native exec protocol. */
+export function nativeInspection(
+  command: unknown,
+  cwd: unknown,
+): { paths: string[] | null } | null {
+  if (!Array.isArray(command) || !command.every((argument) => typeof argument === 'string'))
+    return null;
+  const [program, flag, script] = command;
+  const shell = ['bash', '/bin/bash', 'sh', '/bin/sh'].includes(program);
+  // Backslashes inside double quotes have shell-specific semantics. Reject
+  // them here instead of interpreting them with the display parser.
+  const tokens = shell
+    ? command.length === 3 && flag === '-lc' && !/[\\\r\n]/.test(script)
+      ? tokenizeShell(script)
+      : null
+    : command;
+  if (!tokens?.length) return null;
+  const [reader] = tokens;
+  if (!['cat', 'head', 'tail', 'sed'].includes(reader ?? '')) return null;
+  const directory = typeof cwd === 'string' && posix.isAbsolute(cwd) ? posix.normalize(cwd) : null;
+  const inspection = inspectedTokensEvidence(tokens, directory);
+  // sed may execute a shell or write a file. Only its explicit display form
+  // qualifies, independent of whether the operand resolves to a repo path.
+  if (reader === 'sed' && sedOperands(tokens.slice(1)).length !== 1) return null;
+  return { paths: inspection.resolved ? inspection.paths : null };
+}
+
 export function canonicalRepositoryPath(
   rawPath: string,
   cwd: string = WORKSPACE_ROOT,

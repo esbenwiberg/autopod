@@ -4,6 +4,9 @@ import {
   type HistoryDiagnosticSink,
   readRetainedHistory,
 } from '../history/retained-history-read.js';
+import type { ProcessHealthEvidence } from './process-health-evidence.js';
+
+const PROCESS_HEALTH_EVENT = 'internal.process_health';
 
 export interface StoredEvent {
   id: number;
@@ -11,6 +14,7 @@ export interface StoredEvent {
   type: string;
   payload: SystemEvent;
   createdAt: string;
+  processHealthEvidence?: ProcessHealthEvidence;
 }
 
 export interface EventRepository {
@@ -25,6 +29,7 @@ export interface EventRepository {
     truncated: boolean;
   };
   insert(event: SystemEvent): number; // returns auto-increment id
+  insertProcessHealthEvidence(podId: string, evidence: ProcessHealthEvidence): void;
   getSince(lastId: number, limit?: number): StoredEvent[];
   countForSession(podId: string, type: string): number;
   getForSession(
@@ -34,6 +39,7 @@ export interface EventRepository {
       types?: string[];
       latest?: number;
       includeRetained?: boolean;
+      includeProcessHealthEvidence?: boolean;
       diagnostic?: HistoryDiagnosticSink;
     },
   ): StoredEvent[];
@@ -51,17 +57,26 @@ function extractSessionId(event: SystemEvent): string | null {
 }
 
 function rowToStoredEvent(row: Record<string, unknown>): StoredEvent {
+  const payload = JSON.parse(row.payload as string);
   return {
     id: row.id as number,
     podId: (row.pod_id as string) ?? null,
     type: row.type as string,
-    payload: JSON.parse(row.payload as string) as SystemEvent,
+    payload: payload as SystemEvent,
     createdAt: row.created_at as string,
+    ...(row.type === PROCESS_HEALTH_EVENT && { processHealthEvidence: payload }),
   };
 }
 
 export function createEventRepository(db: Database.Database): EventRepository {
   return {
+    insertProcessHealthEvidence(podId, evidence) {
+      db.prepare('INSERT INTO events (pod_id, type, payload) VALUES (?, ?, ?)').run(
+        podId,
+        PROCESS_HEALTH_EVENT,
+        JSON.stringify(evidence),
+      );
+    },
     getVisibleRecoveryText(podId) {
       const rows = db
         .prepare(`WITH visible AS (
@@ -104,13 +119,12 @@ export function createEventRepository(db: Database.Database): EventRepository {
     getSince(lastId: number, limit?: number): StoredEvent[] {
       const rows =
         limit === undefined
-          ? (db.prepare('SELECT * FROM events WHERE id > ? ORDER BY id ASC').all(lastId) as Record<
-              string,
-              unknown
-            >[])
+          ? (db
+              .prepare('SELECT * FROM events WHERE id > ? AND type != ? ORDER BY id ASC')
+              .all(lastId, PROCESS_HEALTH_EVENT) as Record<string, unknown>[])
           : (db
-              .prepare('SELECT * FROM events WHERE id > ? ORDER BY id ASC LIMIT ?')
-              .all(lastId, limit) as Record<string, unknown>[]);
+              .prepare('SELECT * FROM events WHERE id > ? AND type != ? ORDER BY id ASC LIMIT ?')
+              .all(lastId, PROCESS_HEALTH_EVENT, limit) as Record<string, unknown>[]);
       return rows.map(rowToStoredEvent);
     },
 
@@ -122,10 +136,21 @@ export function createEventRepository(db: Database.Database): EventRepository {
     },
 
     getForSession(podId: string, options = {}): StoredEvent[] {
-      if (options.includeRetained && options.diagnostic)
-        return readRetainedHistory(db, 'events', podId, rowToStoredEvent, options.diagnostic);
+      if (options.includeRetained && options.diagnostic) {
+        const events = readRetainedHistory(
+          db,
+          'events',
+          podId,
+          rowToStoredEvent,
+          options.diagnostic,
+        );
+        return options.includeProcessHealthEvidence
+          ? events
+          : events.filter((event) => event.type !== PROCESS_HEALTH_EVENT);
+      }
       const clauses = ['pod_id = @podId'];
       const params: Record<string, string | number> = { podId };
+      if (!options.includeProcessHealthEvidence) clauses.push("type != 'internal.process_health'");
       if (options.type) {
         clauses.push('type = @type');
         params.type = options.type;
