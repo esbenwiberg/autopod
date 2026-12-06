@@ -341,10 +341,12 @@ export interface ValidationPhaseResult {
   phase: ValidationPhaseName;
   /** False when the profile has no command for this phase. */
   configured: boolean;
-  /** True if the phase ran and exited 0. False if it failed or was skipped. */
+  /** Internal phase sequencing only: true for a normal zero exit, not verified outputs. */
   passed: boolean;
-  /** Exit code; null when the phase wasn't configured or timed out before exiting. */
+  /** Normal command exit code; null when unavailable, including interrupted execution. */
   exitCode: number | null;
+  /** Known executor interruption. It overrides any exit observed during cleanup. */
+  interruption?: 'timeout' | 'cancelled';
   /** The exact command line that was run (or null when not configured). */
   command: string | null;
   durationMs: number;

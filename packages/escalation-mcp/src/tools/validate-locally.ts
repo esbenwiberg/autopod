@@ -14,19 +14,17 @@ export interface ValidateLocallyInput {
   phases?: ValidationPhaseName[];
 }
 
-export interface ValidateLocallyPhaseResult extends ValidationPhaseResult {
+export interface ValidateLocallyPhaseResult extends Omit<ValidationPhaseResult, 'passed'> {
   /** True when an earlier phase (setup or build) failed and this phase was skipped. */
   skipped?: boolean;
   skippedReason?: string;
 }
 
 export interface ValidateLocallyResult {
-  /**
-   * True when every requested-and-configured phase passed. False when any
-   * phase failed or was skipped due to an upstream failure. Phases that the
-   * profile has no command for are ignored.
-   */
-  passed: boolean;
+  /** True when at least one configured command ran and all ran to a normal zero exit. */
+  allCommandsExitedZero: boolean;
+  /** No artifact, test execution, or final validation result is independently verified. */
+  evidence: 'command_exit_only';
   results: ValidateLocallyPhaseResult[];
   operatorInterruption?: OperatorMessageInterruption;
 }
@@ -52,13 +50,18 @@ export async function validateLocally(
   // considered first so profile tooling is prepared before downstream phases.
   const ordered = DEFAULT_PHASE_ORDER.filter((p) => requested.includes(p));
 
-  const results: ValidateLocallyPhaseResult[] = [];
+  const response: ValidateLocallyResult = {
+    allCommandsExitedZero: false,
+    evidence: 'command_exit_only',
+    results: [],
+  };
+  const { results } = response;
   let setupFailedThisRun = false;
   let buildFailedThisRun = false;
 
   const preflight = consumeOperatorMessages(podId, 'validate_locally', bridge);
   if (preflight) {
-    return JSON.stringify({ passed: false, results, operatorInterruption: preflight }, null, 2);
+    return JSON.stringify({ ...response, operatorInterruption: preflight }, null, 2);
   }
 
   for (const phase of ordered) {
@@ -79,31 +82,26 @@ export async function validateLocally(
       continue;
     }
 
-    const result = await bridge.runValidationPhase(podId, phase);
+    const { passed: exitedZero, ...result } = await bridge.runValidationPhase(podId, phase);
     results.push(result);
 
     const interruption = consumeOperatorMessages(podId, 'validate_locally', bridge);
     if (interruption) {
-      return JSON.stringify(
-        { passed: false, results, operatorInterruption: interruption },
-        null,
-        2,
-      );
+      return JSON.stringify({ ...response, operatorInterruption: interruption }, null, 2);
     }
 
-    if (phase === 'setup' && result.configured && !result.passed) {
+    if (phase === 'setup' && result.configured && !exitedZero) {
       setupFailedThisRun = true;
     }
 
-    if (phase === 'build' && result.configured && !result.passed) {
+    if (phase === 'build' && result.configured && !exitedZero) {
       buildFailedThisRun = true;
     }
   }
 
   const ranAny = results.some((r) => r.configured && !r.skipped);
-  const passed = ranAny && results.every((r) => !r.configured || (!r.skipped && r.passed));
-
-  const response: ValidateLocallyResult = { passed, results };
+  response.allCommandsExitedZero =
+    ranAny && results.every((r) => !r.configured || (r.exitCode === 0 && !r.interruption));
   return JSON.stringify(response, null, 2);
 }
 
@@ -122,7 +120,6 @@ function skippedPhase(
   return {
     phase,
     configured: false,
-    passed: false,
     exitCode: null,
     command: null,
     durationMs: 0,
