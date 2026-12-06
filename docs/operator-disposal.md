@@ -84,6 +84,16 @@ execution custody, exact provider absence, and consistent complete group invento
 The receipt records physical closure while cleanup remains pending. The
 original validation result, publication state and retained source custody remain
 in place.
+
+If linked pods or a separate unsettled execution still block closure, checking Azure
+cleanup (`ap disposal POD --observe`) can record that the exact fenced sandbox
+is absent, without closing the pod's execution. It needs an immutable validation
+binding, matching scoped allocation history, no conflicting claim to the ID, and
+an exact Azure `SandboxNotFound` response with no contradictory inventory entry.
+The resource is marked **confirmed absent**; the receipt remains `cleanup_pending`
+and the linked, reviewer, delivery, and restart holds still apply. In particular,
+this is not evidence that an unbound reviewer sandbox was never allocated.
+
 The hosted restart gate uses its own read-only qualification.
 `dockerExecutionClosure` records verified stopped or absent execution for a
 fenced Docker run with complete exact history in one Engine. Abandon uses

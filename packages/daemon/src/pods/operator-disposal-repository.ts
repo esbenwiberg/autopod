@@ -93,9 +93,14 @@ export function createOperatorDisposalRepository(db: Database.Database) {
         (t) =>
           t && typeof t === 'object' && typeof t.id === 'string' && typeof t.namespace === 'string',
       ) as { kind: string; id: string; namespace: string }[];
-    const targets = [...selectedTargets, ...stopTargets].filter(
-      (t, i, all) => all.findIndex((q) => q.kind === t.kind && q.id === t.id) === i,
-    );
+    const subjectAbsence = events.find((e) => e.kind === 'azure-subject-absent');
+    const absentTarget: { kind: 'azure_sandbox'; id: string; namespace: string } | undefined =
+      subjectAbsence && JSON.parse(subjectAbsence.evidence).target;
+    const targets = [
+      ...selectedTargets,
+      ...stopTargets,
+      ...(absentTarget ? [absentTarget] : []),
+    ].filter((t, i, all) => all.findIndex((q) => q.kind === t.kind && q.id === t.id) === i);
     const closure = events.find(
       (e) => e.kind === (azure ? 'azure-sandbox-deletion-verified' : 'sandbox-execution-closed'),
     );
@@ -144,7 +149,11 @@ export function createOperatorDisposalRepository(db: Database.Database) {
           (e) => e.kind === 'remove:' + t.id || e.kind === 'azure-delete:' + t.id,
         ),
         observedStopped: events.some((e) => e.kind === 'stopped:' + t.id),
-        observedAbsent: events.some((e) => e.kind === 'absent:' + t.id),
+        observedAbsent:
+          events.some((e) => e.kind === 'absent:' + t.id) ||
+          (t.kind === 'azure_sandbox' &&
+            absentTarget?.id === t.id &&
+            absentTarget?.namespace === t.namespace),
       })),
     };
   }
@@ -247,6 +256,32 @@ export function createOperatorDisposalRepository(db: Database.Database) {
         ORDER BY id LIMIT 33`)
         .all({ id }) as { id: string | null }[];
       return { observed, claims: claims.map((r) => r.id) };
+    },
+    hasScopedAzureValidationSubject(
+      id: string,
+      generation: number,
+      scope: string,
+      sandboxId: string,
+    ) {
+      return Boolean(
+        db
+          .prepare(`SELECT 1 FROM sandbox_compute_cost c
+        WHERE c.pod_id=@id AND c.sandbox_id=@sandboxId AND c.resource_key=@resourceKey
+        AND EXISTS (SELECT 1 FROM validation_dispatches d
+          WHERE d.pod_id=@id AND d.generation=@generation
+            AND json_extract(d.binding,'$.podId')=@id
+            AND json_extract(d.binding,'$.generation')=@generation
+            AND json_extract(d.binding,'$.executionTarget')='sandbox'
+            AND json_extract(d.binding,'$.containerId')=@sandboxId
+            AND json_extract(d.binding,'$.resourceScope')=@scope)`)
+          .get({
+            id,
+            generation,
+            scope,
+            sandboxId,
+            resourceKey: JSON.stringify([scope, sandboxId]),
+          }),
+      );
     },
     assertSandboxUnshared(id: string, sandboxId: string) {
       if (
