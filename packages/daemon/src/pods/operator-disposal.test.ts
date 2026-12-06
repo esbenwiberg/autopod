@@ -528,6 +528,125 @@ describe('exact operator disposal', () => {
     expect(await readFile(path.join(f.worktree, 'README'), 'utf8')).toBe('unpublished fixture');
   });
   describe('Azure execution closure', () => {
+    function heldAzureSubjectFixture(hold: 'linked pod' | 'reviewer') {
+      const f = sandboxValidationAbandonmentFixture();
+      closes.push(() => {
+        f.db.close();
+      });
+      const { id, lifecycleGeneration } = f.pod();
+      const scope = f.cm.executionResourceScope;
+      f.db
+        .prepare(
+          'INSERT INTO sandbox_compute_cost(resource_key,sandbox_id,pod_id,evidence) VALUES(?,?,?,?)',
+        )
+        .run(JSON.stringify([scope, f.sandboxId]), f.sandboxId, id, '{}');
+      if (hold === 'linked pod') {
+        f.insertFix('running');
+      } else {
+        f.db
+          .prepare(`INSERT INTO isolated_reviewer_runs
+            (id,pod_id,lifecycle_generation,configuration_digest,account_id,runtime,model,
+             execution_target,state,cleanup,allocation_attempted,created_at,updated_at)
+            VALUES ('held-reviewer',?,?,'fixture','fixture','codex','fixture',
+              'sandbox','failed','uncertain',1,'2026-01-01','2026-01-01')`)
+          .run(id, lifecycleGeneration);
+      }
+      const proof = vi.fn<NonNullable<ContainerManager['observeSandboxDisposalSet']>>(async () => ({
+        exact: [{ id: f.sandboxId, state: 'absent' }],
+        inventory: [
+          {
+            id: '247597ca-17d2-4e21-80bf-a6cca35ea05f',
+            owner: 'fix-child',
+            managedBy: 'autopod',
+            state: 'Running',
+          },
+        ],
+      }));
+      const service = createOperatorDisposal({
+        pods: f.podRepo,
+        sandbox: () => ({
+          executionResourceScope: scope,
+          observeSandboxDisposalSet: proof,
+          observeSandboxDisposalAbsence: vi.fn(),
+          listSandboxDisposalInventory: vi.fn(),
+        }),
+        isSandboxIdle: () => true,
+      });
+      const key = 'held-subject-observation';
+      service.submit(
+        id,
+        { requestKey: key, expectedGeneration: lifecycleGeneration, intent: 'kill' },
+        f.actor,
+      );
+      return { ...f, proof, observe: () => service.observe(id, key, f.actor) };
+    }
+
+    it.each([
+      'linked pod',
+      'reviewer',
+    ] as const)('records Azure subject absence without settling a %s hold', async (hold) => {
+      const f = heldAzureSubjectFixture(hold);
+      const before = f.pod();
+      const reviewers = f.db.prepare('SELECT * FROM isolated_reviewer_runs').all();
+      const receipt = await f.observe();
+      expect(receipt).toMatchObject({
+        state: 'cleanup_pending',
+        resources: [
+          {
+            id: f.sandboxId,
+            kind: 'azure_sandbox',
+            namespace: f.cm.executionResourceScope,
+            observedAbsent: true,
+            discardDispatched: false,
+          },
+        ],
+      });
+      expect(receipt.executionClosure).toBeUndefined();
+      expect(receipt.diagnostics.join(' ')).toContain(
+        hold === 'linked pod'
+          ? 'Additional execution or recovery custody'
+          : 'has no settled outcome',
+      );
+      expect(f.pod()).toEqual({ ...before, operatorDisposal: receipt });
+      expect(f.db.prepare('SELECT * FROM isolated_reviewer_runs').all()).toEqual(reviewers);
+      expect(() => f.validations.assertTaskSettled(before.id)).toThrow('termination is unverified');
+      expect(await f.observe()).toEqual(receipt);
+      expect(f.proof).toHaveBeenCalledExactlyOnceWith(
+        before.id,
+        [f.sandboxId],
+        expect.any(AbortSignal),
+      );
+      expect(f.cm.kill).not.toHaveBeenCalled();
+      expect(f.cm.start).not.toHaveBeenCalled();
+    });
+
+    it('does not record Azure subject absence for contradictory provider evidence', async () => {
+      const f = heldAzureSubjectFixture('linked pod');
+      f.proof.mockResolvedValueOnce({
+        exact: [{ id: f.sandboxId, state: 'absent' }],
+        inventory: [{ id: f.sandboxId, owner: f.pod().id, managedBy: 'autopod', state: 'Stopped' }],
+      });
+      expect((await f.observe()).resources).toEqual([]);
+      expect(f.proof).toHaveBeenCalledOnce();
+    });
+
+    it('does not probe Azure subject absence if a linked execution also claims the ID', async () => {
+      const f = heldAzureSubjectFixture('linked pod');
+      f.db.prepare('UPDATE pods SET container_id=? WHERE id=?').run(f.sandboxId, 'fix-child');
+      expect((await f.observe()).resources).toEqual([]);
+      expect(f.proof).not.toHaveBeenCalled();
+    });
+
+    it('does not record Azure subject absence if scope custody drifts during observation', async () => {
+      const f = heldAzureSubjectFixture('reviewer');
+      f.proof.mockImplementationOnce(async () => {
+        f.db.prepare('DELETE FROM sandbox_compute_cost WHERE pod_id=?').run(f.pod().id);
+        return { exact: [{ id: f.sandboxId, state: 'absent' }], inventory: [] };
+      });
+      expect((await f.observe()).resources).toEqual([]);
+      expect(f.proof).toHaveBeenCalledOnce();
+    });
+
     const sandboxId = '98569aa8-8588-4254-8cc4-fd91bed3bcc8';
     const scope = JSON.stringify(['endpoint', 'subscription', 'group', 'sandbox-group']);
     it('records fenced physical validation closure without changing the original result or custody', async () => {

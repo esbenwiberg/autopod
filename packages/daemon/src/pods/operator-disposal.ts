@@ -198,6 +198,63 @@ export function createOperatorDisposal(deps: {
     });
   }
 
+  async function observeSandboxSubjectAbsence(
+    receipt: OperatorDisposalReceipt,
+    guard: () => void,
+    actor?: OperatorActor,
+  ) {
+    const { podId: id, generation, requestKey: key } = receipt;
+    const kind = 'azure-subject-absent';
+    if (store.hasEvent(id, key, kind) || actor?.type !== 'human' || !actor.userId.trim()) return;
+    const manager = deps.sandbox?.();
+    const scope = manager?.executionResourceScope;
+    if (!scope || !manager?.observeSandboxDisposalSet || !pods.atomically) return;
+
+    const check = () => {
+      guard();
+      const pod = pods.getOrThrow(id);
+      const sandboxId = pod.containerId;
+      if (
+        pod.executionTarget !== 'sandbox' ||
+        !sandboxId ||
+        !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(sandboxId) ||
+        !deps.isSandboxIdle?.(id) ||
+        manager.executionResourceScope !== scope ||
+        deps.sandbox?.().executionResourceScope !== scope ||
+        !store.hasScopedAzureValidationSubject(id, generation, scope, sandboxId)
+      )
+        return null;
+      store.assertAzureUnshared(id, sandboxId);
+      return sandboxId;
+    };
+    const sandboxId = check();
+    if (!sandboxId) return;
+    const signal = AbortSignal.timeout(12_000);
+    const proof = await manager.observeSandboxDisposalSet(id, [sandboxId], signal);
+    if (
+      !proof ||
+      signal.aborted ||
+      proof.exact.length !== 1 ||
+      proof.exact[0]?.id !== sandboxId ||
+      proof.exact[0]?.state !== 'absent' ||
+      proof.inventory.length > 4096 ||
+      new Set(proof.inventory.map((entry) => entry.id.toLowerCase())).size !==
+        proof.inventory.length ||
+      proof.inventory.some((entry) => entry.id.toLowerCase() === sandboxId)
+    )
+      return;
+    pods.atomically(() => {
+      if (check() !== sandboxId || store.hasEvent(id, key, kind)) return;
+      // Physical evidence for this exact resource only. It cannot settle another
+      // execution or qualify the pod for restart, delivery, or cleanup.
+      store.event(id, key, kind, {
+        target: { kind: 'azure_sandbox', id: sandboxId, namespace: scope },
+        observedAt: new Date().toISOString(),
+        observedBy: actor,
+      });
+    });
+  }
+
   async function observeDockerExecution(
     receipt: OperatorDisposalReceipt,
     guard: () => void,
@@ -395,7 +452,21 @@ export function createOperatorDisposal(deps: {
         return store.receipt(id, key)!;
       }
       if (p.executionTarget === 'sandbox') {
-        await observeSandboxExecution(receipt, guard, actor);
+        try {
+          await observeSandboxExecution(receipt, guard, actor);
+        } catch (error) {
+          if (
+            error instanceof AutopodError &&
+            (p.linkedPodId || p.fixPodId || error.code === 'FAILURE_CLOSEOUT_BLOCKED')
+          ) {
+            try {
+              await observeSandboxSubjectAbsence(receipt, guard, actor);
+            } catch {
+              // Partial evidence is optional. Retain the original execution hold.
+            }
+          }
+          throw error;
+        }
         deps.eventBus?.emit({
           type: 'pod.disposal_changed',
           podId: id,
