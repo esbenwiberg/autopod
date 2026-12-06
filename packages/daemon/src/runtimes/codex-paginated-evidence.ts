@@ -252,6 +252,9 @@ export function collectCodexPaginatedTurn(session: string, boundary: Boundary) {
   let paginated = false;
   let invalid = false;
   let ordinal = 0;
+  const resumeOffset = boundary.offset ?? 0;
+  let atBoundary = resumeOffset === 0;
+  let settingsPreamble = false;
   let turn: string | undefined;
   let startTime = 0;
   let terminal = 0;
@@ -278,7 +281,12 @@ export function collectCodexPaginatedTurn(session: string, boundary: Boundary) {
         if (!paginated || payload?.id !== session) invalid = true;
         return;
       }
-      if (invalid || !payload || offset < (boundary.offset ?? 0)) return;
+      if (invalid || offset < resumeOffset) return;
+      if (!payload || (!atBoundary && offset !== resumeOffset)) {
+        invalid = true;
+        return;
+      }
+      atBoundary = true;
       const observed = typeof env.timestamp === 'string' ? Date.parse(env.timestamp) : NaN;
       if (!time(observed)) {
         invalid = true;
@@ -287,11 +295,15 @@ export function collectCodexPaginatedTurn(session: string, boundary: Boundary) {
       if (observed < (boundary.notBefore ?? 0)) return;
 
       if (env.type === 'event_msg' && payload.type === 'task_started') {
+        const attribution = object(payload.turn_attribution);
         if (
           turn ||
           !id(payload.turn_id) ||
           payload.root_turn_id !== payload.turn_id ||
-          ((boundary.offset ?? 0) > 0 && offset !== boundary.offset)
+          (attribution &&
+            (attribution.turn_id !== payload.turn_id ||
+              attribution.root_turn_id !== payload.turn_id ||
+              attribution.parent_turn_id !== null))
         )
           invalid = true;
         else {
@@ -301,6 +313,15 @@ export function collectCodexPaginatedTurn(session: string, boundary: Boundary) {
         return;
       }
       if (!turn) {
+        // Codex 0.171.0 writes saved settings before a resumed task start.
+        if (
+          env.type === 'event_msg' &&
+          payload.type === 'thread_settings_applied' &&
+          !settingsPreamble
+        ) {
+          settingsPreamble = true;
+          return;
+        }
         // The invocation boundary must include the turn start, not a suffix.
         invalid = true;
         return;
@@ -310,11 +331,20 @@ export function collectCodexPaginatedTurn(session: string, boundary: Boundary) {
         return;
       }
       if (env.type === 'token_usage_record') {
-        if (payload.thread_id !== session || payload.turn_id !== turn) invalid = true;
+        if (
+          payload.thread_id !== session ||
+          payload.turn_id !== turn ||
+          (payload.root_turn_id !== undefined && payload.root_turn_id !== turn)
+        )
+          invalid = true;
         return;
       }
       if (env.type === 'response_item') {
         const attribution = object(payload.internal_chat_message_metadata_passthrough);
+        if (attribution?.turn_id !== undefined && attribution.turn_id !== turn) {
+          invalid = true;
+          return;
+        }
         const outer =
           !payload.namespace &&
           attribution?.turn_id === turn &&

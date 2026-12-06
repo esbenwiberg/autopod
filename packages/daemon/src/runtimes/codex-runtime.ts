@@ -133,6 +133,7 @@ interface RolloutTailState {
   offset: number;
   carry: Buffer;
   notBefore?: number;
+  resumeSnapshotVerified?: boolean;
 }
 
 function isRecoverableCodexInterruption(event: AgentEvent): event is CodexTurnAbortedEvent {
@@ -191,7 +192,7 @@ export class CodexRuntime implements Runtime {
   private usageAccumulators = new Map<string, CodexUsageAccumulator>();
   private usageBoundaries = new Map<
     string,
-    Pick<RolloutTailState, 'path' | 'offset' | 'notBefore'>
+    Pick<RolloutTailState, 'path' | 'offset' | 'notBefore' | 'resumeSnapshotVerified'>
   >();
   private logger: Logger;
   private containerManager: ContainerManager;
@@ -462,6 +463,7 @@ export class CodexRuntime implements Runtime {
       // newer on disk, but only this resumed session is allowed to contribute events.
       this.codexSessionIds.set(podId, sessionId);
     }
+    let resumeSnapshotVerified = pod.executionTarget !== 'sandbox';
     if (sessionId && pod.executionTarget === 'sandbox') {
       // Fresh sandbox containers can hold the durable resumed session before it
       // appears in the daemon's host-side state directory. Snapshot it before
@@ -474,6 +476,7 @@ export class CodexRuntime implements Runtime {
         ),
         summaryRecoveryTimeoutMs(),
       );
+      resumeSnapshotVerified = snapshot.status === 'fulfilled';
       if (snapshot.status !== 'fulfilled') {
         this.logger.warn(
           { component: 'codex-runtime', podId, status: snapshot.status },
@@ -488,6 +491,7 @@ export class CodexRuntime implements Runtime {
       this.podRepo.retainedCoding?.sessionNamespace(podId) ?? podId,
       sessionId,
     );
+    rolloutTail.resumeSnapshotVerified = resumeSnapshotVerified;
 
     const prompt = sessionId
       ? message
@@ -760,7 +764,12 @@ export class CodexRuntime implements Runtime {
     this.usageBoundaries.set(
       podId,
       rolloutTail
-        ? { path: rolloutTail.path, offset: rolloutTail.offset, notBefore: rolloutTail.notBefore }
+        ? {
+            path: rolloutTail.path,
+            offset: rolloutTail.offset,
+            notBefore: rolloutTail.notBefore,
+            resumeSnapshotVerified: rolloutTail.resumeSnapshotVerified,
+          }
         : { path: null, offset: 0 },
     );
     let readQuality: (() => PaginatedTurnEvidence | undefined) | undefined;
@@ -1793,7 +1802,11 @@ export class CodexRuntime implements Runtime {
       {
         ...(appendOnly ? { offset: boundary.offset } : { notBefore: boundary?.notBefore }),
         qualityOffset:
-          boundary?.notBefore === undefined ? 0 : hasAppendBoundary ? boundary.offset : null,
+          boundary?.notBefore === undefined
+            ? 0
+            : hasAppendBoundary && boundary.resumeSnapshotVerified
+              ? boundary.offset
+              : null,
       },
       deadline,
     );

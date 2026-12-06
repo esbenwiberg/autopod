@@ -287,6 +287,72 @@ describe('CodexRuntime', () => {
   });
 
   it.each([
+    true,
+    false,
+  ])('paginated process health attributes resume only with a pinned prefix (%s)', async (baselineAvailable) => {
+    const saved = process.env.AUTOPOD_CODEX_STATE_DIR;
+    const dir = await mkdtemp(join(tmpdir(), 'autopod-paginated-resume-'));
+    process.env.AUTOPOD_CODEX_STATE_DIR = dir;
+    const podId = 'paginated-resume';
+    const now = Date.now();
+    const prior = codexPaginatedFixture(now - 1000).records;
+    const { thread, records, publicStart, publicItems, publicEnd } = codexPaginatedFixture(
+      now + 100,
+    );
+    const rollout = join(dir, podId, `rollout-${thread}.jsonl`);
+    const prefix = codexFixtureJsonl(
+      prior.map((record) => ({
+        ...record,
+        payload: {
+          ...record.payload,
+          turn_id: 'prior-turn',
+        },
+      })),
+    );
+    const suffix = codexFixtureJsonl([
+      {
+        type: 'event_msg',
+        payload: { type: 'thread_settings_applied' },
+        timestamp: new Date(now + 100).toISOString(),
+        ordinal: prior.length,
+      },
+      ...records.slice(1).map((record) => ({ ...record, ordinal: record.ordinal + prior.length })),
+    ]);
+    const handle = createMockHandle();
+    const cm = createMockContainerManager(handle);
+    const runtime = new CodexRuntime(logger, cm, createMockPodRepo(thread, { model: 'gpt-5.5' }));
+    try {
+      await mkdir(join(dir, podId));
+      if (baselineAvailable) await writeFile(rollout, prefix);
+      vi.mocked(cm.execStreaming).mockImplementationOnce(async () => {
+        await writeFile(rollout, prefix + suffix);
+        (handle.stdout as PassThrough).write(
+          codexFixtureJsonl([
+            ...publicStart,
+            ...publicItems.map((item) => ({ type: 'item.completed', item })),
+            ...publicEnd,
+          ]),
+        );
+        handle.finish();
+        return handle;
+      });
+      const completions = [];
+      for await (const event of runtime.resume(podId, 'Fixture resume', 'container-123')) {
+        if (event.type === 'complete') completions.push(event);
+      }
+      expect(completions).toHaveLength(1);
+      const completion = completions[0];
+      if (!completion) throw new Error('Missing terminal event');
+      expect(completion).toMatchObject({ totalInputTokens: 20, totalOutputTokens: 10 });
+      expect(getPaginatedTurn(completion)?.operations.length).toBe(baselineAvailable ? 5 : 0);
+      expect(getPaginatedTurn(completion)?.unresolvedWrite).toBe(!baselineAvailable);
+    } finally {
+      restoreEnv('AUTOPOD_CODEX_STATE_DIR', saved);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
     'local',
     'sandbox',
   ] as const)('opens a lazy %s native Goal process with persisted SQLite state and never falls back to exec', async (target) => {

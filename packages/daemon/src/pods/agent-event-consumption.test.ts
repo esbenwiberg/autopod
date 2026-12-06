@@ -40,6 +40,7 @@ describe('agent event consumption owner', () => {
     'opaque command',
     'clock step',
     'read overlap',
+    'overlapping observations',
     'unmatched later write',
     'write crossing capture',
     'failed observation',
@@ -102,9 +103,13 @@ describe('agent event consumption owner', () => {
         ],
         capture: {
           start: now + start,
-          end: now + start + 5,
+          end: now + start + (mode === 'overlapping observations' && start === 50 ? 160 : 5),
           clockStart: 10_000 + start + (mode === 'clock step' && start > 0 ? 20 : 0),
-          clockEnd: 10_005 + start + (mode === 'clock step' && start > 0 ? 20 : 0),
+          clockEnd:
+            10_000 +
+            start +
+            (mode === 'overlapping observations' && start === 50 ? 160 : 5) +
+            (mode === 'clock step' && start > 0 ? 20 : 0),
         },
       }),
     });
