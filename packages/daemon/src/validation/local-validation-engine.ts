@@ -37,7 +37,7 @@ import {
 import { SandboxContainerManager } from '../containers/sandbox-container-manager.js';
 import type { SandboxFactsArtifactProof } from '../containers/sandbox-facts-artifact.js';
 import type { ContainerManager } from '../interfaces/container-manager.js';
-import { REVIEW_RETRY_BLOCKED } from '../interfaces/reviewer-executor.js';
+import { REVIEW_ADMISSION_BLOCKED, REVIEW_RETRY_BLOCKED } from '../interfaces/reviewer-executor.js';
 import type {
   ValidationEngine,
   ValidationEngineConfig,
@@ -993,6 +993,10 @@ export function createLocalValidationEngine(
                   MAX_ISOLATED_REVIEW_INPUT_BYTES));
           const inputFailure =
             'Review failed: incomplete isolated reviewer input (truncated or oversized packet); complete bounded source capture is required.';
+          const priorCleanupBlocker = incompleteInput
+            ? null
+            : await config.confirmPriorReviewerCleanup?.();
+          checkAbort();
           if (incompleteInput) {
             infrastructureFailure = {
               phase: 'review',
@@ -1001,31 +1005,37 @@ export function createLocalValidationEngine(
               retryable: false,
             };
           }
-          let reviewRun: Awaited<ReturnType<typeof runTaskReview>> = incompleteInput
+          let reviewRun: Awaited<ReturnType<typeof runTaskReview>> = priorCleanupBlocker
             ? {
+                result: null,
                 requiredReviewUnavailable: true,
-                skipReason: inputFailure,
-                result: {
-                  status: 'fail',
-                  reasoning: inputFailure,
-                  issues: [],
-                  model: config.reviewerModel ?? 'auto',
-                  screenshots: [],
-                  diff: config.diff,
-                },
+                skipReason: `Review failed: ${REVIEW_ADMISSION_BLOCKED}: ${priorCleanupBlocker}. Inspect \`ap reviewer-runs ${config.podId}\`.`,
               }
-            : useCanonicalCouncil
+            : incompleteInput
               ? {
+                  requiredReviewUnavailable: true,
+                  skipReason: inputFailure,
                   result: {
-                    status: 'pass' as const,
-                    reasoning: 'Running canonical frozen council and prior-finding closure.',
+                    status: 'fail',
+                    reasoning: inputFailure,
                     issues: [],
                     model: config.reviewerModel ?? 'auto',
                     screenshots: [],
                     diff: config.diff,
                   },
                 }
-              : await runTaskReview(containerManager, config, log, reviewContext);
+              : useCanonicalCouncil
+                ? {
+                    result: {
+                      status: 'pass' as const,
+                      reasoning: 'Running canonical frozen council and prior-finding closure.',
+                      issues: [],
+                      model: config.reviewerModel ?? 'auto',
+                      screenshots: [],
+                      diff: config.diff,
+                    },
+                  }
+                : await runTaskReview(containerManager, config, log, reviewContext);
           // A timed-out reviewer leaves unmeasured usage that blocks the next reservation until an
           // operator reconciles it; retrying would only produce a misleading second failure.
           const retryBlocker =

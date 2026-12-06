@@ -664,6 +664,10 @@ export function createValidationTriggerWorkflow(
       let sourceCertificationBlock: string | undefined;
       const validationController = new AbortController();
       const ownership = claimValidation(pod, validationController);
+      const confirmCleanup =
+        pod.status === 'running' && !options?.force && !options?.validationOnly
+          ? validationConfig.reviewerExecutor?.confirmPriorReviewerCleanup
+          : undefined;
       // A status-only terminal change does not erase already completed local
       // evidence. This grants metadata publication only, never checkpoint/exec.
       const metadataOwnership = captureValidationOwnership(s1, {
@@ -674,7 +678,13 @@ export function createValidationTriggerWorkflow(
       });
       try {
         result = await validateWithInfrastructureRetries(
-          validationConfig,
+          confirmCleanup
+            ? {
+                ...validationConfig,
+                confirmPriorReviewerCleanup: () =>
+                  confirmCleanup(ownership.assertCurrent, validationController.signal),
+              }
+            : validationConfig,
           validationController,
           buildPhaseEventCallbacks(podId, { config: validationConfig, profile }),
           'Validation engine threw unexpectedly',

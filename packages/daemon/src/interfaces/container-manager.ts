@@ -243,6 +243,11 @@ export interface ContainerManager {
   /** Complete Azure group inventory; errors and partial lists must not prove absence. */
   listSandboxDisposalInventory?(): Promise<Array<{ id: string; labels: Record<string, string> }>>;
   observeSandboxDisposalAbsence?(sandboxId: string): Promise<boolean>;
+  /** One read of the exact Azure sandbox, without listing, wakeup or accounting side effects. */
+  observeExactSandbox?(
+    sandboxId: string,
+    signal: AbortSignal,
+  ): Promise<{ kind: 'absent' | 'present' | 'unverified' }>;
   observeSandboxDisposalSet?(
     podId: string,
     ids: string[],

@@ -4775,6 +4775,63 @@ human_review: []
     } else expect(result.reviewSkipReason).not.toContain('Review not retried');
   });
 
+  it.each([
+    'confirmed',
+    'unconfirmed',
+    'council hold',
+    'budget',
+  ] as const)('gates final Review on exact reviewer cleanup (%s)', async (outcome) => {
+    const hold =
+      'Reviewer cleanup is unconfirmed for measured reviewer run review-1 (sandbox exact-1).';
+    const blocked = outcome === 'unconfirmed' || outcome === 'council hold';
+    const confirmPriorReviewerCleanup = vi.fn(async () => (blocked ? hold : null));
+    const executor = vi.fn(async () => {
+      expect(confirmPriorReviewerCleanup).toHaveBeenCalledOnce();
+      if (outcome === 'budget') throw new ReviewerBudgetAdmissionError('reviewer', 10, 10);
+      return { stdout: JSON.stringify({ status: 'pass', reasoning: 'Final verdict', issues: [] }) };
+    });
+    const started: string[] = [];
+    const completed: Array<[string, string]> = [];
+    const cm = stubContainerManager();
+    vi.mocked(cm.execInContainer).mockResolvedValue({ stdout: '', stderr: '', exitCode: 0 });
+    const result = await createLocalValidationEngine(cm).validate(
+      baseConfig({
+        validationSetupCommand: 'prepare',
+        lintCommand: 'lint',
+        sastCommand: 'scan',
+        buildCommand: 'build',
+        testCommand: 'test',
+        diff: '+const changed = true;',
+        reviewerModel: 'claude-sonnet-4-6',
+        reviewerExecutor: executor,
+        confirmPriorReviewerCleanup,
+        ...(outcome === 'council hold' && { validationSuite: 'full', councilOnly: true }),
+      }),
+      undefined,
+      undefined,
+      {
+        onPhaseStarted: (phase) => started.push(phase),
+        onPhaseCompleted: (phase, status) => completed.push([phase, status]),
+      },
+    );
+    expect(confirmPriorReviewerCleanup).toHaveBeenCalledOnce();
+    expect(executor).toHaveBeenCalledTimes(blocked ? 0 : 1);
+    for (const phase of ['setup', 'lint', 'sast', 'build', 'test', 'review'])
+      expect(started.filter((item) => item === phase)).toHaveLength(1);
+    for (const phase of ['setup', 'lint', 'sast', 'build', 'test'])
+      expect(completed.filter(([item]) => item === phase)).toEqual([[phase, 'pass']]);
+    expect(result.overall).toBe(outcome === 'confirmed' ? 'pass' : 'fail');
+    if (outcome !== 'confirmed') {
+      expect(result.taskReview).toBeNull();
+      expect(result.infrastructureFailure).toMatchObject({
+        phase: 'review',
+        code: 'REVIEW_UNAVAILABLE',
+        retryable: false,
+      });
+    }
+    if (blocked) expect(result.reviewSkipReason).toContain(hold);
+  });
+
   it('captures Tier 1 Claude review token usage', async () => {
     vi.mocked(runClaudeCli).mockResolvedValue({
       stdout: JSON.stringify({

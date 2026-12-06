@@ -39,6 +39,7 @@ import { CodexReviewError, type CodexReviewTokenUsage } from './review-codex-run
 import { MAX_ISOLATED_REVIEW_INPUT_BYTES } from './reviewer-input-bounds.js';
 import {
   hasMeasuredReviewerUsage,
+  measuredReviewerCleanupHold,
   type ReviewerRunRecord,
   type ReviewerRunRepository,
   type ReviewerRunRow,
@@ -80,8 +81,11 @@ type ReviewerStage =
  * (≤5s), exit confirmation (≤5s) and reading the CLI log back out of the sandbox.
  */
 const REVIEWER_DIAGNOSTIC_GRACE_MS = 20_000;
+const REVIEWER_CLEANUP_OBSERVATION_MS = 5_000;
 
 export class IsolatedReviewer {
+  private readonly cleanupObservations = new Set<string>();
+
   constructor(private readonly options: IsolatedReviewerOptions) {}
 
   executor(
@@ -204,7 +208,65 @@ export class IsolatedReviewer {
     const execute: ReviewerExecutor = async (input) => (await prepare(input)).execute();
     execute.prepare = prepare;
     execute.retryBlocker = () => this.options.runs.retryBlocker(pod.id);
+    if (purpose === 'review' && config.execution.target === 'sandbox')
+      execute.confirmPriorReviewerCleanup = (assertCurrent, signal) =>
+        this.confirmPriorReviewerCleanup(pod, config.digest, assertCurrent, signal);
     return execute;
+  }
+
+  private async confirmPriorReviewerCleanup(
+    pod: Pod,
+    digest: string,
+    assertValidationCurrent: () => void,
+    signal: AbortSignal,
+  ): Promise<string | null> {
+    const assertCurrent = () => {
+      signal.throwIfAborted();
+      assertValidationCurrent();
+      const current = this.options.readPod(pod.id);
+      if (
+        !digest ||
+        pod.launchConfigDigest !== digest ||
+        current.id !== pod.id ||
+        current.status !== 'validating' ||
+        current.lifecycleGeneration !== pod.lifecycleGeneration ||
+        current.launchConfigDigest !== digest
+      )
+        configurationError('Reviewer no longer owns this pod attempt', 'REVIEWER_SUPERSEDED', 409);
+      return current;
+    };
+    const { runs } = this.options;
+    const run = runs.soleMeasuredCleanupBlocker(assertCurrent(), digest);
+    if (!run) return runs.retryBlocker(pod.id);
+    const hold = measuredReviewerCleanupHold(run);
+    const manager = this.options.manager('sandbox');
+    const observe = manager.observeExactSandbox?.bind(manager);
+    if (!observe || this.cleanupObservations.has(pod.id)) return hold;
+
+    const deadline = AbortSignal.any([
+      signal,
+      AbortSignal.timeout(REVIEWER_CLEANUP_OBSERVATION_MS),
+    ]);
+    this.cleanupObservations.add(pod.id);
+    // Keep the slot occupied even if a transport ignores cancellation. Only
+    // the bounded waiter can settle; a late response just releases the slot.
+    const observation = Promise.resolve().then(() => {
+      deadline.throwIfAborted();
+      assertCurrent();
+      return observe(run.containerId, deadline);
+    });
+    try {
+      const proof = await withAbort(observation, deadline).catch(() => undefined);
+      assertCurrent();
+      if (deadline.aborted || proof?.kind !== 'absent') return hold;
+
+      return runs.settleMeasuredCleanup(assertCurrent, digest, run)
+        ? runs.retryBlocker(pod.id)
+        : (runs.retryBlocker(pod.id) ?? hold);
+    } finally {
+      const release = () => this.cleanupObservations.delete(pod.id);
+      void observation.then(release, release);
+    }
   }
 
   /** Host-only, one-shot packet review. The durable qualification fence replaces
@@ -282,10 +344,10 @@ export class IsolatedReviewer {
         allocation_attempted:
           run.allocationAttempted === null ? null : Number(run.allocationAttempted),
       });
-      this.options.runs.cleaned(run.id, clean);
+      this.options.runs.cleaned(run.id, clean, true);
       // A measured run only needed its cleanup confirmed.
-      if (clean && run.state !== 'uncertain')
-        return this.options.runs.get(podId, runId) as ReviewerRunRecord;
+      const current = this.options.runs.get(podId, runId);
+      if (current?.cleanup === 'clean' && run.state !== 'uncertain') return current;
     }
     return this.options.runs.reconcile(podId, runId, actorId, note, usage);
   }
@@ -702,15 +764,18 @@ export class IsolatedReviewer {
           (!allocationPending || observesCreate === true) &&
           (!allocationAttempted || !!containerId) &&
           (config.execution.target !== 'local' || deps.runs.bridgeQuiescent(id));
+        let cleanupCause: ReturnType<typeof safeValidationCause>;
         try {
           if (containerId) await manager.kill(containerId);
-        } catch {
+        } catch (error) {
           clean = false;
+          cleanupCause = safeValidationCause(error);
         }
         try {
           if (config.execution.target === 'local') await deps.network?.removeNetworkForPod(id);
-        } catch {
+        } catch (error) {
           clean = false;
+          cleanupCause ??= safeValidationCause(error);
         }
         deps.runs.cleaned(id, clean);
         if (!clean) {
@@ -726,8 +791,12 @@ export class IsolatedReviewer {
               stage: 'cleanup',
               allocation: allocationAttempted ? 'attempted' : 'not_attempted_proven',
               modelDispatch: dispatched ? 'attempted' : 'not_attempted_proven',
+              cause: cleanupCause,
             };
             deps.runs.recordFailure(id, operationDiagnostic);
+          } else if (cleanupCause) {
+            operationDiagnostic = { ...operationDiagnostic, cleanupCause };
+            deps.runs.recordCleanupFailure(id, operationDiagnostic);
           }
           // The custody error must take precedence, with the original operation
           // retained on the exact run above and carried to the caller.

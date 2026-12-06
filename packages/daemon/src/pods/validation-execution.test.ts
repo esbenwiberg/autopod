@@ -1919,6 +1919,24 @@ describe('validation execution durable effects', () => {
     }
   });
 
+  it('emits exact-run guidance for a measured reviewer cleanup hold', async () => {
+    const f = fixture();
+    try {
+      const reason =
+        'Review admission blocked: Reviewer cleanup is unconfirmed for measured reviewer run exact-run (sandbox exact-sandbox). Inspect `ap reviewer-runs worker`.';
+      f.engine.mockResolvedValueOnce({
+        ...result('review'),
+        reviewSkipReason: `Review failed: ${reason}`,
+      });
+      await f.run();
+      expect(f.engine).toHaveBeenCalledOnce();
+      expect(f.activity).toHaveBeenCalledWith('worker', expect.stringContaining(reason));
+      expect(f.activity.mock.calls.flat().join(' ')).not.toContain('usage is reconciled');
+    } finally {
+      f.close();
+    }
+  });
+
   it('records a typed reservation refusal without automatic replay or fictitious retry activity', async () => {
     const f = fixture();
     try {
