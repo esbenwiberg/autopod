@@ -263,9 +263,9 @@ export function collectCodexPaginatedTurn(session: string, boundary: Boundary) {
   const operations: TimedOperation[] = [];
   const projections: string[] = [];
   const completed = new Map<string, string>();
-  const requested = new Set<string>();
+  const requested = new Map<string, string>();
   const codeMode = new Map<string, string>();
-  const startedItems = new Set<string>();
+  const startedItems = new Map<string, string>();
   let activityBytes = 0;
   const addOperation = (operation: TimedOperation) => {
     activityBytes += Buffer.byteLength(JSON.stringify(operation));
@@ -369,7 +369,12 @@ export function collectCodexPaginatedTurn(session: string, boundary: Boundary) {
         }
         if (payload.type === 'function_call' || payload.type === 'custom_tool_call') {
           if (!id(payload.call_id) || requested.size >= MAX_OPERATIONS) invalid = true;
-          else requested.add(payload.call_id);
+          else {
+            const digest = signature(payload);
+            const previous = requested.get(payload.call_id);
+            if (previous && previous !== digest) invalid = true;
+            else requested.set(payload.call_id, digest);
+          }
         }
         return;
       }
@@ -391,14 +396,25 @@ export function collectCodexPaginatedTurn(session: string, boundary: Boundary) {
       }
       if (payload.type !== 'item_completed' && payload.type !== 'item_started') return;
       const item = object(payload.item);
-      if (payload.thread_id !== session || payload.turn_id !== turn || !item || !id(item.id)) {
+      if (
+        payload.thread_id !== session ||
+        payload.turn_id !== turn ||
+        !item ||
+        !id(item.id) ||
+        !id(item.type)
+      ) {
         invalid = true;
         return;
       }
-      if (DISPLAY_ITEMS.has(String(item.type))) return;
+      if (DISPLAY_ITEMS.has(item.type)) return;
+      const started = startedItems.get(item.id);
+      if (started && started !== item.type) {
+        invalid = true;
+        return;
+      }
       if (payload.type === 'item_started') {
         if (startedItems.size >= MAX_OPERATIONS || completed.has(item.id)) invalid = true;
-        else startedItems.add(item.id);
+        else startedItems.set(item.id, item.type);
         return;
       }
       startedItems.delete(item.id);

@@ -16,6 +16,7 @@ export interface NativeCompletionSnapshot {
   lines?: string;
   refusal?: CodexFinalProofRefusal;
   paginated?: true;
+  qualitySession?: string;
   processHealth?: PaginatedTurnEvidence;
   projections?: string[];
 }
@@ -107,7 +108,7 @@ function selection(
       const { paginated, processHealth, projections } = quality.result();
       const base: NativeCompletionSnapshot = {
         native,
-        ...(paginated && { paginated: true }),
+        ...(paginated && { paginated: true, qualitySession: sessionId }),
         ...(!qualityIncomplete && processHealth && { processHealth, projections }),
       };
       if (!native) return base;

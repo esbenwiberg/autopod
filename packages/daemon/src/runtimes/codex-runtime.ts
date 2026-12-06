@@ -1168,6 +1168,7 @@ export class CodexRuntime implements Runtime {
           // Public evidence may continue to drain after terminal acceptance.
           // Resolve the private verdict at settlement, using the whole stream.
           setQualityReader?.(() =>
+            snapshot.qualitySession === session &&
             snapshot.processHealth &&
             snapshot.projections &&
             this.operations.matches(session, snapshot.projections)
