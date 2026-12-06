@@ -18,6 +18,10 @@ import type { PodRepository } from './pod-repository.js';
 import { CleanupBlocked } from './retained-cleanup-proof.js';
 import { overlaps, type Target } from './retained-cleanup-repository.js';
 
+const LINKED_AZURE_EXECUTION = 'DISPOSAL_LINKED_AZURE_EXECUTION';
+const ADDITIONAL_CUSTODY =
+  'Additional execution or recovery custody requires its own reconciliation.';
+
 /** Intent admission never depends on physical cleanup eligibility. No PodStatus is rewritten. */
 export function createOperatorDisposal(deps: {
   pods: PodRepository;
@@ -68,9 +72,13 @@ export function createOperatorDisposal(deps: {
         pending('Azure scope changed or a control operation remains active.');
       const pod = pods.getOrThrow(id);
       if (
-        pod.executionTarget !== 'sandbox' ||
         pod.linkedPodId ||
         pod.fixPodId ||
+        pods.sourceAdoptions?.taskPodIds(id).some((member) => member !== id)
+      )
+        throw new AutopodError(ADDITIONAL_CUSTODY, LINKED_AZURE_EXECUTION, 409);
+      if (
+        pod.executionTarget !== 'sandbox' ||
         pod.seriesId ||
         pod.dependsOnPodId ||
         pod.dependsOnPodIds.length ||
@@ -79,11 +87,10 @@ export function createOperatorDisposal(deps: {
         pod.profileSnapshot?.testPipeline ||
         pod.recoveryWorktreePath ||
         Object.keys(pod.sidecarContainerIds ?? {}).length ||
-        pods.sourceAdoptions?.taskPodIds(id).some((member) => member !== id) ||
         pods.retainedCheckpoints?.latest(id) ||
         pods.approvalRewrites?.has(id)
       )
-        pending('Additional execution or recovery custody requires its own reconciliation.');
+        pending(ADDITIONAL_CUSTODY);
       store.assertProviderAccountingFenced(id);
       pods.assertFailureCloseoutSettled(id, undefined, 'execution-observation');
       pods.taskExecutions?.assertCanDelete(id);
@@ -457,7 +464,7 @@ export function createOperatorDisposal(deps: {
         } catch (error) {
           if (
             error instanceof AutopodError &&
-            (p.linkedPodId || p.fixPodId || error.code === 'FAILURE_CLOSEOUT_BLOCKED')
+            (error.code === LINKED_AZURE_EXECUTION || error.code === 'FAILURE_CLOSEOUT_BLOCKED')
           ) {
             try {
               await observeSandboxSubjectAbsence(receipt, guard, actor);

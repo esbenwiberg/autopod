@@ -620,6 +620,20 @@ describe('exact operator disposal', () => {
       expect(f.cm.start).not.toHaveBeenCalled();
     });
 
+    it('records Azure subject absence when only durable task membership links the pods', async () => {
+      const f = heldAzureSubjectFixture('linked pod');
+      const id = f.pod().id;
+      f.db.prepare('UPDATE pods SET fix_pod_id=NULL WHERE id=?').run(id);
+      expect(f.pod()).toMatchObject({ fixPodId: null, linkedPodId: null });
+      expect(f.sourceAdoptions.taskPodIds(id)).toContain('fix-child');
+      const receipt = await f.observe();
+      expect(receipt.state).toBe('cleanup_pending');
+      expect(receipt.executionClosure).toBeUndefined();
+      expect(receipt.resources).toEqual([
+        expect.objectContaining({ id: f.sandboxId, observedAbsent: true }),
+      ]);
+    });
+
     it('does not record Azure subject absence for contradictory provider evidence', async () => {
       const f = heldAzureSubjectFixture('linked pod');
       f.proof.mockResolvedValueOnce({
