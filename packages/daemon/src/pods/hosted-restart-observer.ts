@@ -45,9 +45,8 @@ export async function startHostedRestartObserver(
     FROM pods p JOIN operator_disposal_intents i ON i.pod_id=p.id
     WHERE p.id=? AND p.lifecycle_generation=? AND i.generation=p.lifecycle_generation
     AND p.execution_target='sandbox' ORDER BY i.rowid DESC LIMIT 1`);
-  const resource = db.prepare(
-    'SELECT 1 FROM sandbox_compute_cost WHERE pod_id=? AND resource_key=? AND sandbox_id=?',
-  );
+  const resources = db.prepare(`SELECT sandbox_id,resource_key FROM sandbox_compute_cost
+    WHERE pod_id=? ORDER BY sandbox_id LIMIT 33`);
   let busy = false;
   const server = createServer((socket) => {
     socket.on('error', () => socket.destroy());
@@ -94,12 +93,23 @@ export async function startHostedRestartObserver(
         }
         const { podId, generation, scope, ids, drain } = requestSchema.parse(request);
         const subject = candidate.get(podId, generation);
-        if (!manager || !subject || new Set(ids).size !== ids.length) return null;
+        const selected = new Set(ids);
+        if (!manager || !subject || selected.size !== ids.length) return null;
+        const matchesAllResources = () => {
+          const recorded = resources.all(podId) as { sandbox_id: string; resource_key: string }[];
+          return (
+            recorded.length === ids.length &&
+            recorded.every(
+              ({ sandbox_id: id, resource_key: key }) =>
+                selected.has(id) && key === JSON.stringify([scope, id]),
+            )
+          );
+        };
         const check = () =>
           drainMatches(drain) &&
           scope === manager.executionResourceScope &&
           JSON.stringify(candidate.get(podId, generation)) === JSON.stringify(subject) &&
-          ids.every((id) => resource.get(podId, JSON.stringify([scope, id]), id)) &&
+          matchesAllResources() &&
           assertPhysicalIdle(podId);
         if (!check()) return null;
         const evidence = await manager.observeHostedRestart(podId, ids, abort.signal);

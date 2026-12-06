@@ -84,7 +84,8 @@ export function createOperatorDisposal(deps: {
         pods.approvalRewrites?.has(id)
       )
         pending('Additional execution or recovery custody requires its own reconciliation.');
-      pods.assertFailureCloseoutSettled(id);
+      store.assertProviderAccountingFenced(id);
+      pods.assertFailureCloseoutSettled(id, undefined, 'execution-observation');
       pods.taskExecutions?.assertCanDelete(id);
       let validationBinding: string | null = null;
       try {
@@ -212,14 +213,18 @@ export function createOperatorDisposal(deps: {
       guard();
       const pod = pods.getOrThrow(id);
       const history = retained.heldHistory(id);
-      const context = retained.context(id);
+      const context = retained.context(id, 'execution-observation');
+      if (!deps.isDockerIdle?.(id))
+        pending('An in-flight Docker control or execution prevents closure observation.');
+      if (context.unsettled)
+        pending(
+          'An open retry admission or reviewer operation prevents Docker closure observation.',
+        );
       if (
-        !deps.isDockerIdle?.(id) ||
         history.members.length !== 1 ||
         history.extra.length ||
         context.lineage.length ||
         context.incompatible ||
-        context.unsettled ||
         pod.linkedPodId ||
         pod.fixPodId ||
         pod.seriesId ||
@@ -231,8 +236,9 @@ export function createOperatorDisposal(deps: {
         pod.recoveryWorktreePath ||
         pod.profileSnapshot?.testPipeline
       )
-        pending('An open operation or additional Docker execution custody remains unverified.');
-      pods.assertFailureCloseoutSettled(id);
+        pending('Linked, auxiliary or unresolved recovery custody prevents Docker closure.');
+      store.assertProviderAccountingFenced(id);
+      pods.assertFailureCloseoutSettled(id, undefined, 'execution-observation');
       pods.taskExecutions?.assertCanDelete(id);
       pods.validationExecutions?.assertTaskSettled(id);
       store.assertDockerValidationHistory(id);
@@ -257,7 +263,8 @@ export function createOperatorDisposal(deps: {
       for (const { binding, generation: atGeneration } of history.workers) {
         const { resource } = JSON.parse(binding);
         if (
-          atGeneration !== generation ||
+          atGeneration < 1 ||
+          atGeneration > generation ||
           resource?.executionTarget !== 'local' ||
           !resource.containerId
         )
@@ -268,7 +275,9 @@ export function createOperatorDisposal(deps: {
         const dispatch = JSON.parse(binding);
         const [kind, namespace, cid] = JSON.parse(dispatch.resourceScope);
         if (
-          dispatch.generation !== generation ||
+          !Number.isInteger(dispatch.generation) ||
+          dispatch.generation < 1 ||
+          dispatch.generation > generation ||
           dispatch.executionTarget !== 'local' ||
           dispatch.podId !== id ||
           dispatch.taskId !== context.membership?.task_id ||
@@ -283,7 +292,8 @@ export function createOperatorDisposal(deps: {
       for (const allocation of history.allocations) {
         if (
           allocation.kind !== 'owned' ||
-          allocation.generation !== generation ||
+          allocation.generation < 1 ||
+          allocation.generation > generation ||
           !allocation.evidence
         )
           pending('Docker allocation history is incomplete.');
@@ -306,13 +316,15 @@ export function createOperatorDisposal(deps: {
         containerIds.some((cid) => !/^[a-f0-9]{64}$/.test(cid) || !namespaces.has(cid))
       )
         return pending('Docker execution history lacks a complete binding to one Engine.');
+      const engineId = engines.values().next().value!;
+      store.assertSettledDockerRecovery(id, generation, engineId, containerIds);
       retained.assertForeignClaims(id, containerIds, []);
       for (const cid of containerIds) {
         store.assertStopUnshared(id, cid);
         pods.validationExecutions?.assertResourceUnshared(id, cid);
         pods.rewriteAbandonments?.assertUnshared(id, cid, []);
       }
-      return { containerIds, engineId: engines.values().next().value!, history };
+      return { containerIds, engineId, history };
     };
     const before = inspect();
     const timeout = AbortSignal.timeout(15_000);

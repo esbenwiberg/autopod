@@ -259,6 +259,20 @@ class Docker(http.client.HTTPConnection):
                         for key in ("PidMode", "IpcMode", "NetworkMode")),
                 "Docker execution uses unsupported namespaces or restart policy")
 
+    def check_no_unbound_execution(self, inventory, ids, pid):
+        require(len(inventory) <= 128, "too many containers to confirm exact Docker custody")
+        for cid in sorted(inventory - ids):
+            live = self.inspect_exited(cid)
+            config, host = live["Config"], live["HostConfig"]
+            require(isinstance(config["Env"], list)
+                    and "POD_ID=" + pid not in config["Env"]
+                    and (config["Labels"] or {}).get("com.autopod.pod-id") != pid,
+                    "Docker inventory contains an unbound container for the fenced pod")
+            require(host["VolumesFrom"] in (None, [])
+                    and all(isinstance(host[key], str) and not host[key].startswith("container:")
+                            for key in ("PidMode", "IpcMode", "NetworkMode")),
+                    "unverified Docker namespace attachment")
+
     def check_absent(self, cid):
         require(self.get("/containers/" + cid + "/json", absent_container=cid) is None,
                 "Docker exact inspect contradicts inventory omission")
@@ -302,6 +316,28 @@ UNSUPPORTED = {
         linked_pod_id=:pod OR fix_pod_id=:pod OR depends_on_pod_id=:pod OR
         EXISTS(SELECT 1 FROM json_each(depends_on_pod_ids) WHERE value=:pod))""",
 }
+
+HISTORICAL_ONLY = {
+    "saved-work draft PR": """saved_work_draft_pr_operations WHERE pod_id=:pod
+        AND json_extract(body,'$.state') IS NOT 'published'
+        AND json_extract(body,'$.state') IS NOT 'cancelled'""",
+    "separate deletion admission": "deletion_cleanup_intents WHERE pod_id=:pod AND completed_at IS NULL",
+}
+
+
+def assert_provider_accounting_fenced(db, pid, closure):
+    attempt = db.execute("""SELECT ordinal,
+        julianday(started_at) <= julianday((
+          SELECT accepted_at FROM operator_disposal_intents WHERE pod_id=:pod ORDER BY rowid LIMIT 1
+        )) AS preceded_fence
+        FROM provider_attempts WHERE pod_id=:pod AND ended_at IS NULL
+        ORDER BY preceded_fence, ordinal LIMIT 1""", {"pod": pid}).fetchone()
+    if attempt:
+        require(attempt["preceded_fence"] == 1,
+                f'open provider attempt {attempt["ordinal"]}: start does not precede the disposal fence')
+        require(closure,
+                f'open provider attempt {attempt["ordinal"]}: exact fenced execution closure missing')
+    return attempt is not None
 
 
 def check_profile(db, pod, target="local"):
@@ -408,8 +444,14 @@ def disposal_fence(db, pod, target, ordinary=False):
         require(pod[key] is None or decode(pod[key]) == empty, "unsupported topology in " + key)
     check_profile(db, pod, target)
     for reason, query in UNSUPPORTED.items():
+        if ordinary and reason == "open provider attempt":
+            continue  # Checked against the complete backend-specific closure below.
+        if ordinary and target == "local" and reason == "stalled worker recovery":
+            continue  # Exact settled recovery is checked alongside Docker worker history.
         if target == "sandbox" and reason == "sandbox wakeup":
             continue  # Azure checks settled historical exact claims below.
+        if ordinary:
+            query = HISTORICAL_ONLY.get(reason, query)
         require(db.execute("SELECT 1 FROM " + query + " LIMIT 1", {"pod": pid}).fetchone() is None, reason)
     return task, keys
 
@@ -421,6 +463,7 @@ def execution_claims(db, pod, engine, ordinary=False):
     ids = {cid}
     engine_bound = set()
     closed = set()
+    latest_closure = None
     for event in bounded_rows(db, """SELECT e.* FROM operator_disposal_events e
         WHERE e.pod_id=? ORDER BY e.sequence""", (pid,)):
         kind, evidence = event["kind"], decode(event["evidence"])
@@ -433,6 +476,9 @@ def execution_claims(db, pod, engine, ordinary=False):
                     and all(DOCKER_ID.fullmatch(ref) for ref in references),
                     "unbound Docker execution closure receipt")
             closed.update(references)
+            if event["request_key"] == next(reversed(keys)):
+                require(latest_closure is None, "duplicate Docker execution closure receipt")
+                latest_closure = set(references)
             continue
         if kind == "targets":
             require(isinstance(evidence, list), "invalid disposal target inventory")
@@ -477,15 +523,38 @@ def execution_claims(db, pod, engine, ordinary=False):
                 ids.add(target["id"])
                 engine_bound.add(target["id"])
 
+    recovered = {}
+    if ordinary:
+        for row in bounded_rows(db, """SELECT * FROM stalled_worker_recoveries
+            WHERE pod_id=:pod OR task_id=:task""", {"pod": pid, "task": task["task_id"]}):
+            receipt = object_of(row["receipt"])
+            binding = object_of(row["binding"])
+            run = binding["run"]
+            require(row["pod_id"] == run["podId"] == pid and row["task_id"] == task["task_id"]
+                    and receipt["state"] == "settled" and isinstance(receipt["settledAt"], str)
+                    and receipt["settledAt"] and run["id"] not in recovered
+                    and decode(binding["resourceKey"]) == ["docker", engine, row["container_id"]],
+                    "stalled worker recovery has open or conflicting Docker custody")
+            recovered[run["id"]] = (run["generation"], run["binding"], row["container_id"])
+    has_recovery = bool(recovered)
     for run in bounded_rows(db, "SELECT * FROM task_agent_runs WHERE pod_id=?", (pid,)):
         binding = object_of(run["binding"])["resource"]
-        require(run["ended_at"] and run["outcome"] in ("completed", "failed", "paused", "stopped")
-                and run["generation"] == generation and binding["executionTarget"] == "local"
+        proof = recovered.pop(run["id"], None)
+        require(proof is None or proof == (run["generation"], run["binding"], binding["containerId"]),
+                "stalled worker recovery does not bind the historical Docker run")
+        require(run["ended_at"]
+                and (run["outcome"] in ("completed", "failed", "paused", "stopped")
+                     or (proof and run["outcome"] is None))
+                and (run["generation"] == generation or (ordinary and 0 < run["generation"] < generation))
+                and binding["executionTarget"] == "local"
                 and DOCKER_ID.fullmatch(binding["containerId"]), "open or unsupported worker run")
         ids.add(binding["containerId"])
+    require(not recovered, "stalled worker recovery lacks its original Docker run")
     for dispatch in bounded_rows(db, "SELECT * FROM validation_dispatches WHERE pod_id=?", (pid,)):
         binding = object_of(dispatch["binding"])
-        require(dispatch["generation"] == binding["generation"] == generation
+        require(dispatch["generation"] == binding["generation"]
+                and (dispatch["generation"] == generation
+                     or (ordinary and 0 < dispatch["generation"] < generation))
                 and dispatch["task_id"] == binding["taskId"] == task["task_id"]
                 and binding["podId"] == pid and binding["admissionId"] == dispatch["admission_id"]
                 and binding["cycle"] == dispatch["cycle"] and binding["executionTarget"] == "local"
@@ -499,7 +568,9 @@ def execution_claims(db, pod, engine, ordinary=False):
         LEFT JOIN retained_allocation_facts f ON f.attempt_id=a.id AND f.kind<>'create-reply'
         WHERE a.pod_id=? OR a.task_id=?""", (pid, task["task_id"])):
         require(allocation["pod_id"] == pid and allocation["execution_id"] == task["execution_id"]
-                and allocation["task_id"] == task["task_id"] and allocation["generation"] == generation
+                and allocation["task_id"] == task["task_id"]
+                and (allocation["generation"] == generation
+                     or (ordinary and 0 < allocation["generation"] < generation))
                 and allocation["recovery_id"] is None and allocation["kind"] == "owned"
                 and allocation["role"] in ("container", "bridge", "original-worktree"),
                 "unverified or unsupported allocation")
@@ -515,6 +586,9 @@ def execution_claims(db, pod, engine, ordinary=False):
     # An exact ID must be anchored before this engine can establish its absence.
     require(ids <= engine_bound, "historical container has no durable binding to the observed Docker engine")
     require(closed <= ids, "Docker closure receipt lacks independent resource custody")
+    require(not has_recovery or latest_closure == ids,
+            "stalled worker recovery requires an exact fenced Docker execution closure receipt")
+    fenced_accounting = ordinary and assert_provider_accounting_fenced(db, pid, latest_closure == ids)
     require(db.execute("""WITH ids AS (SELECT value FROM json_each(:ids))
         SELECT 1 FROM retained_pods WHERE id<>:pod AND container_id IN ids
         UNION ALL SELECT 1 FROM retained_pods p,json_each(p.sidecar_container_ids) WHERE value IN ids
@@ -525,14 +599,18 @@ def execution_claims(db, pod, engine, ordinary=False):
         UNION ALL SELECT 1 FROM retained_allocation_attempts a JOIN retained_allocation_facts f
             ON f.attempt_id=a.id WHERE a.pod_id<>:pod AND json_extract(f.evidence,'$.id') IN ids
         UNION ALL SELECT 1 FROM retained_finalization_resources WHERE pod_id<>:pod AND container_id IN ids
+        UNION ALL SELECT 1 FROM stalled_worker_recoveries WHERE pod_id<>:pod AND container_id IN ids
+        UNION ALL SELECT 1 FROM retained_checkpoint_recoveries WHERE pod_id<>:pod AND container_id IN ids
+        UNION ALL SELECT 1 FROM delivery_cleanup_holds WHERE container_id IN ids
         UNION ALL SELECT 1 FROM managed_validations WHERE container_id IN ids
         UNION ALL SELECT 1 FROM isolated_reviewer_runs WHERE container_id IN ids
         LIMIT 1""", {"pod": pid, "ids": json.dumps(sorted(ids))}).fetchone() is None,
         "another pod claims an exact container")
-    if ordinary and pod["status"] != "review_required":
+    if ordinary:
         require(not pod["last_validation_result"] or
                 not termination_unverified(object_of(pod["last_validation_result"])),
-                "unsupported unverified Docker validation projection")
+                "unverified Docker validation projection lacks immutable execution closure")
+    if ordinary and (pod["status"] != "review_required" or fenced_accounting or has_recovery):
         history = bounded_rows(db, """SELECT d.id,d.admission_id,r.result,o.result AS outcome_result,
             a.started_at,a.ended_at,a.outcome
             FROM validation_dispatches d
@@ -555,8 +633,8 @@ def execution_claims(db, pod, engine, ordinary=False):
             FROM task_retry_attempts WHERE pod_id=? AND stage='validation' AND started_at IS NOT NULL""", (pid,)):
             require(admission["id"] in admissions and admission["task_id"] == task["task_id"]
                     and admission["execution_id"] == task["execution_id"]
-                    and admission["generation"] == generation, "unbound Docker validation admission")
-    return ids
+                    and 0 < admission["generation"] <= generation, "unbound Docker validation admission")
+    return ids, fenced_accounting or has_recovery
 
 
 def bounded_rows(db, sql, bindings):
@@ -585,6 +663,7 @@ def azure_disposal_events(db, keys, requests, pod, scope, ids, ordinary):
     selection, final = None, False
     dispatched, absent = set(), set()
     validation = {}
+    legacy_closure = False
     latest = next(reversed(requests))
     for row in bounded_rows(db, """SELECT * FROM operator_disposal_events
         WHERE pod_id=:pod ORDER BY sequence""", keys):
@@ -597,6 +676,11 @@ def azure_disposal_events(db, keys, requests, pod, scope, ids, ordinary):
             historical = evidence["sandboxIds"]
             require(evidence["scope"] == scope and isinstance(historical, list)
                     and bool(historical) and set(historical) <= ids, "unbound Azure disposal receipt target")
+            if ordinary and key == latest and human(evidence):
+                require(not legacy_closure and evidence["proof"] == "azure-sandboxes-absent"
+                        and sorted(historical) == sorted(ids),
+                        "Azure execution closure does not cover the current exact allocation set")
+                legacy_closure = True
             if ordinary and key == latest and "validationBinding" in evidence:
                 captures = decode(evidence["validationBinding"])
                 require(not validation and isinstance(captures, list) and 0 < len(captures) <= 32
@@ -637,7 +721,7 @@ def azure_disposal_events(db, keys, requests, pod, scope, ids, ordinary):
                     "modern Azure Kill has incomplete verification or effects")
             final = True
     require(not modern or final, "modern Azure Kill has no verified exact deletion receipt")
-    return modern or bool(validation), validation
+    return modern or legacy_closure or bool(validation), validation
 
 
 def azure_claims(db, pod, ordinary=False):
@@ -645,26 +729,28 @@ def azure_claims(db, pod, ordinary=False):
     pid, generation, cid = (pod[key] for key in ("id", "lifecycle_generation", "container_id"))
     require(generation > 0, "Azure lifecycle generation unavailable")
     keys = {"pod": pid, "task": task["task_id"], "execution": task["execution_id"]}
-    unsupported = (
-        "retained_task_executions WHERE task_id=:task AND pod_id<>:pod",
-        """retained_pods WHERE id<>:pod AND (
+    unsupported = {
+        "additional task execution": "retained_task_executions WHERE task_id=:task AND pod_id<>:pod",
+        "historical linked pod or dependent": """retained_pods WHERE id<>:pod AND (
            linked_pod_id=:pod OR fix_pod_id=:pod OR depends_on_pod_id=:pod OR
            EXISTS(SELECT 1 FROM json_each(depends_on_pod_ids) WHERE value=:pod))""",
-        "managed_sandbox_allocations WHERE pod_id=:pod",
-        "delivery_cleanup_holds WHERE pod_id=:pod",
-        """delivery_intents WHERE (pod_id=:pod OR task_id=:task)
+        "managed Azure allocation": "managed_sandbox_allocations WHERE pod_id=:pod",
+        "delivery custody with independent resource claims": "delivery_cleanup_holds WHERE pod_id=:pod",
+        "open delivery operation": """delivery_intents WHERE (pod_id=:pod OR task_id=:task)
            AND state IN ('creating','uncertain')""",
-        "validation_recovery_intents WHERE pod_id=:pod OR task_id=:task",
-        "validation_recovery_budgets WHERE pod_id=:pod OR task_id=:task",
-        """pod_finalizations WHERE pod_id=:pod AND
+        "validation recovery custody": "validation_recovery_intents WHERE pod_id=:pod OR task_id=:task",
+        "open finalization operation": """pod_finalizations WHERE pod_id=:pod AND
            (agent_settled_at IS NULL OR phase IN ('running','preserving','finalizing'))""",
-        """source_publication_resources r JOIN source_publication_intents i ON i.id=r.intent_id
+        "publication resource custody": """source_publication_resources r JOIN source_publication_intents i ON i.id=r.intent_id
            WHERE i.pod_id=:pod AND r.container_id IS NOT NULL""",
-        "retained_finalization_resources WHERE pod_id=:pod",
-    )
-    for query in unsupported:
-        require(db.execute("SELECT 1 FROM " + query + " LIMIT 1", keys).fetchone() is None,
-                "unsupported or unresolved Azure allocation or operation")
+        "retained finalization resource custody": "retained_finalization_resources WHERE pod_id=:pod",
+    }
+    budget = "validation_recovery_budgets WHERE (pod_id=:pod OR task_id=:task)"
+    if ordinary:
+        budget += " AND (julianday(expires_at) IS NULL OR julianday(expires_at) > julianday('now'))"
+    unsupported["validation recovery budget still usable or unverified"] = budget
+    for reason, query in unsupported.items():
+        require(db.execute("SELECT 1 FROM " + query + " LIMIT 1", keys).fetchone() is None, reason)
     observed = {}
     for row in bounded_rows(db, "SELECT resource_key,sandbox_id FROM sandbox_compute_cost WHERE pod_id=:pod", keys):
         sid = row["sandbox_id"]
@@ -695,6 +781,8 @@ def azure_claims(db, pod, ordinary=False):
         workers[row["id"]] = row["generation"]
 
     require_absence, validation_closure = azure_disposal_events(db, keys, requests, pod, scope, ids, ordinary)
+    if ordinary:
+        assert_provider_accounting_fenced(db, pid, require_absence)
     if cid is None:
         require_absence = True
     projection = object_of(pod["last_validation_result"]) if pod["last_validation_result"] else None
@@ -1094,7 +1182,7 @@ def fresh_count(pid, db_name, socket_name, expected_reviews, drain, phase):
                 require(scope == evidence["azureScope"], "daemon Azure scope disagrees")
                 expected = remote_expected
             else:
-                ids = execution_claims(db, pod, engine)
+                ids, _ = execution_claims(db, pod, engine)
                 expected = local_expected
                 for cid in sorted(ids):
                     if (cid != pod["container_id"] and local.get(cid, {}).get("discovery") is None
@@ -1215,7 +1303,7 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_h
                 blockers.extend(candidates)
             for pod in (() if force_idle else candidates):
                 try:
-                    ids = execution_claims(db, pod, identity[0][2], ordinary)
+                    ids, fenced_accounting = execution_claims(db, pod, identity[0][2], ordinary)
                     require(not ids & claimed, "conflicting container claims across restart subjects")
                     claimed.update(ids)
                     require(ordinary or pod["container_id"] in inventory,
@@ -1225,6 +1313,8 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_h
                     if ordinary:
                         for cid in sorted(ids - inventory):
                             docker.check_absent(cid)
+                    if fenced_accounting:
+                        docker.check_no_unbound_execution(inventory, ids, pod["id"])
                 except (Refusal, KeyError, TypeError, ValueError) as error:
                     reason = str(error) if isinstance(error, Refusal) else "malformed execution evidence"
                     raise Refusal(f'{pod["id"]}: {reason}') from error

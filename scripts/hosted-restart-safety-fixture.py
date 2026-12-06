@@ -28,6 +28,7 @@ def compact(value):
 AZURE_SCOPE = compact(["https://example.invalid", "subscription", "resource", "sandbox-group"])
 FRESH_PRIOR = "e" * 64
 UNTRACKED = "9" * 64
+LEGACY_PRIOR = "7" * 64
 RETIRED_ID, RETIRED_POD = "f" * 64, "retired-history"
 
 
@@ -76,7 +77,7 @@ def seed_azure(db, mode, pid, path):
     generation, request_key = 2, "kill"
     scope = AZURE_SCOPE if mode != "azure-scope" else AZURE_SCOPE.replace("sandbox-group", "other-group")
     pod_status = ("running" if mode.startswith("fresh-azure") or mode in
-                  ("azure-stale", "azure-pointerless", "azure-modern-proven", "azure-validation-closure")
+                  ("azure-stale", "azure-stale-old", "azure-pointerless", "azure-modern-proven", "azure-validation-closure")
                   else "review_required")
     current = None if mode == "azure-pointerless" else AZURE_CURRENT
     db.execute("""INSERT INTO pods(id,profile_name,task,model,branch,user_id,status,
@@ -99,6 +100,13 @@ def seed_azure(db, mode, pid, path):
     db.execute("INSERT INTO operator_disposal_intents VALUES (?,?,?,?,?,?,?,?)",
                (pid, request_key, generation, task, compact(request),
                 '{"type":"human","userId":"fixture-operator"}', compact(subject), NOW))
+    if mode in ("azure-stale", "azure-stale-old"):
+        request_key = "delete"
+        request.update(requestKey=request_key, intent="delete", acknowledgeDataLoss=True)
+        db.execute("INSERT INTO operator_disposal_intents VALUES (?,?,?,?,?,?,?,?)",
+                   (pid, request_key, generation, task, compact(request),
+                    '{"type":"human","userId":"fixture-operator"}', compact(subject), NOW))
+
     def event(kind, evidence):
         db.execute("""INSERT INTO operator_disposal_events(pod_id,request_key,kind,evidence,recorded_at)
             VALUES (?,?,?,?,?)""", (pid, request_key, kind, compact(evidence), NOW))
@@ -122,6 +130,18 @@ def seed_azure(db, mode, pid, path):
             event("azure-sandbox-deletion-verified", {
                 **receipt, "observedAt": NOW, "observedBy": "fixture-operator",
             })
+    elif mode in ("azure-stale", "azure-stale-old"):
+        event("sandbox-execution-closed", {
+            **receipt, "observedAt": NOW,
+            "observedBy": {"type": "human", "userId": "fixture-operator"},
+        })
+        db.execute("""INSERT INTO provider_attempts(pod_id,ordinal,provider,runtime,model,
+            profile_reference,profile_snapshot,started_at)
+            VALUES (?,12,'fixture','codex','fixture-model','fixture','{}',?)""", (pid, NOW))
+        db.execute("""INSERT INTO validation_recovery_budgets
+            (id,pod_id,task_id,generation,result_hash,binding,seconds,actor,reason,created_at,expires_at)
+            VALUES ('historical-budget',?,?,1,'fixture','{}',60,'{}','fixture',
+                    '2026-01-01T00:00:00Z','2026-01-01T00:01:00Z')""", (pid, task))
     elif mode != "azure-validation-closure":
         event("sandbox-execution-closed", receipt)
 
@@ -230,7 +250,8 @@ def seed(database, mode):
             db.execute("INSERT INTO pod_fleet_archives VALUES ('ordinary-archive',?,'fixture','fixture',NULL)",
                        (NOW,))
         for index, (pid, cid) in enumerate(PODS.items()):
-            task, generation = "task:" + pid, 1
+            task = "task:" + pid
+            generation = 4 if index == 0 and mode.startswith("ordinary-stale") else 1
             path = "/example/worktrees/" + pid
             if mode.startswith("fresh-azure"):
                 if index == 0:
@@ -244,14 +265,14 @@ def seed(database, mode):
             target = "sandbox" if mode == "sandbox" and index == 0 else "local"
             pod_status = ("failed" if mode == "fresh-failed" else
                           "running" if mode.startswith("fresh") or (index == 0 and
-                              (mode == "ordinary-stale" or mode.startswith("force-open-provider")))
+                              (mode.startswith("ordinary-stale") or mode.startswith("force-open-provider")))
                           else "review_required")
             db.execute("""INSERT INTO pods(id,profile_name,task,model,branch,user_id,status,
-                container_id,worktree_path,execution_target,profile_snapshot,require_sidecars)
+                container_id,worktree_path,execution_target,profile_snapshot,require_sidecars,lifecycle_generation)
                 VALUES (?,'fixture','synthetic work','fixture-model','fixture-branch','fixture-user',
-                ?,?,?,?,?,?)""",
+                ?,?,?,?,?,?,?)""",
                        (pid, pod_status, cid, path, target, '{"name":"fixture","executionTarget":"local","testPipeline":null}',
-                        '["example"]' if mode == "sidecar" and index == 0 else None))
+                        '["example"]' if mode == "sidecar" and index == 0 else None, generation))
             db.execute("INSERT INTO logical_tasks VALUES (?,?,?)", (task, pid, NOW))
             db.execute("INSERT INTO task_executions VALUES (?,?,?,NULL,?)", (pid, "execution:" + pid, task, NOW))
             if mode == "fresh-failed":
@@ -262,7 +283,7 @@ def seed(database, mode):
             subject = {"id": pid, "status": pod_status, "lifecycle_generation": generation,
                        "container_id": cid, "execution_target": target, "worktree_path": path,
                        "branch": "fixture-branch", "scope": "exact-pod-unpublished-resources"}
-            if mode == "ordinary-stale" and index == 0:
+            if mode.startswith("ordinary-stale") and index == 0:
                 subject["status"] = "review_required"
                 request = {"requestKey": "kill", "expectedGeneration": generation,
                            "expectedContainerId": cid, "intent": "kill"}
@@ -286,10 +307,26 @@ def seed(database, mode):
                     event("targets", [docker, {"kind": "docker_bridge", "id": "d" * 64, "namespace": ENGINE},
                                       {"kind": "host_worktree", "id": path, "namespace": "retained-fs"}])
                 event("diagnostic", {"message": "Exact ownership or physical closure observation failed."})
-                if mode == "ordinary-stale":
+                if mode.startswith("ordinary-stale"):
+                    prior = LEGACY_PRIOR
+                    run_binding = compact({"version": 2, "runtime": "codex", "resource": {
+                        "executionTarget": "local", "containerId": prior}})
+                    db.execute("""INSERT INTO task_agent_runs(id,pod_id,generation,cycle,binding,started_at,ended_at)
+                        VALUES ('original-run',?,1,1,?,?,?)""", (pid, run_binding, NOW, NOW))
+                    if mode != "ordinary-stale-unbound":
+                        owned_allocation(db, pid, prior)
+                    db.execute("""INSERT INTO stalled_worker_recoveries
+                        (request_key,pod_id,task_id,container_id,request_hash,binding,receipt,archive_path,original_evidence)
+                        VALUES ('recovery',?,?,?,'fixture',?,?,'/fixture/archive','{}')""",
+                               (pid, task, prior, compact({
+                                   "resourceKey": compact(["docker", ENGINE, prior]),
+                                   "run": {"id": "original-run", "podId": pid, "generation": 1,
+                                           "binding": run_binding},
+                               }), compact({"state": "pending" if mode == "ordinary-stale-pending" else "settled",
+                                            "settledAt": NOW})))
                     event("docker-execution-closed", {
                         "proof": "docker-containers-stopped", "engineId": ENGINE,
-                        "containerIds": [cid], "observedAt": NOW,
+                        "containerIds": [cid, prior], "observedAt": NOW,
                         "observedBy": {"type": "human", "userId": "fixture-operator"},
                     })
             else:
@@ -323,6 +360,16 @@ def seed(database, mode):
             db.execute("""INSERT INTO provider_attempts(pod_id,ordinal,provider,runtime,model,
                 profile_reference,profile_snapshot,started_at)
                 VALUES ('inventory-held',12,'fixture','codex','fixture-model','fixture','{}',?)""", (NOW,))
+        if mode.startswith("ordinary-stale"):
+            db.execute("""INSERT INTO provider_attempts(pod_id,ordinal,provider,runtime,model,
+                profile_reference,profile_snapshot,started_at)
+                VALUES ('inventory-held',11,'fixture','codex','fixture-model','fixture','{}',?)""", (NOW,))
+            if mode == "ordinary-stale-late":
+                db.execute("DROP INDEX provider_attempts_one_active_per_pod")
+                db.execute("""INSERT INTO provider_attempts(pod_id,ordinal,provider,runtime,model,
+                    profile_reference,profile_snapshot,started_at)
+                    VALUES ('inventory-held',12,'fixture','codex','fixture-model','fixture','{}',?)""",
+                           ("2026-12-31T00:00:00Z",))
         if mode == "force-open-provider-linked":
             db.execute("UPDATE task_executions SET parent_pod_id='legacy-replaced-one' WHERE pod_id='inventory-held'")
         if mode in ("reviewer", "external-reviewer"):
@@ -372,6 +419,9 @@ def serve(database, socket_path, state_path, mode):
                     inventory = fresh_inventory(mode)
                 elif mode == "running":
                     inventory["e" * 64] = "running"
+                elif mode in ("legacy-prior-running", "legacy-unbound-exited"):
+                    inventory[LEGACY_PRIOR if mode == "legacy-prior-running" else UNTRACKED] = (
+                        "running" if mode == "legacy-prior-running" else "exited")
                 elif mode.startswith("stale-") or mode == "force-contradictory-inspect":
                     inventory[UNTRACKED] = "exited"
                 if mode == "current-missing":
@@ -390,6 +440,7 @@ def serve(database, socket_path, state_path, mode):
                     cid = self.path.split("/")[2]
                     owner = (fresh_owner if fresh and cid == FRESH_PRIOR else
                              RETIRED_POD if retired and cid == RETIRED_ID else
+                             "inventory-held" if mode == "legacy-unbound-exited" and cid == UNTRACKED else
                              next((pid for pid, value in PODS.items() if value == cid), None))
                     if cid == UNTRACKED and mode in ("stale-idle", "stale-live", "force-contradictory-inspect"):
                         active = mode != "stale-idle"
@@ -419,7 +470,7 @@ def serve(database, socket_path, state_path, mode):
                     # The gate closes failed HTTP responses without consuming the body.
                     pass
 
-        if fresh or (mode.startswith("azure-") and mode != "azure-old"):
+        if fresh or (mode.startswith("azure-") and not mode.endswith("-old")):
             directory = Path(database).parent / ".hosted-restart"
             directory.mkdir(mode=0o700, exist_ok=True)
             address = directory / (str(os.getpid()) + ".sock")

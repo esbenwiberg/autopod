@@ -221,7 +221,8 @@ export function createRetainedCleanupRepository(db: Database.Database) {
     has,
     receipt: (row: Decision) => readReceipt(row),
     /** Membership, predecessor chain and pending transports are read unpaged. */
-    context(podId: string) {
+    context(podId: string, purpose?: 'execution-observation') {
+      const bindings = { podId, observation: purpose === 'execution-observation' ? 1 : 0 };
       return {
         membership: db
           .prepare('SELECT task_id,execution_id FROM task_executions WHERE pod_id=?')
@@ -240,22 +241,25 @@ export function createRetainedCleanupRepository(db: Database.Database) {
           checked: string | null;
         }[],
         unsettled: !!db
-          .prepare(`SELECT 1 FROM provider_attempts WHERE pod_id=? AND ended_at IS NULL
-          UNION ALL SELECT 1 FROM task_retry_attempts WHERE pod_id=? AND ended_at IS NULL
-          UNION ALL SELECT 1 FROM isolated_reviewer_runs WHERE pod_id=?
+          .prepare(`SELECT 1 FROM provider_attempts WHERE pod_id=@podId AND ended_at IS NULL AND NOT @observation
+          UNION ALL SELECT 1 FROM task_retry_attempts WHERE pod_id=@podId AND ended_at IS NULL
+          UNION ALL SELECT 1 FROM isolated_reviewer_runs WHERE pod_id=@podId
             AND (state IN ('preparing','running','uncertain') OR cleanup<>'clean')`)
-          .get(podId, podId, podId),
+          .get(bindings),
         incompatible: !!db
-          .prepare(`SELECT 1 FROM pods WHERE id<>? AND (
-          linked_pod_id=? OR fix_pod_id=? OR depends_on_pod_id=? OR
-          EXISTS(SELECT 1 FROM json_each(depends_on_pod_ids) WHERE value=?))
-          UNION ALL SELECT 1 FROM stalled_worker_recoveries WHERE pod_id=?
-          UNION ALL SELECT 1 FROM retained_coding_continuations WHERE pod_id=?
-          UNION ALL SELECT 1 FROM sandbox_wakeup_intents WHERE pod_id=?
-          UNION ALL SELECT 1 FROM source_adoptions WHERE pod_id=?
-          UNION ALL SELECT 1 FROM recovery_forks WHERE parent_pod_id=?
-          UNION ALL SELECT 1 FROM saved_work_draft_pr_operations WHERE pod_id=?`)
-          .get(podId, podId, podId, podId, podId, podId, podId, podId, podId, podId, podId),
+          .prepare(`SELECT 1 FROM pods WHERE id<>@podId AND (
+          linked_pod_id=@podId OR fix_pod_id=@podId OR depends_on_pod_id=@podId OR
+          EXISTS(SELECT 1 FROM json_each(depends_on_pod_ids) WHERE value=@podId))
+          UNION ALL SELECT 1 FROM stalled_worker_recoveries WHERE pod_id=@podId
+            AND (NOT @observation OR json_extract(receipt,'$.state') IS NOT 'settled')
+          UNION ALL SELECT 1 FROM retained_coding_continuations WHERE pod_id=@podId
+          UNION ALL SELECT 1 FROM sandbox_wakeup_intents WHERE pod_id=@podId
+          UNION ALL SELECT 1 FROM source_adoptions WHERE pod_id=@podId
+          UNION ALL SELECT 1 FROM recovery_forks WHERE parent_pod_id=@podId
+          UNION ALL SELECT 1 FROM saved_work_draft_pr_operations WHERE pod_id=@podId
+            AND (NOT @observation OR (json_extract(body,'$.state') IS NOT 'published'
+              AND json_extract(body,'$.state') IS NOT 'cancelled'))`)
+          .get(bindings),
       };
     },
     heldHistory(podId: string) {

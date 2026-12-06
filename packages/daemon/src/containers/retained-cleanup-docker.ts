@@ -17,11 +17,16 @@ const dockerTarget = (t: Target): t is DockerTarget =>
   t.kind === 'docker_container' || t.kind === 'docker_bridge';
 const observe = <T>(call: Promise<T>) =>
   boundedDockerCall(call, { label: 'retained cleanup exact observation', timeoutMs: 5000 });
-async function inspect<T>(call: Promise<T>): Promise<T | null> {
+async function inspect<T>(call: Promise<T>, exactContainerId?: string): Promise<T | null> {
   try {
     return await observe(call);
   } catch (error) {
-    if ((error as { statusCode?: number }).statusCode === 404) return null;
+    const response = error as { statusCode?: number; json?: { message?: string } } | null;
+    if (response?.statusCode === 404) {
+      if (exactContainerId && response.json?.message !== `No such container: ${exactContainerId}`)
+        block('OBSERVATION_UNAVAILABLE', 'Docker exact absence is unverified.', exactContainerId);
+      return null;
+    }
     throw error;
   }
 }
@@ -581,13 +586,15 @@ export function createRetainedCleanupDocker(
     const listed = await inventory();
     const names = new Set<string>();
     for (const id of ids) {
-      const live = await inspect(docker.getContainer(id).inspect());
+      const live = await inspect(docker.getContainer(id).inspect(), id);
       guard();
       if (Boolean(live) !== listed.has(id))
         block('OBSERVATION_UNAVAILABLE', 'Docker exact stop or absence conflicts with inventory.');
       if (!live) continue;
       const owned = assertOwnedStopTarget(live, id, podId);
+      const owners = owned.Config.Env.filter((entry) => entry.startsWith('POD_ID='));
       if (
+        owners.length !== 1 ||
         owned.State.Status !== listed.get(id) ||
         !isStopped(owned) ||
         owned.State.Pid !== 0 ||

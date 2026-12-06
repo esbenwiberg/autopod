@@ -818,7 +818,9 @@ for mode in ordinary-stale azure-stale azure-pointerless azure-modern-proven azu
   grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
   [ "$(sha256sum "$fixture_db" "$fixture_db-wal")" = "$fixture_digest" ]
   if [ "$mode" = ordinary-stale ]; then
-    DEPLOY_TEST_FINAL_DOCKER=running refused_gate 'local Docker inventory contains non-exited work'
+    DEPLOY_TEST_FINAL_DOCKER=legacy-prior-running refused_gate 'local Docker inventory contains non-exited work'
+    printf 'idle\n' >"$fixture_state"
+    DEPLOY_TEST_FINAL_DOCKER=legacy-unbound-exited refused_gate 'Docker inventory contains an unbound container'
   else
     [ "$(grep -cFx '2099-01-01T00:00:00.000Z 10000000-0000-0000-0000-000000000001' "$fixture_state.gets")" -eq 2 ]
     DEPLOY_TEST_FINAL_DOCKER=azure-contradictory refused_gate 'extra, foreign or conflicting Azure sandbox'
@@ -826,3 +828,16 @@ for mode in ordinary-stale azure-stale azure-pointerless azure-modern-proven azu
     DEPLOY_TEST_FINAL_DOCKER=azure-running refused_gate 'exact Azure execution is running'
   fi
 done
+start_gate_fixture ordinary-stale-late
+refused_gate 'open provider attempt 12: start does not precede the disposal fence'
+start_gate_fixture ordinary-stale-unbound
+refused_gate 'historical container has no durable binding to the observed Docker engine'
+start_gate_fixture ordinary-stale-pending
+refused_gate 'stalled worker recovery has open or conflicting Docker custody'
+start_gate_fixture azure-stale-old
+refused_gate 'compatible live Azure restart observer unavailable'
+start_gate_fixture azure-stale
+printf 'azure-omitted-stopped\n' >"$fixture_state"
+refused_gate 'exact Azure absence is required for the selected history'
+printf 'azure-all-absent\n' >"$fixture_state"
+DEPLOY_TEST_FINAL_DRAIN_CHANGED=1 refused_gate 'deployment drain changed or disappeared'

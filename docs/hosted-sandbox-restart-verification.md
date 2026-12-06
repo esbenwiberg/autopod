@@ -19,9 +19,20 @@ receipts stay in place.
   startup admissions, and all selected sandboxes are independently absent.
   Historical exact validation needs its settled owning admission and either
   settled result evidence or a matching fenced absence receipt with fresh
-  absence. Open
-  worker, validation, wake, publication and other conflicting custody block.
-  Linked, recovered, managed and external auxiliary executions remain blocking.
+  absence. Open worker, retry, validation, wake, publication and delivery
+  operations still block. So do linked task membership, unresolved recovery,
+  managed allocations and external execution claims.
+- A provider attempt that predates the exact disposal fence can remain open as
+  an accounting record. Its outcome and costs stay as recorded. This requires
+  an authenticated closure receipt for the complete independently bound ID set
+  and a fresh exact observation at each gate. On Azure the live daemon also
+  checks for active control operations and the gate requires exact absence.
+  A provider attempt with an invalid or post-fence start time blocks.
+- An expired validation recovery budget, completed deletion admission, or
+  published or cancelled saved-work draft can remain in history. Active
+  authorizations, unsettled transports and delivery cleanup holds
+  still require their own reconciliation. An unverified validation projection
+  without its immutable original dispatch remains blocking.
 - A private Unix socket connects the gate to the systemd MainPID running with
   the configured Azure client and identity. The gate checks Linux peer PID and
   UID. The daemon checks the exact configured endpoint, subscription, resource
@@ -39,6 +50,12 @@ receipts stay in place.
   checks each durable current and predecessor ID. An omitted ID needs an exact
   Docker absence response. An Engine mismatch, incomplete history, conflicting
   inventory, or unverified auxiliary execution blocks qualification.
+  A settled stalled-worker recovery can retain its original run, archive, and
+  source custody when the recovery binds that same settled run and its exact
+  Engine and container. The container still needs independent Engine custody
+  and fresh exit or absence evidence. Where provider accounting or settled
+  recovery is reconciled, the gate inspects the remaining bounded inventory
+  for unbound containers and shared namespaces. File cleanup remains pending.
 - The same gate runs at preflight, after drain activation and beside the release
   switch. The two latter observations use the exact active drain. The gate
   checks PID, database identity and SQLite changes across observation and
@@ -92,6 +109,13 @@ supported histories.
    criteria can be met through separately authorized operations. An old
    receipt, the group's omission of an ID and possession of a deploy script
    confer no authority to force, stop, wake or remove a pod.
+
+At the reported `963947557f89f004dbe0c10ba1fe6a6dd2d35784` incumbent,
+the Azure observer flag is off and ordinary preflight has Azure blockers.
+The first observer-enabled restart is still blocked under those conditions.
+Re-run ordinary preflight against the incumbent after any separately authorized
+change in conditions. The candidate cannot supply evidence for its own switch.
+The parent operator owns fresh per-ID hosted evidence and any rollout decision.
 
 ## Forced restart without historical local disposal qualification
 

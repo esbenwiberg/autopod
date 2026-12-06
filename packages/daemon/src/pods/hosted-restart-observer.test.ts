@@ -82,6 +82,16 @@ it.skipIf(process.platform !== 'linux')(
       );
       expect(db.serialize().equals(bytes)).toBe(true);
 
+      const prior = '10000000-0000-0000-0000-000000000002';
+      db.prepare("INSERT INTO sandbox_compute_cost VALUES (?,?,?,'{}',0)").run(
+        JSON.stringify([scope, prior]),
+        prior,
+        podId,
+      );
+      await expect(ask(request)).resolves.toBeNull();
+      expect(observeHostedRestart).toHaveBeenCalledTimes(1);
+      db.prepare('DELETE FROM sandbox_compute_cost WHERE sandbox_id=?').run(prior);
+
       const fresh = { version: 2, pods: [podId], drain };
       await expect(ask(fresh)).resolves.toEqual({
         version: 2,

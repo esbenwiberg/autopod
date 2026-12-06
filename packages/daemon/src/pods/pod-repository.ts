@@ -453,6 +453,7 @@ export interface PodRepository extends Partial<UnitOfWork> {
   assertFailureCloseoutSettled(
     podId: string,
     confined?: { id: string; providerOrdinal?: number },
+    purpose?: 'execution-observation',
   ): void;
   countByStatusAndProfile(status: PodStatus, profileName: string): number;
   getStats(filters?: { profileName?: string }): PodStats;
@@ -1948,12 +1949,12 @@ export function createPodRepository(db: Database.Database): PodRepository {
       return rows.map((r) => r.id);
     },
 
-    assertFailureCloseoutSettled(podId, confined) {
+    assertFailureCloseoutSettled(podId, confined, purpose) {
       createReworkRequestRepository(db).assertIdle(podId);
       if (
         db
           .prepare(`SELECT 1 FROM provider_attempts WHERE pod_id=@podId AND ended_at IS NULL
-            AND ordinal IS NOT @providerOrdinal
+            AND ordinal IS NOT @providerOrdinal AND NOT @observation
           UNION ALL SELECT 1 FROM task_retry_attempts WHERE pod_id=@podId AND ended_at IS NULL
             AND NOT (stage='worker' AND id IS @runId)
           UNION ALL SELECT 1 FROM isolated_reviewer_runs WHERE pod_id=@podId
@@ -1967,6 +1968,7 @@ export function createPodRepository(db: Database.Database): PodRepository {
             podId,
             runId: confined?.id ?? null,
             providerOrdinal: confined?.providerOrdinal ?? null,
+            observation: purpose === 'execution-observation' ? 1 : 0,
           })
       )
         throw new AutopodError(
