@@ -2,8 +2,9 @@ import type { RuntimeEvent } from '@autopod/shared';
 import type { QualityActivity } from './quality-activity.js';
 
 export type OperationEvidence =
-  | { kind: 'activity'; activity: QualityActivity }
+  | { kind: 'activity'; activity: QualityActivity; codexPatch?: true }
   | { kind: 'opaque_write' }
+  | { kind: 'operation_requested'; operation: 'command' | 'patch'; callId: string }
   | { kind: 'inspection_started'; callId: string }
   | {
       kind: 'inspection_finished';
@@ -15,6 +16,7 @@ export type OperationEvidence =
 export type ProcessHealthEvidence =
   | OperationEvidence
   | { kind: 'run_started' }
+  | { kind: 'observation_checkpoint' }
   | { kind: 'run_finished'; observationComplete: boolean };
 
 // Activity presentation stays on the existing wire format. Only canonical

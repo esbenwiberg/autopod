@@ -137,20 +137,21 @@ export function createEventRepository(db: Database.Database): EventRepository {
 
     getForSession(podId: string, options = {}): StoredEvent[] {
       if (options.includeRetained && options.diagnostic) {
-        const events = readRetainedHistory(
+        return readRetainedHistory(
           db,
           'events',
           podId,
           rowToStoredEvent,
           options.diagnostic,
+          options.includeProcessHealthEvidence ? undefined : PROCESS_HEALTH_EVENT,
         );
-        return options.includeProcessHealthEvidence
-          ? events
-          : events.filter((event) => event.type !== PROCESS_HEALTH_EVENT);
       }
       const clauses = ['pod_id = @podId'];
       const params: Record<string, string | number> = { podId };
-      if (!options.includeProcessHealthEvidence) clauses.push("type != 'internal.process_health'");
+      if (!options.includeProcessHealthEvidence) {
+        clauses.push('type != @internalType');
+        params.internalType = PROCESS_HEALTH_EVENT;
+      }
       if (options.type) {
         clauses.push('type = @type');
         params.type = options.type;

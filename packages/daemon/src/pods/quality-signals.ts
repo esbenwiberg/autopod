@@ -82,51 +82,86 @@ export function computeQualitySignals(podId: string, deps: QualitySignalsDeps): 
   let ambiguousInspectionCount = 0;
   let hasUnresolvedWrite = false;
   let hasTrackedRun = false;
+  let hasHistoricalActivity = false;
   let run: {
-    pendingInspections: Set<string>;
+    pendingInspections: Map<string, boolean>;
+    requestedOperations: Set<string>;
+    observedOperations: Set<string>;
     mutations: Map<string, number>;
     observed: string[];
   } | null = null;
+  const settleObservations = () => {
+    if (!run) return;
+    for (const observation of run.observed) {
+      const remaining = run.mutations.get(observation) ?? 0;
+      if (remaining === 0) hasUnresolvedWrite = true;
+      else run.mutations.set(observation, remaining - 1);
+    }
+    run.observed.length = 0;
+    run.mutations.clear();
+  };
+  const observeOperation = (operation: 'command' | 'patch', callId: string) => {
+    const key = `${operation}:${callId}`;
+    run?.observedOperations.add(key);
+    run?.requestedOperations.delete(key);
+  };
 
   for (const stored of events) {
     const evidence = stored.processHealthEvidence;
     if (evidence) {
       switch (evidence.kind) {
         case 'run_started':
-          if (run) hasUnresolvedWrite = true;
+          if (run || hasHistoricalActivity) hasUnresolvedWrite = true;
+          if (!hasTrackedRun) qualityActivities.length = 0;
+          hasHistoricalActivity = false;
           hasTrackedRun = true;
-          run = { pendingInspections: new Set(), mutations: new Map(), observed: [] };
+          run = {
+            pendingInspections: new Map(),
+            requestedOperations: new Set(),
+            observedOperations: new Set(),
+            mutations: new Map(),
+            observed: [],
+          };
+          break;
+        case 'observation_checkpoint':
+          settleObservations();
           break;
         case 'run_finished':
-          if (!run || !evidence.observationComplete) {
+          if (!run || !evidence.observationComplete || run.requestedOperations.size > 0)
             hasUnresolvedWrite = true;
-          } else {
-            for (const observation of run.observed) {
-              const remaining = run.mutations.get(observation) ?? 0;
-              if (remaining === 0) hasUnresolvedWrite = true;
-              else run.mutations.set(observation, remaining - 1);
-            }
-          }
+          settleObservations();
           ambiguousInspectionCount += run?.pendingInspections.size ?? 0;
           run = null;
           break;
         case 'opaque_write':
           hasUnresolvedWrite = true;
           break;
+        case 'operation_requested': {
+          const key = `${evidence.operation}:${evidence.callId}`;
+          if (run && !run.observedOperations.has(key)) run.requestedOperations.add(key);
+          break;
+        }
         case 'activity': {
           const activity = evidence.activity;
+          if (evidence.codexPatch && activity.callId) observeOperation('patch', activity.callId);
           qualityActivities.push(activity);
           if (run && activity.kind === 'mutation') {
+            // A read still in flight cannot establish read-before-edit order.
+            for (const callId of run.pendingInspections.keys())
+              run.pendingInspections.set(callId, true);
             const key = JSON.stringify([activity.path, activity.action]);
             run.mutations.set(key, (run.mutations.get(key) ?? 0) + 1);
           }
           break;
         }
         case 'inspection_started':
-          run?.pendingInspections.add(evidence.callId);
+          run?.pendingInspections.set(evidence.callId, false);
+          observeOperation('command', evidence.callId);
           break;
-        case 'inspection_finished':
-          if (!run?.pendingInspections.delete(evidence.callId) || evidence.paths === null) {
+        case 'inspection_finished': {
+          const overlapsEdit = run?.pendingInspections.get(evidence.callId);
+          run?.pendingInspections.delete(evidence.callId);
+          if (overlapsEdit !== false || evidence.paths === null) {
             ambiguousInspectionCount += 1;
           } else {
             for (const path of evidence.paths) {
@@ -139,6 +174,7 @@ export function computeQualitySignals(podId: string, deps: QualitySignalsDeps): 
             }
           }
           break;
+        }
       }
       continue;
     }
@@ -155,6 +191,8 @@ export function computeQualitySignals(podId: string, deps: QualitySignalsDeps): 
       const activityEvidence = normalizeQualityActivityEvidence(event);
       qualityActivities.push(...activityEvidence.activities);
       if (activityEvidence.ambiguousInspection) ambiguousInspectionCount += 1;
+      if (activityEvidence.activities.length > 0 || activityEvidence.ambiguousInspection)
+        hasHistoricalActivity = true;
     }
 
     if (event.type === 'tool_use') {

@@ -58,7 +58,7 @@ export interface CodexUsageAccumulator {
   nativeTurnId?: string;
   nativeTurnUsage?: CodexTokenUsage;
   usageIncomplete?: boolean;
-  inspectionCalls: Map<string, { paths: string[] | null }>;
+  inspectionCalls: Map<string, { paths: string[] | null; command: unknown; cwd: unknown }>;
 }
 
 export function createCodexUsageAccumulator(): CodexUsageAccumulator {
@@ -465,11 +465,21 @@ function mapFunctionCall(msg: { [key: string]: unknown }, ts: string): AgentEven
     }
     return withOperationEvidence(
       { type: 'tool_use', timestamp: ts, tool: 'Bash', input },
-      { kind: 'opaque_write' },
+      callId
+        ? { kind: 'operation_requested', operation: 'command', callId }
+        : { kind: 'opaque_write' },
     );
   }
 
-  return { type: 'tool_use', timestamp: ts, tool: name, input: toolInputSummary(name, input) };
+  const event = {
+    type: 'tool_use' as const,
+    timestamp: ts,
+    tool: name,
+    input: toolInputSummary(name, input),
+  };
+  return name === 'apply_patch' && callId
+    ? withOperationEvidence(event, { kind: 'operation_requested', operation: 'patch', callId })
+    : event;
 }
 
 function mapFunctionOutput(msg: { [key: string]: unknown }, ts: string): AgentEvent {
@@ -981,7 +991,20 @@ async function* parse(
 
     if (msg.type === 'patch_apply_end') {
       const changes = parseJsonObject(msg.changes);
-      if (changes) {
+      const callId = typeof msg.call_id === 'string' && msg.call_id ? msg.call_id : null;
+      if (msg.success === false || !changes) {
+        // A failed patch can have partial side effects. Keep failure evidence
+        // without claiming a File mutation.
+        yield withOperationEvidence(
+          {
+            type: 'tool_use',
+            timestamp: tsOf(env),
+            tool: 'apply_patch',
+            input: { call_id: callId },
+          },
+          { kind: 'opaque_write' },
+        );
+      } else {
         const ts = tsOf(env);
         for (const [filePath, rawChange] of Object.entries(changes)) {
           const change = parseJsonObject(rawChange);
@@ -989,7 +1012,6 @@ async function* parse(
           const action: 'create' | 'modify' | 'delete' =
             ct === 'add' || ct === 'create' ? 'create' : ct === 'delete' ? 'delete' : 'modify';
           const path = filePath.startsWith('/') ? canonicalRepositoryPath(filePath) : null;
-          const callId = typeof msg.call_id === 'string' && msg.call_id ? msg.call_id : null;
           if (
             msg.success === true &&
             ct === 'update' &&
@@ -1006,28 +1028,16 @@ async function* parse(
                 !change?.move_path &&
                 typeof change?.unified_diff === 'string' &&
                 /^@@ .* @@/m.test(change.unified_diff)));
-          const fileEvent = withOperationEvidence(
+          yield withOperationEvidence(
             { type: 'file_change', timestamp: ts, path: filePath, action },
             proven && path && callId
               ? {
                   kind: 'activity',
+                  codexPatch: true,
                   activity: { kind: 'mutation', source: 'file-change', path, action, callId },
                 }
               : { kind: 'opaque_write' },
           );
-          // A failed patch can have partial side effects. Keep its failure
-          // evidence, via a tool result, without claiming a File mutation.
-          yield msg.success === false
-            ? withOperationEvidence(
-                {
-                  type: 'tool_use',
-                  timestamp: ts,
-                  tool: 'apply_patch',
-                  input: { call_id: callId },
-                },
-                { kind: 'opaque_write' },
-              )
-            : fileEvent;
         }
       }
       continue;
@@ -1084,22 +1094,35 @@ async function* parse(
     if (!mapped) continue;
     const callId = typeof msg.call_id === 'string' && msg.call_id ? msg.call_id : null;
     if (msg.type === 'exec_command_begin') {
-      const inspection = nativeInspection(msg.command, msg.cwd ?? msg.workdir);
+      const cwd = msg.cwd ?? msg.workdir;
+      const inspection = nativeInspection(msg.command, cwd);
       if (callId && inspection && !usageState.inspectionCalls.has(callId)) {
-        usageState.inspectionCalls.set(callId, inspection);
+        usageState.inspectionCalls.set(callId, { ...inspection, command: msg.command, cwd });
         withOperationEvidence(mapped, { kind: 'inspection_started', callId });
       } else {
         withOperationEvidence(mapped, { kind: 'opaque_write' });
       }
-    } else if (msg.type === 'exec_command_end' && callId) {
-      const inspection = usageState.inspectionCalls.get(callId);
-      usageState.inspectionCalls.delete(callId);
-      if (inspection) {
-        withOperationEvidence(mapped, {
-          kind: 'inspection_finished',
-          callId,
-          paths: msg.exit_code === 0 ? inspection.paths : null,
-        });
+    } else if (msg.type === 'exec_command_end') {
+      const inspection = callId ? usageState.inspectionCalls.get(callId) : undefined;
+      if (callId) usageState.inspectionCalls.delete(callId);
+      if (inspection && callId) {
+        const cwd = msg.cwd ?? msg.workdir;
+        const consistent =
+          (msg.command === undefined ||
+            JSON.stringify(msg.command) === JSON.stringify(inspection.command)) &&
+          (cwd === undefined || cwd === inspection.cwd);
+        withOperationEvidence(
+          mapped,
+          consistent
+            ? {
+                kind: 'inspection_finished',
+                callId,
+                paths: msg.exit_code === 0 ? inspection.paths : null,
+              }
+            : { kind: 'opaque_write' },
+        );
+      } else {
+        withOperationEvidence(mapped, { kind: 'opaque_write' });
       }
     }
     yield activity(mapped);

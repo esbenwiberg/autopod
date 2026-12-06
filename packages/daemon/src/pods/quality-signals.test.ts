@@ -163,17 +163,22 @@ describe('computeQualitySignals', () => {
     ['covered', 'available', null, 3, 1],
     ['snapshot only', 'unavailable', 'unresolved_write', 0, 0],
     ['uncovered path', 'unavailable', 'unresolved_write', 3, 1],
+    ['uncovered interval', 'unavailable', 'unresolved_write', 3, 1],
     ['same path with opaque writer', 'unavailable', 'unresolved_write', 3, 1],
+    ['unmatched command id', 'unavailable', 'unresolved_write', 3, 1],
     ['ambiguous reads', 'unavailable', 'ambiguous_inspection', 3, 1],
+    ['ambiguous reads, zero churn', 'unavailable', 'ambiguous_inspection', 1, 0],
   ] as const)('process-health-coverage handles %s evidence', (mode, availability, reason, edits, churn) => {
     podRepo.insert(basePod({ runtime: 'codex' }));
     eventRepo.insertProcessHealthEvidence(POD_ID, { kind: 'run_started' });
-    eventRepo.insertProcessHealthEvidence(POD_ID, { kind: 'inspection_started', callId: 'read' });
-    eventRepo.insertProcessHealthEvidence(POD_ID, {
-      kind: 'inspection_finished',
-      callId: 'read',
-      paths: mode === 'ambiguous reads' ? null : ['src/a.ts'],
-    });
+    if (mode !== 'snapshot only') {
+      eventRepo.insertProcessHealthEvidence(POD_ID, { kind: 'inspection_started', callId: 'read' });
+      eventRepo.insertProcessHealthEvidence(POD_ID, {
+        kind: 'inspection_finished',
+        callId: 'read',
+        paths: reason === 'ambiguous_inspection' ? null : ['src/a.ts'],
+      });
+    }
     for (let index = 0; index < edits; index++) {
       eventRepo.insertProcessHealthEvidence(POD_ID, {
         kind: 'activity',
@@ -188,6 +193,14 @@ describe('computeQualitySignals', () => {
     }
     if (mode === 'same path with opaque writer')
       eventRepo.insertProcessHealthEvidence(POD_ID, { kind: 'opaque_write' });
+    if (mode === 'unmatched command id')
+      eventRepo.insertProcessHealthEvidence(POD_ID, {
+        kind: 'operation_requested',
+        operation: 'command',
+        callId: 'other',
+      });
+    if (mode === 'uncovered interval')
+      eventRepo.insertProcessHealthEvidence(POD_ID, { kind: 'observation_checkpoint' });
     const observed = mode === 'uncovered path' ? 'src/b.ts' : 'src/a.ts';
     const observation = fileChange(observed, 'modify');
     eventRepo.insert({

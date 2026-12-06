@@ -227,7 +227,7 @@ export function createAgentEventConsumption(
     let fileObserver: ReturnType<typeof createWorkspaceFileObserver> | undefined;
     let observationComplete = true;
     let processHealthRunOpen = false;
-    const recordedMutations = new Set<string>();
+    const recordedMutations = new Map<string, string>();
     try {
       const initialized = atomicPodChange(podRepo, () => {
         assertNoInfrastructureBlocker(podRepo, podId);
@@ -411,6 +411,11 @@ export function createAgentEventConsumption(
             observeQuestionActivity(event.timestamp);
             eventBus.emit({ type: 'pod.agent_activity', timestamp: event.timestamp, podId, event });
           },
+          checkpoint: () => {
+            if (processHealthRunOpen) {
+              deps.eventRepo.insertProcessHealthEvidence(podId, { kind: 'observation_checkpoint' });
+            }
+          },
           unavailable: () => {
             observationComplete = false;
             logger.warn({ podId }, 'Workspace file observation unavailable or incomplete');
@@ -529,9 +534,12 @@ export function createAgentEventConsumption(
               : null;
           const key =
             mutation?.callId && JSON.stringify([mutation.source, mutation.callId, mutation.path]);
-          if (!key || !recordedMutations.has(key)) {
+          const previousAction = key ? recordedMutations.get(key) : undefined;
+          if (previousAction === undefined) {
             deps.eventRepo.insertProcessHealthEvidence(podId, evidence);
-            if (key) recordedMutations.add(key);
+            if (key && mutation) recordedMutations.set(key, mutation.action);
+          } else if (previousAction !== mutation?.action) {
+            deps.eventRepo.insertProcessHealthEvidence(podId, { kind: 'opaque_write' });
           }
         } else if (event.type === 'file_change' && event.source !== 'workspace') {
           // Legacy runtime file notices can represent a tool attempt.
@@ -539,7 +547,9 @@ export function createAgentEventConsumption(
         } else if (
           event.type === 'tool_use' &&
           event.output === undefined &&
-          /^(bash|shell|exec_command|apply_patch|edit|write)$/i.test(event.tool)
+          /^(bash|shell|exec_command|write_stdin|apply_patch|edit|write|notebookedit)$/i.test(
+            event.tool,
+          )
         ) {
           deps.eventRepo.insertProcessHealthEvidence(podId, { kind: 'opaque_write' });
         }
@@ -1067,11 +1077,16 @@ export function createAgentEventConsumption(
         outcome = 'stopped';
       } else if (pauseIntents.has(podId) && !finalProofRefused) outcome = 'paused';
       if (processHealthRunOpen && ownsRun()) {
-        deps.eventRepo.insertProcessHealthEvidence(podId, {
-          kind: 'run_finished',
-          observationComplete:
-            observationComplete && outcome === 'completed' && !executionTerminationUnverified,
-        });
+        try {
+          deps.eventRepo.insertProcessHealthEvidence(podId, {
+            kind: 'run_finished',
+            observationComplete:
+              observationComplete && outcome === 'completed' && !executionTerminationUnverified,
+          });
+        } catch (error) {
+          // An unclosed evidence run remains partial. Continue settling the worker.
+          logger.warn({ error, podId }, 'Could not settle process health evidence');
+        }
       }
       // An accepted old completion is historical evidence even when control
       // must stop before touching a replacement lifecycle.

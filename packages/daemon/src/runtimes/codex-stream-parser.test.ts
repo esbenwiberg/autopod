@@ -45,7 +45,7 @@ describe('CodexStreamParser', () => {
     ]);
     expect(events.map(getOperationEvidence)).toEqual([
       { kind: 'opaque_write' },
-      { kind: 'opaque_write' },
+      { kind: 'operation_requested', operation: 'command', callId: 'call_opaque' },
       { kind: 'opaque_write' },
     ]);
   });
@@ -91,7 +91,7 @@ describe('CodexStreamParser', () => {
     ))
       results.push(getOperationEvidence(event));
     expect(results).toEqual([
-      undefined,
+      { kind: 'opaque_write' },
       { kind: 'inspection_finished', callId: 'read-17', paths: ['packages/web/a.ts'] },
       { kind: 'inspection_finished', callId: 'unknown-cwd', paths: null },
       { kind: 'inspection_finished', callId: 'failed-read', paths: null },

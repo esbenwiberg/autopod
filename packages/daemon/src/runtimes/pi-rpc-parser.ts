@@ -427,6 +427,12 @@ function mapNativeToolExecution(
       fatal: false,
     };
   }
+  if (tool === 'bash' && kind === 'tool_execution_start') {
+    return withOperationEvidence(
+      { type: 'tool_use', timestamp, tool, input: { call_id: callId } },
+      { kind: 'opaque_write' },
+    );
+  }
   if (!['read', 'edit', 'write'].includes(tool)) return null;
 
   const args = objectField(record, 'args') ?? objectField(record, 'arguments');

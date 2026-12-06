@@ -155,6 +155,8 @@ export interface WorkspaceFileObserverOptions {
   containerId: string;
   isCurrent(): boolean;
   emit(event: AgentFileChangeEvent): void;
+  /** Bounds which operations can account for the snapshot delta. */
+  checkpoint?(): void;
   /** Log a bounded diagnostic, not remote stdout/stderr or source contents. */
   unavailable(): void;
 }
@@ -223,6 +225,7 @@ export function createWorkspaceFileObserver(options: WorkspaceFileObserverOption
           });
       }
       baseline = next;
+      if (current()) options.checkpoint?.();
     } catch {
       if (current() && !warned) {
         warned = true;

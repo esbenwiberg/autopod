@@ -189,11 +189,31 @@ After validation, the container is **stopped** (not removed). Launch an on-deman
 
 Before approval, Autopod computes a compact **Readiness Review** snapshot from validation, security, action audit, network denials, advisory QA, scope, quality, and PR state. Automation only approves `ready` pods. Manual approval can proceed through `needs_review`; `risky` and `waived` approvals require a reason (`ap approve <id> --reason "..."`).
 
-In the desktop Readiness tab, **Quality** describes how the session went, not whether the code
-passed validation. When incomplete edit or inspection telemetry prevents scoring, the desktop can
-show **Partial evidence**: recorded human interruptions and signs of confusion, with the reason
-no score is shown. Workspace snapshots show net file changes, not edit counts or read-before-edit
-order. Partial evidence does not change approval eligibility.
+### Process Health evidence
+
+Readiness can show a provisional Process Health score from a settled coding run. The terminal
+recorder persists the score when the pod reaches its terminal state and the evidence supports
+scoring. Validation results and delivery outcomes are tracked separately.
+
+- Workspace snapshots supply the visible File rows and report net changes. The daemon retains
+  confirmed runtime operations separately, in event order, even while the observer is active.
+  Snapshots check for uncovered changes within each observation interval. A matching path and
+  action can corroborate an operation already proven by the runtime. Opaque writes, incomplete
+  observation, and unmatched changes leave mutation coverage unresolved.
+- Codex rollout command records can verify a bounded file inspection when they carry argv and a
+  resolvable path or working directory, followed by a successful result for the same call.
+  Codex public stdout display commands, including quoted shell wrappers, lack the same execution
+  evidence. The Desktop Logs label is a presentation heuristic. Logged commands are never executed
+  for scoring. A stream that mixes evidence with uncorrelated stdout representations may still
+  show Partial evidence.
+- Summary can show churn with complete mutation evidence even when inspections are ambiguous.
+  Unsupported read/edit and blind-edit metrics remain unavailable. For API compatibility, numeric
+  edit and churn fields retain counts of proven operations and must be treated as incomplete when
+  the availability reason is `unresolved_write`. Snapshot-only runs receive no operation credit.
+
+When scoring is unavailable, Readiness can show **Partial evidence** with recorded human
+interruptions, signs of confusion and the coverage gap. Approval policy is unchanged.
+Existing history receives no new coverage from this policy.
 
 **When retries are exhausted** (`maxValidationAttempts` reached), the pod moves to `review_required` instead of just failing. From there you can:
 

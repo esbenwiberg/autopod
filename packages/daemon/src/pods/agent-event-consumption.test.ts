@@ -12,7 +12,10 @@ import {
   syntheticComplete,
 } from '../test-utils/agent-execution-helpers.js';
 import { createAgentEventConsumption } from './agent-event-consumption.js';
+import { createQualityScoreRecorder } from './quality-score-recorder.js';
+import { createQualityScoreRepository } from './quality-score-repository.js';
 import { computeQualitySignals } from './quality-signals.js';
+import { createReadinessService } from './readiness-review.js';
 
 const fixtures: ReturnType<typeof createAgentExecutionFixture>[] = [];
 function fixture(disk = false) {
@@ -27,7 +30,10 @@ afterEach(() => {
 });
 
 describe('agent event consumption owner', () => {
-  it('process-health-edit-evidence retains ordered native edits alongside one observed File row', async () => {
+  it.each([
+    false,
+    true,
+  ])('process-health-edit-evidence retains native edits and one File row (failed patch: %s)', async (failedPatch) => {
     const f = fixture(true);
     f.running();
     const snapshot = (hash: string) => ({
@@ -48,29 +54,48 @@ describe('agent event consumption owner', () => {
     });
     const lines = [
       {
+        type: 'function_call',
+        call_id: 'read-1',
+        name: 'exec_command',
+        arguments: JSON.stringify({ cmd: 'sed -n 1,20p a.ts', workdir: '/workspace/src' }),
+      },
+      {
         type: 'exec_command_begin',
         call_id: 'read-1',
         command: ['/bin/bash', '-lc', 'sed -n 1,20p a.ts'],
         cwd: '/workspace/src',
       },
       { type: 'exec_command_end', call_id: 'read-1', exit_code: 0, stdout: 'old' },
-      ...['edit-1', 'edit-2', 'edit-3'].map((call_id) => ({
-        type: 'patch_apply_end',
-        call_id,
-        success: true,
-        changes: {
-          '/workspace/src/a.ts': {
-            type: 'update',
-            unified_diff: `@@ -1 +1 @@\n-old\n+${call_id}\n`,
+      ...['edit-1', 'edit-2', 'edit-3'].flatMap((call_id) => [
+        { type: 'custom_tool_call', name: 'apply_patch', call_id },
+        {
+          type: 'patch_apply_end',
+          call_id,
+          success: true,
+          changes: {
+            '/workspace/src/a.ts': {
+              type: 'update',
+              unified_diff: `@@ -1 +1 @@\n-old\n+${call_id}\n`,
+            },
           },
         },
-      })),
+      ]),
       {
         type: 'patch_apply_end',
         call_id: 'no-op',
         success: true,
         changes: { '/workspace/src/a.ts': { type: 'update', unified_diff: '' } },
       },
+      ...(failedPatch
+        ? [
+            {
+              type: 'patch_apply_end',
+              call_id: 'failed',
+              success: false,
+              changes: { '/workspace/phantom.ts': { type: 'add', content: 'never applied' } },
+            },
+          ]
+        : []),
     ];
     const stream = (async function* () {
       yield* CodexStreamParser.parse(
@@ -83,12 +108,21 @@ describe('agent event consumption owner', () => {
       yield syntheticComplete;
     })();
     expect(await f.consumer.consumeAgentEvents('prepare', stream)).toBe('completed');
+    f.reopen();
     expect(live.filter((event) => event.type === 'file_change')).toMatchObject([
       { source: 'workspace', action: 'modify', path: 'src/a.ts' },
     ]);
     const stored = f.deps.eventRepo.getForSession('prepare', { type: 'pod.agent_activity' });
     expect(stored.map((row) => row.payload)).toMatchObject(live.map((event) => ({ event })));
     expect(f.deps.eventRepo.getSince(0).every((row) => !row.processHealthEvidence)).toBe(true);
+    const visible = f.deps.eventRepo.getForSession('prepare');
+    const diagnostic = Object.assign(vi.fn(), {
+      budget: { remainingRows: visible.length, remainingBytes: 32_000 },
+    });
+    expect(
+      f.deps.eventRepo.getForSession('prepare', { includeRetained: true, diagnostic }),
+    ).toEqual(visible);
+    expect(diagnostic).not.toHaveBeenCalled();
     const evidence = f.deps.eventRepo.getForSession('prepare', {
       includeProcessHealthEvidence: true,
     });
@@ -100,15 +134,53 @@ describe('agent event consumption owner', () => {
     ).toMatchObject(
       ['edit-1', 'edit-2', 'edit-3'].map((callId) => ({ source: 'file-change', callId })),
     );
-    expect(computeQualitySignals('prepare', f.deps)).toMatchObject({
-      inspectionAvailability: 'available',
-      readCount: 1,
+    const qualityScoreRepo = createQualityScoreRepository(f.db);
+    const qualityDeps = { ...f.deps, qualityScoreRepo };
+    expect(computeQualitySignals('prepare', qualityDeps)).toMatchObject({
+      inspectionAvailability: failedPatch ? 'unavailable' : 'available',
+      inspectionUnavailableReason: failedPatch ? 'unresolved_write' : null,
+      readCount: failedPatch ? null : 1,
       editCount: 3,
-      readEditRatio: 1 / 3,
-      editsWithoutPriorRead: 0,
+      readEditRatio: failedPatch ? null : 1 / 3,
+      editsWithoutPriorRead: failedPatch ? null : 0,
       editChurnCount: 1,
       score: null,
     });
+    const readiness = createReadinessService(qualityDeps);
+    const qualityArea = () =>
+      readiness.computePodReadiness('prepare').areas.find(({ area }) => area === 'quality');
+    expect(qualityArea()?.summary).toMatch(
+      failedPatch ? /unavailable/ : /Provisional process health is 63/,
+    );
+
+    const recorder = createQualityScoreRecorder(qualityDeps);
+    recorder.start();
+    try {
+      f.deps.eventBus.emit({
+        type: 'pod.completed',
+        timestamp: syntheticComplete.timestamp,
+        podId: 'prepare',
+        finalStatus: 'complete',
+        summary: {
+          id: 'prepare',
+          profileName: 'test-profile',
+          task: 'Fixture task',
+          status: 'complete',
+          model: f.pod().model,
+          runtime: f.pod().runtime,
+          duration: 1_000,
+          filesChanged: 1,
+          createdAt: syntheticComplete.timestamp,
+        },
+      });
+      expect(qualityScoreRepo.get('prepare')).toMatchObject({
+        score: failedPatch ? null : 63,
+        inspectionUnavailableReason: failedPatch ? 'unresolved_write' : null,
+      });
+      expect(qualityArea()?.summary).toMatch(failedPatch ? /unavailable/ : /^Process health is 63/);
+    } finally {
+      recorder.stop();
+    }
   });
 
   it('rechecks a report arriving during persisted cooldown before starting another worker', async () => {

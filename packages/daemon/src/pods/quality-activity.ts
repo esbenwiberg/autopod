@@ -148,11 +148,16 @@ export function nativeInspection(
   if (!Array.isArray(command) || !command.every((argument) => typeof argument === 'string'))
     return null;
   const [program, flag, script] = command;
+  if (!program) return null;
   const shell = ['bash', '/bin/bash', 'sh', '/bin/sh'].includes(program);
   // Backslashes inside double quotes have shell-specific semantics. Reject
   // them here instead of interpreting them with the display parser.
   const tokens = shell
-    ? command.length === 3 && flag === '-lc' && !/[\\\r\n]/.test(script)
+    ? command.length === 3 &&
+      flag === '-lc' &&
+      typeof script === 'string' &&
+      !script.includes('\\') &&
+      !/[^\S \t]/u.test(script)
       ? tokenizeShell(script)
       : null
     : command;
