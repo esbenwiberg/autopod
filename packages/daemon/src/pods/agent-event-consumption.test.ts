@@ -31,11 +31,16 @@ afterEach(() => {
 
 describe('agent event consumption owner', () => {
   it.each([
-    false,
-    true,
-  ])('process-health-edit-evidence retains native edits and one File row (failed patch: %s)', async (failedPatch) => {
+    'covered rollout',
+    'failed patch',
+    'display-only read',
+    'missing observer',
+  ])('process-health-edit-evidence retains native edits with %s', async (mode) => {
     const f = fixture(true);
     f.running();
+    const supported = mode === 'covered rollout';
+    const missingObserver = mode === 'missing observer';
+    if (missingObserver) f.podRepo.update('prepare', { containerId: null });
     const snapshot = (hash: string) => ({
       exitCode: 0,
       stderr: '',
@@ -52,7 +57,8 @@ describe('agent event consumption owner', () => {
     f.deps.eventBus.subscribe((event) => {
       if (event.type === 'pod.agent_activity') live.push(event.event);
     });
-    const lines = [
+    const rollout = (payload: Record<string, unknown>) => ({ type: 'event_msg', payload });
+    const rolloutRead = [
       {
         type: 'function_call',
         call_id: 'read-1',
@@ -66,6 +72,26 @@ describe('agent event consumption owner', () => {
         cwd: '/workspace/src',
       },
       { type: 'exec_command_end', call_id: 'read-1', exit_code: 0, stdout: 'old' },
+    ].map(rollout);
+    const item = {
+      id: 'item_13',
+      type: 'command_execution',
+      command: "/bin/bash -lc 'sed -n 1,20p src/a.ts'",
+    };
+    const displayRead = [
+      { type: 'item.started', item },
+      rollout({
+        type: 'function_call',
+        call_id: 'call_opaque',
+        name: 'exec_command',
+        arguments: JSON.stringify({ cmd: 'exec "$@"', workdir: '/workspace' }),
+      }),
+      {
+        type: 'item.completed',
+        item: { ...item, exit_code: 0, status: 'completed', aggregated_output: 'old' },
+      },
+    ];
+    const edits = [
       ...['edit-1', 'edit-2', 'edit-3'].flatMap((call_id) => [
         { type: 'custom_tool_call', name: 'apply_patch', call_id },
         {
@@ -86,7 +112,7 @@ describe('agent event consumption owner', () => {
         success: true,
         changes: { '/workspace/src/a.ts': { type: 'update', unified_diff: '' } },
       },
-      ...(failedPatch
+      ...(mode === 'failed patch'
         ? [
             {
               type: 'patch_apply_end',
@@ -96,12 +122,11 @@ describe('agent event consumption owner', () => {
             },
           ]
         : []),
-    ];
+    ].map(rollout);
+    const lines = [...(mode === 'display-only read' ? displayRead : rolloutRead), ...edits];
     const stream = (async function* () {
       yield* CodexStreamParser.parse(
-        Readable.from(
-          lines.map((payload) => `${JSON.stringify({ type: 'event_msg', payload })}\n`),
-        ),
+        Readable.from(lines.map((line) => `${JSON.stringify(line)}\n`)),
         'prepare',
         pino({ level: 'silent' }),
       );
@@ -109,9 +134,11 @@ describe('agent event consumption owner', () => {
     })();
     expect(await f.consumer.consumeAgentEvents('prepare', stream)).toBe('completed');
     f.reopen();
-    expect(live.filter((event) => event.type === 'file_change')).toMatchObject([
-      { source: 'workspace', action: 'modify', path: 'src/a.ts' },
-    ]);
+    expect(live.filter((event) => event.type === 'file_change')).toMatchObject(
+      missingObserver
+        ? Array.from({ length: 3 }, () => ({ action: 'modify', path: '/workspace/src/a.ts' }))
+        : [{ source: 'workspace', action: 'modify', path: 'src/a.ts' }],
+    );
     const stored = f.deps.eventRepo.getForSession('prepare', { type: 'pod.agent_activity' });
     expect(stored.map((row) => row.payload)).toMatchObject(live.map((event) => ({ event })));
     expect(f.deps.eventRepo.getSince(0).every((row) => !row.processHealthEvidence)).toBe(true);
@@ -126,6 +153,17 @@ describe('agent event consumption owner', () => {
     const evidence = f.deps.eventRepo.getForSession('prepare', {
       includeProcessHealthEvidence: true,
     });
+    if (mode === 'display-only read') {
+      expect(
+        live.filter((event) => event.type === 'tool_use' && event.input.call_id === item.id),
+      ).toMatchObject([
+        { tool: 'Bash', input: { call_id: item.id, command: item.command } },
+        { tool: 'Bash', input: { call_id: item.id }, output: 'old (exit 0)' },
+      ]);
+      expect(
+        evidence.some((row) => row.processHealthEvidence?.kind === 'inspection_finished'),
+      ).toBe(false);
+    }
     expect(
       evidence.flatMap((row) => {
         const item = row.processHealthEvidence;
@@ -137,12 +175,12 @@ describe('agent event consumption owner', () => {
     const qualityScoreRepo = createQualityScoreRepository(f.db);
     const qualityDeps = { ...f.deps, qualityScoreRepo };
     expect(computeQualitySignals('prepare', qualityDeps)).toMatchObject({
-      inspectionAvailability: failedPatch ? 'unavailable' : 'available',
-      inspectionUnavailableReason: failedPatch ? 'unresolved_write' : null,
-      readCount: failedPatch ? null : 1,
+      inspectionAvailability: supported ? 'available' : 'unavailable',
+      inspectionUnavailableReason: supported ? null : 'unresolved_write',
+      readCount: supported ? 1 : null,
       editCount: 3,
-      readEditRatio: failedPatch ? null : 1 / 3,
-      editsWithoutPriorRead: failedPatch ? null : 0,
+      readEditRatio: supported ? 1 / 3 : null,
+      editsWithoutPriorRead: supported ? 0 : null,
       editChurnCount: 1,
       score: null,
     });
@@ -150,7 +188,7 @@ describe('agent event consumption owner', () => {
     const qualityArea = () =>
       readiness.computePodReadiness('prepare').areas.find(({ area }) => area === 'quality');
     expect(qualityArea()?.summary).toMatch(
-      failedPatch ? /unavailable/ : /Provisional process health is 63/,
+      supported ? /Provisional process health is 63/ : /unavailable/,
     );
 
     const recorder = createQualityScoreRecorder(qualityDeps);
@@ -174,10 +212,10 @@ describe('agent event consumption owner', () => {
         },
       });
       expect(qualityScoreRepo.get('prepare')).toMatchObject({
-        score: failedPatch ? null : 63,
-        inspectionUnavailableReason: failedPatch ? 'unresolved_write' : null,
+        score: supported ? 63 : null,
+        inspectionUnavailableReason: supported ? null : 'unresolved_write',
       });
-      expect(qualityArea()?.summary).toMatch(failedPatch ? /unavailable/ : /^Process health is 63/);
+      expect(qualityArea()?.summary).toMatch(supported ? /^Process health is 63/ : /unavailable/);
     } finally {
       recorder.stop();
     }

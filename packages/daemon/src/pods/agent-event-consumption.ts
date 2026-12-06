@@ -225,7 +225,8 @@ export function createAgentEventConsumption(
     let workerStartedAt: number | undefined;
     let workerNotBefore: string | undefined;
     let fileObserver: ReturnType<typeof createWorkspaceFileObserver> | undefined;
-    let observationComplete = true;
+    let observationFailed = false;
+    let terminalObservationSeen = false;
     let processHealthRunOpen = false;
     const recordedMutations = new Map<string, string>();
     try {
@@ -411,13 +412,14 @@ export function createAgentEventConsumption(
             observeQuestionActivity(event.timestamp);
             eventBus.emit({ type: 'pod.agent_activity', timestamp: event.timestamp, podId, event });
           },
-          checkpoint: () => {
+          checkpoint: (terminal) => {
             if (processHealthRunOpen) {
               deps.eventRepo.insertProcessHealthEvidence(podId, { kind: 'observation_checkpoint' });
+              if (terminal) terminalObservationSeen = true;
             }
           },
           unavailable: () => {
-            observationComplete = false;
+            observationFailed = true;
             logger.warn({ podId }, 'Workspace file observation unavailable or incomplete');
             emitActivityStatus(
               podId,
@@ -1081,7 +1083,10 @@ export function createAgentEventConsumption(
           deps.eventRepo.insertProcessHealthEvidence(podId, {
             kind: 'run_finished',
             observationComplete:
-              observationComplete && outcome === 'completed' && !executionTerminationUnverified,
+              terminalObservationSeen &&
+              !observationFailed &&
+              outcome === 'completed' &&
+              !executionTerminationUnverified,
           });
         } catch (error) {
           // An unclosed evidence run remains partial. Continue settling the worker.

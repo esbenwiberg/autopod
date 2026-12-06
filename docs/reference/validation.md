@@ -198,14 +198,16 @@ scoring. Validation results and delivery outcomes are tracked separately.
 - Workspace snapshots supply the visible File rows and report net changes. The daemon retains
   confirmed runtime operations separately, in event order, even while the observer is active.
   Snapshots check for uncovered changes within each observation interval. A matching path and
-  action can corroborate an operation already proven by the runtime. Opaque writes, incomplete
-  observation, and unmatched changes leave mutation coverage unresolved.
+  action can corroborate an operation already proven by the runtime. Complete coverage requires
+  a successful baseline and final observation. Opaque writes, observation failures, and unmatched
+  changes leave mutation coverage unresolved.
 - Codex rollout command records can verify a bounded file inspection when they carry argv and a
   resolvable path or working directory, followed by a successful result for the same call.
   Codex public stdout display commands, including quoted shell wrappers, lack the same execution
-  evidence. The Desktop Logs label is a presentation heuristic. Logged commands are never executed
-  for scoring. A stream that mixes evidence with uncorrelated stdout representations may still
-  show Partial evidence.
+  evidence. The stdout `item_…` identifier matches its display result, but provides no link to
+  the native rollout call identifier when the streams use different IDs. This leaves hosted
+  display-only runs and uncorrelated mixed streams eligible for Partial evidence. The Desktop
+  Logs label is a presentation heuristic. Scoring never executes logged commands.
 - Summary can show churn with complete mutation evidence even when inspections are ambiguous.
   Unsupported read/edit and blind-edit metrics remain unavailable. For API compatibility, numeric
   edit and churn fields retain counts of proven operations and must be treated as incomplete when
