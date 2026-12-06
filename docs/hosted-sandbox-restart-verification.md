@@ -146,6 +146,7 @@ gate_result=$(timeout 45s sudo -n -u ewi -H -- python3 -I -B - "$gate_pid" \
   /data/autopod/autopod.db /var/run/docker.sock '' '' preflight '' legacy) || exit 1
 [ "$(systemctl show autopod-daemon --property=MainPID --value)" = "$gate_pid" ] || exit 1
 printf '%s\n' "$gate_result"
+[ "$gate_result" = 'RESTART_SAFETY=0' ] || exit 1
 ```
 
 Only `RESTART_SAFETY=0` clears that observation. An unavailable observer or a
