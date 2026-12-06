@@ -17,12 +17,36 @@ function makeBridge(stubs: Partial<Record<ValidationPhaseName, PhaseStub>>) {
         command: stub.command ?? null,
         durationMs: stub.durationMs ?? 0,
         output: stub.output ?? '',
+        ...(stub.interruption ? { interruption: stub.interruption } : {}),
       };
     });
   return { runValidationPhase, readOperatorGuidance: vi.fn().mockReturnValue(null) };
 }
 
 describe('validateLocally', () => {
+  it('returns zero-exit evidence, not a pass, when the build prints only restore progress', async () => {
+    const bridge = makeBridge({
+      build: {
+        configured: true,
+        passed: true,
+        exitCode: 0,
+        command: 'dotnet build -c Release --nologo',
+        output: 'Determining projects to restore...',
+      },
+    });
+
+    const result = JSON.parse(
+      await validateLocally('pod-1', { phases: ['build'] }, bridge as never),
+    );
+    expect(result).toMatchObject({
+      allCommandsExitedZero: true,
+      evidence: 'command_exit_only',
+    });
+    expect(result).not.toHaveProperty('passed');
+    const build = result.results.find((r: { phase: string }) => r.phase === 'build');
+    expect(build).toMatchObject({ exitCode: 0, output: 'Determining projects to restore...' });
+    expect(build).not.toHaveProperty('passed');
+  });
   it('delivers operator messages between validation phases', async () => {
     const runValidationPhase = vi.fn(async (_podId: string, phase: ValidationPhaseName) => ({
       phase,
@@ -47,7 +71,7 @@ describe('validateLocally', () => {
     } as never);
 
     expect(JSON.parse(raw)).toMatchObject({
-      passed: false,
+      allCommandsExitedZero: false,
       results: [{ phase: 'setup' }],
       operatorInterruption: {
         interruptedTool: 'validate_locally',
@@ -57,7 +81,7 @@ describe('validateLocally', () => {
     expect(runValidationPhase).toHaveBeenCalledTimes(1);
     expect(runValidationPhase).not.toHaveBeenCalledWith('pod-1', 'lint');
   });
-  it('runs every configured phase by default and reports passed=true when all pass', async () => {
+  it('reports all commands exited zero when every configured phase runs normally', async () => {
     const bridge = makeBridge({
       setup: { configured: true, passed: true, exitCode: 0, command: 'npm install' },
       lint: { configured: true, passed: true, exitCode: 0, command: 'biome check .' },
@@ -68,7 +92,7 @@ describe('validateLocally', () => {
     const raw = await validateLocally('pod-1', {}, bridge as never);
     const result = JSON.parse(raw);
 
-    expect(result.passed).toBe(true);
+    expect(result.allCommandsExitedZero).toBe(true);
     expect(result.results).toHaveLength(4);
     expect(result.results.map((r: { phase: string }) => r.phase)).toEqual([
       'setup',
@@ -79,7 +103,7 @@ describe('validateLocally', () => {
     expect(bridge.runValidationPhase).toHaveBeenCalledTimes(4);
   });
 
-  it('reports passed=false and surfaces the failing phase', async () => {
+  it('surfaces the nonzero exit and output of a failed phase', async () => {
     const bridge = makeBridge({
       lint: { configured: true, passed: true, exitCode: 0, command: 'biome check .' },
       build: { configured: true, passed: true, exitCode: 0, command: 'npm run build' },
@@ -95,9 +119,9 @@ describe('validateLocally', () => {
     const raw = await validateLocally('pod-1', {}, bridge as never);
     const result = JSON.parse(raw);
 
-    expect(result.passed).toBe(false);
+    expect(result.allCommandsExitedZero).toBe(false);
     const failing = result.results.find((r: { phase: string }) => r.phase === 'tests');
-    expect(failing.passed).toBe(false);
+    expect(failing.exitCode).toBe(1);
     expect(failing.output).toContain('AssertionError');
   });
 
@@ -117,13 +141,32 @@ describe('validateLocally', () => {
     const raw = await validateLocally('pod-1', {}, bridge as never);
     const result = JSON.parse(raw);
 
-    expect(result.passed).toBe(false);
+    expect(result.allCommandsExitedZero).toBe(false);
     const tests = result.results.find((r: { phase: string }) => r.phase === 'tests');
     expect(tests.skipped).toBe(true);
     expect(tests.skippedReason).toContain('Build failed');
     // Tests phase should not have actually been executed
     const calledPhases = bridge.runValidationPhase.mock.calls.map((c) => c[1]);
     expect(calledPhases).not.toContain('tests');
+  });
+
+  it('exposes an interrupted build and does not start tests', async () => {
+    const bridge = makeBridge({
+      build: { configured: true, interruption: 'cancelled', output: 'Partial output' },
+      tests: { configured: true, passed: true, exitCode: 0 },
+    });
+    const result = JSON.parse(
+      await validateLocally('pod-1', { phases: ['build', 'tests'] }, bridge as never),
+    );
+    expect(result.allCommandsExitedZero).toBe(false);
+    expect(result.results[1]).toMatchObject({
+      phase: 'build',
+      exitCode: null,
+      interruption: 'cancelled',
+      output: 'Partial output',
+    });
+    expect(result.results[2]).toMatchObject({ phase: 'tests', skipped: true });
+    expect(bridge.runValidationPhase).not.toHaveBeenCalledWith('pod-1', 'tests');
   });
 
   it('prepends setup to an explicit downstream phase request', async () => {
@@ -135,7 +178,7 @@ describe('validateLocally', () => {
     const raw = await validateLocally('pod-1', { phases: ['lint'] }, bridge as never);
     const result = JSON.parse(raw);
 
-    expect(result.passed).toBe(true);
+    expect(result.allCommandsExitedZero).toBe(true);
     expect(result.results.map((r: { phase: string }) => r.phase)).toEqual(['setup', 'lint']);
     expect(bridge.runValidationPhase.mock.calls.map((c) => c[1])).toEqual(['setup', 'lint']);
   });
@@ -173,7 +216,7 @@ describe('validateLocally', () => {
     const raw = await validateLocally('pod-1', { phases: ['lint', 'build'] }, bridge as never);
     const result = JSON.parse(raw);
 
-    expect(result.passed).toBe(false);
+    expect(result.allCommandsExitedZero).toBe(false);
     expect(result.results.map((r: { phase: string }) => r.phase)).toEqual([
       'setup',
       'lint',
@@ -185,7 +228,7 @@ describe('validateLocally', () => {
     expect(bridge.runValidationPhase.mock.calls.map((c) => c[1])).toEqual(['setup']);
   });
 
-  it('treats unconfigured phases as neutral (passed stays true if everything else passes)', async () => {
+  it('does not count unconfigured phases as failed commands', async () => {
     const bridge = makeBridge({
       lint: { configured: false },
       build: { configured: true, passed: true, exitCode: 0, command: 'npm run build' },
@@ -195,10 +238,10 @@ describe('validateLocally', () => {
     const raw = await validateLocally('pod-1', {}, bridge as never);
     const result = JSON.parse(raw);
 
-    expect(result.passed).toBe(true);
+    expect(result.allCommandsExitedZero).toBe(true);
   });
 
-  it('returns passed=false when nothing is configured to run', async () => {
+  it('does not report zero exits when nothing ran', async () => {
     const bridge = makeBridge({
       lint: { configured: false },
       build: { configured: false },
@@ -208,9 +251,7 @@ describe('validateLocally', () => {
     const raw = await validateLocally('pod-1', {}, bridge as never);
     const result = JSON.parse(raw);
 
-    // No commands were configured — passed=false signals "I didn't actually verify
-    // anything" rather than a misleading green light.
-    expect(result.passed).toBe(false);
+    expect(result.allCommandsExitedZero).toBe(false);
   });
 
   it('honours an explicit phases list and runs only those', async () => {

@@ -338,6 +338,50 @@ describe('PodBridge.runValidationPhase', () => {
     );
   });
 
+  it('does not claim the build passed when dotnet exits zero without evidence of completion', async () => {
+    const { bridge, podId, eventEmit } = buildBridge({
+      profileOverrides: { buildCommand: 'dotnet build -c Release --nologo' },
+      execImpl: async () => ({
+        stdout: 'Determining projects to restore...',
+        stderr: '',
+        exitCode: 0,
+      }),
+    });
+
+    await expect(bridge.runValidationPhase(podId, 'build')).resolves.toMatchObject({
+      exitCode: 0,
+      output: 'Determining projects to restore...',
+    });
+    const activity = validationActivityMessages(eventEmit);
+    expect(activity.at(-1)).toMatch(
+      /Self-validation build command exited 0 .*outputs not verified/,
+    );
+    expect(activity.join('\n')).not.toContain('build passed');
+  });
+
+  it.each([
+    ['cancelled', 'interrupted'],
+    ['timeout', 'timed out'],
+  ] as const)('reports known %s even when the interrupted command exited zero', async (cause, status) => {
+    const error = Object.assign(
+      new ExecInterruptedError({ cause, cleanup: 'unverified', observedExitCode: 0 }),
+      { partialOutput: 'Determining projects to restore...' },
+    );
+    const { bridge, podId, eventEmit } = buildBridge({
+      execImpl: async () => {
+        throw error;
+      },
+    });
+
+    await expect(bridge.runValidationPhase(podId, 'build')).resolves.toMatchObject({
+      passed: false,
+      exitCode: null,
+      interruption: cause,
+      output: expect.stringContaining(error.partialOutput),
+    });
+    expect(validationActivityMessages(eventEmit).at(-1)).toContain(`build ${status}`);
+  });
+
   it('emits replayable start, in-progress, and completion activity for a long phase', async () => {
     vi.useFakeTimers();
     try {
@@ -372,7 +416,7 @@ describe('PodBridge.runValidationPhase', () => {
       await expect(phaseResult).resolves.toMatchObject({ passed: true });
 
       expect(validationActivityMessages(eventEmit)).toContain(
-        'Self-validation build passed (180s elapsed)',
+        'Self-validation build command exited 0 (180s elapsed; outputs not verified)',
       );
       expect(touchHeartbeat).toHaveBeenCalledTimes(3);
 

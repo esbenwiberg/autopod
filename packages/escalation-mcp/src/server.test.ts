@@ -284,6 +284,7 @@ describe('createEscalationMcpServer memory reporting schema', () => {
     expect(validation.description).toContain('rerun on each call when configured');
     expect(validation.description).toContain('tests are skipped automatically if build fails');
     expect(validation.description).toContain('structured results per phase');
+    expect(validation.description).toContain('command exits only, not verified artifacts');
     expect(validation.description).toContain('configured enabled gates');
     expect(validation.description).not.toContain('Call before `report_task_summary`');
     const phases = validation.schema.phases?.description;
@@ -320,7 +321,8 @@ describe('createEscalationMcpServer memory reporting schema', () => {
 
     expect(bridge.runValidationPhase).toHaveBeenCalledWith('sess-1', 'setup');
     expect(bridge.runValidationPhase).toHaveBeenCalledWith('sess-1', 'lint');
-    expect(result.content[0]?.text).toContain('"passed": true');
+    expect(result.content[0]?.text).toContain('"allCommandsExitedZero": true');
+    expect(result.content[0]?.text).not.toContain('"passed"');
   });
 });
 

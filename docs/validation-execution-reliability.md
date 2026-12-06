@@ -21,8 +21,17 @@ references and resolved credentials remain in the scoped exec environment, never
 in the readable staged command. Daemon-owned overrides retain precedence. See
 [toolchain environment](final-validation-toolchain-env.md).
 
-A missing exit, timeout, or transport failure remains a failed/unverified check with
-partial output. Cleanup confirmation is not a test exit or permission to repeat a
+Self-validation reports **command exit evidence only**. The MCP response uses
+`allCommandsExitedZero` and per-phase `exitCode` instead of `passed`; a zero exit
+does not independently verify that a build produced its artifacts or that tests
+ran. A command can even exit zero after a direct signal the adapter did not see.
+Check the required artifacts, test reports, or task facts before claiming
+success. Final validation is unchanged.
+
+A missing exit, timeout, or transport failure remains a failed/unverified check
+with partial output. Known timeouts and cancellations also return an
+`interruption` reason, not a normal exit, even if an exit was observed during
+cleanup. Cleanup confirmation is not a test exit or permission to repeat a
 command. No retry budget, timeout setting, retained evidence, or recovery fence changes.
 See [timeout evidence](validation-timeout-recovery.md) and
 [execution recovery](validation-execution-recovery.md) before handling unknown outcomes.

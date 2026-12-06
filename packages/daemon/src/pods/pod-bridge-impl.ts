@@ -1658,7 +1658,7 @@ export function createSessionBridge(deps: SessionBridgeDependencies): PodBridge 
         emitValidationActivity(
           podId,
           result.exitCode === 0
-            ? `Self-validation ${phase} passed (${formatElapsedSeconds(durationMs)} elapsed)`
+            ? `Self-validation ${phase} command exited 0 (${formatElapsedSeconds(durationMs)} elapsed; outputs not verified)`
             : `Self-validation ${phase} failed (${formatElapsedSeconds(durationMs)} elapsed, exit ${result.exitCode})`,
         );
         return {
@@ -1674,16 +1674,28 @@ export function createSessionBridge(deps: SessionBridgeDependencies): PodBridge 
         const durationMs = Date.now() - startedAt;
         const message = err instanceof Error ? err.message : String(err);
         const partial = (err as { partialOutput?: string })?.partialOutput ?? '';
+        const interruption = isSelfValidationTimeout(err, message)
+          ? 'timeout'
+          : err instanceof ExecInterruptedError && err.execution?.cause === 'cancelled'
+            ? 'cancelled'
+            : undefined;
+        const activity =
+          interruption === 'timeout'
+            ? 'timed out'
+            : interruption === 'cancelled'
+              ? 'interrupted'
+              : 'errored';
         podManager.touchHeartbeat(podId);
         emitValidationActivity(
           podId,
-          `Self-validation ${phase} ${isSelfValidationTimeout(err, message) ? 'timed out' : 'errored'} (${formatElapsedSeconds(durationMs)} elapsed)`,
+          `Self-validation ${phase} ${activity} (${formatElapsedSeconds(durationMs)} elapsed)`,
         );
         return {
           phase,
           configured: true,
           passed: false,
           exitCode: null,
+          ...(interruption ? { interruption } : {}),
           command: phaseConfig.command,
           durationMs,
           output: truncateOutput(
