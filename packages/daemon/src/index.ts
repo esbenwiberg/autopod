@@ -1765,7 +1765,8 @@ const hostedRestartObserver =
             (id) => {
               // Version 1 supplies physical evidence to the DB-bound gate.
               // Version 2 keeps its independent validation-settlement guard.
-              podRepo.assertFailureCloseoutSettled(id);
+              podRepo.operatorDisposals?.assertProviderAccountingFenced(id);
+              podRepo.assertFailureCloseoutSettled(id, undefined, 'execution-observation');
               return podManager.isHostedRestartIdle(id);
             },
           ),

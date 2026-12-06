@@ -156,6 +156,18 @@ export function createOperatorDisposalRepository(db: Database.Database) {
   return {
     receipt,
     event,
+    assertProviderAccountingFenced(id: string) {
+      const attempt = db
+        .prepare(`SELECT a.ordinal,
+        julianday(a.started_at) <= julianday(i.accepted_at) AS preceded_fence
+        FROM provider_attempts a JOIN operator_disposal_intents i ON i.pod_id=a.pod_id
+        WHERE a.pod_id=? AND a.ended_at IS NULL ORDER BY i.rowid LIMIT 1`)
+        .get(id) as { ordinal: number; preceded_fence: number | null } | undefined;
+      if (attempt && attempt.preceded_fence !== 1)
+        conflict(
+          `Provider attempt ${attempt.ordinal} postdates the disposal fence or lacks a valid start time.`,
+        );
+    },
     azureSelection(id: string, key: string): AzureSelection | null {
       const e = db
         .prepare(`SELECT evidence FROM operator_disposal_events
@@ -291,6 +303,49 @@ export function createOperatorDisposalRepository(db: Database.Database) {
           .get(id)
       )
         conflict('Docker validation admission has incomplete execution history.');
+    },
+    assertSettledDockerRecovery(id: string, generation: number, engineId: string, ids: string[]) {
+      const recovery = db
+        .prepare(`SELECT s.*, r.id AS settled_run FROM stalled_worker_recoveries s
+        LEFT JOIN task_agent_runs r ON r.id=json_extract(s.binding,'$.run.id')
+          AND r.pod_id=s.pod_id AND r.ended_at IS NOT NULL
+          AND r.generation=json_extract(s.binding,'$.run.generation')
+          AND r.binding=json_extract(s.binding,'$.run.binding')
+          AND json_extract(r.binding,'$.resource.executionTarget')='local'
+          AND json_extract(r.binding,'$.resource.containerId')=s.container_id
+        WHERE s.pod_id=? OR s.task_id=(SELECT task_id FROM task_executions WHERE pod_id=?)
+        LIMIT 33`)
+        .all(id, id) as {
+        pod_id: string;
+        task_id: string;
+        container_id: string;
+        binding: string;
+        receipt: string;
+        settled_run: string | null;
+      }[];
+      const member = db.prepare('SELECT task_id FROM task_executions WHERE pod_id=?').get(id) as
+        | { task_id: string }
+        | undefined;
+      if (
+        recovery.length > 32 ||
+        recovery.some((row) => {
+          const { run, resourceKey } = JSON.parse(row.binding);
+          const receipt = JSON.parse(row.receipt);
+          return (
+            row.pod_id !== id ||
+            row.task_id !== member?.task_id ||
+            receipt.state !== 'settled' ||
+            !receipt.settledAt ||
+            !row.settled_run ||
+            run.podId !== id ||
+            run.generation < 1 ||
+            run.generation > generation ||
+            !ids.includes(row.container_id) ||
+            resourceKey !== JSON.stringify(['docker', engineId, row.container_id])
+          );
+        })
+      )
+        conflict('Stalled worker recovery lacks settled custody of an exact Docker execution.');
     },
     dockerTargetClaims(id: string, generation: number) {
       const evidence = db
