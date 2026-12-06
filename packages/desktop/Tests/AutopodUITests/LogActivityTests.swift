@@ -4,6 +4,35 @@ import Testing
 @testable import AutopodUI
 
 struct LogActivityTests {
+    @Test(arguments: [false, true]) func categoryIndicatorsMatchFilters(raw: Bool) throws {
+        let events = try [
+            logTool(1, "Bash", #"{"command":"rg example Sources"}"#),
+            logTool(2, "Bash", #"{"command":"swift test"}"#),
+            logTool(3, "Bash", #"{"call_id":"git","command":"git status"}"#),
+            logTool(4, "Bash", #"{"command":"echo hello"}"#),
+            logTool(5, "Bash", #"{"call_id":"git"}"#, output: "fatal: unable to read repository (exit 128)"),
+            logTool(6, "Edit", #"{}"#),
+            logTool(7, "mcp__search__look_up", #"{}"#),
+        ]
+        let rows = LogActivityRow.project(events, raw: raw, showReasoning: false)
+        let categories: [LogToolCategory] = [.readSearch, .checks, .git, .shell]
+        let filters = categories.map(LogEventFilter.category)
+        #expect(Set(filters.map(\.icon)).count == categories.count)
+        #expect(Set(filters.map(\.color)).count == categories.count)
+        for (row, filter) in zip(rows.prefix(categories.count), filters) {
+            #expect(row.displayIcon == filter.icon)
+            #expect(row.displayColor == filter.color)
+        }
+        let git = try #require(rows.first { $0.id == (raw ? 5 : 3) })
+        #expect(git.displayIcon == LogEventFilter.category(.git).icon)
+        #expect(git.displayColor == LogEventFilter.category(.git).color)
+        #expect(git.failure == "Exit 128")
+        for row in rows.suffix(2) {
+            #expect(row.displayIcon == row.event.displayIcon)
+            #expect(row.displayColor == row.event.displayColor)
+        }
+    }
+
     @Test func wrapperAndBashAreTwoIndependentPairs() throws {
         let events = try [
             logTool(1, "exec", #"{"call_id":"call_wrapper","input":"text(await tools.exec_command({})); text(await tools.exec_command({}));"}"#),
