@@ -476,7 +476,9 @@ export class IsolatedReviewer {
       let result: Awaited<ReturnType<ReviewerExecutor>> | undefined;
       let failedUsage: CodexReviewTokenUsage | undefined;
       let failureKind: string | undefined;
-      let operationDiagnostic: ValidationOperationDiagnostic | undefined;
+      let operationDiagnostic:
+        | Extract<ValidationOperationDiagnostic, { reviewerRunId: string }>
+        | undefined;
       let allocationAttempted = false;
       const observesCreate =
         config.execution.target === 'sandbox' && manager.supportsSandboxCreateBoundary;
