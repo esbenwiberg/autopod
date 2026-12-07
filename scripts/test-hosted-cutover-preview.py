@@ -148,6 +148,53 @@ class PreviewTest(unittest.TestCase):
         self.assertTrue(all(call[0][0] == "http://127.0.0.1:3100/health?detail=full"
                             for call in fetch.call_args_list))
 
+    def test_cutover_does_not_infer_exact_absence_from_http_200_null(self):
+        fetch = self.gate["preview_get"]
+        response = Mock(status=200)
+        response.read.return_value = b"null"
+        with patch("urllib.request.build_opener") as build:
+            build.return_value.open.return_value.__enter__.return_value = response
+            with self.assertRaisesRegex(self.gate["Refusal"], "invalid exact Azure resource response"):
+                fetch("https://example.invalid/sandboxes/exact", {}, time.monotonic() + 1, 200,
+                      exact_absence=True)
+
+    def test_same_category_custody_change_invalidates_reviewed_digest(self):
+        pod = self.db.execute("SELECT id FROM pods WHERE execution_target='sandbox'").fetchone()[0]
+        self.db.execute("""INSERT INTO github_operations
+            (pod_id,operation_key,request_digest,operation,repository_id,snapshot_digest,
+             snapshot_rule_id,ceiling_rule_id,state,created_at,updated_at)
+            VALUES (?,'fixture-key','fixture-request','fixture-op','fixture-repo','fixture-snapshot',
+                    'fixture-rule','fixture-ceiling','sending','2026-01-01','2026-01-01')""", (pod,))
+        before = self.capture()
+        self.assertEqual(before["state"], "snapshot")
+        subject = next(p for p in before["selection"]["ledger"]["subjects"] if p["id"] == pod)
+        self.assertIn("unsettled GitHub operation", subject["holds"])
+        self.db.execute("UPDATE github_operations SET state='uncertain' WHERE pod_id=?", (pod,))
+        self.assertEqual(self.capture(before["digest"])["blockers"], ["reviewed snapshot changed"])
+
+    def test_disposal_receipt_change_invalidates_reviewed_digest(self):
+        pod = self.db.execute("SELECT id FROM pods WHERE execution_target='sandbox'").fetchone()[0]
+        key = self.db.execute("SELECT request_key FROM operator_disposal_intents WHERE pod_id=?",
+                              (pod,)).fetchone()[0]
+        before = self.capture()
+        self.db.execute("""INSERT INTO operator_disposal_events
+            (pod_id,request_key,kind,evidence,recorded_at)
+            VALUES (?,?,'diagnostic','{"message":"fixture"}','2026-01-02')""", (pod, key))
+        self.assertEqual(self.capture(before["digest"])["blockers"], ["reviewed snapshot changed"])
+
+    def test_disposal_claim_needs_independent_scoped_identity(self):
+        pod = self.db.execute("SELECT id FROM pods WHERE execution_target='sandbox'").fetchone()[0]
+        key = self.db.execute("SELECT request_key FROM operator_disposal_intents WHERE pod_id=?",
+                              (pod,)).fetchone()[0]
+        evidence = json.dumps({"scope": SCOPE, "sandboxIds": ["20000000-0000-0000-0000-000000000001"]})
+        self.db.execute("""INSERT INTO operator_disposal_events
+            (pod_id,request_key,kind,evidence,recorded_at)
+            VALUES (?,?,'sandbox-execution-closed',?,'2026-01-02')""", (pod, key, evidence))
+        report = self.capture()
+        self.assertIn(pod + ": unbound Azure execution identity", report["blockers"])
+        self.assertIsNone(report["digest"])
+        self.assertNotIn("20000000-0000-0000-0000-000000000001", self.provider.gets)
+
     def test_exact_provider_code_not_generic_404(self):
         fetch = self.gate["preview_get"]
         with patch("urllib.request.build_opener") as build:

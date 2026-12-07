@@ -196,7 +196,8 @@ A missing or truncated line is not a snapshot.
 `--expect-digest <digest>` to compare a fresh observation against that exact
 selection. `matches_snapshot` only means the digest matched. The digest includes
 the target, pod roster (including non-blocking rows), blocker generations and
-fences, scoped ledger evidence, and backend observations. The command exits
+fences, exact observed custody records (even changes within one hold category),
+and backend observations. The underlying private ledger rows are not output. The command exits
 nonzero on `blocked`, including any digest mismatch. A blocked report can retain
 partial diagnosis but emits no comparison digest. A previous report is always
 just a past observation; it is not permission to stage, restart, or clear a hold.

@@ -1380,6 +1380,15 @@ def preview_digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def preview_rows_digest(rows):
+    # Bind custody changes, not just the presence of a category. Do not output
+    # raw rows: some of the ledgers carry private task or provider evidence.
+    return preview_digest(sorted(preview_digest([
+        {"blobDigest": hashlib.sha256(value).hexdigest()} if isinstance(value, bytes) else value
+        for value in row
+    ]) for row in rows))
+
+
 def preview_fence(db, pod):
     row = db.execute("""SELECT request_key,generation,subject,request,actor,accepted_at
         FROM operator_disposal_intents WHERE pod_id=? ORDER BY rowid DESC LIMIT 1""",
@@ -1408,7 +1417,7 @@ def preview_ledger(db, scope):
                 type(p["lifecycle_generation"]) is int for p in pods), "invalid pod inventory")
     subjects = [p for p in pods if p["status"] in BLOCKING or p["status"] == "queued"]
     require(len(subjects) <= 64, "too many cutover subjects")
-    issues, selection, targets, fence_bindings = [], [], {}, {}
+    issues, selection, targets, fence_bindings, custody_bindings = [], [], {}, {}, {}
 
     def claim(sid, owner):
         require(isinstance(sid, str) and SANDBOX_ID.fullmatch(sid), "invalid scoped Azure ID")
@@ -1422,9 +1431,12 @@ def preview_ledger(db, scope):
         else:
             fence_bindings[pid] = fence.pop("binding")
         params = {"pod": pid}
-        holds = [reason for reason, clause in UNSUPPORTED.items()
-                 if db.execute("SELECT 1 FROM " + HISTORICAL_ONLY.get(reason, clause) + " LIMIT 1",
-                               params).fetchone()]
+        observed_holds = {}
+        for reason, clause in UNSUPPORTED.items():
+            rows = bounded_rows(db, "SELECT * FROM " + HISTORICAL_ONLY.get(reason, clause), params)
+            if rows:
+                observed_holds[reason] = preview_rows_digest(rows)
+        holds = list(observed_holds)
         if any(pod[k] for k in ("linked_pod_id", "fix_pod_id", "depends_on_pod_id")) or decode(
                 pod["depends_on_pod_ids"] or "[]"):
             holds.append("linked execution or dependency")
@@ -1440,6 +1452,14 @@ def preview_ledger(db, scope):
         dispatches = bounded_rows(db, """SELECT d.id,d.binding,r.result FROM validation_dispatches d
             LEFT JOIN validation_dispatch_results r ON r.dispatch_id=d.id WHERE d.pod_id=:pod
             ORDER BY d.id""", params)
+        disposal = bounded_rows(db, """SELECT request_key,kind,evidence,recorded_at
+            FROM operator_disposal_events WHERE pod_id=:pod ORDER BY sequence""", params)
+        custody_bindings[pid] = {
+            "holds": observed_holds,
+            "disposal": preview_rows_digest(disposal),
+            "workers": preview_rows_digest(workers),
+            "validations": preview_rows_digest(dispatches),
+        }
         validations = [d["id"] for d in dispatches if d["result"] is None or
                        termination_unverified(object_of(d["result"]))]
         if validations:
@@ -1461,6 +1481,21 @@ def preview_ledger(db, scope):
                 claim(sid, pid)
                 scoped.add(sid)
             primary = {pod["container_id"]} if pod["container_id"] else set()
+            for row in disposal:
+                if row["kind"] in ("azure-selection-v1", "azure-sandbox-deletion-verified",
+                                   "sandbox-execution-closed", "azure-subject-absent"):
+                    evidence = object_of(row["evidence"])
+                    if row["kind"] == "azure-subject-absent":
+                        selected = evidence.get("target") or {}
+                        evidence = {"scope": selected.get("namespace"), "sandboxIds": [selected.get("id")]}
+                    ids = evidence.get("sandboxIds")
+                    if (evidence.get("scope") != scope or not isinstance(ids, list)
+                            or not 1 <= len(ids) <= 32 or not all(
+                                isinstance(sid, str) and SANDBOX_ID.fullmatch(sid) for sid in ids)
+                            or len(set(ids)) != len(ids)):
+                        issues.append(pid + ": disposal Azure namespace or identity unverified")
+                    else:
+                        primary.update(ids)
             for row in dispatches:
                 binding = object_of(row["binding"])
                 if binding.get("executionTarget") != "sandbox" or binding.get("resourceScope") != scope:
@@ -1489,6 +1524,7 @@ def preview_ledger(db, scope):
     # Bind non-blocking rows too, so new pods cannot disappear into an unchanged blocker count.
     return {"fleetDigest": preview_digest([list(p) for p in pods]), "subjects": selection,
             "fenceEvidenceDigest": preview_digest(fence_bindings),
+            "custodyEvidenceDigest": preview_digest(custody_bindings),
             "drain": preview_digest(dict(drain)) if drain else None}, targets, issues
 
 
@@ -1561,7 +1597,9 @@ def preview_get(url, headers, deadline, limit, exact_absence=False):
     try:
         with opener.open(request, timeout=min(remaining, 5)) as response:
             require(response.status == 200, "unexpected cutover GET status")
-            return bounded(response)
+            value = bounded(response)
+            require(not exact_absence or isinstance(value, dict), "invalid exact Azure resource response")
+            return value
     except urllib.error.HTTPError as error:
         with error:
             if exact_absence and error.code == 404:
