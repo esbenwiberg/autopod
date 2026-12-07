@@ -605,7 +605,8 @@ def serve(database, socket_path, state_path, mode):
             server.serve_forever()
 
 
-if sys.argv[1] == "seed":
-    seed(*sys.argv[2:])
-elif sys.argv[1] == "serve":
-    serve(*sys.argv[2:])
+if __name__ == "__main__":
+    if sys.argv[1] == "seed":
+        seed(*sys.argv[2:])
+    elif sys.argv[1] == "serve":
+        serve(*sys.argv[2:])

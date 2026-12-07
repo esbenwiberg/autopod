@@ -555,6 +555,18 @@ whether to retry or proceed to `validated`. Advisory results are merged into
 validation history and Readiness Review; blocking retries are driven by the
 required validation phases.
 
+### Isolated local reviewer restart evidence
+
+A local reviewer reserves one container. At create time its full Docker ID and
+run labels are inspected between matching engine IDs. Migration 300 stores
+that exact resource key once on the run; it never backfills an old container
+ID. The ordinary hosted restart gate can qualify an uncertain, clean reviewer
+only on the current fenced generation and configuration, after the same engine
+omits the container and returns its exact not-found response. This is execution
+evidence only: reviewer usage, outcome, and retry eligibility do not change,
+and the parent worker still needs its own proof. Logs or a later 404 cannot
+supply a missing creation-time binding.
+
 ### Screenshot artifacts
 
 Validation screenshots are **never committed to the pod's branch**. They go to a

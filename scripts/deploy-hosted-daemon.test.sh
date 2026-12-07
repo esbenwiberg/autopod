@@ -4,6 +4,7 @@ set -euo pipefail
 
 script="$(cd "$(dirname "$0")" && pwd)/deploy-hosted-daemon.sh"
 python3 "$(dirname "$script")/test-inspection-env.py"
+python3 -B "$(dirname "$script")/test-hosted-reviewer-closure.py"
 tmp="$(mktemp -d)"
 fixture_pid=""
 trap 'if [ -n "$fixture_pid" ]; then kill "$fixture_pid"; wait "$fixture_pid" || true; fi; rm -rf "$tmp"' EXIT

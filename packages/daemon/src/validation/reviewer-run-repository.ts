@@ -302,6 +302,16 @@ export class ReviewerRunRepository {
       );
   }
 
+  bindDocker(id: string, containerId: string, engineId: string): void {
+    const changed = this.db
+      .prepare(`UPDATE isolated_reviewer_runs SET docker_resource_key=?
+        WHERE id=? AND container_id=? AND execution_target='local' AND state='preparing'
+        AND allocation_attempted=1 AND bridge_create_state='returned' AND docker_resource_key IS NULL`)
+      .run(JSON.stringify(['docker', engineId, containerId]), id, containerId).changes;
+    if (changed !== 1)
+      configurationError('Reviewer binding no longer owns this run', 'REVIEWER_RUN_CHANGED', 409);
+  }
+
   running(id: string): void {
     if (
       this.db

@@ -381,7 +381,34 @@ def check_profile(db, pod, target="local"):
                 "legacy profile snapshot has unsupported topology")
 
 
-def disposal_fence(db, pod, target, ordinary=False):
+def assert_local_reviewers_closed(db, pod, engine, docker, inventory):
+    # Only the ordinary, already-fenced local path calls this. Keep the existing
+    # completed/failed predicate; for every other row, check execution, not spend.
+    candidates = bounded_rows(db, """SELECT *, julianday(created_at) <= julianday(updated_at)
+        AND julianday(updated_at) <= julianday((SELECT accepted_at FROM operator_disposal_intents
+            WHERE pod_id=:pod ORDER BY rowid LIMIT 1)) AS before_fence
+        FROM """ + UNSUPPORTED["open or external reviewer"], {"pod": pod["id"]})
+    for run in candidates:
+        require(run["execution_target"] == "local" and run["state"] == "uncertain"
+                and run["cleanup"] == "clean", "open or external reviewer")
+        cid = run["container_id"]
+        require(isinstance(run["id"], str) and POD_ID.fullmatch(run["id"])
+                and "docker_resource_key" in run.keys() and run["docker_resource_key"]
+                and isinstance(cid, str) and DOCKER_ID.fullmatch(cid)
+                and decode(run["docker_resource_key"]) == ["docker", engine, cid],
+                "uncertain reviewer lacks exact creation binding on the observed Docker engine")
+        require(run["allocation_attempted"] == 1 and run["bridge_create_state"] == "returned"
+                and run["lifecycle_generation"] == pod["lifecycle_generation"] and run["before_fence"] == 1
+                and run["configuration_digest"] and run["configuration_digest"] == pod["launch_config_digest"],
+                "reviewer does not bind the current fenced pod generation and configuration")
+        require(cid != pod["container_id"] and not db.execute("""SELECT 1 FROM isolated_reviewer_runs
+                WHERE id<>? AND container_id=? LIMIT 1""", (run["id"], cid)).fetchone(),
+                "conflicting reviewer container claim")
+        require(cid not in inventory, "uncertain reviewer container is still present")
+        docker.check_absent(cid)
+
+
+def disposal_fence(db, pod, target, ordinary=False, reviewer_observation=None):
     pid, generation, cid = (pod[key] for key in ("id", "lifecycle_generation", "container_id"))
     if target == "sandbox" and not ordinary:
         require(db.execute("""SELECT 1 FROM operator_disposal_intents WHERE pod_id=:pod
@@ -453,6 +480,9 @@ def disposal_fence(db, pod, target, ordinary=False):
         require(pod[key] is None or decode(pod[key]) == empty, "unsupported topology in " + key)
     check_profile(db, pod, target)
     for reason, query in UNSUPPORTED.items():
+        if ordinary and target == "local" and reason == "open or external reviewer" and reviewer_observation:
+            assert_local_reviewers_closed(db, pod, *reviewer_observation)
+            continue
         if ordinary and reason == "open provider attempt":
             continue  # Checked against the complete backend-specific closure below.
         if ordinary and target == "local" and reason == "stalled worker recovery":
@@ -465,9 +495,10 @@ def disposal_fence(db, pod, target, ordinary=False):
     return task, keys
 
 
-def execution_claims(db, pod, engine, ordinary=False):
+def execution_claims(db, pod, engine, ordinary=False, reviewer_observer=None):
     pid, generation, cid = (pod[key] for key in ("id", "lifecycle_generation", "container_id"))
-    task, keys = disposal_fence(db, pod, "local", ordinary)
+    task, keys = disposal_fence(db, pod, "local", ordinary,
+                                (engine, *reviewer_observer) if reviewer_observer else None)
 
     ids = {cid}
     engine_bound = set()
@@ -1312,7 +1343,8 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_h
                 blockers.extend(candidates)
             for pod in (() if force_idle else candidates):
                 try:
-                    ids, fenced_accounting = execution_claims(db, pod, identity[0][2], ordinary)
+                    ids, fenced_accounting = execution_claims(db, pod, identity[0][2], ordinary,
+                                                             (docker, inventory))
                     require(not ids & claimed, "conflicting container claims across restart subjects")
                     claimed.update(ids)
                     require(ordinary or pod["container_id"] in inventory,

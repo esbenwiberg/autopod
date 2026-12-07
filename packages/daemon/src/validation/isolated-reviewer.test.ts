@@ -635,6 +635,41 @@ describe('isolated reviewer execution', () => {
     });
   });
 
+  it('retains the write-once local allocation proof without settling unknown spend', async () => {
+    const f = await fixture();
+    const cid = 'a'.repeat(64);
+    vi.mocked(f.manager.spawn).mockImplementation(async (cfg) => {
+      expect(cfg.resourceIdentity).toBe(cfg.podId);
+      cfg.onCreated?.(cid);
+      cfg.onReviewerDockerBinding?.('engine', cid);
+      return cid;
+    });
+    providerFailure(f);
+    await expect(f.execute({ prompt: 'Review', timeout: 5000 })).rejects.toThrow(
+      'Service unavailable',
+    );
+    const [run] = f.runs.list('pod');
+    expect(run).toMatchObject({
+      state: 'uncertain',
+      cleanup: 'clean',
+      inputTokens: null,
+      outputTokens: null,
+      usageBasis: null,
+      requiresReconciliation: true,
+    });
+    expect(
+      f.db.prepare('SELECT docker_resource_key FROM isolated_reviewer_runs').pluck().get(),
+    ).toBe(JSON.stringify(['docker', 'engine', cid]));
+    if (!run) throw new Error('Missing reviewer run');
+    expect(() => f.runs.bindDocker(run.id, cid, 'other')).toThrow(/no longer owns/);
+    for (const sql of [
+      'UPDATE isolated_reviewer_runs SET container_id=NULL',
+      'DELETE FROM isolated_reviewer_runs',
+      'INSERT OR REPLACE INTO isolated_reviewer_runs SELECT * FROM isolated_reviewer_runs',
+    ])
+      expect(() => f.db.prepare(sql).run()).toThrow(/immutable/);
+  });
+
   it('does not fail over when cleanup is unconfirmed', async () => {
     const f = await fixture(true);
     providerFailure(f, { input_tokens: 0, output_tokens: 0 });
@@ -1074,6 +1109,11 @@ describe('isolated reviewer execution', () => {
       f.options.logger,
     );
     f.manager.observeExactSandbox = azure.observeExactSandbox.bind(azure);
+    // Ensure the later synthetic reservation really sorts after this run.
+    if (outcome === 'new-blocker')
+      f.db
+        .prepare('UPDATE isolated_reviewer_runs SET created_at=? WHERE id=?')
+        .run('2000-01-01T00:00:00.000Z', run.id);
     const before = f.runs.get('pod', run.id);
     const finalReviewer = f.service.executor(f.pod(), f.config, f.config.ai.main);
     const confirm = finalReviewer.confirmPriorReviewerCleanup;
