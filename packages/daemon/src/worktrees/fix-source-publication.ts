@@ -94,8 +94,10 @@ export async function publishFixSource(
   });
   if (!publicationId || !receipt)
     return mergeReconciliation('Fix publication requires a durable source receipt.');
-  ledger.confirm(parent, publicationId, receipt);
   guard.assertCurrent();
+  // If the original owner was superseded in flight, the parent can observe
+  // the admitted handoff through its independent provider reconciliation.
+  ledger.confirm(parent, publicationId, receipt);
   // Plan, do not merge. The parent's poller remains the sole delivery owner.
   journal.plan(parent, parent, publicationId, {
     ...entry.request.config,

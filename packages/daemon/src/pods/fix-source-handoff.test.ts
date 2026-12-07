@@ -188,6 +188,35 @@ describe('fix publication ownership and merge completion', () => {
     expect(f.podRepo.sourcePublications?.fixForMerge(f.pod())).toBeNull();
   });
 
+  it('leaves confirmation to the parent if the fix is superseded during the push', async () => {
+    const { f, fix, original } = await fixture();
+    vi.mocked(f.worktreeManager.pushBranch).mockImplementationOnce(async (...args) => {
+      const receipt = await mockFixBranchPublication(...args);
+      // Inject a change of owner after admission, independent of the usual
+      // lifecycle controls that would reject replacement during publication.
+      f.db
+        .prepare(`UPDATE pods SET lifecycle_generation = lifecycle_generation + 1,
+          status = 'running', container_id = ? WHERE id = ?`)
+        .run('successor', fix.id);
+      return receipt;
+    });
+
+    await f.delivery().completeFixPodAfterPush(fix);
+
+    expect(f.podRepo.sourcePublications?.fixForMerge(f.pod())).toMatchObject({
+      confirmed: false,
+      priorMergeIntentId: original.entry.id,
+    });
+    expect(f.podRepo.mergeJournal?.find(f.pod())?.id).toBe(original.entry.id);
+    expect(f.fix()).toMatchObject({
+      status: 'running',
+      containerId: 'successor',
+      failureReason: null,
+    });
+    expect(f.admissionCaptured.cleanupContainer).not.toHaveBeenCalled();
+    expect(f.provider.mergePr).not.toHaveBeenCalled();
+  });
+
   it('retries a rejected push under the same admitted handoff and predecessor', async () => {
     const { f, fix, original } = await fixture();
     vi.mocked(f.worktreeManager.pushBranch).mockImplementationOnce(async (...args) => {
