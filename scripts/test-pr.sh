@@ -31,6 +31,7 @@ SKIP_DB_TESTS=0 npx pnpm --filter @autopod/daemon exec vitest run "${tests[@]}" 
 node scripts/check-pr-test-report.mjs "$report" "${tests[@]}"
 
 node --test scripts/*.test.mjs packages/desktop/Tests/VillageHost/*.test.mjs
+python3 -B scripts/test-hosted-cutover-preview.py
 bash scripts/deploy-hosted-daemon.test.sh
 bash scripts/cleanup-hosted-daemon.test.sh
 npx pnpm village:check

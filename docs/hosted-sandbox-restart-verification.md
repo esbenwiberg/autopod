@@ -156,6 +156,50 @@ afterward. When the ordinary gate can clear, the approved rollout can enable
 the startup observer and must still pass the ordinary deploy checks under the
 exact drain and again just before the switch.
 
+## Read-only cutover preview
+
+`cutover-preview` on the same Python helper prepares an operator review snapshot
+for a possible first observer-enabled restart. It is not a deploy-script option:
+**no result permits a restart**. It cannot arm a drain, change the service or
+release link, or make provider mutations. Even a matching snapshot leaves
+incumbent in-memory idleness unverified and is not an approval receipt.
+
+An authorized operator can stream the reviewed helper via VM Run Command as the
+service user. Supply the actual systemd MainPID, full live and proposed published
+SHAs, the known scope (`[data endpoint, subscription UUID, resource group,
+sandbox group]`), and the VM's enrolled system-assigned principal object ID.
+Do not guess a scope or enroll a new identity for this preview. With the helper
+source on standard input, the host command is:
+
+```sh
+pid=$(systemctl show autopod-daemon --property=MainPID --value) || exit 1
+sudo -n -u ewi -H -- python3 -I -B - cutover-preview \
+  --main-pid "$pid" --live "$live_sha" --target "$target_sha" \
+  --azure-scope "$scope_json" --vm-principal "$vm_principal_oid"
+```
+
+The preview checks the live process/release, DB identity and queue, exact disposal
+fences, and all-state Docker inventory. It records scoped Azure target reads
+between two matching group lists. Azure reads use the VM identity directly,
+without passing a token in the command, output, or stored receipt. It refuses
+live or unattributed resources, mismatched bounds or ownership, and a generic
+404. It shows known durable holds, including reviewer allocations without an ID,
+without settling them. A missing scope/read or changed process/DB/provider
+observation is a refusal, not an empty inventory.
+
+Retain the complete JSON privately. With VM Run Command, add
+`--encode-for-run-command` and decode the `CUTOVER_PREVIEW_ZLIB_BASE64=` line
+(base64, then zlib). The helper refuses if a complete encoded report would
+exceed its transport limit; a missing or truncated line is not a snapshot.
+`snapshot` means the observations can be reviewed. Rerun with
+`--expect-digest <digest>` to compare a fresh observation against that exact
+selection. `matches_snapshot` only means the digest matched. The digest includes
+the target, pod roster (including non-blocking rows), blocker generations and
+fences, scoped ledger evidence, and backend observations. The command exits
+nonzero on `blocked`, including any digest mismatch. A blocked report can retain
+partial diagnosis but emits no comparison digest. A previous report is always
+just a past observation; it is not permission to stage, restart, or clear a hold.
+
 ## Forced restart without historical local disposal qualification
 
 Unscoped `--force` counts exact local Docker disposal subjects as restart
