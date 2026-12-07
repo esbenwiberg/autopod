@@ -191,25 +191,27 @@ describe('Extended Route Tests', () => {
     };
 
     const validationEngine = {
-      validate: vi.fn().mockResolvedValue({
-        podId: 'test',
-        attempt: 1,
-        timestamp: new Date().toISOString(),
-        smoke: {
-          status: 'pass',
-          build: { status: 'pass', output: 'ok', duration: 1000 },
-          health: {
+      validate: vi.fn(
+        async (config: { podId: string; attempt: number }): Promise<ValidationResult> => ({
+          podId: config.podId,
+          attempt: config.attempt,
+          timestamp: new Date().toISOString(),
+          smoke: {
             status: 'pass',
-            url: 'http://localhost:3000/',
-            responseCode: 200,
-            duration: 100,
+            build: { status: 'pass', output: 'ok', duration: 1000 },
+            health: {
+              status: 'pass',
+              url: 'http://localhost:3000/',
+              responseCode: 200,
+              duration: 100,
+            },
+            pages: [],
           },
-          pages: [],
-        },
-        taskReview: null,
-        overall: 'pass',
-        duration: 2000,
-      }),
+          taskReview: null,
+          overall: 'pass',
+          duration: 2000,
+        }),
+      ),
     };
 
     // biome-ignore lint/style/useConst: assigned after podQueue to break circular dependency

@@ -24,6 +24,7 @@ import {
   createPassingValidationResult,
 } from '../test-utils/mock-helpers.js';
 import {
+  dockerFixtureResourceKey,
   materializeCheckpointFixture,
   recordPreValidationInfrastructure,
   retainedCheckpointFixture,
@@ -129,7 +130,7 @@ async function fixture(
   launch.prepareEnvironment = vi.fn(async () => image);
   f.cm.supportsStreamingExec = true;
   f.cm.getResourceKey = vi.fn(async (id) =>
-    id === candidateId ? `docker://fixture/${id}` : f.resourceKey,
+    id === candidateId ? dockerFixtureResourceKey(id) : f.resourceKey,
   );
   f.cm.getExecutionMetadata = vi.fn(async () => ({
     imageDigest: image,
@@ -389,14 +390,8 @@ describe('conditional retained coding continuation', () => {
   });
   it('feeds actual inspection/qualified/failed/final projections to clients without rewriting immutable IDs (validated)', async () => {
     const f = await fixture();
-    // Real producer hashing/serialization must preserve slash, controls, Unicode
-    // composition and astral characters in the actual resource identity.
-    const resourceKey = f.cm.getResourceKey!.bind(f.cm);
-    f.cm.getResourceKey = vi.fn(async (id) =>
-      id === candidateId
-        ? 'docker://fixture/' + id + '/é/e\u0301/😀/"\\\n\t\u0000'
-        : resourceKey(id),
-    );
+    // Exercise producer hashing with a canonical Docker key. The client fixture
+    // separately covers decoding historical keys with Unicode and controls.
     const inspection = f.manager.inspectRepairContinuation(f.podId);
     expect(inspection).toMatchObject({ available: true, sourceHead: null });
     expect(repairInspection(inspection, f.podId)).toEqual(inspection);

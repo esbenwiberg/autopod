@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PrManager } from '../interfaces/pr-manager.js';
 import { CodexRuntime } from '../runtimes/codex-runtime.js';
 import {
+  dockerFixtureResourceKey,
   materializeCheckpointFixture,
   retainedCheckpointFixture,
 } from '../test-utils/retained-checkpoint-helpers.js';
@@ -185,12 +186,12 @@ async function fixture(
         executionTarget: 'local',
       }),
     ),
-  ).toBe('failed');
+  ).toBe(verified && terminal !== 'summary-only' ? 'completed' : 'failed');
   dispose();
 
   // Docker transport and import are fixtures. Identity and both retained
   // source trees come from actual, different Git checkouts.
-  f.cm.getResourceKey.mockResolvedValue(JSON.stringify(['docker', 'fixture-engine', containerId]));
+  f.cm.getResourceKey.mockImplementation(async (id) => dockerFixtureResourceKey(id));
   vi.mocked(f.cm.getStatus).mockImplementation(async (id) =>
     id === containerId ? 'stopped' : 'running',
   );
@@ -265,11 +266,41 @@ async function fixture(
 
 describe('native Codex final proof hold and exact-source recovery', () => {
   it.each([
-    ['stdout-completion', 'missing_rollout', 80],
-    ['complete-then-conflict', 'aggregate_mismatch', 80],
-    ['summary-only', 'missing_terminal', 80],
-  ] as const)('recovers checks only after %s (%s)', async (terminal, reason, input) => {
+    'stdout-completion',
+    'complete-then-conflict',
+  ] as const)('accepts a settled terminal frame with only its own usage evidence: %s', async (terminal) => {
     const f = await fixture(terminal);
+    const tasks = f.ctx.podRepo.taskExecutions!;
+    expect(tasks.latestRun?.(f.podId, 1)).toMatchObject({
+      outcome: 'completed',
+      endedAt: expect.any(String),
+    });
+    expect(tasks.hasUnverifiedTermination(f.podId)).toBe(false);
+    expect(tasks.codexFinalProofHold?.(f.podId, 1)).toBeNull();
+    expect(f.pod()).toMatchObject({
+      inputTokens: 80,
+      tokenTelemetryAccuracy: terminal === 'stdout-completion' ? 'partial' : 'complete',
+      prUrl: null,
+    });
+    const completion = f.activity
+      .map((value) => JSON.parse(value))
+      .filter((event) => event.type === 'complete');
+    expect(completion).toHaveLength(1);
+    if (terminal === 'stdout-completion') {
+      expect(completion[0]).toMatchObject({ usageIncomplete: true });
+    } else {
+      expect(completion[0]).toMatchObject({ totalInputTokens: 80, totalOutputTokens: 7 });
+      expect(completion[0].usageIncomplete).not.toBe(true);
+    }
+    expect(f.activity.join('\n')).not.toContain('PRIVATE_TRANSCRIPT_SENTINEL');
+    expect(f.ctx.validationEngine.validate).not.toHaveBeenCalled();
+    expect(f.createPr).not.toHaveBeenCalled();
+  });
+
+  it('recovers independently checked source after a summary without a terminal frame', async () => {
+    const reason = 'missing_terminal';
+    const input = 80;
+    const f = await fixture('summary-only');
     const tasks = f.ctx.podRepo.taskExecutions;
     if (!tasks) throw new Error('Fixture task ledger missing');
     expect(f.pod()).toMatchObject({
@@ -286,9 +317,7 @@ describe('native Codex final proof hold and exact-source recovery', () => {
     ]);
     expect(f.activity.join('\n')).toContain(`"codexFinalProofRefusal":"${reason}"`);
     expect(f.activity.join('\n')).not.toContain('PRIVATE_TRANSCRIPT_SENTINEL');
-    expect(f.activity.some((value) => JSON.parse(value).type === 'complete')).toBe(
-      terminal === 'complete-then-conflict',
-    );
+    expect(f.activity.some((value) => JSON.parse(value).type === 'complete')).toBe(false);
     expect(tasks.latestRun?.(f.podId, 1)).toMatchObject({
       outcome: 'failed',
       endedAt: expect.any(String),
@@ -362,7 +391,7 @@ describe('native Codex final proof hold and exact-source recovery', () => {
     expect(() => assertSourceDeliveryAllowed(f.ctx.db, f.podId)).not.toThrow();
     expect(f.createPr).not.toHaveBeenCalled();
 
-    if (terminal === 'stdout-completion') {
+    {
       await expect(f.manager.approveSession(f.podId)).rejects.toThrow(
         'fresh authenticated human approval',
       );
@@ -415,32 +444,44 @@ describe('native Codex final proof hold and exact-source recovery', () => {
     expect(f.recovery.inspect(f.podId).checks).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          id: 'continuation_policy',
-          reason: expect.stringContaining('Worker settlement is unverified'),
+          id: 'worker_settlement',
+          state: 'blocked',
+          code: 'TASK_EXECUTION_UNSETTLED',
         }),
       ]),
     );
     vi.mocked(f.cm.getStatus).mockResolvedValue('unknown');
-    await expect(f.seal()).rejects.toThrow('unknown or unavailable');
-    await expect(f.recovery.continueRetained(f.podId, f.input, f.actor)).rejects.toThrow(
-      'Worker settlement is unverified',
+    await expect(f.seal()).rejects.toThrow(
+      terminal === 'summary-only'
+        ? 'unknown or unavailable'
+        : 'No recorded infrastructure/restart blocker',
     );
+    await expect(f.recovery.continueRetained(f.podId, f.input, f.actor)).rejects.toMatchObject({
+      code:
+        terminal === 'summary-only' ? 'CODEX_FINAL_PROOF_REFUSED' : 'CHECKPOINT_RECOVERY_BLOCKED',
+    });
     expect(f.cm.extractDirectoryFromContainer).not.toHaveBeenCalled();
     expect(f.ctx.validationEngine.validate).not.toHaveBeenCalled();
     expect(f.cm.kill).not.toHaveBeenCalled();
     expect(f.pod()).toMatchObject({
       status: 'failed',
       inputTokens: 80,
-      tokenTelemetryAccuracy: 'partial',
+      tokenTelemetryAccuracy: terminal === 'summary-only' ? 'partial' : 'complete',
       prUrl: null,
     });
     // Independently observing this exact Docker resource stopped is different
     // from inferring stop/settlement from a successful worker message.
     vi.mocked(f.cm.getStatus).mockResolvedValue('stopped');
-    expect(await f.seal()).toMatchObject({ state: 'settled' });
-    expect(f.recovery.inspect(f.podId)).toMatchObject({
-      sealedSource: { head: f.head, tree: f.tree },
-    });
+    if (terminal === 'summary-only') {
+      expect(await f.seal()).toMatchObject({ state: 'settled' });
+      expect(f.recovery.inspect(f.podId)).toMatchObject({
+        sealedSource: { head: f.head, tree: f.tree },
+      });
+    } else {
+      // A late conflict does not mint the distinct missing-terminal recovery receipt.
+      await expect(f.seal()).rejects.toThrow('No recorded infrastructure/restart blocker');
+      expect(f.cm.extractDirectoryFromContainer).not.toHaveBeenCalled();
+    }
   });
 
   it('keeps the finite hard cap in force on the replacement generation', async () => {
