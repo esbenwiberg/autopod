@@ -10,6 +10,7 @@ import pino from 'pino';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AzureSandboxApiClient } from '../containers/azure-sandbox-api-client.js';
 import { ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
+import { RoutingContainerManager } from '../containers/routing-container-manager.js';
 import { SandboxContainerManager } from '../containers/sandbox-container-manager.js';
 import {
   FACTS_ARTIFACT_OUTPUT_BYTES,
@@ -331,12 +332,32 @@ describe('Azure Facts observed proof', () => {
       | 'child not started'
       | 'absent'
       | 'unavailable',
-    enabled = true,
-    loseCommand = false,
-    rejectPath = false,
+    {
+      enrollment = 'exact',
+      loseCommand = false,
+      rejectPath = false,
+      target = 'sandbox',
+      staleAfterStage,
+    }: {
+      enrollment?: 'exact' | 'off' | 'other';
+      loseCommand?: boolean;
+      rejectPath?: boolean;
+      target?: 'sandbox' | 'local';
+      staleAfterStage?: 'source' | 'worker';
+    } = {},
   ) {
-    const f = fixture(true);
+    const f = fixture(target === 'sandbox');
     const calls: string[] = [];
+    let sourceCurrent = true;
+    if (staleAfterStage === 'source') {
+      f.config.artifactSource = {
+        sha256: 'a'.repeat(64),
+        verify: async () => {},
+        assertCurrent() {
+          if (!sourceCurrent) throw new ValidationSupersededError();
+        },
+      };
+    }
     const review = vi.spyOn(claudeCli, 'runClaudeCli').mockResolvedValue({
       stdout: JSON.stringify({ status: 'pass', reasoning: 'Fixture review', issues: [] }),
     });
@@ -382,7 +403,11 @@ describe('Azure Facts observed proof', () => {
         credential: { getToken: async () => ({ token: 'fixture' }) },
         retry: { maxAttempts: 3, maxDelayMs: 0 },
         fetch: async (url, init) => {
-          expect(new URL(url).pathname).toMatch(/\/executeShellCommand$/);
+          expect(
+            new URL(url).pathname.endsWith(
+              `/sandboxes/${f.config.containerId}/executeShellCommand`,
+            ),
+          ).toBe(true);
           expect(init?.method).toBe('POST');
           const { command, user } = JSON.parse(String(init?.body)) as {
             command: string;
@@ -411,6 +436,8 @@ describe('Azure Facts observed proof', () => {
                 FACTS_ARTIFACT_TIMEOUT_MS,
               );
               expect(command).toContain('os.setgroups([]);os.setgid(1000);os.setuid(1000)');
+              if (staleAfterStage === 'source') sourceCurrent = false;
+              if (staleAfterStage === 'worker') f.replace();
               return mode === 'staging forbidden' ? new Response(null, { status: 403 }) : reply();
             }
             expect(command).toContain(`/run/autopod-goal-exec-${execId}/`);
@@ -456,22 +483,32 @@ describe('Azure Facts observed proof', () => {
       },
       logger,
     );
-    const manager = new SandboxContainerManager(client, logger);
-    f.dependencies.containerManagerFactory.get = () => manager;
+    const sandbox = new SandboxContainerManager(client, logger);
+    f.dependencies.containerManagerFactory.get = () => (target === 'sandbox' ? sandbox : f.cm);
+    const router = new RoutingContainerManager({
+      local: f.cm,
+      sandbox,
+      resolveTarget: (id) => f.repo.list().find((pod) => pod.containerId === id)?.executionTarget,
+    });
+    const enrolledId =
+      enrollment === 'exact' ? f.config.containerId : '22222222-2222-4222-8222-222222222222';
     const engine = createLocalValidationEngine(
-      manager,
+      router,
       undefined,
       undefined,
       undefined,
       undefined,
-      enabled ? { azureFactsObservedProof: (id) => id === f.config.containerId } : undefined,
+      enrollment === 'off' ? undefined : { azureFactsObservedProof: (id) => id === enrolledId },
     );
     f.engine.mockImplementation((...args) => engine.validate(...args));
-    return { ...f, calls, review };
+    return { ...f, calls, review, azureExec: vi.spyOn(client, 'exec') };
   }
 
-  it('keeps the production default on the incumbent evidence path', async () => {
-    const f = setup('match', false);
+  it.each([
+    'off',
+    'other',
+  ] as const)('keeps the incumbent evidence path with %s enrollment', async (enrollment) => {
+    const f = setup('match', { enrollment });
     try {
       expect((await f.run()).factValidation?.results[0]?.artifact?.hash).toBe(hash);
       expect(f.calls).toEqual([
@@ -485,7 +522,59 @@ describe('Azure Facts observed proof', () => {
     }
   });
 
-  it('continues in order with the matching private outcome after losing the launch ack', async () => {
+  it('does not send an exactly enrolled Docker ID to Azure', async () => {
+    const f = setup('match', { target: 'local' });
+    try {
+      expect((await f.run()).factValidation?.results[0]?.passed).toBe(true);
+      expect(f.azureExec).not.toHaveBeenCalled();
+      expect(vi.mocked(f.cm.execInContainer).mock.calls.map(([, argv]) => argv.join(' '))).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining('test -e'),
+          expect.stringContaining(factCommand),
+        ]),
+      );
+    } finally {
+      f.close();
+    }
+  });
+
+  it('does not fall back when the enrolled worker loses its route before probe selection', async () => {
+    const f = setup('match');
+    try {
+      f.phase.mockImplementation((phase) => {
+        if (phase === 'facts') f.replace();
+      });
+      await expect(f.run()).rejects.toBeInstanceOf(ValidationSupersededError);
+      expect(f.calls).toEqual([]);
+      expect(f.cm.execInContainer).not.toHaveBeenCalled();
+      expect(f.review).not.toHaveBeenCalled();
+    } finally {
+      f.close();
+    }
+  });
+
+  it.each([
+    'source',
+    'worker',
+  ] as const)('stops after staging when %s ownership changes before detach', async (staleAfterStage) => {
+    const f = setup('match', { staleAfterStage });
+    try {
+      if (staleAfterStage === 'worker') {
+        await expect(f.run()).rejects.toBeInstanceOf(ValidationSupersededError);
+      } else {
+        const output = await f.run();
+        expect(output.overall).toBe('fail');
+        expect(output.factValidation?.results ?? []).toEqual([]);
+      }
+      expect(f.calls).toEqual(['stage']);
+      expect(f.review).not.toHaveBeenCalled();
+      expect(f.cm.execInContainer).not.toHaveBeenCalled();
+    } finally {
+      f.close();
+    }
+  });
+
+  it('continues through the router with the matching private outcome after the empty detach 403', async () => {
     const f = setup('match');
     try {
       const output = await f.run();
@@ -555,9 +644,12 @@ describe('Azure Facts observed proof', () => {
       expect(f.reopen().repo.validationExecutions?.unsettled('worker')?.id).toBe(
         output.executionDispatchId,
       );
-      expect(f.calls.filter((call) => call === 'launch')).toHaveLength(1);
-      expect(f.calls).not.toContain('fact command');
-      expect(f.calls).not.toContain('attachments');
+      expect(f.calls.slice(0, 3)).toEqual(['stage', 'launch', 'receipt']);
+      expect(f.calls.filter((call) => call === 'stage' || call === 'launch')).toEqual([
+        'stage',
+        'launch',
+      ]);
+      expect(f.calls.slice(3).every((call) => call === 'receipt' || call === 'stop')).toBe(true);
     } finally {
       f.close();
     }
@@ -568,7 +660,7 @@ describe('Azure Facts observed proof', () => {
     'unavailable',
     'rejected',
   ] as const)('evaluates deletion with the %s artifact probe outcome', async (mode) => {
-    const f = setup(mode === 'rejected' ? 'match' : mode, true, false, mode === 'rejected');
+    const f = setup(mode === 'rejected' ? 'match' : mode, { rejectPath: mode === 'rejected' });
     try {
       const output = await f.run();
       expect(output.infrastructureFailure).toBeUndefined();
@@ -586,7 +678,7 @@ describe('Azure Facts observed proof', () => {
   });
 
   it('keeps the existing exact-owner fence when the actual fact command loses exit evidence', async () => {
-    const f = setup('match', true, true);
+    const f = setup('match', { loseCommand: true });
     try {
       const output = await f.run();
       expect(output.infrastructureFailure).toMatchObject({

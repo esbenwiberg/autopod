@@ -3,6 +3,16 @@ import type { ArtifactOutput, NativeGoalProcessIdentity } from '@autopod/shared'
 import type { AllocationScope } from '../pods/retained-allocation-inventory.js';
 import type { RecoveryFileContent, RecoveryFileListing } from './recovery-files.js';
 
+export type SandboxFactsArtifactProof =
+  | { kind: 'present'; hash: string }
+  | { kind: 'missing' }
+  | { kind: 'unavailable' };
+
+export type SandboxFactsArtifactObserver = (
+  path: string,
+  assertCurrent: () => void,
+) => Promise<SandboxFactsArtifactProof>;
+
 /** Fence retained-resource wakeup across asynchronous provider/auth observations. */
 export interface ContainerStartOptions {
   assertCurrent?: () => void;
@@ -354,6 +364,8 @@ export interface ContainerManager {
     command: string[],
     options?: ExecOptions,
   ): Promise<ExecResult>;
+  /** Resolve the supervised Facts artifact probe for this exact Sandbox, not a buffered fallback. */
+  getSandboxFactsArtifactObserver?(containerId: string): SandboxFactsArtifactObserver | undefined;
   /** Long commands supervised once and observed through bounded requests, when supported. */
   execObserved?(containerId: string, command: string[], options: ExecOptions): Promise<ExecResult>;
   /** One fenced mutation with observed exit; no redirect, replay, or cleanup on uncertainty. */

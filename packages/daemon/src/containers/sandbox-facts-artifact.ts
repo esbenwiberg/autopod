@@ -1,9 +1,4 @@
-import type { ExecResult } from '../interfaces/container-manager.js';
-
-export type SandboxFactsArtifactProof =
-  | { kind: 'present'; hash: string }
-  | { kind: 'missing' }
-  | { kind: 'unavailable' };
+import type { ExecResult, SandboxFactsArtifactProof } from '../interfaces/container-manager.js';
 
 export const FACTS_ARTIFACT_TIMEOUT_MS = 10_000;
 export const FACTS_ARTIFACT_OUTPUT_BYTES = 512;

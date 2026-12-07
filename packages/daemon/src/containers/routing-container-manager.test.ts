@@ -5,6 +5,7 @@ import type {
   ContainerSpawnConfig,
   ExecOptions,
   ExecResult,
+  SandboxFactsArtifactObserver,
   StreamingExecResult,
 } from '../interfaces/container-manager.js';
 import { RoutingContainerManager } from './routing-container-manager.js';
@@ -78,6 +79,32 @@ describe('RoutingContainerManager', () => {
       guard,
     );
     expect(local.extractDirectoryFromContainer).not.toHaveBeenCalled();
+  });
+
+  it('does not release an in-flight Facts proof after the exact Sandbox route is lost', async () => {
+    const local = fakeContainerManager('local');
+    const sandbox = fakeContainerManager('sandbox');
+    let routed = true;
+    const observe = vi.fn<SandboxFactsArtifactObserver>(async (_path, assertCurrent) => {
+      assertCurrent();
+      await Promise.resolve();
+      routed = false;
+      return { kind: 'missing' };
+    });
+    sandbox.getSandboxFactsArtifactObserver = vi.fn(() => observe);
+    const router = new RoutingContainerManager({
+      local,
+      sandbox,
+      resolveTarget: (id) => (routed && id === 'sandbox-1' ? 'sandbox' : 'local'),
+    });
+    expect(router.getSandboxFactsArtifactObserver('another-id')).toBeUndefined();
+    const probe = router.getSandboxFactsArtifactObserver('sandbox-1');
+    if (!probe) throw new Error('Missing fixture observer');
+    await expect(probe('proof.bin', vi.fn())).rejects.toThrow('route is no longer current');
+    expect(sandbox.getSandboxFactsArtifactObserver).toHaveBeenCalledExactlyOnceWith('sandbox-1');
+    expect(observe).toHaveBeenCalledOnce();
+    expect(local.execInContainer).not.toHaveBeenCalled();
+    expect(sandbox.execInContainer).not.toHaveBeenCalled();
   });
 
   it('uses metadata from the resolved backend and leaves unsupported metadata unknown', async () => {

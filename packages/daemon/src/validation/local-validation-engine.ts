@@ -34,9 +34,11 @@ import {
   ExecNotDispatchedError,
   isObservedExitCode,
 } from '../containers/exec-exit-evidence.js';
-import { SandboxContainerManager } from '../containers/sandbox-container-manager.js';
-import type { SandboxFactsArtifactProof } from '../containers/sandbox-facts-artifact.js';
-import type { ContainerManager } from '../interfaces/container-manager.js';
+import type {
+  ContainerManager,
+  SandboxFactsArtifactObserver,
+  SandboxFactsArtifactProof,
+} from '../interfaces/container-manager.js';
 import { REVIEW_ADMISSION_BLOCKED, REVIEW_RETRY_BLOCKED } from '../interfaces/reviewer-executor.js';
 import type {
   ValidationEngine,
@@ -866,19 +868,27 @@ export function createLocalValidationEngine(
           if (tier1Pass) {
             try {
               const assertOwner = config.assertReviewerCurrent;
+              let probe: SandboxFactsArtifactObserver | null | undefined;
               const observeArtifact =
                 config.executionTarget === 'sandbox' &&
-                containerManager instanceof SandboxContainerManager &&
                 assertOwner &&
                 internalCapabilities?.azureFactsObservedProof?.(config.containerId)
                   ? async (artifactPath: string) => {
                       const assertCurrent = () => {
+                        boundary?.assertVerified();
                         checkAbort();
                         assertOwner();
                       };
-                      const proof = await containerManager
-                        .observeFactsArtifact(config.containerId, artifactPath, assertCurrent)
-                        .catch((error: unknown) => {
+                      // Resolve once, only for eligible artifacts. A stale owner must
+                      // not be mistaken for an unsupported route and fall back.
+                      assertCurrent();
+                      if (probe === undefined)
+                        probe =
+                          containerManager.getSandboxFactsArtifactObserver?.(config.containerId) ??
+                          null;
+                      if (probe === null) return undefined;
+                      const proof = await probe(artifactPath, assertCurrent).catch(
+                        (error: unknown) => {
                           const failure = classifyValidationInfrastructureFailure(
                             'facts',
                             error,
@@ -891,7 +901,8 @@ export function createLocalValidationEngine(
                               factOperation: 'artifact-hash',
                             });
                           throw error;
-                        });
+                        },
+                      );
                       assertCurrent();
                       return proof;
                     }
@@ -2369,7 +2380,7 @@ async function runFactValidation(
   config: ValidationEngineConfig,
   log?: Logger,
   hostBrowserRunner?: HostBrowserRunner,
-  observeArtifact?: (artifactPath: string) => Promise<SandboxFactsArtifactProof>,
+  observeArtifact?: (artifactPath: string) => Promise<SandboxFactsArtifactProof | undefined>,
 ): Promise<FactValidationResult> {
   const facts = config.contract?.requiredFacts ?? [];
   const factDeviationMap = new Map(
