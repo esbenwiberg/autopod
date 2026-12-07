@@ -103,7 +103,7 @@ describe('validated fix delivery leaves parent merge ownership intact', () => {
     const f = await fixture();
     const fix = f.insertFix();
     const verify = vi.fn();
-    await f.delivery().completeFixPodAfterPush(fix, verify);
+    await f.delivery().completeFixPodAfterPush(fix, { assertManualSource: verify });
     expect(verify).toHaveBeenCalledOnce();
     expect(verify).toHaveBeenCalledWith(expect.objectContaining({ commitSha: 'c'.repeat(40) }));
     expect(f.worktreeManager.rebaseOntoBase).not.toHaveBeenCalled();
@@ -162,7 +162,7 @@ describe('validated fix delivery leaves parent merge ownership intact', () => {
     expect(f.worktreeManager.pushBranch).not.toHaveBeenCalled();
     expect(f.fix().status).toBe('complete');
   });
-  it('completes a conflicting fix without force-push or review replies', async () => {
+  it('retains a conflicting checked fix without force-push or review replies', async () => {
     const f = await fixture();
     const fix = f.insertFix();
     const replies = vi.fn(async () => {});
@@ -177,7 +177,8 @@ describe('validated fix delivery leaves parent merge ownership intact', () => {
     }).completeFixPodAfterPush(fix);
     expect(f.worktreeManager.pushBranch).not.toHaveBeenCalled();
     expect(replies).not.toHaveBeenCalled();
-    expect(f.fix().status).toBe('complete');
+    expect(f.fix().status).toBe('validated');
+    expect(f.fix().failureReason).toContain('conflict');
   });
   it('parks failed delivery without cleanup or merging the parent PR', async () => {
     const f = await fixture();

@@ -16,6 +16,7 @@ import {
 } from './continuation-preflight.js';
 import { resolvePrBaseBranch } from './delivery-policy.js';
 import { assertNoInfrastructureBlocker, persistCompletionReply } from './escalation-coordinator.js';
+import { canonicalFixParent } from './fix-policy.js';
 import { assertCodingNotHeld, holdTargetChanged, validateHold } from './implementation-hold.js';
 import type {
   BudgetApprovalOptions,
@@ -366,6 +367,11 @@ export function createOperatorMessages(
           pendingEscalation: null,
         })();
         const assertDelivery = captureValidationDispatchGuard(podRepo, validatingPod);
+        if (canonicalFixParent(podRepo, validatingPod)) {
+          const validated = transition(assertDelivery(), 'validated', { mergeBlockReason: null });
+          await completeFixPodAfterPush(validated, { retry: true });
+          return;
+        }
         const carryForwardPrUrl = validatingPod.prUrl;
         emitActivityStatus(
           podId,

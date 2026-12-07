@@ -1110,7 +1110,7 @@ function mockOpenPublishedPr(
 }
 
 /** Synthetic published source/admission for poll ownership fault tests. */
-function seedPollDelivery(ctx: TestContext, id: string, planned = false) {
+function seedPollDelivery(ctx: TestContext, id: string, planned = false, head = 'a'.repeat(40)) {
   const original = ctx.podRepo.getOrThrow(id);
   ctx.podRepo.update(id, {
     status: 'merge_pending',
@@ -1124,11 +1124,11 @@ function seedPollDelivery(ctx: TestContext, id: string, planned = false) {
   const proof = {
     repository: 'https://github.com/org/repo',
     branch: pod.branch,
-    commitSha: 'a'.repeat(40),
+    commitSha: head,
     treeSha: 'b'.repeat(40),
     worktreeClean: true as const,
     remoteRef: `refs/heads/${pod.branch}`,
-    observedRemoteCommitSha: 'a'.repeat(40),
+    observedRemoteCommitSha: head,
     observedAt: new Date().toISOString(),
   };
   const publicationId = publications.admit(pod, proof);
@@ -21870,7 +21870,11 @@ describe('PodManager', () => {
 
   describe('spawnFixSession / requestFixSession — queue-driven fix pods', () => {
     /** Create a root pod and drive it to `merge_pending` with a PR. */
-    function mergePendingRoot(ctx: TestContext, manager: ReturnType<typeof createPodManager>) {
+    function mergePendingRoot(
+      ctx: TestContext,
+      manager: ReturnType<typeof createPodManager>,
+      predecessor?: string,
+    ) {
       const pod = manager.createSession(
         { profileName: 'test-profile', task: 'Original work' },
         'user-1',
@@ -21890,7 +21894,7 @@ describe('PodManager', () => {
         prUrl: 'https://github.com/org/repo/pull/42',
         worktreePath: '/tmp/worktree/abc',
       });
-      const evidence = seedPollDelivery(ctx, pod.id, true);
+      const evidence = seedPollDelivery(ctx, pod.id, true, predecessor);
       vi.mocked(ctx.prManager.getPrStatus).mockResolvedValue({
         ...evidence,
         merged: false,
@@ -21898,6 +21902,249 @@ describe('PodManager', () => {
       });
       return manager.getSession(pod.id);
     }
+
+    async function setupCanonicalFix(status: 'running' | 'failed') {
+      const ctx = createTestContext({ overall: 'pass' });
+      const manager = createPodManager(ctx.deps);
+      const predecessor = 'c'.repeat(40);
+      const root = mergePendingRoot(ctx, manager, predecessor);
+      await manager.spawnFixSession(root.id, 'repair the PR');
+      const fixId = manager.getSession(root.id).fixPodId;
+      if (!fixId) throw new Error('Missing canonical fix');
+      ctx.fixFeedbackRepo.drain(root.id);
+      ctx.podRepo.update(fixId, {
+        status,
+        containerId: 'ctr-fix',
+        worktreePath: '/tmp/worktree/fix',
+        prUrl: root.prUrl,
+        branch: root.branch,
+        baseBranch: 'main',
+      });
+      return { ctx, manager, root, fixId, predecessor };
+    }
+
+    async function canonicalFix(mode: 'validate' | 'revalidate' = 'validate') {
+      const fixture = await setupCanonicalFix(mode === 'validate' ? 'running' : 'failed');
+      const { ctx, manager, fixId } = fixture;
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      vi.mocked(ctx.worktreeManager.rebaseOntoBase).mockImplementationOnce(async () => {
+        entered.resolve();
+        await release.promise;
+        return { rebased: true, alreadyUpToDate: true, conflicts: [] };
+      });
+      const validation =
+        mode === 'validate'
+          ? manager.triggerValidation(fixId)
+          : manager.revalidateSession(fixId, { force: true });
+      const waitForHandoff = () =>
+        Promise.race([
+          entered.promise,
+          validation.then(() => {
+            throw new Error('Validation finished before the fix handoff entered rebase');
+          }),
+        ]);
+      return {
+        ...fixture,
+        entered: waitForHandoff,
+        release,
+        validation,
+      };
+    }
+
+    it.each([
+      'validate',
+      'revalidate',
+    ] as const)('canonical PR fix single handoff respects the parent provider gates (%s)', async (mode) => {
+      const { ctx, manager, root, fixId, predecessor, entered, release, validation } =
+        await canonicalFix(mode);
+      try {
+        await entered();
+      } finally {
+        release.resolve();
+        await validation;
+      }
+      const fix = manager.getSession(fixId);
+      expect(ctx.worktreeManager.pushBranch).toHaveBeenCalledOnce();
+      expect(ctx.worktreeManager.pushBranch).toHaveBeenCalledWith(
+        fix.worktreePath,
+        root.branch,
+        expect.objectContaining({ force: true, expectedRemoteCommitSha: predecessor }),
+      );
+      expect(fix.status).toBe('complete');
+      expect(ctx.podRepo.mergeJournal?.find(fix)).toBeFalsy();
+      expect(ctx.worktreeManager.mergeBranch).not.toHaveBeenCalled();
+      expect(ctx.prManager.createPr).not.toHaveBeenCalled();
+      expect(
+        ctx.db.prepare('SELECT id FROM source_publication_intents WHERE pod_id = ?').get(fix.id),
+      ).toBeUndefined();
+      expect(ctx.prManager.mergePr).not.toHaveBeenCalled();
+      const parent = manager.getSession(root.id);
+      const handoff = ctx.podRepo.sourcePublications?.fixForMerge(parent);
+      expect(handoff).toMatchObject({ confirmed: true, source: { commitSha: 'a'.repeat(40) } });
+      expect(ctx.podRepo.mergeJournal?.find(parent)?.publicationId).toBe(handoff?.publicationId);
+      const config = ctx.podRepo.mergeJournal?.find(parent)?.request.config;
+      if (!config) throw new Error('Missing parent merge plan');
+      const waiting = {
+        merged: false,
+        open: true,
+        headSha: config.expectedHeadSha,
+        sourceTarget: config.expectedTarget,
+        ciFailures: [],
+        reviewComments: [],
+        mergeBlocked: true,
+        blockReason: 'Required checks are pending',
+      };
+      vi.useFakeTimers();
+      try {
+        vi.mocked(ctx.prManager.getPrStatus).mockResolvedValue(waiting);
+        createPodManager(ctx.deps);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(manager.getSession(root.id).mergeBlockReason).toBe(waiting.blockReason);
+        expect(ctx.prManager.mergePr).not.toHaveBeenCalled();
+        vi.mocked(ctx.prManager.getPrStatus).mockResolvedValue({
+          ...waiting,
+          mergeBlocked: false,
+          blockReason: null,
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(ctx.prManager.mergePr).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            expectedHeadSha: 'a'.repeat(40),
+            expectedTarget: config.expectedTarget,
+          }),
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('canonical PR fix rejects concurrent ordinary approval', async () => {
+      const { ctx, manager, root, fixId, entered, release, validation } = await canonicalFix();
+      const events: unknown[] = [];
+      ctx.eventBus.subscribe((event) => events.push(event));
+      let approval: Promise<void> | undefined;
+      try {
+        await entered();
+        const before = manager.getSession(fixId);
+        const statusCalls = vi.mocked(ctx.prManager.getPrStatus).mock.calls.length;
+        expect(before.status).toBe('validated');
+        let outcome: unknown;
+        approval = manager
+          .approveSession(fixId, { actor: { type: 'human', userId: 'user-1' } })
+          .then(
+            () => {
+              outcome = 'accepted';
+            },
+            (error: unknown) => {
+              outcome = error;
+            },
+          );
+        await vi.waitFor(() => {
+          if (manager.getSession(fixId).status === 'merging')
+            outcome = 'entered merging during handoff';
+          expect(outcome).toBeDefined();
+        });
+        expect(outcome).toMatchObject({ code: 'PR_FIX_PARENT_OWNS_DELIVERY' });
+        expect(manager.getSession(fixId)).toEqual(before);
+        expect(ctx.podRepo.mergeJournal?.find(before)).toBeFalsy();
+        expect(ctx.podRepo.sourcePublications?.fixForMerge(root)).toBeFalsy();
+        expect(ctx.prManager.getPrStatus).toHaveBeenCalledTimes(statusCalls);
+        expect(ctx.prManager.findPr).not.toHaveBeenCalled();
+        expect(ctx.prManager.mergePr).not.toHaveBeenCalled();
+        expect(ctx.worktreeManager.pushBranch).not.toHaveBeenCalled();
+      } finally {
+        release.resolve();
+        await validation;
+        await approval;
+      }
+      expect(manager.getSession(fixId).status).toBe('complete');
+      expect(manager.getSession(fixId).failureReason).toBeNull();
+      expect(JSON.stringify(events)).not.toMatch(
+        /push failed|Validation error|Illegal transition/i,
+      );
+    });
+
+    it('sends an authenticated canonical fix waiver through the parent handoff', async () => {
+      const { ctx, manager, root, fixId, predecessor } = await setupCanonicalFix('failed');
+      const actor = { type: 'human', userId: 'user-1' } as const;
+      ctx.podRepo.update(fixId, {
+        lastValidationResult: makeValidationResult({ podId: fixId, overall: 'fail' }),
+      });
+      await manager.forceApprove(fixId, 'Manually checked the exact repair source', actor);
+      await manager.approveSession(fixId, { actor, reason: 'Publish the waived repair' });
+      const fix = manager.getSession(fixId);
+      expect(fix.status).toBe('complete');
+      expect(ctx.worktreeManager.rebaseOntoBase).not.toHaveBeenCalled();
+      expect(ctx.worktreeManager.pushBranch).toHaveBeenCalledExactlyOnceWith(
+        fix.worktreePath,
+        fix.branch,
+        expect.objectContaining({ expectedRemoteCommitSha: predecessor }),
+      );
+      expect(ctx.podRepo.sourcePublications?.fixForMerge(root)).toMatchObject({ confirmed: true });
+      expect(ctx.podRepo.mergeJournal?.find(fix)).toBeFalsy();
+      expect(ctx.prManager.mergePr).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      'stale',
+      'changed',
+    ] as const)('canonical PR fix retains stale or changed source (%s)', async (mode) => {
+      const { ctx, manager, root, fixId, predecessor, entered, release, validation } =
+        await canonicalFix();
+      try {
+        await entered();
+        if (mode === 'stale') {
+          ctx.podRepo.update(fixId, { status: 'running', containerId: 'ctr-successor' });
+        } else {
+          const push = vi.mocked(ctx.worktreeManager.pushBranch).getMockImplementation();
+          if (!push) throw new Error('Missing publication fixture');
+          vi.mocked(ctx.worktreeManager.pushBranch).mockImplementationOnce(
+            async (path, branch, options) => {
+              const changedHead = 'd'.repeat(40);
+              const receipt = await push(path, branch, {
+                ...options,
+                onPrepared(source) {
+                  options?.onPrepared?.({ ...source, commitSha: changedHead });
+                },
+              });
+              if (!receipt) throw new Error('Missing publication receipt fixture');
+              const changed = {
+                ...receipt,
+                commitSha: changedHead,
+                observedRemoteCommitSha: changedHead,
+              };
+              seedMockRemotePublication(ctx.worktreeManager, changed);
+              return changed;
+            },
+          );
+        }
+      } finally {
+        release.resolve();
+        await validation;
+      }
+      const fix = manager.getSession(fixId);
+      expect(fix).toMatchObject(
+        mode === 'stale'
+          ? { status: 'running', containerId: 'ctr-successor', failureReason: null }
+          : {
+              status: 'validated',
+              containerId: 'ctr-fix',
+              failureReason: expect.stringContaining('checked commit'),
+            },
+      );
+      expect(ctx.podRepo.sourcePublications?.fixForMerge(root)).toBeFalsy();
+      expect(
+        ctx.db.prepare('SELECT id FROM source_publication_intents WHERE pod_id = ?').get(fix.id),
+      ).toBeUndefined();
+      expect(ctx.containerManager.kill).not.toHaveBeenCalled();
+      expect(ctx.containerManager.stop).not.toHaveBeenCalled();
+      const observe = ctx.worktreeManager.observeSourceBranch;
+      if (!observe) throw new Error('Missing remote observation fixture');
+      await expect(
+        observe(fix.worktreePath ?? '', 'https://github.com/org/repo', fix.branch),
+      ).resolves.toBe(predecessor);
+    });
 
     it('spawns the canonical fix pod and enqueues the feedback message', async () => {
       const ctx = createTestContext();
@@ -23023,6 +23270,7 @@ describe('PodManager', () => {
     function setupParkedFixDeliveryFailure(
       ctx: TestContext,
       status: 'awaiting_input' | 'failed' = 'awaiting_input',
+      certify = true,
     ) {
       const manager = createPodManager(ctx.deps);
       const parent = manager.createSession(
@@ -23051,7 +23299,7 @@ describe('PodManager', () => {
         'user-1',
       );
       ctx.podRepo.update(fix.id, {
-        status,
+        status: 'validated',
         branch: parent.branch,
         prUrl: ctx.podRepo.getOrThrow(parent.id).prUrl,
         baseBranch: 'main',
@@ -23060,8 +23308,29 @@ describe('PodManager', () => {
         mergeBlockReason: 'Validated fix could not be pushed: ssh: stale info',
       });
       ctx.podRepo.update(parent.id, { fixPodId: fix.id });
+      if (certify)
+        seedCheckedValidationSource(
+          ctx.podRepo,
+          manager.getSession(fix.id),
+          ctx.profileStore.get('test-profile'),
+          makeValidationResult({ podId: fix.id }),
+        );
+      ctx.podRepo.update(fix.id, { status });
       return { manager, parent: manager.getSession(parent.id), fix: manager.getSession(fix.id) };
     }
+
+    it('canonical PR fix retains stale or changed source when Resume has no exact proof', async () => {
+      const ctx = createTestContext();
+      const { manager, fix, parent } = setupParkedFixDeliveryFailure(ctx, 'awaiting_input', false);
+      await expect(manager.resumePod(fix.id)).resolves.toEqual({ action: 'retry-fix-delivery' });
+      expect(manager.getSession(fix.id)).toMatchObject({
+        status: 'validated',
+        failureReason: expect.stringContaining('No immutable passing result'),
+      });
+      expect(ctx.worktreeManager.rebaseOntoBase).not.toHaveBeenCalled();
+      expect(ctx.worktreeManager.pushBranch).not.toHaveBeenCalled();
+      expect(ctx.podRepo.sourcePublications?.fixForMerge(parent)).toBeNull();
+    });
 
     it('retries delivery for a validated fix pod parked in awaiting_input', async () => {
       const ctx = createTestContext(undefined, { githubPat: 'test-pat' });

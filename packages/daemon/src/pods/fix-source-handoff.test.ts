@@ -121,7 +121,7 @@ describe('fix publication ownership and merge completion', () => {
     if (state === 'scheduled')
       journal.observe(attempt, { merged: false, autoMergeScheduled: true }, 'merge_response');
     await f.delivery().completeFixPodAfterPush(fix);
-    expect(f.fix().status).toBe('awaiting_input');
+    expect(f.fix().status).toBe('validated');
     expect(f.worktreeManager.rebaseOntoBase).not.toHaveBeenCalled();
     expect(f.worktreeManager.pushBranch).not.toHaveBeenCalled();
     expect(f.podRepo.sourcePublications?.fixForMerge(f.pod())).toBeNull();
@@ -166,7 +166,7 @@ describe('fix publication ownership and merge completion', () => {
     const recycled = f.fix();
     f.podRepo.completionJournal?.begin(recycled);
     f.podRepo.completionJournal?.mark(recycled, 'finalizing');
-    await f.delivery().completeFixPodAfterPush(recycled);
+    await f.delivery().completeFixPodAfterPush(f.certifyFix(recycled));
     expect(f.fix().status).toBe('complete');
     expect(f.podRepo.sourcePublications?.fixForMerge(f.pod())).toEqual(first);
     expect(f.db.prepare('SELECT COUNT(*) AS n FROM source_publication_receipts').get()).toEqual({
@@ -186,5 +186,30 @@ describe('fix publication ownership and merge completion', () => {
     await f.delivery().completeFixPodAfterPush(fix);
     expect(pushed).toBe(false);
     expect(f.podRepo.sourcePublications?.fixForMerge(f.pod())).toBeNull();
+  });
+
+  it('retries a rejected push under the same admitted handoff and predecessor', async () => {
+    const { f, fix, original } = await fixture();
+    vi.mocked(f.worktreeManager.pushBranch).mockImplementationOnce(async (...args) => {
+      await mockFixBranchPublication(...args);
+      throw new Error('lease unchanged after rejected push');
+    });
+    await f.delivery().completeFixPodAfterPush(fix);
+    expect(f.fix().status).toBe('awaiting_input');
+    const parked = f.podRepo.sourcePublications?.fixForMerge(f.pod());
+    expect(parked).toMatchObject({ confirmed: false, priorMergeIntentId: original.entry.id });
+    f.podRepo.update(fix.id, { status: 'validated' });
+    await f.delivery().completeFixPodAfterPush(f.fix(), { retry: true });
+    expect(f.fix().status).toBe('complete');
+    expect(f.podRepo.sourcePublications?.fixForMerge(f.pod())).toEqual({
+      ...parked,
+      confirmed: true,
+    });
+    expect(f.worktreeManager.rebaseOntoBase).toHaveBeenCalledOnce();
+    expect(f.worktreeManager.pushBranch).toHaveBeenLastCalledWith(
+      f.directory,
+      fix.branch,
+      expect.objectContaining({ expectedRemoteCommitSha: original.publication.commitSha }),
+    );
   });
 });

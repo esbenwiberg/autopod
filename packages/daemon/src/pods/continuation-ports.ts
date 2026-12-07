@@ -98,7 +98,7 @@ export interface ContinuationCaptured {
   artifactResumeRuns: Map<string, Promise<void>>;
   ownsLifecycle: (podId: string, generation: number, containerId: string | null) => boolean;
   isRetryableFixDeliveryFailure: (pod: Pod) => boolean;
-  completeFixPodAfterPush: (fixPod: Pod) => Promise<void>;
+  completeFixPodAfterPush: (fixPod: Pod, options?: { retry: boolean }) => Promise<void>;
   validationResumeRuns: Map<string, Promise<void>>;
   hasDurableAgentExecutionEvidence: (pod: Pod) => boolean;
   pushAndCreatePr: (pod: Pod, callerLabel: string) => Promise<string>;

@@ -2028,17 +2028,8 @@ export class LocalWorktreeManager implements WorktreeManager {
         'SAVED_WORK_BRANCH_COLLISION',
         409,
       );
-    await options?.beforePrepared?.();
-    options?.onPrepared?.({
-      branch: expectedBranch,
-      repository,
-      commitSha: source.head,
-      treeSha: source.tree,
-      remoteRef,
-      worktreeClean: true,
-    });
     const refspec = `${source.head}:${remoteRef}`;
-    let pushArgs = ['push', '--no-verify', remote.url, refspec];
+    let pushArgs: string[] | null = ['push', '--no-verify', remote.url, refspec];
     if (options?.createOnly)
       pushArgs = ['push', '--no-verify', `--force-with-lease=${remoteRef}:`, remote.url, refspec];
     if (force) {
@@ -2048,29 +2039,40 @@ export class LocalWorktreeManager implements WorktreeManager {
           { worktreePath, expectedBranch },
           'Remote already matches admitted source; verifying receipt',
         );
-        return confirm();
+        pushArgs = null;
+      } else {
+        // A tracking ref does not confer authority to replace remote history.
+        const expectedRemoteOid = options?.expectedRemoteCommitSha;
+        requireEvidence(
+          typeof expectedRemoteOid === 'string' &&
+            /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(expectedRemoteOid),
+          'An exact durable predecessor lease is required before replacing remote history.',
+        );
+        requireEvidence(
+          observedRemoteOid === expectedRemoteOid,
+          'Remote branch changed or disappeared since the recorded predecessor; no overwrite is authorized.',
+        );
+        pushArgs = [
+          'push',
+          '--no-verify',
+          `--force-with-lease=refs/heads/${expectedBranch}:${expectedRemoteOid}`,
+          remote.url,
+          refspec,
+        ];
       }
-
-      // A freshly observed remote or a tracking ref is not overwrite authority.
-      // The caller must supply the exact predecessor bound before the rewrite.
-      const expectedRemoteOid = options?.expectedRemoteCommitSha;
-      requireEvidence(
-        typeof expectedRemoteOid === 'string' &&
-          /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(expectedRemoteOid),
-        'An exact durable predecessor lease is required before replacing remote history.',
-      );
-      requireEvidence(
-        observedRemoteOid === expectedRemoteOid,
-        'Remote branch changed or disappeared since the recorded predecessor; no overwrite is authorized.',
-      );
-      pushArgs = [
-        'push',
-        '--no-verify',
-        `--force-with-lease=refs/heads/${expectedBranch}:${expectedRemoteOid}`,
-        remote.url,
-        refspec,
-      ];
     }
+    // Admission follows the last remote observation and immediately precedes
+    // dispatch, so a superseded owner cannot push after waiting on the remote.
+    await options?.beforePrepared?.();
+    options?.onPrepared?.({
+      branch: expectedBranch,
+      repository,
+      commitSha: source.head,
+      treeSha: source.tree,
+      remoteRef,
+      worktreeClean: true,
+    });
+    if (!pushArgs) return confirm();
     try {
       await git(pushArgs, {
         cwd: worktreePath,

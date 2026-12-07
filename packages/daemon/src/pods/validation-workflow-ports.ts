@@ -342,6 +342,7 @@ export type ValidationTriggerCaptured = Pick<
 
 export type RevalidationPassCaptured = Pick<
   ValidationWorkflowDependencies,
+  | 'completeFixPodAfterPush'
   | 'warnIfSinglePrSeriesMissingSeriesMeta'
   | 'resolvePrBaseBranch'
   | 'podRepo'

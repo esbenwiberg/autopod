@@ -5,6 +5,7 @@ import {
   preserveApprovalReportSnapshot,
 } from './approval-report-snapshot.js';
 import { requiresCheckedDelivery } from './checked-delivery-policy.js';
+import { canonicalFixParent } from './fix-policy.js';
 import { reportPrDescriptionFallback } from './pr-description-fallback.js';
 import { isTerminalState } from './state-machine.js';
 import { publishValidatedSource } from './validated-source-publication.js';
@@ -40,6 +41,7 @@ export function createRevalidationPassDelivery(captured: RevalidationPassCapture
     ensurePrBaseBranchOnOrigin,
     transition,
     maybeTriggerDependents,
+    completeFixPodAfterPush,
   } = captured;
   async function completeRevalidationPass(
     this: Pick<ValidationWorkflowCalls, 'approveSession'>,
@@ -57,7 +59,13 @@ export function createRevalidationPassDelivery(captured: RevalidationPassCapture
     }: RevalidationPassContext,
   ): Promise<{ newCommits: boolean; result: 'pass' | 'fail' }> {
     assertValidationExecutionSettled({ ...s2, lastValidationResult: result });
-    const deliveryHeld = checksOnly || Boolean(podRepo.recoveryForks?.child(podId));
+    const fixParent = canonicalFixParent(podRepo, s2);
+    const checkpoint = fixParent && podRepo.retainedCheckpoints?.latest(podId);
+    const deliveryHeld =
+      checksOnly ||
+      Boolean(podRepo.recoveryForks?.child(podId)) ||
+      Boolean(fixParent && podRepo.approvalRewrites?.latest(s2)) ||
+      Boolean(checkpoint && checkpoint.activated?.generation === s2.lifecycleGeneration);
     const assertCurrent = captureValidationDispatchGuard(podRepo, s2);
     emitActivityStatus(
       podId,
@@ -66,7 +74,8 @@ export function createRevalidationPassDelivery(captured: RevalidationPassCapture
         : 'Revalidation passed — human fix worked!',
     );
     let prUrl: string | null = s2.prUrl ?? null;
-    const prManager = !deliveryHeld && prManagerFactory ? prManagerFactory(profile) : null;
+    const prManager =
+      !deliveryHeld && !fixParent && prManagerFactory ? prManagerFactory(profile) : null;
     if (!checksOnly && prManager && s2.worktreePath && s2.options.output === 'pr') {
       if (s2.prUrl) {
         try {
@@ -226,7 +235,7 @@ export function createRevalidationPassDelivery(captured: RevalidationPassCapture
         validationConfig.advisoryBrowserQaEnabled &&
         !!validationEngine.runAdvisoryBrowserQa,
     });
-    if (!deliveryHeld) maybeTriggerDependents(revalidatedPod);
+    if (!deliveryHeld && !fixParent) maybeTriggerDependents(revalidatedPod);
     if (!checksOnly) {
       await runAdvisoryAfterValidation(
         podId,
@@ -267,6 +276,15 @@ export function createRevalidationPassDelivery(captured: RevalidationPassCapture
         refreshReadiness(podId, { advisoryQaInFlight: false });
         return { newCommits, result: 'pass' };
       }
+    }
+    if (!deliveryHeld && fixParent) {
+      if (
+        canonicalFixParent(podRepo, postAdvisoryPod)?.lifecycleGeneration !==
+        fixParent.lifecycleGeneration
+      )
+        throw new ValidationSupersededError();
+      await completeFixPodAfterPush(postAdvisoryPod);
+      return { newCommits, result: 'pass' };
     }
     // The source coordinator still needs the original Running resource for its
     // final exact-source verification. A pass does not release source/report
