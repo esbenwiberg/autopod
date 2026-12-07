@@ -82,6 +82,20 @@ class RecoveryEvidence(unittest.TestCase):
                 with self.assertRaises(GATE['Refusal']):
                     self.qualify()
 
+    def test_new_same_target_request_supersedes_interrupted_verification_not_its_proof(self):
+        for use in ('new', 'old', 'pending', 'different-target'):
+            with self.subTest(use=use):
+                self.db.execute('DELETE FROM operator_disposal_events')
+                old = self.request()
+                new = self.request(resourceIds=[OTHER] if use == 'different-target' else [SID])
+                if use != 'pending':
+                    self.proof(old if use == 'old' else new)
+                if use == 'new':
+                    self.assertTrue(self.qualify())
+                else:
+                    with self.assertRaises(GATE['Refusal']):
+                        self.qualify()
+
     def test_modern_recovery_keeps_exact_selection_and_dispatch_checks(self):
         self.requests = {'key': 'azure-sandbox-kill'}
         seq = self.event('azure-selection-v1', {'podId': 'pod','generation': 1,'scope':'scope',

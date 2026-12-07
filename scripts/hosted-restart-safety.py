@@ -720,7 +720,7 @@ class VerificationJournal:
             op, refs = evidence.get("operation"), evidence.get("resourceIds")
             actor = evidence.get("requestedBy")
             pattern = DOCKER_ID if self.local else SANDBOX_ID
-            require(key not in self.pending and isinstance(actor, dict)
+            require(isinstance(actor, dict)
                     and actor.get("type") == "human" and isinstance(actor.get("userId"), str)
                     and actor["userId"].strip() and evidence.get("scope") == self.scope
                     and op in (("docker-execution",) if self.local else ("azure-execution", "azure-subject"))
@@ -729,8 +729,15 @@ class VerificationJournal:
                     and len(set(refs)) == len(refs) and (op != "azure-subject" or len(refs) == 1)
                     and isinstance(evidence.get("bindingHash"), str)
                     and re.fullmatch(r"[a-f0-9]{64}", evidence["bindingHash"]),
-                    "unbound or overlapping disposal verification request")
-            self.pending[key] = (row["sequence"], op, sorted(refs))
+                    "unbound disposal verification request")
+            latest = (row["sequence"], op, sorted(refs))
+            previous = self.pending.get(key)
+            # A fresh authenticated check can supersede an interrupted check of the
+            # same subject. It does not inherit proof, or settle a different operation.
+            require(not previous or (previous[0] < latest[0] and previous[1:] == latest[1:]),
+                    "overlapping verification of a different disposal subject")
+            self.proved.discard(key)
+            self.pending[key] = latest
             return True
         if kind.startswith("verification-finished:"):
             bound = self.pending.get(key)
