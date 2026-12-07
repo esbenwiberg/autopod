@@ -786,7 +786,13 @@ def azure_disposal_events(db, keys, requests, pod, scope, ids, ordinary):
             historical = evidence["sandboxIds"]
             require(evidence["scope"] == scope and isinstance(historical, list)
                     and bool(historical) and set(historical) <= ids, "unbound Azure disposal receipt target")
-            if ordinary and key == latest and journal.observed(row, evidence, "azure-execution", historical, ordinary):
+            # Older receipts can identify historical targets without attesting closure.
+            # Do not upgrade one lacking observer attribution into accounting/validation proof.
+            actor = evidence.get("observedBy")
+            attributed = human(evidence) or (isinstance(actor, dict) and actor.get("type") == "daemon-recovery")
+            proved = ordinary and key == latest and attributed and journal.observed(
+                row, evidence, "azure-execution", historical, ordinary)
+            if proved:
                 require(not legacy_closure and evidence["proof"] == "azure-sandboxes-absent"
                         and sorted(historical) == sorted(ids),
                         "Azure execution closure does not cover the current exact allocation set")
@@ -794,7 +800,7 @@ def azure_disposal_events(db, keys, requests, pod, scope, ids, ordinary):
             if ordinary and key == latest and "validationBinding" in evidence:
                 captures = decode(evidence["validationBinding"])
                 require(not validation and isinstance(captures, list) and 0 < len(captures) <= 32
-                        and legacy_closure and evidence["proof"] == "azure-sandboxes-absent"
+                        and proved and evidence["proof"] == "azure-sandboxes-absent"
                         and sorted(historical) == sorted(ids), "invalid Azure validation closure receipt")
                 validation = {capture["id"]: capture for capture in captures}
                 require(len(validation) == len(captures), "duplicate Azure validation closure")

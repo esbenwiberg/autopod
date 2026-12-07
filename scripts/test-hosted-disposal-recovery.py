@@ -48,6 +48,14 @@ class RecoveryEvidence(unittest.TestCase):
         with self.assertRaises(GATE['Refusal']):
             self.qualify(False)
 
+    def test_unattributed_legacy_target_list_remains_history_only(self):
+        old = {'scope': 'scope', 'sandboxIds': [SID]}
+        self.event('sandbox-execution-closed', old)
+        self.assertFalse(self.qualify())
+        self.event('sandbox-execution-closed', {**old, 'validationBinding': '[{"id":"v"}]'})
+        with self.assertRaises(GATE['Refusal']):
+            self.qualify()
+
     def test_request_finish_and_partial_absence_are_not_closure(self):
         seq = self.request()
         with self.assertRaises(GATE['Refusal']):
