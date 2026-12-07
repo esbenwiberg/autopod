@@ -254,6 +254,12 @@ describe('provider portability integration', () => {
     );
     await manager.processPod(pod.id);
 
+    expect(managerContext.containerManager.writeFile).toHaveBeenCalledWith(
+      'container-123',
+      '/run/autopod/model-provider-key',
+      sentinelKey,
+      { mode: 0o400 },
+    );
     expect(manager.getSession(pod.id)).toMatchObject({
       status: 'validated',
       runtime: 'pi',
@@ -278,16 +284,6 @@ describe('provider portability integration', () => {
         networkName: 'autopod-fixture',
         firewallScript: 'fixture-firewall',
       }),
-    );
-    expect(managerContext.containerManager.writeFile).toHaveBeenCalledWith(
-      'container-123',
-      '/run/autopod/model-provider-key',
-      sentinelKey,
-    );
-    expect(managerContext.containerManager.execInContainer).toHaveBeenCalledWith(
-      'container-123',
-      ['chmod', '0400', '/run/autopod/model-provider-key'],
-      { timeout: 5_000 },
     );
     expect(managerContext.containerManager.writeFile).toHaveBeenCalledWith(
       'container-123',
