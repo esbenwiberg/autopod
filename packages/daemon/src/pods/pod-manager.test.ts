@@ -22406,34 +22406,16 @@ describe('PodManager', () => {
     });
 
     it('parks a validated fix pod when its final branch push fails', async () => {
-      const ctx = createTestContext({ overall: 'pass' });
-      const manager = createPodManager(ctx.deps);
-      const root = mergePendingRoot(ctx, manager);
-
-      await manager.spawnFixSession(root.id, 'round one');
-      const fixPod = ctx.podRepo.list({}).find((p) => p.linkedPodId === root.id);
-      if (!fixPod) throw new Error('fix pod missing');
-
-      ctx.fixFeedbackRepo.drain(root.id);
-      ctx.podRepo.update(fixPod.id, {
-        status: 'running',
-        containerId: 'ctr-fix',
-        worktreePath: '/tmp/worktree/abc',
-        prUrl: root.prUrl,
-        branch: root.branch,
-        baseBranch: 'main',
-      });
-      const initialPublication = vi.mocked(ctx.worktreeManager.pushBranch).getMockImplementation();
-      if (!initialPublication) throw new Error('Missing initial publication adapter');
-      vi.mocked(ctx.worktreeManager.pushBranch)
-        .mockImplementationOnce(initialPublication)
-        .mockRejectedValueOnce(new Error('ssh: connection refused'));
+      const { ctx, manager, root, fixId, predecessor } = await setupCanonicalFix('running');
+      vi.mocked(ctx.worktreeManager.pushBranch).mockRejectedValueOnce(
+        new Error('ssh: connection refused'),
+      );
       const events: unknown[] = [];
       ctx.eventBus.subscribe((event) => events.push(event));
 
-      await manager.triggerValidation(fixPod.id);
+      await manager.triggerValidation(fixId);
 
-      const refreshed = manager.getSession(fixPod.id);
+      const refreshed = manager.getSession(fixId);
       expect(
         refreshed.status,
         JSON.stringify({ failureReason: refreshed.failureReason, error: refreshed.errorMessage }),
@@ -22441,10 +22423,14 @@ describe('PodManager', () => {
       expect(refreshed.mergeBlockReason).toBe(
         'Validated fix could not be pushed: ssh: connection refused',
       );
-      expect(ctx.worktreeManager.pushBranch).toHaveBeenCalled();
+      expect(ctx.worktreeManager.pushBranch).toHaveBeenCalledExactlyOnceWith(
+        refreshed.worktreePath,
+        root.branch,
+        expect.objectContaining({ force: true, expectedRemoteCommitSha: predecessor }),
+      );
       expect(ctx.prManager.mergePr).not.toHaveBeenCalled();
       expect(events).not.toContainEqual(
-        expect.objectContaining({ type: 'pod.completed', podId: fixPod.id }),
+        expect.objectContaining({ type: 'pod.completed', podId: fixId }),
       );
       const messages = events.flatMap((event) => {
         if (typeof event !== 'object' || event === null) return [];
@@ -22455,7 +22441,7 @@ describe('PodManager', () => {
         };
         if (
           maybeActivity.type === 'pod.agent_activity' &&
-          maybeActivity.podId === fixPod.id &&
+          maybeActivity.podId === fixId &&
           maybeActivity.event?.type === 'status' &&
           maybeActivity.event.message
         ) {
