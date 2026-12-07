@@ -1,5 +1,5 @@
 import type { Pod, PodStatus, ReviewFeedbackResponseItem } from '@autopod/shared';
-import { processContent } from '@autopod/shared';
+import { PodNotFoundError, processContent } from '@autopod/shared';
 import type { PrMergeStatus } from '../interfaces/index.js';
 import type { PodExecutionSettings } from '../interfaces/pod-execution-settings.js';
 import type { PodRepository } from './pod-repository.js';
@@ -8,6 +8,20 @@ import { isTerminalState } from './state-machine.js';
 export const REVIEW_FEEDBACK_REPLY_MAX_CHARS = 2000;
 
 export const FIX_DELIVERY_FAILED_PREFIX = 'Validated fix could not be pushed';
+
+export function canonicalFixParent(
+  repo: Pick<PodRepository, 'getOrThrow'>,
+  child: Pod,
+): Pod | null {
+  if (!child.linkedPodId) return null;
+  try {
+    const parent = repo.getOrThrow(child.linkedPodId);
+    return parent.fixPodId === child.id ? parent : null;
+  } catch (error) {
+    if (error instanceof PodNotFoundError) return null;
+    throw error;
+  }
+}
 
 const SAFE_BRANCH_NAME = /^[A-Za-z0-9._/-]{1,255}$/;
 

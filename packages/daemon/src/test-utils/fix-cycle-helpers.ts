@@ -25,6 +25,7 @@ import { createProviderAttemptContext } from '../pods/provider-attempt-context.j
 import { createTestConfiguration } from './configuration-helpers.js';
 import { createDeliveryFixture, pendingStatus } from './delivery-helpers.js';
 import { createPassingValidationResult, insertTestProfile } from './mock-helpers.js';
+import { seedCheckedValidationSource } from './validation-source-helpers.js';
 
 export { pendingStatus };
 export function createFixCycleFixture(disk = false) {
@@ -90,6 +91,24 @@ export function createFixCycleFixture(disk = false) {
     cleanupContainer: admissionCaptured.cleanupContainer,
   } satisfies FixDeliveryCaptured;
   const delivery = () => createFixDelivery(deliveryCaptured);
+  function certifyFix(fix: Pod) {
+    const result = createPassingValidationResult(fix.id);
+    const head = 'c'.repeat(40);
+    const tree = 'd'.repeat(40);
+    seedCheckedValidationSource(f.podRepo, fix, f.mainCaptured.executionForPod(fix), result, {
+      head,
+      tree,
+    });
+    const inspect = f.worktreeManager.inspectSourceAdoption;
+    if (!inspect) throw new Error('Missing fixture source inspection');
+    vi.mocked(inspect).mockResolvedValue({
+      branch: fix.branch,
+      commitSha: head,
+      treeSha: tree,
+      worktreeClean: true,
+    });
+    return f.podRepo.getOrThrow(fix.id);
+  }
   const controlsCaptured = {
     ...f.mainCaptured,
     ...policy,
@@ -130,7 +149,8 @@ export function createFixCycleFixture(disk = false) {
     f.podRepo.update('prepare', { fixPodId: 'fix-child' });
     f.podRepo.completionJournal?.begin(f.podRepo.getOrThrow('fix-child'));
     f.podRepo.completionJournal?.mark(f.podRepo.getOrThrow('fix-child'), 'finalizing');
-    return f.podRepo.getOrThrow('fix-child');
+    const fix = f.podRepo.getOrThrow('fix-child');
+    return status === 'validated' ? certifyFix(fix) : fix;
   }
   async function nativeParent(withLegacyAlias = true) {
     if (withLegacyAlias) {
@@ -215,6 +235,7 @@ export function createFixCycleFixture(disk = false) {
     controlsCaptured,
     controls,
     insertFix,
+    certifyFix,
     nativeParent,
     fix: () => f.podRepo.getOrThrow('fix-child'),
   };

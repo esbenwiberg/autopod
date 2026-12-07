@@ -1500,10 +1500,16 @@ describe('LocalWorktreeManager', () => {
         `${'b'.repeat(40)}\trefs/heads/feat/security`,
         'c'.repeat(40),
       );
+      const admission = vi.fn(() => {
+        expect(calls.some((args) => args.includes('ls-remote'))).toBe(true);
+        expect(calls.some((args) => args.includes('push'))).toBe(false);
+      });
       await manager.pushBranch('/tmp/worktree/sess', 'feat/security', {
         force: true,
         expectedRemoteCommitSha: 'b'.repeat(40),
+        onPrepared: admission,
       });
+      expect(admission).toHaveBeenCalledOnce();
       expect(calls.find((args) => args.includes('push'))).toEqual([
         'push',
         '--no-verify',

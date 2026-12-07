@@ -1024,6 +1024,7 @@ export function createPodManager(
   );
 
   const { completeRevalidationPass } = createRevalidationPassDelivery({
+    completeFixPodAfterPush,
     warnIfSinglePrSeriesMissingSeriesMeta,
     resolvePrBaseBranch,
     podRepo,

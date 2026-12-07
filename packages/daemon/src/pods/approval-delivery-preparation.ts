@@ -31,6 +31,7 @@ import type {
   ApprovalPreparationContext,
   ApprovalPreparationResult,
 } from './delivery-contracts.js';
+import { canonicalFixParent } from './fix-policy.js';
 import { publishManuallyWaivedSource } from './manual-validation-delivery.js';
 import { publishValidatedSource } from './validated-source-publication.js';
 export function createApprovalDeliveryPreparation(captured: ApprovalDeliveryPreparationCaptured) {
@@ -62,6 +63,7 @@ export function createApprovalDeliveryPreparation(captured: ApprovalDeliveryPrep
     manualDelivery,
   }: ApprovalPreparationContext): Promise<ApprovalPreparationResult> {
     const isWorkspacePod = pod.options?.agentMode === 'interactive';
+    const parentBoundWaiver = manualDelivery && canonicalFixParent(podRepo, pod);
     const publishApprovalBranch = async (
       anchor: Pod,
       pushOptions?: { force?: boolean; pat?: string },
@@ -240,7 +242,7 @@ export function createApprovalDeliveryPreparation(captured: ApprovalDeliveryPrep
       await publishApprovalBranch(pod, { pat });
       assertApprovalCurrent(pod);
     }
-    if (!options.publishOnly) {
+    if (!options.publishOnly && !parentBoundWaiver) {
       try {
         if (
           await reconcileExternalApproval(captured, {
@@ -343,7 +345,7 @@ export function createApprovalDeliveryPreparation(captured: ApprovalDeliveryPrep
     }
 
     let recoveredMerge = false;
-    if (pod.prUrl && podRepo.mergeJournal) {
+    if (pod.prUrl && podRepo.mergeJournal && !parentBoundWaiver) {
       try {
         const entry = podRepo.mergeJournal.find(pod);
         const provider = entry ? prManagerFactory?.(executionForPod(pod)) : null;

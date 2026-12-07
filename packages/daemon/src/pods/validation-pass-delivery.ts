@@ -13,6 +13,7 @@ import { verifyApprovalRewriteSource } from './approval-source-rewrite.js';
 import { rewriteError, rewriteHash } from './approval-source-rewrite-repository.js';
 import { collectArtifactSnapshot } from './artifact-preservation.js';
 import { requiresCheckedDelivery } from './checked-delivery-policy.js';
+import { canonicalFixParent } from './fix-policy.js';
 import { reportPrDescriptionFallback } from './pr-description-fallback.js';
 import {
   checkpointError,
@@ -114,9 +115,11 @@ export function createValidationPassDelivery(captured: ValidationPassCaptured) {
       );
     const deliveryHeld =
       checksOnly || Boolean(rewrite) || Boolean(podRepo.recoveryForks?.child(podId));
+    const fixParent = canonicalFixParent(podRepo, s2);
     const passDefaultBranch = profile.defaultBranch ?? 'main';
     let prUrl: string | null = s2.prUrl ?? null;
-    const prManager = !deliveryHeld && prManagerFactory ? prManagerFactory(profile) : null;
+    const prManager =
+      !deliveryHeld && !fixParent && prManagerFactory ? prManagerFactory(profile) : null;
     if (prManager && s2.worktreePath && s2.options.output === 'pr') {
       // Publish only the committed source actually checked. Dirty/changed source
       // cannot be auto-committed after review or admitted to the push ledger.
@@ -307,7 +310,7 @@ export function createValidationPassDelivery(captured: ValidationPassCaptured) {
       advisoryQaInFlight:
         validationConfig.advisoryBrowserQaEnabled && !!validationEngine.runAdvisoryBrowserQa,
     });
-    if (!deliveryHeld) maybeTriggerDependents(validatedPod);
+    if (!deliveryHeld && !fixParent) maybeTriggerDependents(validatedPod);
     await runAdvisoryAfterValidation(
       podId,
       validationConfig,
@@ -400,6 +403,12 @@ export function createValidationPassDelivery(captured: ValidationPassCaptured) {
       }
     }
     if (!deliveryHeld && postAdvisoryPod.linkedPodId) {
+      if (
+        fixParent &&
+        canonicalFixParent(podRepo, postAdvisoryPod)?.lifecycleGeneration !==
+          fixParent.lifecycleGeneration
+      )
+        throw new ValidationSupersededError();
       await completeFixPodAfterPush(postAdvisoryPod);
       return;
     }

@@ -35,7 +35,11 @@ export async function publishFixSource(
   repository: string,
   manager: WorktreeManager,
   pat: string | undefined,
-  assertPrepared?: (source: BranchPublicationSource) => void,
+  guard: {
+    assertPrepared: (source: BranchPublicationSource) => void;
+    assertCurrent: () => void;
+    retry: boolean;
+  },
 ): Promise<void> {
   const ledger = pods.sourcePublications;
   const journal = pods.mergeJournal;
@@ -44,7 +48,16 @@ export async function publishFixSource(
     return mergeReconciliation('The parent delivery history is unavailable for fix publication.');
   assertFixPublicationAllowed(journal, parent, entry);
   const previousHandoff = ledger.fixForMerge(parent);
-  if (previousHandoff && previousHandoff.publicationId !== entry.publicationId)
+  const unsettled = previousHandoff?.publicationId !== entry.publicationId ? previousHandoff : null;
+  if (
+    unsettled &&
+    (!guard.retry ||
+      unsettled.confirmed ||
+      unsettled.fixPodId !== fix.id ||
+      unsettled.fixGeneration !== fix.lifecycleGeneration ||
+      unsettled.worktreePath !== fix.worktreePath ||
+      unsettled.priorMergeIntentId !== entry.id)
+  )
     return mergeReconciliation(
       'The previous fix publication must be reconciled before another push.',
     );
@@ -55,21 +68,35 @@ export async function publishFixSource(
     pat,
     expectedRepository: repository,
     onPrepared(source) {
-      if (journal.find(parent)?.id !== entry.id)
+      guard.assertPrepared(source);
+      const currentEntry = journal.find(parent);
+      if (currentEntry?.id !== entry.id)
         mergeReconciliation('Parent delivery changed before the fix could be published.');
-      assertFixPublicationAllowed(journal, parent, entry);
+      assertFixPublicationAllowed(journal, parent, currentEntry);
       assertMergeRepository(entry.request.config.expectedTarget, repository);
       assertMergeTarget(entry.request.config.expectedTarget, {
         repository: source.repository,
         branch: source.branch,
         baseBranch: fix.baseBranch ?? entry.request.config.expectedTarget.baseBranch,
       });
-      assertPrepared?.(source);
-      publicationId = ledger.admitFix(parent, fix, source, entry.id);
+      if (unsettled) {
+        assertMergeSource(unsettled.source.commitSha, source.commitSha);
+        if (
+          unsettled.source.treeSha !== source.treeSha ||
+          unsettled.source.remoteRef !== source.remoteRef
+        )
+          mergeReconciliation('Retry source differs from the original fix publication.');
+        publicationId = unsettled.publicationId;
+      } else {
+        publicationId = ledger.admitFix(parent, fix, source, entry.id);
+      }
     },
   });
   if (!publicationId || !receipt)
     return mergeReconciliation('Fix publication requires a durable source receipt.');
+  guard.assertCurrent();
+  // If the original owner was superseded in flight, the parent can observe
+  // the admitted handoff through its independent provider reconciliation.
   ledger.confirm(parent, publicationId, receipt);
   // Plan, do not merge. The parent's poller remains the sole delivery owner.
   journal.plan(parent, parent, publicationId, {

@@ -14,6 +14,7 @@ import {
   requiresCheckedDelivery,
 } from './checked-delivery-policy.js';
 import { assertNoArtifactCheckBypass } from './external-check-policy.js';
+import { canonicalFixParent } from './fix-policy.js';
 import {
   assertHumanValidationDecision,
   assertManualDeliveryBound,
@@ -67,6 +68,31 @@ export function createApprovalWorkflow(captured: ApprovalEntryCaptured) {
         ? { type: 'automation' as const, id: 'auto-approve' }
         : { type: 'automation' as const, id: 'direct-pod-manager' });
     const pod = podRepo.getOrThrow(podId);
+    const manualDelivery =
+      requiresCheckedDelivery(pod) && pod.lastValidationResult?.overall !== 'pass'
+        ? pod.validationWaiver?.manualDelivery
+        : undefined;
+    const fixParent = canonicalFixParent(podRepo, pod);
+    const assertFixParentCurrent = () => {
+      if (
+        fixParent &&
+        canonicalFixParent(podRepo, podRepo.getOrThrow(podId))?.lifecycleGeneration !==
+          fixParent.lifecycleGeneration
+      )
+        validationSourceError('The parent no longer owns this fix delivery.');
+    };
+    if (fixParent) {
+      if (!manualDelivery || options.automation || options.publishOnly)
+        throw new AutopodError(
+          `The parent pod ${fixParent.id} owns PR delivery. This fix pod only accepts human approval of an exact validation waiver.`,
+          'PR_FIX_PARENT_OWNS_DELIVERY',
+          409,
+        );
+      assertHumanValidationDecision(actor);
+      assertManualValidationEligible(pod, podRepo);
+      if (!pod.prUrl || !captured.completeFixPodAfterPush)
+        validationSourceError('The parent PR fix delivery owner is unavailable.');
+    }
     assertNoArtifactCheckBypass(pod);
     assertOperatorTarget(pod, options.expectedTarget);
     if (options.publishOnly) {
@@ -123,10 +149,6 @@ export function createApprovalWorkflow(captured: ApprovalEntryCaptured) {
         'Original publication observed; current checks and approval authority remain unchanged.',
       );
     }
-    const manualDelivery =
-      requiresCheckedDelivery(pod) && pod.lastValidationResult?.overall !== 'pass'
-        ? pod.validationWaiver?.manualDelivery
-        : undefined;
     if (
       requiresCheckedDelivery(pod) &&
       podRepo.getOrThrow(podId).lastValidationResult?.overall !== 'pass'
@@ -195,6 +217,7 @@ export function createApprovalWorkflow(captured: ApprovalEntryCaptured) {
       persistReadinessApproval(podId, readiness, actor, approvalReason);
     }
     assertOperatorTarget(podRepo.getOrThrow(podId), options.expectedTarget);
+    assertFixParentCurrent();
     const prepared = await prepareApprovalDelivery({
       podId,
       options,
@@ -208,20 +231,23 @@ export function createApprovalWorkflow(captured: ApprovalEntryCaptured) {
 
     assertOperatorTarget(podRepo.getOrThrow(podId), options.expectedTarget);
     assertApprovalCurrent(pod);
+    assertFixParentCurrent();
     if (manualDelivery && pod.linkedPodId) {
       if (!pod.prUrl || !captured.completeFixPodAfterPush)
         validationSourceError('The parent PR fix delivery owner is unavailable.');
       persistReadinessApproval(podId, readiness, actor, approvalReason);
-      await captured.completeFixPodAfterPush(pod, (source) => {
-        assertApprovalCurrent(pod);
-        const current = podRepo.getOrThrow(podId);
-        assertManualValidationEligible(current, podRepo);
-        assertManualPublicationSource(
-          current,
-          captured.executionForPod(pod),
-          manualDelivery,
-          source,
-        );
+      await captured.completeFixPodAfterPush(pod, {
+        assertManualSource(source) {
+          assertApprovalCurrent(pod);
+          const current = podRepo.getOrThrow(podId);
+          assertManualValidationEligible(current, podRepo);
+          assertManualPublicationSource(
+            current,
+            captured.executionForPod(pod),
+            manualDelivery,
+            source,
+          );
+        },
       });
       return;
     }

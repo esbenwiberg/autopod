@@ -406,7 +406,7 @@ export function createContinuationControls(deps: ContinuationLiveDependencies, c
 
       const validated = transition(pod, 'validated', { mergeBlockReason: null });
       emitActivityStatus(podId, 'Resume: retrying validated fix delivery…');
-      await completeFixPodAfterPush(validated);
+      await completeFixPodAfterPush(validated, { retry: true });
       return { action: 'retry-fix-delivery' };
     }
 
