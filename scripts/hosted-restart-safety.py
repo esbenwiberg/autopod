@@ -1,5 +1,9 @@
 """Read-only hosted deploy gate, streamed to the VM by deploy-hosted-daemon.sh."""
 
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import http.client
 import hashlib
 from datetime import datetime, timezone
@@ -11,8 +15,13 @@ import socket
 import sqlite3
 import stat
 import struct
+import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
 
 
 BLOCKING = (
@@ -1361,46 +1370,451 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_h
         return len(blockers)
 
 
-try:
-    if sys.argv[1:] in (["api"], ["api", "legacy"], ["api", "ordinary"]):
-        print(api_count(sys.argv[1:] == ["api", "ordinary"]))
-    elif sys.argv[1:] == ["statuses"]:
-        print(",".join(BLOCKING))
-    elif sys.argv[1:] == ["drain"]:
-        print(drain_expiry())
-    else:
-        args = sys.argv[1:]
-        mode = args.pop() if len(args) == 8 else "legacy"
-        force_idle = mode in ("force-legacy", "force-shadow")
-        if force_idle:
-            mode = mode.removeprefix("force-")
-        if mode in ("shadow", "compare", "fresh"):
-            try:
-                fresh_args = args[:6]
-                if mode != "fresh" and fresh_args[3].startswith("subjects:"):
-                    fresh_args[3] = ""
-                result = fresh_count(*fresh_args)
-                print("Fresh restart comparison: clear", file=sys.stderr)
-            except (Refusal, OSError, sqlite3.Error, ValueError, KeyError, TypeError,
-                    http.client.HTTPException) as error:
-                if mode == "fresh":
-                    raise
-                reason = str(error) if isinstance(error, Refusal) else type(error).__name__
-                outcome = "unavailable" if isinstance(error, ObserverUnavailable) else "blocked"
-                print(f"Fresh restart comparison: {outcome} ({reason})", file=sys.stderr)
-            if mode == "compare":
-                print("RESTART_COMPARISON_ONLY=1")
-            elif mode == "fresh":
-                print("RESTART_SAFETY=" + str(result))
-            else:
-                print("RESTART_SAFETY=" + str(vm_count(*args, force_idle=force_idle)))
+# This branch reports evidence only. None of its results is a deploy gate count
+# or a proof that the incumbent has fenced and settled its in-memory operations.
+CUTOVER_LIMIT = 128
+CUTOVER_SHA = re.compile(r"[a-f0-9]{40}")
+
+
+def preview_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def preview_rows_digest(rows):
+    # Bind custody changes, not just the presence of a category. Do not output
+    # raw rows: some of the ledgers carry private task or provider evidence.
+    return preview_digest(sorted(preview_digest([
+        {"blobDigest": hashlib.sha256(value).hexdigest()} if isinstance(value, bytes) else value
+        for value in row
+    ]) for row in rows))
+
+
+def preview_fence(db, pod):
+    row = db.execute("""SELECT request_key,generation,subject,request,actor,accepted_at
+        FROM operator_disposal_intents WHERE pod_id=? ORDER BY rowid DESC LIMIT 1""",
+                     (pod["id"],)).fetchone()
+    if row is None:
+        return None
+    subject, request = (object_of(row[k]) for k in ("subject", "request"))
+    if (row["generation"] != pod["lifecycle_generation"]
+            or request.get("expectedGeneration") != row["generation"]
+            or request.get("requestKey") != row["request_key"]
+            or request.get("intent") not in ("kill", "delete", "azure-sandbox-kill")
+            or not human({"observedBy": object_of(row["actor"]), "observedAt": row["accepted_at"]})
+            or any(subject.get(k) != pod[k] for k in ("id", "container_id", "execution_target",
+                                                     "worktree_path", "branch", "lifecycle_generation"))):
+        return None
+    return {"key": row["request_key"], "intent": request["intent"], "binding": preview_digest(dict(row))}
+
+
+def preview_ledger(db, scope):
+    pods = db.execute("""SELECT id,status,execution_target,lifecycle_generation,container_id,
+        worktree_path,branch,linked_pod_id,fix_pod_id,depends_on_pod_id,depends_on_pod_ids FROM pods
+        ORDER BY id LIMIT 4097""").fetchall()
+    require(len(pods) <= 4096, "pod inventory exceeds cutover limit")
+    require(all(POD_ID.fullmatch(p["id"]) and p["status"] in KNOWN and
+                p["execution_target"] in ("local", "sandbox") and
+                type(p["lifecycle_generation"]) is int for p in pods), "invalid pod inventory")
+    subjects = [p for p in pods if p["status"] in BLOCKING or p["status"] == "queued"]
+    require(len(subjects) <= 64, "too many cutover subjects")
+    issues, selection, targets, fence_bindings, custody_bindings = [], [], {}, {}, {}
+
+    def claim(sid, owner):
+        require(isinstance(sid, str) and SANDBOX_ID.fullmatch(sid), "invalid scoped Azure ID")
+        require(targets.setdefault(sid, owner) == owner, "conflicting Azure identity claims")
+
+    for pod in subjects:
+        pid, target = pod["id"], pod["execution_target"]
+        fence = preview_fence(db, pod)
+        if fence is None:
+            issues.append(pid + ": exact disposal fence unavailable")
         else:
-            require(mode == "legacy", "unknown restart evidence mode")
-            print("RESTART_SAFETY=" + str(vm_count(*args, force_idle=force_idle)))
-except (Refusal, OSError, sqlite3.Error, ValueError, KeyError, TypeError, http.client.HTTPException) as error:
-    # Only controlled refusal text is printed. SQLite, Docker and config may contain secrets.
-    reason = str(error) if isinstance(error, Refusal) else type(error).__name__
-    print("Restart safety unverified: " + reason, file=sys.stderr)
-    if isinstance(error, DrainRefusal):
-        print("DEPLOY_DRAIN_UNVERIFIED", file=sys.stderr)
-    sys.exit(1)
+            fence_bindings[pid] = fence.pop("binding")
+        params = {"pod": pid}
+        observed_holds = {}
+        for reason, clause in UNSUPPORTED.items():
+            rows = bounded_rows(db, "SELECT * FROM " + HISTORICAL_ONLY.get(reason, clause), params)
+            if rows:
+                observed_holds[reason] = preview_rows_digest(rows)
+        holds = list(observed_holds)
+        if any(pod[k] for k in ("linked_pod_id", "fix_pod_id", "depends_on_pod_id")) or decode(
+                pod["depends_on_pod_ids"] or "[]"):
+            holds.append("linked execution or dependency")
+        reviewers = bounded_rows(db, """SELECT id,execution_target,container_id,state,cleanup,
+            allocation_attempted FROM isolated_reviewer_runs WHERE pod_id=:pod
+            AND (state IN ('preparing','running','uncertain') OR cleanup<>'clean') ORDER BY id""", params)
+        workers = bounded_rows(db, """SELECT id,binding,ended_at FROM retained_task_agent_runs
+            WHERE pod_id=:pod ORDER BY id""", params)
+        providers = bounded_rows(db, """SELECT ordinal,started_at FROM provider_attempts
+            WHERE pod_id=:pod AND ended_at IS NULL ORDER BY ordinal""", params)
+        retries = bounded_rows(db, """SELECT id,stage,started_at FROM task_retry_attempts
+            WHERE pod_id=:pod AND ended_at IS NULL ORDER BY id""", params)
+        dispatches = bounded_rows(db, """SELECT d.id,d.binding,r.result FROM validation_dispatches d
+            LEFT JOIN validation_dispatch_results r ON r.dispatch_id=d.id WHERE d.pod_id=:pod
+            ORDER BY d.id""", params)
+        disposal = bounded_rows(db, """SELECT request_key,kind,evidence,recorded_at
+            FROM operator_disposal_events WHERE pod_id=:pod ORDER BY sequence""", params)
+        custody_bindings[pid] = {
+            "holds": observed_holds,
+            "disposal": preview_rows_digest(disposal),
+            "workers": preview_rows_digest(workers),
+            "validations": preview_rows_digest(dispatches),
+        }
+        validations = [d["id"] for d in dispatches if d["result"] is None or
+                       termination_unverified(object_of(d["result"]))]
+        if validations:
+            holds.append("validation exit or result unverified")
+        if any(w["ended_at"] is None for w in workers):
+            holds.append("unsettled worker run")
+        if any(r["execution_target"] == "sandbox" and r["container_id"] is None and
+               r["allocation_attempted"] != 0 for r in reviewers):
+            holds.append("reviewer allocation has no exact ID")
+        scoped = set()
+        if target == "sandbox":
+            for row in bounded_rows(db, """SELECT sandbox_id,resource_key FROM sandbox_compute_cost
+                    WHERE pod_id=:pod ORDER BY sandbox_id""", params):
+                sid = row["sandbox_id"]
+                require(decode(row["resource_key"]) == [scope, sid], "Azure allocation scope differs")
+                require(not db.execute("""SELECT 1 FROM sandbox_compute_cost WHERE sandbox_id=? AND pod_id<>?
+                    UNION ALL SELECT 1 FROM retained_pods WHERE container_id=? AND id<>? LIMIT 1""",
+                                       (sid, pid, sid, pid)).fetchone(), "Azure allocation has another pod claim")
+                claim(sid, pid)
+                scoped.add(sid)
+            primary = {pod["container_id"]} if pod["container_id"] else set()
+            for row in disposal:
+                if row["kind"] in ("azure-selection-v1", "azure-sandbox-deletion-verified",
+                                   "sandbox-execution-closed", "azure-subject-absent"):
+                    evidence = object_of(row["evidence"])
+                    if row["kind"] == "azure-subject-absent":
+                        selected = evidence.get("target") or {}
+                        evidence = {"scope": selected.get("namespace"), "sandboxIds": [selected.get("id")]}
+                    ids = evidence.get("sandboxIds")
+                    if (evidence.get("scope") != scope or not isinstance(ids, list)
+                            or not 1 <= len(ids) <= 32 or not all(
+                                isinstance(sid, str) and SANDBOX_ID.fullmatch(sid) for sid in ids)
+                            or len(set(ids)) != len(ids)):
+                        issues.append(pid + ": disposal Azure namespace or identity unverified")
+                    else:
+                        primary.update(ids)
+            for row in dispatches:
+                binding = object_of(row["binding"])
+                if binding.get("executionTarget") != "sandbox" or binding.get("resourceScope") != scope:
+                    issues.append(pid + ": validation Azure namespace unverified")
+                else:
+                    primary.add(binding.get("containerId"))
+            for row in workers:
+                resource = object_of(row["binding"]).get("resource") or {}
+                primary.add(resource.get("containerId"))
+            if not scoped or not primary.issubset(scoped):
+                issues.append(pid + ": unbound Azure execution identity")
+            for row in reviewers:
+                if row["execution_target"] == "sandbox" and row["container_id"]:
+                    # Observe the known auxiliary ID, without claiming that a reviewer can be settled.
+                    claim(row["container_id"], row["id"])
+                    holds.append("reviewer namespace or settlement unverified")
+        selection.append({"id": pid, "status": pod["status"], "target": target,
+                          "generation": pod["lifecycle_generation"], "container": pod["container_id"],
+                          "fence": fence, "azureIds": sorted(scoped), "holds": sorted(set(holds)),
+                          "reviewers": [dict(r) for r in reviewers],
+                          "workers": [w["id"] for w in workers if w["ended_at"] is None],
+                          "providers": [dict(r) for r in providers], "retries": [dict(r) for r in retries],
+                          "validationDispatches": validations})
+    require(len(targets) <= CUTOVER_LIMIT, "too many exact Azure targets")
+    drain = db.execute("SELECT actor_user_id,expires_at FROM hosted_deploy_drain WHERE singleton=1").fetchone()
+    # Bind non-blocking rows too, so new pods cannot disappear into an unchanged blocker count.
+    return {"fleetDigest": preview_digest([list(p) for p in pods]), "subjects": selection,
+            "fenceEvidenceDigest": preview_digest(fence_bindings),
+            "custodyEvidenceDigest": preview_digest(custody_bindings),
+            "drain": preview_digest(dict(drain)) if drain else None}, targets, issues
+
+
+def preview_azure_row(raw):
+    require(isinstance(raw, dict) and isinstance(raw.get("id"), str) and SANDBOX_ID.fullmatch(raw["id"])
+            and isinstance(raw.get("state"), str), "invalid Azure resource descriptor")
+    labels = raw.get("labels", {})
+    require(isinstance(labels, dict) and all(labels.get(k) is None or isinstance(labels[k], str)
+            for k in ("managedBy", "podId")), "invalid Azure ownership labels")
+    return (raw["id"], raw["state"], labels.get("managedBy"), labels.get("podId"))
+
+
+def preview_azure(client, targets, pod_ids):
+    idle = ("Stopped", "Suspended")
+    issues = []
+
+    def group():
+        rows = client.list()
+        require(isinstance(rows, list) and len(rows) <= 512, "Azure inventory is incomplete or exceeds limit")
+        descriptors = [preview_azure_row(r) for r in rows]
+        result = {r[0]: r for r in descriptors}
+        require(len(result) == len(rows), "duplicate Azure inventory ID")
+        return result
+
+    before = group()
+    ids = sorted(targets)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        exact = list(pool.map(client.inspect, ids))
+    after = group()
+    if before != after:
+        issues.append("Azure inventory changed during preview")
+    for sid, state, marker, owner in after.values():
+        if state not in idle:
+            issues.append(sid + ": Azure sandbox is not stopped")
+        if not marker or (marker == "autopod" and not owner):
+            issues.append(sid + ": unattributed Azure allocation")
+        if owner in pod_ids and sid not in targets:
+            issues.append(sid + ": unexpected Azure allocation for reviewed subject")
+    findings = []
+    for sid, row in zip(ids, exact):
+        detail = preview_azure_row(row) if row is not None else None
+        if after.get(sid) != detail:
+            issues.append(sid + ": Azure inventory disagrees with exact GET")
+        if detail is not None:
+            if detail[0] != sid or detail[2:] != ("autopod", targets[sid]):
+                issues.append(sid + ": exact Azure ownership differs")
+            if detail[1] not in idle:
+                issues.append(sid + ": Azure sandbox is not stopped")
+        findings.append({"id": sid, "owner": targets[sid], "state": detail[1] if detail else "absent"})
+    return {"inventoryDigest": preview_digest(sorted(after.values())), "listed": len(after),
+            "exact": findings}, issues
+
+
+class CutoverNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def preview_get(url, headers, deadline, limit, exact_absence=False):
+    remaining = deadline - time.monotonic()
+    require(remaining > 0, "cutover observation deadline exceeded")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), CutoverNoRedirect())
+
+    def bounded(response):
+        payload = response.read(limit + 1)
+        require(len(payload) <= limit, "cutover GET response exceeds limit")
+        return decode(payload)
+
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with opener.open(request, timeout=min(remaining, 5)) as response:
+            require(response.status == 200, "unexpected cutover GET status")
+            value = bounded(response)
+            require(not exact_absence or isinstance(value, dict), "invalid exact Azure resource response")
+            return value
+    except urllib.error.HTTPError as error:
+        with error:
+            if exact_absence and error.code == 404:
+                value = bounded(error)
+                require(isinstance(value, dict) and value.get("title") == "SandboxNotFound" and
+                        value.get("status") == 404, "exact Azure absence is unverified")
+                return None
+            raise Refusal("cutover GET refused (HTTP " + str(error.code) + ")") from None
+
+
+class CutoverAzure:
+    def __init__(self, scope, principal, deadline):
+        endpoint, sub, rg, group = scope
+        self.url = f"{endpoint}/subscriptions/{sub}/resourceGroups/{rg}/sandboxGroups/{group}/sandboxes"
+        self.deadline = deadline
+        audience = "https://dynamicsessions.io"
+        query = urllib.parse.urlencode({"api-version": "2018-02-01", "resource": audience})
+        identity = preview_get("http://169.254.169.254/metadata/identity/oauth2/token?" + query,
+                               {"Metadata": "true"}, deadline, 32768)
+        token = identity["access_token"]
+        segments = token.split(".")
+        require(len(segments) == 3, "VM identity returned malformed credentials")
+        claims = object_of(base64.urlsafe_b64decode(segments[1] + "=" * (-len(segments[1]) % 4)))
+        require(claims.get("oid") == principal and claims.get("aud", "").rstrip("/") == audience,
+                "VM identity or Azure audience differs")
+        self.headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
+
+    def list(self):
+        return preview_get(self.url + "?api-version=2026-02-01-preview", self.headers,
+                           self.deadline, 2 * 1024 * 1024)
+
+    def inspect(self, sid):
+        require(SANDBOX_ID.fullmatch(sid), "invalid exact Azure request ID")
+        return preview_get(self.url + "/" + sid + "?api-version=2026-02-01-preview", self.headers,
+                           self.deadline, 65536, exact_absence=True)
+
+
+def preview_health(live, deadline):
+    health = preview_get("http://127.0.0.1:3100/health?detail=full", {}, deadline, 128 * 1024)
+    require(isinstance(health, dict), "incumbent health evidence unavailable")
+    release = health.get("release")
+    require(health.get("status") == "ok" and isinstance(release, dict) and
+            release.get("commitSha") == live and release.get("dirty") is False,
+            "incumbent release or health differs")
+    queue = health.get("queue")
+    require(isinstance(queue, dict) and all(type(queue.get(k)) is int and queue[k] >= 0
+            for k in ("active_sessions", "queued_sessions")), "daemon queue evidence unavailable")
+    return [queue["active_sessions"], queue["queued_sessions"]]
+
+
+def preview_host(pid, live, db_path, docker_path, deadline):
+    result = subprocess.run(["systemctl", "show", "autopod-daemon", "--property=MainPID", "--value"],
+                            capture_output=True, text=True, timeout=5, check=False)
+    require(result.returncode == 0 and result.stdout.strip() == pid, "systemd MainPID differs")
+    current = Path("/opt/autopod/current").resolve(strict=True)
+    cwd = (Path("/proc") / pid / "cwd").resolve(strict=True)
+    require(current.parent == Path("/opt/autopod/releases") and current.name in (live, live[:8])
+            and (cwd == current or current in cwd.parents), "incumbent release directory differs")
+    queue = preview_health(live, deadline)
+    return {"pid": pid, "processStart": service_config(pid, db_path, docker_path),
+            "bootId": Path("/proc/sys/kernel/random/boot_id").read_text().strip(), "live": live,
+            "database": file_identity(db_path), "queue": queue}
+
+
+def preview_report(selection, issues, expected):
+    digest = preview_digest(selection) if selection is not None else None
+    blockers = list(issues)
+    if expected is not None and digest != expected:
+        blockers.append("reviewed snapshot changed")
+    return {"version": 1, "observedAt": datetime.now(timezone.utc).isoformat(),
+            "state": "blocked" if blockers else "matches_snapshot" if expected else "snapshot",
+            "restartAuthorized": False, "incumbentIdle": "unverified", "digest": None if blockers else digest,
+            "blockers": sorted(set(blockers)), "selection": selection}
+
+
+def collect_cutover_preview(pid, live, target, scope, principal, db_path, docker_path):
+    scope_key = json.dumps(scope, separators=(",", ":"))
+    deadline = time.monotonic() + 25
+    host = preview_host(pid, live, db_path, docker_path, deadline)
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        version = db.execute("PRAGMA data_version").fetchone()[0]
+        db.execute("BEGIN")
+        ledger, targets, issues = preview_ledger(db, scope_key)
+        require(any(s["azureIds"] for s in ledger["subjects"]), "no independently scoped Azure subject")
+        if host["queue"] != [0, 0]:
+            issues.append("daemon queue is not empty")
+        docker = Docker(docker_path)
+        initial, inventory = docker.identity(), docker.inventory()
+        require(len(inventory) == initial[1] and len(inventory) <= CUTOVER_LIMIT,
+                "Docker inventory is incomplete or exceeds limit")
+        for cid in sorted(inventory):
+            require(time.monotonic() < deadline, "cutover observation deadline exceeded")
+            docker.inspect_exited(cid)
+        azure, blockers = preview_azure(CutoverAzure(scope, principal, deadline), targets,
+                                        {s["id"] for s in ledger["subjects"]})
+        issues.extend(blockers)
+        if docker.identity() != initial or docker.inventory() != inventory:
+            issues.append("Docker inventory or engine changed during preview")
+        db.rollback()
+        if preview_host(pid, live, db_path, docker_path, deadline) != host:
+            issues.append("incumbent identity or queue changed during preview")
+        if db.execute("PRAGMA data_version").fetchone()[0] != version:
+            issues.append("database changed during preview")
+    return {"host": host, "target": target, "ledger": ledger,
+            "docker": {"identity": initial, "inventoryDigest": preview_digest(sorted(inventory))},
+            "azure": {**azure, "scope": scope, "principal": principal}}, issues
+
+
+def preview_output(report, encode):
+    payload = json.dumps(report, separators=(",", ":"))
+    if encode:
+        encoded = base64.b64encode(zlib.compress(payload.encode(), 9)).decode("ascii")
+        if len(encoded) > 3500:
+            # Keep compact operator diagnostics rather than issuing a digest for a
+            # snapshot the operator cannot see. The full report remains stdout
+            # JSON when collected outside this bounded transport.
+            selection = report.get("selection") or {}
+            reason = "snapshot exceeds Run Command transport limit"
+            report = preview_report(None, [*report["blockers"], reason], None)
+            report["diagnosticSummary"] = {
+                "subjects": [
+                    {k: pod[k] for k in ("id", "status", "target", "generation", "holds")}
+                    for pod in (selection.get("ledger") or {}).get("subjects", [])
+                ],
+                "knownAzure": len((selection.get("azure") or {}).get("exact", [])),
+            }
+            encoded = base64.b64encode(zlib.compress(json.dumps(report).encode(), 9)).decode("ascii")
+            if len(encoded) > 3500:
+                report = preview_report(None, [reason], None)
+                encoded = base64.b64encode(zlib.compress(json.dumps(report).encode())).decode("ascii")
+        payload = "CUTOVER_PREVIEW_ZLIB_BASE64=" + encoded
+    print(payload)
+    return report["state"] != "blocked"
+
+
+def cutover_preview(args):
+    parser = argparse.ArgumentParser(prog="hosted-restart-safety.py cutover-preview")
+    for name in ("main-pid", "live", "target", "azure-scope", "vm-principal"):
+        parser.add_argument("--" + name, required=True)
+    parser.add_argument("--expect-digest")
+    parser.add_argument("--encode-for-run-command", action="store_true")
+    config = parser.parse_args(args)
+    try:
+        require(re.fullmatch(r"[1-9][0-9]{0,9}", config.main_pid) and CUTOVER_SHA.fullmatch(config.live)
+                and CUTOVER_SHA.fullmatch(config.target) and config.live != config.target
+                and SANDBOX_ID.fullmatch(config.vm_principal), "invalid cutover identity")
+        require(config.expect_digest is None or DOCKER_ID.fullmatch(config.expect_digest),
+                "invalid reviewed snapshot digest")
+        scope = decode(config.azure_scope)
+        require(isinstance(scope, list) and len(scope) == 4 and all(isinstance(s, str) for s in scope)
+                and re.fullmatch(r"https://management\.[a-z0-9]{2,30}\.azuredevcompute\.io", scope[0])
+                and SANDBOX_ID.fullmatch(scope[1])
+                and all(re.fullmatch(r"[a-zA-Z0-9_-]{1,90}", field) for field in scope[2:]),
+                "invalid cutover Azure scope")
+        selection, issues = collect_cutover_preview(
+            config.main_pid, config.live, config.target, scope, config.vm_principal,
+            Path("/data/autopod/autopod.db"), Path("/var/run/docker.sock"))
+        report = preview_report(selection, issues, config.expect_digest)
+    except (Refusal, OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError,
+            http.client.HTTPException, subprocess.SubprocessError) as error:
+        # Never output network bodies, credentials or arbitrary exception messages.
+        reason = str(error) if isinstance(error, Refusal) else type(error).__name__
+        report = preview_report(None, [reason], config.expect_digest)
+    return preview_output(report, config.encode_for_run_command)
+
+
+def main():
+    try:
+        if sys.argv[1:2] == ["cutover-preview"]:
+            sys.exit(0 if cutover_preview(sys.argv[2:]) else 1)
+        elif sys.argv[1:] in (["api"], ["api", "legacy"], ["api", "ordinary"]):
+            print(api_count(sys.argv[1:] == ["api", "ordinary"]))
+        elif sys.argv[1:] == ["statuses"]:
+            print(",".join(BLOCKING))
+        elif sys.argv[1:] == ["drain"]:
+            print(drain_expiry())
+        else:
+            args = sys.argv[1:]
+            mode = args.pop() if len(args) == 8 else "legacy"
+            force_idle = mode in ("force-legacy", "force-shadow")
+            if force_idle:
+                mode = mode.removeprefix("force-")
+            if mode in ("shadow", "compare", "fresh"):
+                try:
+                    fresh_args = args[:6]
+                    if mode != "fresh" and fresh_args[3].startswith("subjects:"):
+                        fresh_args[3] = ""
+                    result = fresh_count(*fresh_args)
+                    print("Fresh restart comparison: clear", file=sys.stderr)
+                except (Refusal, OSError, sqlite3.Error, ValueError, KeyError, TypeError,
+                        http.client.HTTPException) as error:
+                    if mode == "fresh":
+                        raise
+                    reason = str(error) if isinstance(error, Refusal) else type(error).__name__
+                    outcome = "unavailable" if isinstance(error, ObserverUnavailable) else "blocked"
+                    print(f"Fresh restart comparison: {outcome} ({reason})", file=sys.stderr)
+                if mode == "compare":
+                    print("RESTART_COMPARISON_ONLY=1")
+                elif mode == "fresh":
+                    print("RESTART_SAFETY=" + str(result))
+                else:
+                    print("RESTART_SAFETY=" + str(vm_count(*args, force_idle=force_idle)))
+            else:
+                require(mode == "legacy", "unknown restart evidence mode")
+                print("RESTART_SAFETY=" + str(vm_count(*args, force_idle=force_idle)))
+    except (Refusal, OSError, sqlite3.Error, ValueError, KeyError, TypeError, http.client.HTTPException) as error:
+        # Only controlled refusal text is printed. SQLite, Docker and config may contain secrets.
+        reason = str(error) if isinstance(error, Refusal) else type(error).__name__
+        print("Restart safety unverified: " + reason, file=sys.stderr)
+        if isinstance(error, DrainRefusal):
+            print("DEPLOY_DRAIN_UNVERIFIED", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

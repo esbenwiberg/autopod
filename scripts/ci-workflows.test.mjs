@@ -101,6 +101,6 @@ test('the default local test command remains full and serialized', () => {
   assert.equal(pkg.scripts['test:pr'], 'bash scripts/test-pr.sh');
   assert.equal(
     pkg.scripts.test,
-    'turbo run test --concurrency=1 && node --test scripts/*.test.mjs && bash scripts/deploy-hosted-daemon.test.sh && bash scripts/cleanup-hosted-daemon.test.sh',
+    'turbo run test --concurrency=1 && node --test scripts/*.test.mjs && python3 -B scripts/test-hosted-cutover-preview.py && bash scripts/deploy-hosted-daemon.test.sh && bash scripts/cleanup-hosted-daemon.test.sh',
   );
 });
