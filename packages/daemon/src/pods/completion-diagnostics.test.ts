@@ -2,7 +2,7 @@ import type { ScanFinding } from '@autopod/shared';
 import { describe, expect, it, vi } from 'vitest';
 import { CodexSandboxStartRefusal } from '../containers/codex-sandbox-start-refusal.js';
 import { hostNetworkCapacityError } from '../containers/docker-network-manager.js';
-import { ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
+import { ExecInterruptedError, ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
 import { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
 import {
   createCompletionDiagnostics,
@@ -27,6 +27,29 @@ describe('completion operator diagnostics', () => {
           : 'while finalizing',
     );
   });
+  it('reports setup exec timeouts without suggesting validation Resume', () => {
+    const err = new ExecInterruptedError({
+      cause: 'timeout',
+      timeoutMs: 5_000,
+      cleanup: 'unverified',
+    });
+    const message = operatorErrorMessage(err, 'setup');
+
+    expect(message).toContain('timed out after 5000ms');
+    expect(message).toContain('Command exit is unverified');
+    expect(message).toContain('cleanup unverified');
+    expect(message).not.toMatch(/validation Resume|test failures/);
+    expect(operatorErrorMessage(err, 'validation')).toContain('validation Resume');
+
+    const observed = new ExecInterruptedError(
+      { cause: 'timeout', timeoutMs: 5_000, cleanup: 'confirmed', observedExitCode: 1 },
+      'exit evidence received during cleanup',
+    );
+    expect(operatorErrorMessage(observed, 'setup')).toContain(
+      'exit evidence received during cleanup; cleanup confirmed. Command exit observed with code 1.',
+    );
+  });
+
   it('does not report a non-dispatched agent command as running', () => {
     const message = operatorErrorMessage(
       new ExecNotDispatchedError('before-start', new Error('WebSocket failed')),

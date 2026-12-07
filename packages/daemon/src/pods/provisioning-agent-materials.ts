@@ -343,15 +343,8 @@ export function createProvisioningAgentMaterials(
     }
     await repairSandboxAgentHomeOwnership(containerManager, containerId, pod.executionTarget);
 
-    // Write secret files (API keys, tokens) to /run/autopod/ with restrictive modes.
-    // The sandbox file API currently materializes uploads as root-owned files even
-    // when the warm image runs as the non-root autopod user, so sandbox shims need
-    // owner-neutral read/execute bits.
-    const secretFileMode = pod.executionTarget === 'sandbox' ? '0444' : '0400';
-    const shimMode = pod.executionTarget === 'sandbox' ? '0555' : '0500';
-    // These are referenced by *_FILE env vars in secretEnv — the exec shim reads
-    // them and sets the real env var before starting the agent process.
-    if (pod.executionTarget === 'sandbox') {
+    const sandbox = pod.executionTarget === 'sandbox';
+    if (sandbox) {
       const pidFile = await containerManager.execInContainer(
         containerId,
         [
@@ -369,29 +362,35 @@ export function createProvisioningAgentMaterials(
           `Failed to arm sandbox agent PID recovery: ${pidFile.stderr || pidFile.stdout}`,
         );
       }
-    } else {
-      await containerManager.execInContainer(containerId, ['mkdir', '-p', '/run/autopod'], {
-        timeout: setupTimeout(5_000),
-      });
     }
+    const writeRuntimeFile = async (path: string, content: string, executable = false) => {
+      if (!sandbox) {
+        // Docker's archive creates missing parents and installs the final mode at once.
+        await containerManager.writeFile(containerId, path, content, {
+          mode: executable ? 0o500 : 0o400,
+        });
+        return;
+      }
+      // Sandbox uploads are root-owned; the non-root worker needs owner-neutral modes.
+      await containerManager.writeFile(containerId, path, content);
+      await containerManager.execInContainer(
+        containerId,
+        ['chmod', executable ? '0555' : '0444', path],
+        { timeout: setupTimeout(5_000) },
+      );
+    };
+
     for (const sf of providerResult.secretFiles) {
-      await containerManager.writeFile(containerId, sf.path, sf.content);
-      await containerManager.execInContainer(containerId, ['chmod', secretFileMode, sf.path], {
-        timeout: setupTimeout(5_000),
-      });
-      logger.info({ podId, path: sf.path, mode: secretFileMode }, 'Wrote secret file to container');
+      await writeRuntimeFile(sf.path, sf.content);
+      logger.info(
+        { podId, path: sf.path, mode: sandbox ? '0444' : '0400' },
+        'Wrote secret file to container',
+      );
     }
-    // Write the agent shim that reads *_FILE env vars and sets the real env var
-    // before exec-ing the runtime. SDKs that don't support the _FILE convention
-    // get the value via this shim so the raw secret is never in the exec's initial env.
-    await containerManager.writeFile(containerId, AGENT_ENV_PATH, buildAgentEnvFile(secretEnv));
-    await containerManager.execInContainer(containerId, ['chmod', secretFileMode, AGENT_ENV_PATH], {
-      timeout: setupTimeout(5_000),
-    });
-    await containerManager.writeFile(containerId, AGENT_SHIM_PATH, AGENT_SHIM_SCRIPT);
-    await containerManager.execInContainer(containerId, ['chmod', shimMode, AGENT_SHIM_PATH], {
-      timeout: setupTimeout(5_000),
-    });
+    // The shim resolves *_FILE env vars before launching the runtime so the raw
+    // secret is never in the initial exec environment.
+    await writeRuntimeFile(AGENT_ENV_PATH, buildAgentEnvFile(secretEnv));
+    await writeRuntimeFile(AGENT_SHIM_PATH, AGENT_SHIM_SCRIPT, true);
 
     // Select approved memories before agent start. Reviewer ranking is best-effort:
     // if it is unavailable, the pod still starts with deterministic fallback context.

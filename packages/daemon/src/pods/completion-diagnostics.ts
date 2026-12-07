@@ -4,7 +4,7 @@ import {
   type CodexSandboxConfigOperation,
   CodexSandboxStartRefusal,
 } from '../containers/codex-sandbox-start-refusal.js';
-import { ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
+import { ExecInterruptedError, ExecNotDispatchedError } from '../containers/exec-exit-evidence.js';
 import type { CompletionDiagnosticsCaptured } from './completion-ports.js';
 
 const SECURITY_SCAN_FINDING_LOG_LIMIT = 20;
@@ -76,6 +76,23 @@ export function operatorErrorMessage(err: unknown, phase: OperatorFailurePhase):
         : phase === 'completion'
           ? 'Pod failed while finalizing after the agent run'
           : 'Pod failed while the agent was running';
+  if (
+    phase === 'setup' &&
+    err instanceof ExecInterruptedError &&
+    err.execution?.cause === 'timeout'
+  ) {
+    const { timeoutMs, cleanup, observedExitCode } = err.execution;
+    const timeout = timeoutMs === undefined ? '' : ` after ${timeoutMs}ms`;
+    const outcome =
+      observedExitCode === undefined
+        ? 'Command exit is unverified.'
+        : `Command exit observed with code ${observedExitCode}.`;
+    const diagnostic = err.diagnostic ? `; ${err.diagnostic}` : '';
+    return sanitizeFailureReason(
+      `Setup command timed out${timeout}${diagnostic}; cleanup ${cleanup}. ${outcome}`,
+      prefix,
+    );
+  }
   return sanitizeFailureReason(err, prefix);
 }
 

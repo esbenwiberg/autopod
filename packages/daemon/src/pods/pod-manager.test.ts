@@ -12946,17 +12946,56 @@ describe('PodManager', () => {
       expect(String(envFileWrite?.[2])).toContain(
         "export AUTOPOD_VALIDATION_BASE_REF='abc1234567890abcdef1234567890abcdef1234'",
       );
-      expect(ctx.containerManager.execInContainer).toHaveBeenCalledWith(
+      expect(envFileWrite?.[3]).toEqual({ mode: 0o400 });
+      expect(ctx.containerManager.writeFile).toHaveBeenCalledWith(
         'container-123',
-        ['chmod', '0400', AGENT_ENV_PATH],
-        { timeout: 5_000 },
-      );
-      expect(ctx.containerManager.execInContainer).toHaveBeenCalledWith(
-        'container-123',
-        ['chmod', '0500', AGENT_SHIM_PATH],
-        { timeout: 5_000 },
+        AGENT_SHIM_PATH,
+        expect.any(String),
+        { mode: 0o500 },
       );
       expect(reviewer.generateText).toHaveBeenCalledTimes(1);
+    });
+
+    it('provisions Docker runtime files without a setup exec under /run/autopod', async () => {
+      const ctx = createTestContext(undefined, {
+        defaultRuntime: 'codex',
+        modelProvider: 'openai',
+      });
+      const exec = createSharedMockContainerManager().execInContainer;
+      const runtimeDirExec = vi.fn(() => {
+        throw new Error('Docker setup exec timed out');
+      });
+      ctx.containerManager.execInContainer.mockImplementation(async (id, command, options) => {
+        if (
+          ['mkdir', 'chmod'].includes(command[0] ?? '') &&
+          command.some((arg) => arg.startsWith('/run/autopod'))
+        ) {
+          runtimeDirExec();
+        }
+        return exec(id, command, options);
+      });
+      try {
+        vi.stubEnv('OPENAI_API_KEY', 'fixture-openai-key');
+        const manager = createPodManager(ctx.deps);
+        const pod = manager.createSession(
+          { profileName: 'test-profile', task: 'Start a Docker worker', skipValidation: true },
+          'user-1',
+        );
+
+        await manager.processPod(pod.id);
+
+        expect(runtimeDirExec).not.toHaveBeenCalled();
+        expect(ctx.runtime.spawn).toHaveBeenCalledTimes(1);
+        expect(ctx.containerManager.writeFile).toHaveBeenCalledWith(
+          'container-123',
+          '/run/autopod/openai-api-key',
+          'fixture-openai-key',
+          { mode: 0o400 },
+        );
+      } finally {
+        vi.unstubAllEnvs();
+        ctx.db.close();
+      }
     });
 
     it('provisions a writable sandbox agent PID file while preserving private runtime files', async () => {

@@ -33,7 +33,7 @@ export class ExecInterruptedError extends AutopodError {
   constructor(
     readonly execution?: ExecInterruption,
     /** Operator-safe diagnostic from the adapter, never an underlying exception message. */
-    diagnostic?: string,
+    readonly diagnostic?: string,
   ) {
     const budget = execution?.timeoutMs;
     const reason =
