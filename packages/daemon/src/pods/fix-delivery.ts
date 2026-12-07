@@ -20,7 +20,9 @@ import {
 } from './validation-source-evidence.js';
 
 function assertExactFixSource(
-  source: Pick<BranchPublicationSource, 'worktreeClean' | 'commitSha' | 'treeSha' | 'branch'>,
+  source: Pick<BranchPublicationSource, 'commitSha' | 'treeSha' | 'branch'> & {
+    worktreeClean: boolean;
+  },
   checked: { head: string; tree: string },
   branch: string,
 ) {
