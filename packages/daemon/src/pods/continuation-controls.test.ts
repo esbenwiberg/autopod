@@ -518,10 +518,14 @@ describe('continuation controls', () => {
     await expect(f.c.resumePod.call(f.calls, 'control')).rejects.toBe(error);
     expect(f.captured.artifactResumeRuns.size).toBe(0);
   });
-  it('rechecks safe sandbox generation after awaited kill before restarting work', async () => {
+  it.each([
+    'claude',
+    'codex',
+  ] as const)('fences a sandbox restart for %s before restarting work', async (runtime) => {
     const f = fixture();
     f.pods.update('control', { containerId: null });
     f.pods.update('control', {
+      runtime,
       executionTarget: 'sandbox',
       infrastructureFailure: {
         source: 'azure-sandbox',
@@ -540,8 +544,9 @@ describe('continuation controls', () => {
       f.pods.incrementLifecycleGeneration('control');
     });
     await expect(f.c.resumePod.call(f.calls, 'control')).rejects.toMatchObject({
-      code: 'INVALID_STATE',
+      code: runtime === 'claude' ? 'INVALID_STATE' : 'SANDBOX_AGENT_START_UNVERIFIED',
     });
+    expect(f.cm.kill).toHaveBeenCalledTimes(runtime === 'claude' ? 1 : 0);
     expect(f.captured.enqueueSession).not.toHaveBeenCalled();
     expect(f.calls.revalidateSession).not.toHaveBeenCalled();
   });

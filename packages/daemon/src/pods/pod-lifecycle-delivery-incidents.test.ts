@@ -998,7 +998,7 @@ describe('composed delivery incidents', () => {
     };
     f.ctx.podRepo.update(f.pod.id, { status: 'validated', lastValidationResult: failed });
     f.merged();
-    await expect(f.approve()).rejects.toThrow('source-bound checks');
+    await expect(f.approve()).rejects.toMatchObject({ code: 'CHECKED_DELIVERY_REQUIRED' });
     expect(f.current().lastValidationResult).toEqual(failed);
     expect(f.current().worktreePath).toBe(candidate.worktreePath);
     expect(count(f, 'approval_rewrite_predecessor_deliveries')).toBe(0);

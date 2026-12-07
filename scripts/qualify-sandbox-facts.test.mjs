@@ -53,12 +53,21 @@ test('default invocation and an unselected target refuse before Azure or bundle 
   assert.throws(() => selectTarget({ ...selected, image: 'offline.azurecr.io/test:latest' }));
 });
 
-async function exercise({ name, stdout = '', exitCode = 0, dropAck = false, receiptMode }) {
+async function exercise({
+  name,
+  stdout = '',
+  exitCode = 0,
+  dropAck = false,
+  receiptMode,
+  forbiddenAt,
+}) {
   const probe = { launchCount: 0, dropAck };
   const calls = [];
+  let requests = 0;
   let stagedId;
   let terminal;
   const send = async (url, init) => {
+    requests++;
     assert(new URL(url).pathname.endsWith(`/sandboxes/${id}/executeShellCommand`));
     assert.equal(init.method, 'POST');
     const body = JSON.parse(init.body);
@@ -74,6 +83,7 @@ async function exercise({ name, stdout = '', exitCode = 0, dropAck = false, rece
       assert.equal(Buffer.from(payload.command[4], 'base64').toString(), `offline/${name}`);
       assert.match(payload.command[3], /libc\.syscall\(437/);
       assert.equal(payload.buffered.maxOutputBytes, 512);
+      if (forbiddenAt === 'stage') return new Response(null, { status: 403 });
     } else {
       assert(stagedId);
       assert.equal(execId, stagedId);
@@ -88,12 +98,15 @@ async function exercise({ name, stdout = '', exitCode = 0, dropAck = false, rece
         exitCode,
         output: { stdout: Buffer.from(stdout).toString('base64'), stderr: '' },
       });
+      if (forbiddenAt === 'launch') return new Response(null, { status: 403 });
     } else if (command.endsWith('/state.json')) {
       calls.push('read');
       assert(terminal, 'read must follow launch');
       return Response.json({ exitCode: 0, stdout: receiptMode === 'missing' ? 'null' : terminal });
     } else if (command.endsWith('/stop')) {
       calls.push('stop');
+    } else {
+      assert(command.includes('os.mkdir(root,0o700)'), 'unexpected shell request');
     }
     return Response.json({ exitCode: 0 });
   };
@@ -113,8 +126,18 @@ async function exercise({ name, stdout = '', exitCode = 0, dropAck = false, rece
   );
   const manager = new adapter.SandboxContainerManager(client, logger, { defaultTier: 'S' });
   await checkArtifact(manager, id, `offline/${name}`, probe, () => {});
-  assert.equal(probe.launchCount, 1);
+  assert.equal(requests, calls.length, 'only supervisor requests should reach the transport');
   assert.equal(probe.replayBlocked, undefined);
+  if (forbiddenAt === 'stage') {
+    assert.equal(probe.stageHttpStatus, 403);
+    assert.equal(probe.launchCount, 0);
+    assert.equal(probe.execId, undefined);
+    assert.equal(probe.terminalReceiptSha256, undefined);
+    assert.deepEqual(calls, ['stage', 'stage']);
+    return probe.result;
+  }
+  assert.equal(probe.launchCount, 1);
+  if (forbiddenAt === 'launch') assert.equal(probe.launchHttpStatus, 403);
   assert.deepEqual(calls.slice(0, 3), ['stage', 'launch', 'read']);
   assert.equal(calls.filter((call) => call === 'launch').length, 1);
   assert.equal(probe.execId, stagedId);
@@ -143,6 +166,24 @@ test('shipped adapter recovers the exact known-byte result after losing the laun
     dropAck: true,
   });
   assert.deepEqual(result, { kind: 'present', hash: artifactHash });
+});
+
+test('empty staging 403s leave proof unavailable with typed non-dispatch evidence', async () => {
+  assert.deepEqual(await exercise({ name: 'present', forbiddenAt: 'stage' }), {
+    kind: 'unavailable',
+    nonDispatch: { boundary: 'wrapper-staging' },
+  });
+});
+
+test('an exact terminal receipt recovers proof after an empty detach 403', async () => {
+  assert.deepEqual(
+    await exercise({
+      name: 'present',
+      stdout: `sha256:${artifactHash}\n`,
+      forbiddenAt: 'launch',
+    }),
+    { kind: 'present', hash: artifactHash },
+  );
 });
 
 test('shipped probe interpretation separates genuine absence from unavailable proof', async () => {
@@ -179,15 +220,17 @@ test('a duplicate detach cannot reach the transport after the first ack is lost'
 });
 
 test('a mismatched terminal receipt leaves the artifact result unknown', async () => {
-  assert.deepEqual(await exercise({ name: 'present', dropAck: true, receiptMode: 'mismatched' }), {
-    kind: 'unknown',
-  });
+  assert.deepEqual(
+    await exercise({ name: 'present', forbiddenAt: 'launch', receiptMode: 'mismatched' }),
+    { kind: 'unknown' },
+  );
 });
 
 test('a missing receipt stays unknown through the shipped observation and cleanup deadlines', {
   timeout: 25_000,
 }, async () => {
-  assert.deepEqual(await exercise({ name: 'present', dropAck: true, receiptMode: 'missing' }), {
-    kind: 'unknown',
-  });
+  assert.deepEqual(
+    await exercise({ name: 'present', forbiddenAt: 'launch', receiptMode: 'missing' }),
+    { kind: 'unknown' },
+  );
 });

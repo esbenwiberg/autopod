@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { retainedContinuationLaunch } from '../configuration/retained-continuation-launch.js';
 import { createFailingValidationResult } from '../test-utils/mock-helpers.js';
 import {
+  dockerFixtureResourceKey,
   materializeCheckpointFixture,
   retainedCheckpointFixture,
 } from '../test-utils/retained-checkpoint-helpers.js';
@@ -48,7 +49,7 @@ async function fixture(status: 'failed' | 'review_required' = 'review_required',
   const replacement = '2'.repeat(64);
   let currentIdentity = checkpointResourceIdentity(f.podId, f.input.id, 2);
   f.cm.getResourceKey = vi.fn(async (id) =>
-    id === f.containerId ? f.resourceKey : `docker:fixture:${id}`,
+    id === f.containerId ? f.resourceKey : dockerFixtureResourceKey(id),
   );
   f.cm.getStatus = vi.fn(async (id) => (id === '4'.repeat(64) ? 'running' : 'stopped'));
   f.cm.getExecutionMetadata = vi.fn(async (id) => ({
@@ -64,7 +65,7 @@ async function fixture(status: 'failed' | 'review_required' = 'review_required',
     kind: 'node-heap' as const,
     commandHash: memoryCommandHash(command),
     containerId: replacement,
-    resourceKey: `docker:fixture:${replacement}`,
+    resourceKey: dockerFixtureResourceKey(replacement),
     imageDigest: 'sha256:' + '3'.repeat(64),
     heapLimitBytes: 2 * GiB,
     containerLimitBytes: 8 * GiB,
@@ -172,7 +173,7 @@ async function fixture(status: 'failed' | 'review_required' = 'review_required',
         heapLimitBytes: heap,
         containerLimitBytes: 12 * GiB,
         containerId: config.containerId,
-        resourceKey: `docker:fixture:${config.containerId}`,
+        resourceKey: dockerFixtureResourceKey(config.containerId),
         processId: 200,
       },
     },

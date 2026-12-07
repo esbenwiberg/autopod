@@ -260,6 +260,13 @@ bound to immutable execution identity and read without stopping/restarting work.
 Existing incidents cannot be backfilled with such receipts. Do not infer success,
 respawn work or delete a sandbox to settle an unknown exit.
 
+For an interrupted ordinary Sandbox Codex turn with no observed exit, automatic
+continuation requires verified termination. If the single bounded cancellation
+cannot verify termination, the diagnostic may report an unavailable process
+record, a rejected record or unverified identity, or unverified group absence
+after cleanup. An unrecognized result leaves the cleanup evidence unknown.
+Each of these outcomes blocks automatic continuation.
+
 These adapter regressions are local protocol/receipt tests. They do not qualify
 native process behavior or transport reliability against the live Azure service.
 
@@ -276,11 +283,15 @@ has an eight-second child alarm, a ten-second observation deadline plus bounded
 cleanup, and a 512-byte supervisor output limit. A missing path and an
 unavailable proof are separate outcomes.
 
-An in-flight validator can use the matching private terminal receipt after
-losing the launch acknowledgement. It sends a single launch and reads the
-receipt through the supervisor RPC. This path does not use a generic Azure
-workspace file GET. Unresolved probe or fact command execution retains the
-validation hold. The prototype leaves fact command dispatch, optional
+If empty HTTP 403 responses exhaust staging before detach is attempted,
+validation records incomplete Facts artifact infrastructure with proven
+non-dispatch and leaves the fact command unstarted. If detach was sent, its
+HTTP response alone proves neither child start nor exit. An in-flight validator
+can recover the artifact proof from the exact matching private terminal receipt
+through the supervisor RPC, including after an empty HTTP 403. Missing or
+mismatched receipts keep the unknown-exit hold without replaying detach or
+falling back to the legacy shell probe. This path does not use a generic Azure
+workspace file GET. The prototype leaves fact command dispatch, optional
 attachments, approved replacements, and host/macOS checks on their existing
 paths. It supplies no daemon-restart recovery or final report custody guarantee.
 
@@ -288,9 +299,12 @@ paths. It supplies no daemon-restart recovery or final report custody guarantee.
 
 From the repository root with Node.js 22, install the locked dependencies and
 run the offline checks. The tests bundle the shipped Azure client, container
-manager and Facts probe and feed them scripted Azure responses. They exercise
-receipt validation and launch replay protection at the transport boundary.
-They supply no evidence about Azure or the guest filesystem.
+manager and Facts probe and feed them scripted Azure responses. The fixtures
+exercise stage-only refusals with zero detach POSTs and empty 403s after one
+detach POST, with exact, missing, and mismatched terminal receipts. They assert
+no legacy shell fallback. The fixtures verify local adapter and receipt handling.
+Live authentication, service behavior, guest process execution and filesystem
+behavior require the separate dedicated Azure qualification.
 
 ```bash
 npx pnpm install --frozen-lockfile

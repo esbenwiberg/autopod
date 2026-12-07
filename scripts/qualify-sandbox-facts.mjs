@@ -174,6 +174,13 @@ export async function checkArtifact(manager, id, path, probe, assertCurrent) {
     const proof = await manager.observeFactsArtifact(id, path, assertCurrent);
     probe.result = proof.kind === 'present' ? { kind: 'present', hash: proof.hash } : proof;
   } catch (error) {
+    if (
+      error?.code === 'EXEC_NOT_DISPATCHED' &&
+      error.nonDispatch?.boundary === 'wrapper-staging'
+    ) {
+      probe.result = { kind: 'unavailable', nonDispatch: { boundary: 'wrapper-staging' } };
+      return;
+    }
     if (!['EXEC_EXIT_UNVERIFIED', 'EXEC_INTERRUPTED'].includes(error?.code)) throw error;
     probe.result = { kind: 'unknown' };
     probe.interruption = failureEvidence(error);

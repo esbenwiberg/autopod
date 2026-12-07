@@ -1177,25 +1177,20 @@ for root in sys.argv[1:]:
     assertCurrent();
     const command = sandboxFactsArtifactCommand(path);
     if (!command || this.client.supportsBoundedExec !== true) return { kind: 'unavailable' };
-    try {
-      const result = await this.execObserved(
-        containerId,
-        command,
-        {
-          cwd: '/',
-          timeout: FACTS_ARTIFACT_TIMEOUT_MS,
-          maxOutputBytes: FACTS_ARTIFACT_OUTPUT_BYTES,
-          assertCurrent,
-        },
-        true,
-      );
-      return sandboxFactsArtifactProof(result);
-    } catch (error) {
-      // Staging refusal proves the child never launched. Uncertain execution
-      // still has to reach the validation result fence.
-      if (error instanceof ExecNotDispatchedError) return { kind: 'unavailable' };
-      throw error;
-    }
+    // Let execution errors reach the Facts infrastructure handler with their
+    // dispatch evidence intact. Unavailable proof also has non-transport causes.
+    const result = await this.execObserved(
+      containerId,
+      command,
+      {
+        cwd: '/',
+        timeout: FACTS_ARTIFACT_TIMEOUT_MS,
+        maxOutputBytes: FACTS_ARTIFACT_OUTPUT_BYTES,
+        assertCurrent,
+      },
+      true,
+    );
+    return sandboxFactsArtifactProof(result);
   }
 
   async execStreaming(

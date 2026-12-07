@@ -12047,15 +12047,14 @@ describe('PodManager', () => {
       const manager = createPodManager(ctx.deps);
 
       const pod = manager.createSession(
-        { profileName: 'test-profile', task: 'Add feature', skipValidation: true },
+        { profileName: 'test-profile', task: 'Add feature' },
         'user-1',
       );
 
       await manager.processPod(pod.id);
 
       const processed = manager.getSession(pod.id);
-      // With skipValidation and empty agent events, should end up at validated
-      expect(processed.status).toBe('validated');
+      expect(processed.status, processed.failureReason ?? undefined).toBe('validated');
       expect(processed.containerId).toBe('container-123');
       expect(processed.worktreePath).toBe('/tmp/worktree/abc');
     });
@@ -12178,7 +12177,6 @@ describe('PodManager', () => {
           profileName: 'test-profile',
           task: 'Build widget',
           runtime: 'codex',
-          skipValidation: true,
         },
         'user-1',
       );
@@ -12212,7 +12210,6 @@ describe('PodManager', () => {
       const request = {
         profileName: 'test-profile',
         task: 'Implement the same requested artifact',
-        skipValidation: true,
         contract: {
           contractVersion: 1 as const,
           title: 'Same delivery',
@@ -12449,7 +12446,6 @@ describe('PodManager', () => {
         {
           profileName: 'test-profile',
           task: 'Retain exact execution environment',
-          skipValidation: true,
         },
         'operator',
       );
@@ -12617,7 +12613,7 @@ describe('PodManager', () => {
       } as ProviderAccountStore;
       const manager = createPodManager(ctx.deps);
       const pod = manager.createSession(
-        { profileName: 'test-profile', task: 'Build widget', skipValidation: true },
+        { profileName: 'test-profile', task: 'Build widget' },
         'user-1',
       );
 
@@ -12643,7 +12639,13 @@ describe('PodManager', () => {
       ).toBe('validated');
       expect(manager.getSession(pod.id).providerAccountIdSnapshot).toBe(firstId);
       expect(ctx.containerManager.spawn).toHaveBeenCalled();
-      expect(ctx.deps.providerAccountStore.get).not.toHaveBeenCalledWith(secondId);
+      const accountLookup = vi.mocked(ctx.deps.providerAccountStore.get).mock;
+      const workerStart = vi.mocked(ctx.runtime.spawn).mock.invocationCallOrder[0]!;
+      const workerAccountReads = accountLookup.calls.filter(
+        (_, index) => accountLookup.invocationCallOrder[index]! < workerStart,
+      );
+      expect(workerAccountReads).toContainEqual([firstId]);
+      expect(workerAccountReads).not.toContainEqual([secondId]);
     });
 
     it('recovers and rewrites fresh Codex auth.json for resume env from provider account', async () => {
@@ -14218,7 +14220,6 @@ describe('PodManager', () => {
             profileName: 'test-profile',
             task: 'Review then repair',
             runtime: runtimeType,
-            skipValidation: true,
           },
           'user-1',
         );
@@ -14308,7 +14309,7 @@ describe('PodManager', () => {
 
         const manager = createPodManager(ctx.deps);
         const pod = manager.createSession(
-          { profileName: 'test-profile', task: 'Continue feature', skipValidation: true },
+          { profileName: 'test-profile', task: 'Continue feature' },
           'user-1',
         );
 
@@ -14330,7 +14331,7 @@ describe('PodManager', () => {
 
         expect(ctx.runtime.spawn).not.toHaveBeenCalled();
         expect(ctx.runtime.resume).not.toHaveBeenCalled();
-        expect(ctx.validationEngine.validate).not.toHaveBeenCalled();
+        expect(ctx.validationEngine.validate).toHaveBeenCalledOnce();
         const updated = manager.getSession(pod.id);
         expect(updated.status).toBe('validated');
         expect(updated.worktreePath).toBe('/tmp/worktree/existing');
@@ -14521,7 +14522,7 @@ describe('PodManager', () => {
         ctx.deps.runtimeRegistry = createMockRuntimeRegistry(runtime);
         const manager = createPodManager(ctx.deps);
         const pod = manager.createSession(
-          { profileName: 'test-profile', task: 'Fix the bug', skipValidation: true },
+          { profileName: 'test-profile', task: 'Fix the bug' },
           'user-1',
         );
         const snapshot = { name: 'test-profile' };
@@ -14830,7 +14831,7 @@ describe('PodManager', () => {
         ctx.deps.runtimeRegistry = createMockRuntimeRegistry(runtime);
         const manager = createPodManager(ctx.deps);
         const pod = manager.createSession(
-          { profileName: 'test-profile', task: 'Resume the work', skipValidation: true },
+          { profileName: 'test-profile', task: 'Resume the work' },
           'user-1',
         );
         const snapshot = { name: 'test-profile' };
@@ -14992,7 +14993,7 @@ describe('PodManager', () => {
 
         const manager = createPodManager(ctx.deps);
         const pod = manager.createSession(
-          { profileName: 'test-profile', task: 'Fix the bug', skipValidation: true },
+          { profileName: 'test-profile', task: 'Fix the bug' },
           'user-1',
         );
         const snapshot = { name: 'test-profile' };
@@ -15103,7 +15104,7 @@ describe('PodManager', () => {
           const ctx = createTestContext();
           const manager = createPodManager(ctx.deps);
           const pod = manager.createSession(
-            { profileName: 'test-profile', task: 'Recover stale', skipValidation: true },
+            { profileName: 'test-profile', task: 'Recover stale' },
             'user-1',
           );
 
@@ -15127,7 +15128,7 @@ describe('PodManager', () => {
       const ctx = createTestContext();
       const manager = createPodManager(ctx.deps);
       const pod = manager.createSession(
-        { profileName: 'test-profile', task: 'Recover missing', skipValidation: true },
+        { profileName: 'test-profile', task: 'Recover missing' },
         'user-1',
       );
 
@@ -17338,7 +17339,7 @@ describe('PodManager', () => {
         messages.filter(
           (message) =>
             message ===
-            'Validation infrastructure failure during test — parked for explicit Resume',
+            'Validation infrastructure failure during test — parked for explicit Resume within the retry budget',
         ),
       ).toHaveLength(1);
     });
@@ -23676,7 +23677,7 @@ describe('PodManager', () => {
       }
     });
 
-    it('Path 2: human validation waiver overrides a failed Resume revalidation', async () => {
+    it('Path 2: an authorized validation deferral retains the failed result without publishing', async () => {
       const failedResult = makeValidationResult({
         overall: 'fail',
         smoke: {
@@ -23700,6 +23701,7 @@ describe('PodManager', () => {
         type: 'human' as const,
         userId: 'operator-1',
         displayName: 'Operator One',
+        manualSkipGeneration: pod.lifecycleGeneration,
       };
       ctx.podRepo.update(pod.id, {
         skipValidation: true,
@@ -23716,15 +23718,19 @@ describe('PodManager', () => {
       expect(refreshed.validationWaiver).toMatchObject({
         waivedBy: 'Operator One',
         actor: skipActor,
-        reason: 'Validation skipped by operator',
+        reason: 'Operator deferred Autopod validation.',
         attempt: 1,
+        manualDelivery: { kind: 'skip', commitSha: expect.stringMatching(/^[a-f0-9]{40}$/) },
       });
+      expect(refreshed.lastValidationResult?.overall).toBe('fail');
+      expect(ctx.validationEngine.validate).toHaveBeenCalledOnce();
+      expect(ctx.worktreeManager.pushBranch).not.toHaveBeenCalled();
       expect(ctx.runtime.spawn).not.toHaveBeenCalled();
       expect(ctx.runtime.resume).not.toHaveBeenCalled();
       expect(
         ctx.eventRepo.getForSession(pod.id, { type: 'pod.agent_activity' }).some((stored) => {
           const payload = stored.payload as { event?: { message?: unknown } };
-          return String(payload.event?.message).startsWith('Validation waived by Operator One');
+          return String(payload.event?.message).includes('Checks have not been marked passed.');
         }),
       ).toBe(true);
     });
@@ -26992,13 +26998,15 @@ describe('completion human gate compatibility', () => {
       held.resolve();
       await completion;
       const after = ctx.podRepo.getOrThrow(pod.id);
-      // The existing preservation activity updates this observation timestamp.
+      // A stale capture must not attribute activity to a superseding lifecycle.
       expect({
         ...after,
         lastAgentEventAt: before.lastAgentEventAt,
         updatedAt: before.updatedAt,
       }).toEqual(before);
-      expect(after.lastAgentEventAt).toEqual(expect.any(String));
+      expect(after.lastAgentEventAt).toEqual(
+        change === 'question' ? expect.any(String) : before.lastAgentEventAt,
+      );
       expect(mark).not.toHaveBeenCalled();
       expect(statusMessages(ctx, pod.id).some((m) => m.startsWith('Worker settled with'))).toBe(
         false,
@@ -27526,13 +27534,7 @@ describe('completion source compatibility', () => {
       const validates = mode === 'fork' || mode === 'sandbox-changed-off';
       expect(validate).toHaveBeenCalledTimes(validates ? 1 : 0);
       expect(ctx.podRepo.getOrThrow(pod.id).status).toBe(
-        validates
-          ? 'running'
-          : mode === 'rework'
-            ? 'failed'
-            : mode.includes('off')
-              ? 'validated'
-              : 'complete',
+        validates ? 'running' : mode === 'rework' ? 'failed' : 'complete',
       );
     } finally {
       ctx.db.close();
@@ -27647,7 +27649,7 @@ describe('completion decision compatibility', () => {
     correction?: string;
     scheduled?: boolean;
     noWorktree?: boolean;
-    expected: 'complete' | 'failed' | 'validated' | 'validate';
+    expected: 'complete' | 'failed' | 'review_required' | 'validate';
   }
   const cases: Case[] = [
     { name: 'local empty', files: 0, expected: 'complete' },
@@ -27684,20 +27686,25 @@ describe('completion decision compatibility', () => {
     { name: 'default branch', files: 0, fork: 'default', expected: 'complete' },
     ...(['skip', 'validate', 'off', 'false-full', 'off-true'] as const).flatMap(
       (disable): Case[] => [
-        { name: `local changed ${disable}`, files: 2, disable, expected: 'validated' },
+        {
+          name: `local changed ${disable}`,
+          files: 2,
+          disable,
+          expected: disable === 'skip' ? 'validate' : 'review_required',
+        },
         {
           name: `local rework ${disable}`,
           files: 0,
           correction: '[REWORK IN PROGRESS]',
           disable,
-          expected: 'validated',
+          expected: disable === 'skip' ? 'failed' : 'complete',
         },
         {
           name: `fork unchanged ${disable}`,
           files: 0,
           fork: 'linked',
           disable,
-          expected: 'validated',
+          expected: disable === 'skip' ? 'validate' : 'review_required',
         },
         {
           name: `sandbox changed ${disable}`,
@@ -27711,7 +27718,7 @@ describe('completion decision compatibility', () => {
           target: 'sandbox',
           canonical: 'unchanged',
           disable,
-          expected: 'validated',
+          expected: 'complete',
         },
       ],
     ),
@@ -27838,8 +27845,8 @@ describe('completion decision compatibility', () => {
       expect(f.statuses).toEqual(
         c.expected === 'validate'
           ? []
-          : c.expected === 'validated'
-            ? ['validating', 'validated']
+          : c.expected === 'review_required'
+            ? ['validating', 'review_required']
             : [c.expected],
       );
       expect(saved.completedAt).toEqual(
@@ -27848,21 +27855,16 @@ describe('completion decision compatibility', () => {
       expect(saved.lastCorrectionMessage).toBe(
         c.expected === 'failed'
           ? 'Rework produced no file changes.'
-          : c.expected === 'validate'
+          : c.expected === 'validate' || c.expected === 'review_required'
             ? (c.correction ?? 'old correction')
             : null,
       );
-      if (c.expected === 'validated') {
-        const unchanged = c.target === 'sandbox' ? c.canonical === 'unchanged' : c.files === 0;
-        if (unchanged) expect(f.activity).toContain('No files changed — skipping validation');
-        else if (c.disable !== 'skip' && c.disable !== 'false-full')
-          expect(f.activity).toContain('Validation suite is off — marking pod validated');
-        else expect(f.activity).not.toContain('Validation suite is off — marking pod validated');
-      }
+      if (c.expected === 'review_required')
+        expect(saved.failureReason).toContain('Branch and PR delivery require passing checks');
       if (c.target === 'sandbox') {
         const unchanged = c.canonical === 'unchanged';
         const fork = c.fork === 'branch' || c.fork === 'linked';
-        const disabled = Boolean(c.disable);
+        const disabled = Boolean(c.disable && c.disable !== 'skip');
         expect(f.info).toHaveBeenCalledWith(
           {
             podId: f.pod.id,
@@ -27899,13 +27901,13 @@ describe('completion decision compatibility', () => {
 
   it.each([
     'complete',
-    'bypass',
+    'blocked',
   ] as const)('orders %s effects and dependent eligibility', async (mode) => {
     const f = fixture({
       name: 'parent',
-      files: 0,
-      disable: mode === 'bypass' ? 'skip' : undefined,
-      expected: mode === 'bypass' ? 'validated' : 'complete',
+      files: mode === 'blocked' ? 2 : 0,
+      disable: mode === 'blocked' ? 'off' : undefined,
+      expected: mode === 'blocked' ? 'review_required' : 'complete',
     });
     const held = deferred<void>();
     let operation: Promise<void> | undefined;
@@ -27958,16 +27960,16 @@ describe('completion decision compatibility', () => {
       expect(order).toEqual(
         mode === 'complete'
           ? ['cleanup-start', 'cleanup-end', 'complete', 'completed']
-          : ['validating', 'validated'],
+          : ['validating', 'review_required'],
       );
       expect(f.ctx.enqueuedSessions).toEqual(
-        mode === 'complete' ? [children[0]?.id, children[1]?.id] : [children[0]?.id],
+        mode === 'complete' ? [children[0]?.id, children[1]?.id] : [],
       );
       for (const child of children)
         expect(f.manager.getSession(child.id).dependencyStartedAt !== null).toBe(
           f.ctx.enqueuedSessions.includes(child.id),
         );
-      if (mode === 'bypass')
+      if (mode === 'blocked')
         expect(f.manager.getSession(f.pod.id).task).toBe('fresh after validating');
     } finally {
       held.resolve();
@@ -29239,9 +29241,14 @@ describe('validation execution compatibility', () => {
       expect(f.ctx.runtime.resume).not.toHaveBeenCalled();
       if (c.overall === 'pass') expect(f.manager.getSession(f.pod.id).validationAttempts).toBe(1);
       if (c.name === 'thrown engine')
-        expect(f.manager.getSession(f.pod.id).lastValidationResult?.smoke.build.output).toContain(
-          'synthetic engine failure',
-        );
+        expect(f.manager.getSession(f.pod.id).lastValidationResult).toMatchObject({
+          smoke: { build: { status: 'skip' }, health: { status: 'skip' } },
+          infrastructureFailure: {
+            code: 'VALIDATION_ENGINE_TERMINATION_UNVERIFIED',
+            retryable: false,
+          },
+          operationDiagnostic: { operation: 'validation_engine', commandDispatch: 'unknown' },
+        });
     } finally {
       f.ctx.db.close();
     }
@@ -30176,7 +30183,11 @@ describe('validation infrastructure compatibility', () => {
       pod,
       result,
       parkedReason: kind.startsWith('typed')
-        ? 'Validation infrastructure failure during test: Azure Sandboxes returned an empty 403. Responsible system: Autopod validation. Checks remain incomplete; inspect execution evidence before supported recovery.'
+        ? `Validation infrastructure failure during test: Azure Sandboxes returned an empty 403. Responsible system: Autopod validation. Checks remain incomplete; ${
+            kind === 'typed-nonretryable'
+              ? `plain Resume is blocked for unchanged nonretryable inputs; inspect ap retry-state ${pod.id} --stage validation --json, change relevant conditions or use ap authorize-retry ${pod.id} --stage validation --reason <reason> --request-key <key> before Resume`
+              : 'parked for explicit Resume within the retry budget'
+          }.`
         : 'Review infrastructure unavailable. Responsible system: Autopod review. Review remains incomplete; no reviewer approval or coding correction is implied. Inspect review diagnostics before supported recovery.',
       run: () =>
         entry === 'trigger'
@@ -30726,11 +30737,17 @@ describe('validation progress compatibility', () => {
         expect.objectContaining({ type: 'pod.validation_phase_started', phase: 'build' }),
       ]);
       expect(f.ctx.podRepo.getOrThrow(f.pod.id)).toMatchObject({
-        status: entry === 'trigger' ? 'review_required' : 'failed',
-        validationAttempts: 1,
+        status: 'review_required',
+        validationAttempts: 0,
         lastValidationResult: {
           overall: 'fail',
-          smoke: { build: { output: expect.stringContaining(error.message) } },
+          smoke: { build: { status: 'pass', output: 'Build' } },
+          infrastructureFailure: {
+            code: 'VALIDATION_ENGINE_TERMINATION_UNVERIFIED',
+            phase: 'build',
+            retryable: false,
+          },
+          operationDiagnostic: { operation: 'validation_engine', commandDispatch: 'unknown' },
         },
       });
       expect(f.ctx.validationRepo.getForSession(f.pod.id)).toHaveLength(1);

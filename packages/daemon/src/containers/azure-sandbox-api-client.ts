@@ -49,6 +49,7 @@ import {
   sandboxGoalSupervisor,
   sandboxProcessExit,
 } from './sandbox-goal-process.js';
+import { sandboxCleanupExit, sandboxStreamCleanupError } from './sandbox-stream-cleanup.js';
 import { sandboxTierResources } from './sandbox-tiers.js';
 import type { SandboxWakeupJournal } from './sandbox-wakeup-journal.js';
 
@@ -984,14 +985,14 @@ export class AzureSandboxApiClient implements SandboxApiClient {
           const termination = await this.exec(
             sandboxId,
             ['sh', '-c', cancelStreamExecScript(pidPath)],
-            { user: 'root', timeoutMs: 5_000, singleAttempt: true },
-          );
-          if (termination.exitCode !== 0) {
-            throw new AutopodError(
-              `Remote sandbox exec termination was not verified (exit ${termination.exitCode})`,
-              'AZURE_SANDBOX_EXEC_STREAM',
-              500,
-            );
+            {
+              user: 'root',
+              timeoutMs: 5_000,
+              singleAttempt: true,
+            },
+          ).catch(() => undefined);
+          if (termination?.exitCode !== 0) {
+            throw sandboxStreamCleanupError(termination?.exitCode);
           }
         } finally {
           socket.close();
@@ -3144,43 +3145,48 @@ export function processGroupProbeScript(): string {
 /** Select receipt authority before signalling; worker receipts never authorize root kills. */
 export function cancelStreamExecScript(pidPath: string): string {
   const terminate = terminatePidFileScript(pidPath);
+  const { recordUnavailable, identityUnverified } = sandboxCleanupExit;
   return [
     `pid_file=${shellQuote(pidPath)}`,
-    '[ -f "$pid_file" ] && [ ! -L "$pid_file" ] || exit 1',
-    'receipt_authority=$(stat -c \'%u:%a\' "$pid_file") || exit 1',
+    `[ -f "$pid_file" ] || { [ ! -L "$pid_file" ] || exit ${identityUnverified}; exit ${recordUnavailable}; }`,
+    `[ ! -L "$pid_file" ] || exit ${identityUnverified}`,
+    `receipt_authority=$(stat -c '%u:%a' "$pid_file") || exit ${recordUnavailable}`,
     'if [ "$receipt_authority" = 0:600 ]; then',
     terminate,
     'else',
-    `worker_uid=$(id -u ${shellQuote(CONTAINER_USER)}) || exit 1`,
-    '[ "$worker_uid" -gt 0 ] && [ "$receipt_authority" = "$worker_uid:600" ] || { echo \'Untrusted sandbox exec receipt\' >&2; exit 1; }',
+    `worker_uid=$(id -u ${shellQuote(CONTAINER_USER)}) || exit ${identityUnverified}`,
+    `[ "$worker_uid" -gt 0 ] && [ "$receipt_authority" = "$worker_uid:600" ] || exit ${identityUnverified}`,
     `exec su -m -s /bin/sh ${shellQuote(CONTAINER_USER)} --session-command ${shellQuote(terminate)}`,
     'fi',
   ].join('\n');
 }
 
 export function terminatePidFileScript(pidPath: string): string {
+  const { recordUnavailable, identityUnverified, groupUnverified } = sandboxCleanupExit;
   return [
     `pid_file=${shellQuote(pidPath)}`,
-    '[ -f "$pid_file" ] && [ ! -L "$pid_file" ] && [ -s "$pid_file" ] || exit 1',
+    `[ -f "$pid_file" ] || { [ ! -L "$pid_file" ] || exit ${identityUnverified}; exit ${recordUnavailable}; }`,
+    `[ ! -L "$pid_file" ] || exit ${identityUnverified}`,
+    `[ -s "$pid_file" ] || exit ${recordUnavailable}`,
     // Elevated cleanup must never trust a receipt writable by the worker.
-    'if [ "$(id -u)" = 0 ]; then [ "$(stat -c \'%u:%a\' "$pid_file")" = 0:600 ] || { echo \'Untrusted sandbox exec receipt\' >&2; exit 1; }; fi',
-    'read -r pid start < "$pid_file" || exit 1',
-    'case "$start" in *[!0-9]*|"") exit 1;; esac',
-    'case "$pid" in *[!0-9]*|"") exit 1;; esac',
-    '[ "$pid" -gt 1 ] || exit 1',
-    '[ -d /proc/1 ] || exit 1',
+    `if [ "$(id -u)" = 0 ]; then [ "$(stat -c '%u:%a' "$pid_file")" = 0:600 ] || { echo 'Untrusted sandbox exec receipt' >&2; exit ${identityUnverified}; }; fi`,
+    `read -r pid start < "$pid_file" || exit ${identityUnverified}`,
+    `case "$start" in *[!0-9]*|"") exit ${identityUnverified};; esac`,
+    `case "$pid" in *[!0-9]*|"") exit ${identityUnverified};; esac`,
+    `[ "$pid" -gt 1 ] || exit ${identityUnverified}`,
+    `[ -d /proc/1 ] || exit ${identityUnverified}`,
     processGroupProbeScript(),
     // A stale PID receipt must never signal an unrelated reused process group.
-    'read_proc_stat /proc/"$pid"/stat || exit 1',
+    `read_proc_stat /proc/"$pid"/stat || exit ${identityUnverified}`,
     'rest=${stat##*) }; set -- $rest',
-    '[ "$3" = "$pid" ] && [ "${20}" = "$start" ] || exit 1',
+    `[ "$3" = "$pid" ] && [ "\${20}" = "$start" ] || exit ${identityUnverified}`,
     'kill -TERM -"$pid" 2>/dev/null || true',
     'i=0',
     'while group_alive && [ "$i" -lt 20 ]; do sleep 0.1; i=$((i + 1)); done',
     'if group_alive; then kill -KILL -"$pid" 2>/dev/null || true; fi',
     'i=0',
     'while group_alive && [ "$i" -lt 20 ]; do sleep 0.1; i=$((i + 1)); done',
-    'group_alive && exit 1',
+    `group_alive && exit ${groupUnverified}`,
     'rm -f "$pid_file"',
   ].join('; ');
 }

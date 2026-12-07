@@ -190,7 +190,7 @@ describe('validation workflow policy and state', () => {
     'message',
     'status',
     'ordinary',
-  ] as const)('keeps unexpected validation errors classified by %s', (kind) => {
+  ] as const)('does not invent failed build or health checks for an unexpected %s error', (kind) => {
     const error =
       kind === 'message'
         ? new Error('container stopped/paused')
@@ -204,17 +204,13 @@ describe('validation workflow policy and state', () => {
       overall: 'fail',
       duration: 0,
       smoke: {
-        build: { status: 'fail', duration: 0 },
-        health: { status: 'fail', responseCode: null },
+        status: 'fail',
+        build: { status: 'skip', duration: 0, output: '' },
+        health: { status: 'skip', responseCode: null },
         pages: [],
       },
       taskReview: null,
     });
-    expect(r.smoke.build.output).toBe(
-      kind === 'ordinary'
-        ? 'Error: Ordinary failure'
-        : 'Container exited before validation could run — check agent logs for errors',
-    );
   });
   it('loads preferred or fallback review skills and leaves an absent skill optional', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'validation-policy-'));

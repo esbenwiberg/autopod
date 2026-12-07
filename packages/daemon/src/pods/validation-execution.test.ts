@@ -40,7 +40,10 @@ import { TaskRetryBlockedError } from './task-retry-ledger.js';
 import { createValidationExecution } from './validation-execution.js';
 import { validationResultHash } from './validation-execution-ledger.js';
 import { createValidationExecutionRecovery } from './validation-execution-recovery.js';
-import { isReviewInfrastructureOnlyFailure } from './validation-infrastructure.js';
+import {
+  isReviewInfrastructureOnlyFailure,
+  isValidationInfrastructureOnlyFailure,
+} from './validation-infrastructure.js';
 import { captureValidationOwnership, ValidationSupersededError } from './validation-ownership.js';
 import { assertValidationMutationSettled } from './validation-recovery-policy.js';
 import { makeUnexpectedValidationFailureResult } from './validation-workflow-policy.js';
@@ -324,6 +327,7 @@ describe('Azure Facts observed proof', () => {
       | 'wrong'
       | 'malformed'
       | 'blocked'
+      | 'staging forbidden'
       | 'child not started'
       | 'absent'
       | 'unavailable',
@@ -407,7 +411,7 @@ describe('Azure Facts observed proof', () => {
                 FACTS_ARTIFACT_TIMEOUT_MS,
               );
               expect(command).toContain('os.setgroups([]);os.setgid(1000);os.setuid(1000)');
-              return reply();
+              return mode === 'staging forbidden' ? new Response(null, { status: 403 }) : reply();
             }
             expect(command).toContain(`/run/autopod-goal-exec-${execId}/`);
             if (command.endsWith('--detach')) {
@@ -498,6 +502,35 @@ describe('Azure Facts observed proof', () => {
     }
   });
 
+  it('records exhausted staging as Facts artifact infrastructure with proven non-dispatch', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const f = setup('staging forbidden');
+    try {
+      const pending = f.run();
+      await vi.advanceTimersByTimeAsync(11_000);
+      const output = await pending;
+      expect(isValidationInfrastructureOnlyFailure(output)).toBe(true);
+      expect(output.infrastructureFailure).toMatchObject({
+        phase: 'facts',
+        factOperation: 'artifact-hash',
+        code: 'EXEC_NOT_DISPATCHED',
+        retryable: false,
+        nonDispatch: { provider: 'azure-sandbox', boundary: 'wrapper-staging' },
+      });
+      expect(output.operationDiagnostic).toMatchObject({
+        phase: 'facts',
+        commandDispatch: 'not_attempted_proven',
+      });
+      expect(output.factValidation).toEqual({ status: 'skip', results: [] });
+      expect(output.taskReview).toBeNull();
+      expect(f.review).not.toHaveBeenCalled();
+      expect(f.calls).toEqual(['stage', 'stage']);
+      expect(f.reopen().repo.validationExecutions?.unsettled('worker')).toBeNull();
+    } finally {
+      f.close();
+    }
+  });
+
   it.each([
     'wrong',
     'malformed',
@@ -537,7 +570,9 @@ describe('Azure Facts observed proof', () => {
   ] as const)('evaluates deletion with the %s artifact probe outcome', async (mode) => {
     const f = setup(mode === 'rejected' ? 'match' : mode, true, false, mode === 'rejected');
     try {
-      const check = (await f.run()).factValidation?.results[0];
+      const output = await f.run();
+      expect(output.infrastructureFailure).toBeUndefined();
+      const check = output.factValidation?.results[0];
       expect(check?.passed).toBe(mode === 'absent');
       expect(check?.artifact?.exists).toBe(mode === 'absent' ? false : undefined);
       expect(f.calls).toEqual([
