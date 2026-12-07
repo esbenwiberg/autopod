@@ -504,14 +504,18 @@ def execution_claims(db, pod, engine, ordinary=False, reviewer_observer=None):
     engine_bound = set()
     closed = set()
     latest_closure = None
+    journal = VerificationJournal(engine, local=True)
     for event in bounded_rows(db, """SELECT e.* FROM operator_disposal_events e
         WHERE e.pod_id=? ORDER BY e.sequence""", (pid,)):
         kind, evidence = event["kind"], decode(event["evidence"])
         require(event["request_key"] in keys, "unbound disposal evidence")
+        if ordinary and journal.bookkeeping(event, evidence):
+            continue
         if kind == "docker-execution-closed":
             references = evidence["containerIds"]
             require(evidence["engineId"] == engine and evidence["proof"] == "docker-containers-stopped"
-                    and human(evidence) and isinstance(references, list) and 0 < len(references) <= 32
+                    and isinstance(references, list) and 0 < len(references) <= 32
+                    and journal.observed(event, evidence, "docker-execution", references, ordinary)
                     and len(references) == len(set(references))
                     and all(DOCKER_ID.fullmatch(ref) for ref in references),
                     "unbound Docker execution closure receipt")
@@ -563,6 +567,7 @@ def execution_claims(db, pod, engine, ordinary=False, reviewer_observer=None):
                 ids.add(target["id"])
                 engine_bound.add(target["id"])
 
+    journal.require_settled()
     recovered = {}
     if ordinary:
         for row in bounded_rows(db, """SELECT * FROM stalled_worker_recoveries
@@ -698,25 +703,90 @@ def human(evidence):
             and isinstance(evidence.get("observedAt"), str) and evidence["observedAt"])
 
 
+class VerificationJournal:
+    """Parse only the immutable events of one already-fenced pod, in SQLite sequence order.
+    A verification request or a finished read is never evidence that execution stopped.
+    """
+
+    def __init__(self, scope, local=False):
+        self.scope = scope
+        self.local = local
+        self.pending = {}
+        self.proved = set()
+
+    def bookkeeping(self, row, evidence):
+        key, kind = row["request_key"], row["kind"]
+        if kind == "verification-requested-v1":
+            op, refs = evidence.get("operation"), evidence.get("resourceIds")
+            actor = evidence.get("requestedBy")
+            pattern = DOCKER_ID if self.local else SANDBOX_ID
+            require(key not in self.pending and isinstance(actor, dict)
+                    and actor.get("type") == "human" and isinstance(actor.get("userId"), str)
+                    and actor["userId"].strip() and evidence.get("scope") == self.scope
+                    and op in (("docker-execution",) if self.local else ("azure-execution", "azure-subject"))
+                    and isinstance(refs, list) and 0 < len(refs) <= 32
+                    and all(isinstance(ref, str) and pattern.fullmatch(ref) for ref in refs)
+                    and len(set(refs)) == len(refs) and (op != "azure-subject" or len(refs) == 1)
+                    and isinstance(evidence.get("bindingHash"), str)
+                    and re.fullmatch(r"[a-f0-9]{64}", evidence["bindingHash"]),
+                    "unbound or overlapping disposal verification request")
+            self.pending[key] = (row["sequence"], op, sorted(refs))
+            return True
+        if kind.startswith("verification-finished:"):
+            bound = self.pending.get(key)
+            require(bound and kind == "verification-finished:" + str(bound[0])
+                    and evidence == {}, "unbound verification completion")
+            del self.pending[key]
+            self.proved.discard(key)
+            return True
+        return False
+
+    def observed(self, row, evidence, operation, refs, ordinary, modern_sequence=None):
+        key = row["request_key"]
+        bound = self.pending.get(key)
+        matches = bound and (operation, sorted(refs)) == bound[1:] and bound[0] < row["sequence"]
+        if human(evidence):
+            if matches:
+                self.proved.add(key)
+            return True
+        actor = evidence.get("observedBy")
+        seq = actor.get("authoritySequence") if isinstance(actor, dict) else None
+        require(ordinary and isinstance(actor, dict) and actor.get("type") == "daemon-recovery"
+                and type(seq) is int and 0 < seq < row["sequence"]
+                and isinstance(evidence.get("observedAt"), str) and evidence["observedAt"]
+                and ((matches and seq == bound[0]) or (not bound and seq == modern_sequence)),
+                "recovered observation lacks its exact preceding authorization")
+        if matches:
+            self.proved.add(key)
+        return True
+
+    def require_settled(self):
+        require(not (self.pending.keys() - self.proved), "interrupted disposal observation is unverified")
+
+
 def azure_disposal_events(db, keys, requests, pod, scope, ids, ordinary):
     modern = "azure-sandbox-kill" in requests.values()
     selection, final = None, False
     dispatched, absent = set(), set()
     validation = {}
     legacy_closure = False
+    journal = VerificationJournal(scope)
+    modern_sequence = None
     latest = next(reversed(requests))
     for row in bounded_rows(db, """SELECT * FROM operator_disposal_events
         WHERE pod_id=:pod ORDER BY sequence""", keys):
         key, kind = row["request_key"], row["kind"]
         require(key in requests, "unbound Azure disposal evidence")
         evidence = object_of(row["evidence"])
+        if ordinary and requests[key] != "azure-sandbox-kill" and journal.bookkeeping(row, evidence):
+            continue
         if kind == "diagnostic":
             continue
         if kind == "sandbox-execution-closed" and requests[key] != "azure-sandbox-kill":
             historical = evidence["sandboxIds"]
             require(evidence["scope"] == scope and isinstance(historical, list)
                     and bool(historical) and set(historical) <= ids, "unbound Azure disposal receipt target")
-            if ordinary and key == latest and human(evidence):
+            if ordinary and key == latest and journal.observed(row, evidence, "azure-execution", historical, ordinary):
                 require(not legacy_closure and evidence["proof"] == "azure-sandboxes-absent"
                         and sorted(historical) == sorted(ids),
                         "Azure execution closure does not cover the current exact allocation set")
@@ -724,7 +794,7 @@ def azure_disposal_events(db, keys, requests, pod, scope, ids, ordinary):
             if ordinary and key == latest and "validationBinding" in evidence:
                 captures = decode(evidence["validationBinding"])
                 require(not validation and isinstance(captures, list) and 0 < len(captures) <= 32
-                        and human(evidence) and evidence["proof"] == "azure-sandboxes-absent"
+                        and legacy_closure and evidence["proof"] == "azure-sandboxes-absent"
                         and sorted(historical) == sorted(ids), "invalid Azure validation closure receipt")
                 validation = {capture["id"]: capture for capture in captures}
                 require(len(validation) == len(captures), "duplicate Azure validation closure")
@@ -740,6 +810,7 @@ def azure_disposal_events(db, keys, requests, pod, scope, ids, ordinary):
                     and re.fullmatch(r"[a-f0-9]{64}", evidence["bindingHash"]),
                     "modern Azure Kill has no matching immutable selection")
             selection = set(live)
+            modern_sequence = row["sequence"]
         elif kind.startswith("azure-delete:"):
             sid = kind.removeprefix("azure-delete:")
             require(selection and sid in selection and sid not in dispatched
@@ -750,16 +821,19 @@ def azure_disposal_events(db, keys, requests, pod, scope, ids, ordinary):
             sid = kind.removeprefix("absent:")
             require(selection and sid in ids and sid not in absent
                     and (sid not in selection or sid in dispatched)
-                    and evidence["target"] == sid and human(evidence),
+                    and evidence["target"] == sid
+                    and journal.observed(row, evidence, "modern-azure", ids, ordinary, modern_sequence),
                     "modern Azure Kill has an unbound absence effect")
             absent.add(sid)
         else:
-            require(kind == "azure-sandbox-deletion-verified" and human(evidence)
+            require(kind == "azure-sandbox-deletion-verified"
+                    and journal.observed(row, evidence, "modern-azure", ids, ordinary, modern_sequence)
                     and evidence["proof"] == "azure-sandboxes-absent" and evidence["scope"] == scope
                     and sorted(evidence["sandboxIds"]) == sorted(ids)
                     and absent == ids and dispatched == selection,
                     "modern Azure Kill has incomplete verification or effects")
             final = True
+    journal.require_settled()
     require(not modern or final, "modern Azure Kill has no verified exact deletion receipt")
     return modern or legacy_closure or bool(validation), validation
 
