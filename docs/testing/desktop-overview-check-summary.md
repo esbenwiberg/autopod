@@ -61,4 +61,7 @@ In the built app, resize with the native header and tabs present and verify
 the switch occurs when the available detail pane runs out of space. Verify
 the pager, preview launch, full event text, and the run-actions sheet with
 an awaiting decision, a research result, and a failed run with recovery and
-artifacts available. Check the original Overview when the redesign is off.
+artifacts available. In Recent activity, check that event icons match Logs,
+the list is marked **Newest first**, and the elapsed ages advance without new
+events. Hover over a row for its exact timestamp, or open the event to see the
+timestamp and full text. Check the original Overview when the redesign is off.
