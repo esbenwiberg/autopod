@@ -30,16 +30,31 @@ describe('provisioning agent materials', () => {
       expect(result.containerManager).toBe(f.cm);
       expect(result.profile).toBe(session.profile);
       expect(result.containerId).toBe(session.containerId);
-      expect(f.cm.execInContainer).toHaveBeenCalledWith(
-        'container-123',
-        ['chmod', target === 'local' ? '0400' : '0444', AGENT_ENV_PATH],
-        { timeout: target === 'sandbox' ? 60_000 : 5_000 },
-      );
-      expect(f.cm.execInContainer).toHaveBeenCalledWith(
-        'container-123',
-        ['chmod', target === 'local' ? '0500' : '0555', AGENT_SHIM_PATH],
-        { timeout: target === 'sandbox' ? 60_000 : 5_000 },
-      );
+      if (target === 'local') {
+        expect(f.cm.writeFile).toHaveBeenCalledWith(
+          'container-123',
+          AGENT_ENV_PATH,
+          expect.any(String),
+          { mode: 0o400 },
+        );
+        expect(f.cm.writeFile).toHaveBeenCalledWith(
+          'container-123',
+          AGENT_SHIM_PATH,
+          expect.any(String),
+          { mode: 0o500 },
+        );
+      } else {
+        expect(f.cm.execInContainer).toHaveBeenCalledWith(
+          'container-123',
+          ['chmod', '0444', AGENT_ENV_PATH],
+          { timeout: 60_000 },
+        );
+        expect(f.cm.execInContainer).toHaveBeenCalledWith(
+          'container-123',
+          ['chmod', '0555', AGENT_SHIM_PATH],
+          { timeout: 60_000 },
+        );
+      }
       expect(result.secretEnv).toMatchObject({ POD_ID: 'prepare' });
       expect(result.systemInstructions).toContain('Original task');
       expect(f.ctx.runtime.spawn).not.toHaveBeenCalled();
