@@ -80,6 +80,7 @@ import { combineParentLanes } from './orchestration/parent-family-lanes.js';
 import { delegationOwnerDigest } from './orchestration/saved-delegation-policy.js';
 import { clearUnusedResourceTimings } from './performance-cleanup.js';
 import { readDockerRuntimeClaims } from './pods/docker-runtime-inventory-ledger.js';
+import { createHostedRestartObserverReadiness } from './pods/hosted-restart-observer-readiness.js';
 import {
   createEscalationRepository,
   createEventBus,
@@ -1552,7 +1553,9 @@ const runtimeInventory = createRuntimeInventory({
   readClaims: (scope) => readRuntimeClaims(db, scope),
   docker: observeDockerInventory,
 });
+const observerReadiness = createHostedRestartObserverReadiness(process.env);
 const app = await createServer({
+  hostedRestartObserver: observerReadiness.health,
   runtimeInventory,
   namedRunners,
   parentManaged:
@@ -1722,9 +1725,9 @@ try {
 }
 
 const hostedSandboxManager = sandboxContainerManager;
-const hostedAzureEnabled = process.env.AUTOPOD_HOSTED_RESTART_AZURE === '1';
+const hostedAzureManager = observerReadiness.enabled.azure ? hostedSandboxManager : undefined;
 const observeHostedInventory =
-  process.env.AUTOPOD_HOSTED_RESTART_INVENTORY === '1' &&
+  observerReadiness.enabled.inventory &&
   observeDockerInventory &&
   !managedRuntime &&
   !savedPilot &&
@@ -1747,15 +1750,13 @@ const observeHostedInventory =
       }
     : undefined;
 const hostedRestartObserver =
-  !candidate &&
-  process.platform === 'linux' &&
-  ((hostedAzureEnabled && hostedSandboxManager) || observeHostedInventory)
+  !candidate && process.platform === 'linux' && (hostedAzureManager || observeHostedInventory)
     ? await import('./pods/hosted-restart-observer.js')
         .then(({ startHostedRestartObserver }) =>
           startHostedRestartObserver(
             DB_PATH,
             db,
-            hostedAzureEnabled ? hostedSandboxManager : undefined,
+            hostedAzureManager,
             (id) => {
               podRepo.assertFailureCloseoutSettled(id);
               podRepo.validationExecutions?.assertTaskSettled(id);
@@ -1776,6 +1777,13 @@ const hostedRestartObserver =
           return undefined;
         })
     : undefined;
+
+if (hostedRestartObserver) {
+  observerReadiness.recordStart(hostedRestartObserver, {
+    azure: !!hostedAzureManager,
+    inventory: !!observeHostedInventory,
+  });
+}
 
 // Explicit owner-only one-shot. No HTTP trigger, profile workflow, startup retry or live DB fixture rows.
 if (process.env.AUTOPOD_REPOFIT_WAVE_CANARY === '1') {
@@ -1830,6 +1838,13 @@ if (securityMlEnabled && modelManager) {
 
 // Start screenshot retention sweeper — runs immediately then hourly
 if (!candidate) screenshotRetention.start();
+
+// An interrupted verification authorizes reads only. A candidate has no custody of the fleet.
+if (!candidate) {
+  void podManager.resumeInterruptedDisposalVerifications().catch((err) => {
+    logger.error({ err }, 'Startup disposal verification did not finish');
+  });
+}
 
 // Start scheduled job scheduler AFTER server is listening
 if (!candidate) scheduledJobScheduler.start();

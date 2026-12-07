@@ -173,6 +173,7 @@ export interface ServerDependencies {
   securityMlEnabled?: boolean;
   backupManager?: DbBackupManager;
   processHealth?: HealthDeps['processHealth'];
+  hostedRestartObserver?: HealthDeps['hostedRestartObserver'];
 }
 
 export async function createServer(deps: ServerDependencies): Promise<FastifyInstance> {
@@ -263,6 +264,7 @@ export async function createServer(deps: ServerDependencies): Promise<FastifyIns
     securityMlEnabled: deps.securityMlEnabled,
     backupManager: deps.backupManager,
     processHealth: deps.processHealth,
+    hostedRestartObserver: deps.hostedRestartObserver,
   });
   cliAuthBrokerRoutes(app);
   const disposition =

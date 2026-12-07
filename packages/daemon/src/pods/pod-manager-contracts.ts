@@ -407,6 +407,7 @@ export interface PodManager {
     key: string,
     actor: OperatorActor,
   ): Promise<import('@autopod/shared').OperatorDisposalReceipt>;
+  resumeInterruptedDisposalVerifications(): Promise<void>;
   observeOperatorExecutionClosure(
     podId: string,
     key: string,

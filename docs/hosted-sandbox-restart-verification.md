@@ -6,6 +6,8 @@ provider evidence confirms execution closure. Remaining file cleanup does not
 by itself prevent qualification. History, original outcomes and cleanup
 receipts stay in place.
 
+The ordinary gate can also consume a closure observed after the daemon restarted. It links the observation to the exact earlier, authenticated verification request (or confirmed Azure selection) for the same pod, disposal key, operation, scope and resource set. A recorded request, finished check, or single absent sandbox does not establish execution closure. The independent physical and custody checks below still apply. A live or unverified reviewer still blocks; older reviewer records without a positive Docker Engine binding are not backfilled.
+
 ## What the gate checks
 
 - The read-only SQLite snapshot binds pod, singleton task, execution, exact

@@ -42,6 +42,9 @@ export interface AzureSandboxKillPreview {
   sandboxIds: string[];
   previewToken: string;
 }
+export type OperatorDisposalObserver =
+  | { type: 'human'; userId: string }
+  | { type: 'daemon-recovery'; authoritySequence: number };
 export interface OperatorDisposalReceipt {
   contract: 'operator-disposal-v1' | 'azure-sandbox-kill-v1';
   podId: string;
@@ -59,14 +62,14 @@ export interface OperatorDisposalReceipt {
   executionClosure?: {
     proof: 'azure-sandboxes-absent';
     observedAt: string;
-    observedBy: { type: 'human'; userId: string };
+    observedBy: OperatorDisposalObserver;
     scope: string;
     sandboxIds: string[];
   };
   dockerExecutionClosure?: {
     proof: 'docker-containers-stopped';
     observedAt: string;
-    observedBy: { type: 'human'; userId: string };
+    observedBy: OperatorDisposalObserver;
     engineId: string;
     containerIds: string[];
   };

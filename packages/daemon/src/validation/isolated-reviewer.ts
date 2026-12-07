@@ -582,6 +582,12 @@ export class IsolatedReviewer {
           manager
             .spawn({
               ...(observesCreate && { beforeSandboxCreate: beginAllocation }),
+              ...(config.execution.target === 'local' && {
+                // A reviewer reservation owns one create, never a named predecessor.
+                resourceIdentity: id,
+                onReviewerDockerBinding: (engineId: string, created: string) =>
+                  deps.runs.bindDocker(id, created, engineId),
+              }),
               image,
               podId: id,
               env: {},

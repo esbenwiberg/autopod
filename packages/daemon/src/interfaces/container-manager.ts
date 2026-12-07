@@ -81,6 +81,8 @@ export interface ContainerSpawnConfig {
    * System-owned callers use this to durably record the resource before startup continues.
    */
   onCreated?: (containerId: string) => void;
+  /** Isolated reviewer only: positive, creation-time Docker engine and exact labeled ID. */
+  onReviewerDockerBinding?: (engineId: string, containerId: string) => void;
   /** Opt-in, fenced at the single sandbox create request (not image/group preparation). */
   beforeSandboxCreate?: () => void;
   /** Whether Docker should expose host.docker.internal inside the container. Defaults to true. */
