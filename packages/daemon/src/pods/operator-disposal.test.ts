@@ -144,10 +144,10 @@ async function fixture(podId = 'ordinary-fixture') {
       },
     }),
   } as unknown as Dockerode);
-  const service = (repo = pods) =>
+  const service = (repo = pods, engine = docker) =>
     createOperatorDisposal({
       pods: repo,
-      docker,
+      docker: engine,
       isDockerIdle: () => true,
       host: createRetainedCleanupHost(async () => [{ point: '/', root: '/', device: 'fixture' }]),
     });
@@ -165,6 +165,7 @@ async function fixture(podId = 'ordinary-fixture') {
     bare,
     guest,
     service,
+    docker,
     request,
     addPredecessor() {
       const prior = structuredClone(guest);
@@ -370,6 +371,85 @@ describe('exact operator disposal', () => {
       );
     });
 
+    it.each([
+      'absent',
+      'still present',
+      'active control',
+      'changed binding',
+      'lost bound worker',
+      'changed while probing',
+    ] as const)('recovers confirmed Azure verification, not DELETE: %s', async (mode) => {
+      const f = await azureKillFixture(mode === 'lost bound worker');
+      const s = f.service();
+      const preview = await s.previewAzureSandboxKill(f.podId, actor);
+      const input = f.request(preview.previewToken);
+      f.transport.mockRejectedValueOnce(new Error('uncertain DELETE'));
+      await s.confirmAzureSandboxKill(f.podId, input, actor);
+      expect((await s.observe(f.podId, input.requestKey, actor)).state).toBe('cleanup_pending');
+      expect(f.transport).toHaveBeenCalledOnce();
+      const disk = path.join(path.dirname(f.worktree), 'restart.db');
+      await f.db.backup(disk);
+      const db = openTestDiskDatabase(disk);
+      closes.push(() => db.close());
+      const pods = createPodRepository(db);
+      const workers = db.prepare('SELECT * FROM task_agent_runs').all();
+      const accounting = db.prepare('SELECT * FROM provider_attempts').all();
+      const backend = { ...f.backend, start: vi.fn(), wake: vi.fn() };
+      const reopened = createOperatorDisposal({
+        pods,
+        sandbox: () => backend,
+        isSandboxIdle: () => mode !== 'active control',
+        areSandboxControlsIdle: () => true,
+      });
+      if (mode === 'changed binding')
+        db.prepare("UPDATE pods SET launch_config_digest='changed' WHERE id=?").run(f.podId);
+      if (mode !== 'still present') {
+        f.setState('absent');
+        f.setListed([]);
+      }
+      f.backend.observeSandboxDisposalSet.mockClear();
+      if (mode === 'changed while probing') {
+        f.backend.observeSandboxDisposalSet.mockImplementationOnce(async () => {
+          db.prepare("UPDATE pods SET launch_config_digest='changed' WHERE id=?").run(f.podId);
+          return { exact: [{ id: sandboxId, state: 'absent' }], inventory: [] };
+        });
+      }
+      await reopened.resumeInterruptedDisposalVerifications();
+      await reopened.resumeInterruptedDisposalVerifications();
+      const receipt = pods.operatorDisposals!.receipt(f.podId, input.requestKey)!;
+      if (mode === 'absent') {
+        const authority = db
+          .prepare(
+            "SELECT sequence FROM operator_disposal_events WHERE pod_id=? AND request_key=? AND kind='azure-selection-v1'",
+          )
+          .get(f.podId, input.requestKey) as { sequence: number };
+        expect(receipt).toMatchObject({
+          state: 'sandbox_deleted',
+          actor,
+          executionClosure: {
+            sandboxIds: [sandboxId],
+            scope,
+            observedBy: { type: 'daemon-recovery', authoritySequence: authority.sequence },
+          },
+        });
+      } else {
+        expect(receipt.state).toBe('cleanup_pending');
+        expect(receipt.executionClosure).toBeUndefined();
+      }
+      expect(f.backend.observeSandboxDisposalSet).toHaveBeenCalledTimes(
+        ['absent', 'still present', 'changed while probing'].includes(mode) ? 1 : 0,
+      );
+      if (mode === 'lost bound worker')
+        expect(receipt.diagnostics.join(' ')).toMatch(/fresh authenticated read-only/);
+      expect(backend.start).not.toHaveBeenCalled();
+      expect(backend.wake).not.toHaveBeenCalled();
+      expect(db.prepare('SELECT * FROM task_agent_runs').all()).toEqual(workers);
+      expect(db.prepare('SELECT * FROM provider_attempts').all()).toEqual(accounting);
+      expect(f.backend.dispatchSandboxDisposalDelete).toHaveBeenCalledTimes(1);
+      expect(f.transport).toHaveBeenCalledTimes(1);
+      expect(pods.getOrThrow(f.podId).status).toBe(f.originalStatus);
+    });
+
     it('dispatches a settled earlier-generation sandbox and records partial absence separately', async () => {
       const f = await azureKillFixture(false, 2);
       f.addSettledPredecessor();
@@ -562,23 +642,25 @@ describe('exact operator disposal', () => {
           },
         ],
       }));
-      const service = createOperatorDisposal({
-        pods: f.podRepo,
-        sandbox: () => ({
-          executionResourceScope: scope,
-          observeSandboxDisposalSet: proof,
-          observeSandboxDisposalAbsence: vi.fn(),
-          listSandboxDisposalInventory: vi.fn(),
-        }),
-        isSandboxIdle: () => true,
-      });
+      const serviceFor = (pods = f.podRepo) =>
+        createOperatorDisposal({
+          pods,
+          sandbox: () => ({
+            executionResourceScope: scope,
+            observeSandboxDisposalSet: proof,
+            observeSandboxDisposalAbsence: vi.fn(),
+            listSandboxDisposalInventory: vi.fn(),
+          }),
+          isSandboxIdle: () => true,
+        });
       const key = 'held-subject-observation';
+      const service = serviceFor();
       service.submit(
         id,
         { requestKey: key, expectedGeneration: lifecycleGeneration, intent: 'kill' },
         f.actor,
       );
-      return { ...f, proof, observe: () => service.observe(id, key, f.actor) };
+      return { ...f, serviceFor, key, proof, observe: () => service.observe(id, key, f.actor) };
     }
 
     it.each([
@@ -615,6 +697,33 @@ describe('exact operator disposal', () => {
         before.id,
         [f.sandboxId],
         expect.any(AbortSignal),
+      );
+      expect(f.cm.kill).not.toHaveBeenCalled();
+      expect(f.cm.start).not.toHaveBeenCalled();
+    });
+
+    it('recovers interrupted subject absence without settling the linked execution', async () => {
+      const f = heldAzureSubjectFixture('linked pod');
+      const dir = await mkdtemp(path.join(os.tmpdir(), 'interrupted-subject-'));
+      closes.push(() => rm(dir, { recursive: true, force: true }));
+      const disk = path.join(dir, 'snapshot.db');
+      f.proof.mockImplementationOnce(async () => {
+        await f.db.backup(disk);
+        throw new Error('injected loss');
+      });
+      await f.observe();
+      const db = openTestDiskDatabase(disk);
+      closes.push(() => db.close());
+      const repo = createPodRepository(db);
+      await f.serviceFor(repo).resumeInterruptedDisposalVerifications();
+      const receipt = repo.operatorDisposals!.receipt(f.pod().id, f.key)!;
+      expect(receipt.executionClosure).toBeUndefined();
+      expect(receipt).toMatchObject({
+        state: 'cleanup_pending',
+        resources: [{ id: f.sandboxId, observedAbsent: true, discardDispatched: false }],
+      });
+      expect(() => repo.validationExecutions!.assertTaskSettled(f.pod().id)).toThrow(
+        'termination is unverified',
       );
       expect(f.cm.kill).not.toHaveBeenCalled();
       expect(f.cm.start).not.toHaveBeenCalled();
@@ -1124,6 +1233,58 @@ describe('exact operator disposal', () => {
     expect(f.stops()).toBe(1);
     expect(f.removes()).toBe(0);
   });
+  it('resumes only authenticated Docker verification of an uncertain stop after a crash', async () => {
+    const f = await fixture();
+    f.loseStop();
+    const s = f.service();
+    s.submit(f.podId, f.request(), actor);
+    await s.observe(f.podId, 'kill');
+    const disk = path.join(path.dirname(f.worktree), 'interrupted.db');
+    const event = vi.fn(async () => {
+      await f.db.backup(disk);
+      throw new Error('injected loss');
+    });
+    await f
+      .service(f.pods, { ...f.docker, observeOwnedStops: event })
+      .observeExecution(f.podId, 'kill', actor);
+    expect(event).toHaveBeenCalledOnce();
+    const db = openTestDiskDatabase(disk);
+    closes.push(() => db.close());
+    const pods = createPodRepository(db);
+    const sequence = (
+      db
+        .prepare(
+          "SELECT sequence FROM operator_disposal_events WHERE kind='verification-requested-v1'",
+        )
+        .get() as { sequence: number }
+    ).sequence;
+    // Outcome becomes independently observable after power loss. Recovery cannot stop or remove it.
+    Object.assign(f.guest.State, { Running: false, Status: 'exited', Pid: 0 });
+    const recovered = f.service(pods);
+    await recovered.resumeInterruptedDisposalVerifications();
+    await f.service(pods).resumeInterruptedDisposalVerifications();
+    expect(pods.operatorDisposals!.receipt(f.podId, 'kill')).toMatchObject({
+      state: 'cleanup_pending',
+      actor,
+      dockerExecutionClosure: {
+        proof: 'docker-containers-stopped',
+        engineId: 'fixture-engine',
+        containerIds: [f.guest.Id],
+        observedBy: { type: 'daemon-recovery', authoritySequence: sequence },
+      },
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT count(*) AS count FROM operator_disposal_events WHERE kind='docker-execution-closed'",
+        )
+        .get(),
+    ).toEqual({ count: 1 });
+    expect(f.stops()).toBe(1);
+    expect(f.removes()).toBe(0);
+    expect(pods.getOrThrow(f.podId).status).toBe('running');
+  });
+
   it('never replays an uncertain Kill stop when explicitly upgrading to Delete', async () => {
     const f = await fixture();
     f.loseStop();

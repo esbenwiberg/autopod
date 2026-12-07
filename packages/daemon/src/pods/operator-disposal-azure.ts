@@ -3,6 +3,7 @@ import {
   AutopodError,
   type AzureSandboxKillPreview,
   type OperatorActor,
+  type OperatorDisposalObserver,
   type OperatorDisposalReceipt,
   type OperatorDisposalRequest,
   operatorDisposalRequestSchema,
@@ -10,6 +11,7 @@ import {
 import type { ContainerManager } from '../interfaces/container-manager.js';
 import { hasInterruptedArtifactCollection } from './artifact-finalization-recovery.js';
 import type { EventBus } from './event-bus.js';
+import type { VerificationAuthority } from './operator-disposal-verification.js';
 import type { PodRepository } from './pod-repository.js';
 import { assertValidationMutationSettled } from './validation-recovery-policy.js';
 
@@ -36,6 +38,7 @@ const allowed = new Set([
 export function createAzureSandboxKill(deps: {
   pods: PodRepository;
   sandbox?: () => Backend;
+  isSandboxIdle?: (id: string) => boolean;
   areSandboxControlsIdle?: (id: string) => boolean;
   activeSandboxWorker?: (id: string) => Worker | null | undefined;
   isGoal?: (id: string) => boolean;
@@ -124,7 +127,7 @@ export function createAzureSandboxKill(deps: {
           Boolean(open[0].failure_category)
         : Boolean(active) || open.length !== 0)
     )
-      refuse('The current worker is not settled or bound to this exact execution.');
+      return refuse('The current worker is not settled or bound to this exact execution.');
     pods.assertFailureCloseoutSettled(podId, active);
     pods.validationExecutions?.assertNoPendingRecovery(podId);
     assertValidationMutationSettled(pods, podId);
@@ -276,8 +279,12 @@ export function createAzureSandboxKill(deps: {
     if (!store.receipt(id, key)?.diagnostics.includes(message))
       store.event(id, key, 'diagnostic', { message });
   }
-  async function observe(id: string, key: string, actor?: OperatorActor) {
-    const human = authenticate(actor);
+  async function observe(
+    id: string,
+    key: string,
+    observedBy: OperatorDisposalObserver,
+    authority?: VerificationAuthority,
+  ) {
     const selection =
       store.azureSelection(id, key) ?? refuse('No confirmed Azure selection exists.');
     const receipt = store.receipt(id, key)!;
@@ -286,6 +293,27 @@ export function createAzureSandboxKill(deps: {
       const { manager } = backend();
       const guard = () => {
         const pod = subject(selection);
+        if (authority) {
+          store.verification.assertCurrent(authority);
+          const original = store.subject(id, key);
+          if (
+            receipt.intent !== 'azure-sandbox-kill' ||
+            receipt.actor.type !== 'human' ||
+            !receipt.actor.userId.trim() ||
+            selection.podId !== id ||
+            selection.generation !== receipt.generation ||
+            !deps.isSandboxIdle?.(id) ||
+            original.worktree_path !== pod.worktreePath ||
+            original.branch !== pod.branch
+          )
+            refuse('Azure verification subject or idle custody changed.');
+          const current = inspect(selection);
+          if (
+            JSON.stringify(current.ids) !== JSON.stringify(selection.sandboxIds) ||
+            createHash('sha256').update(current.binding).digest('hex') !== selection.bindingHash
+          )
+            refuse('Azure verification no longer matches the original execution selection.');
+        }
         if (
           store.receipt(id)?.requestKey !== key ||
           pod.containerId !== store.subject(id, key).container_id
@@ -316,13 +344,13 @@ export function createAzureSandboxKill(deps: {
         const observedAt = new Date().toISOString();
         for (const sid of absent) {
           if (!store.hasEvent(id, key, 'absent:' + sid))
-            store.event(id, key, 'absent:' + sid, { target: sid, observedAt, observedBy: human });
+            store.event(id, key, 'absent:' + sid, { target: sid, observedAt, observedBy });
         }
         if (absent.length === selection.sandboxIds.length) {
           store.event(id, key, 'azure-sandbox-deletion-verified', {
             proof: 'azure-sandboxes-absent',
             observedAt,
-            observedBy: human,
+            observedBy,
             scope: selection.scope,
             sandboxIds: selection.sandboxIds,
           });
@@ -330,6 +358,16 @@ export function createAzureSandboxKill(deps: {
       });
     } catch (error) {
       diagnostic(id, key, error);
+      if (authority)
+        diagnostic(
+          id,
+          key,
+          new AutopodError(
+            'Startup could not verify this confirmed selection. Use ap disposal POD --observe for a fresh authenticated read-only check. No DELETE was replayed.',
+            'AZURE_KILL_PENDING',
+            409,
+          ),
+        );
     }
     emit(id);
     return store.receipt(id, key)!;
@@ -347,6 +385,9 @@ export function createAzureSandboxKill(deps: {
   }
   return {
     isActive: (id: string) => dispatching.has(id),
+    resumeObservation(a: VerificationAuthority) {
+      return observe(a.podId, a.key, { type: 'daemon-recovery', authoritySequence: a.sequence }, a);
+    },
     async preview(id: string, actor: OperatorActor): Promise<AzureSandboxKillPreview> {
       const human = authenticate(actor);
       if (store.receipt(id)?.intent === 'azure-sandbox-kill')
@@ -464,9 +505,9 @@ export function createAzureSandboxKill(deps: {
       return receipt;
     },
     async observe(id: string, key: string, actor?: OperatorActor) {
-      authenticate(actor);
+      const human = authenticate(actor);
       await dispatching.get(id);
-      return observe(id, key, actor);
+      return observe(id, key, human);
     },
   };
 }

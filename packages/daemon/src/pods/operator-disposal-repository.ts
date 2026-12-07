@@ -7,6 +7,7 @@ import {
   PodNotFoundError,
 } from '@autopod/shared';
 import type Database from 'better-sqlite3';
+import { createDisposalVerificationJournal } from './operator-disposal-verification.js';
 
 const conflict = (message: string): never => {
   throw new AutopodError(message, 'OPERATOR_DISPOSAL_CONFLICT', 409);
@@ -158,11 +159,15 @@ export function createOperatorDisposalRepository(db: Database.Database) {
     };
   }
   function event(id: string, key: string, kind: string, evidence: unknown) {
-    db.prepare(
-      'INSERT INTO operator_disposal_events(pod_id,request_key,kind,evidence,recorded_at) VALUES (?,?,?,?,?)',
-    ).run(id, key, kind, JSON.stringify(evidence), new Date().toISOString());
+    const result = db
+      .prepare(
+        'INSERT INTO operator_disposal_events(pod_id,request_key,kind,evidence,recorded_at) VALUES (?,?,?,?,?)',
+      )
+      .run(id, key, kind, JSON.stringify(evidence), new Date().toISOString());
+    return Number(result.lastInsertRowid);
   }
   return {
+    verification: createDisposalVerificationJournal(db, event),
     receipt,
     event,
     assertProviderAccountingFenced(id: string) {
@@ -257,31 +262,23 @@ export function createOperatorDisposalRepository(db: Database.Database) {
         .all({ id }) as { id: string | null }[];
       return { observed, claims: claims.map((r) => r.id) };
     },
-    hasScopedAzureValidationSubject(
-      id: string,
-      generation: number,
-      scope: string,
-      sandboxId: string,
-    ) {
-      return Boolean(
-        db
-          .prepare(`SELECT 1 FROM sandbox_compute_cost c
-        WHERE c.pod_id=@id AND c.sandbox_id=@sandboxId AND c.resource_key=@resourceKey
-        AND EXISTS (SELECT 1 FROM validation_dispatches d
+    scopedAzureValidationSubject(id: string, generation: number, scope: string, sandboxId: string) {
+      return db
+        .prepare(`SELECT d.id,d.binding FROM validation_dispatches d
+        JOIN sandbox_compute_cost c ON c.pod_id=d.pod_id AND c.sandbox_id=@sandboxId AND c.resource_key=@resourceKey
           WHERE d.pod_id=@id AND d.generation=@generation
             AND json_extract(d.binding,'$.podId')=@id
             AND json_extract(d.binding,'$.generation')=@generation
             AND json_extract(d.binding,'$.executionTarget')='sandbox'
             AND json_extract(d.binding,'$.containerId')=@sandboxId
-            AND json_extract(d.binding,'$.resourceScope')=@scope)`)
-          .get({
-            id,
-            generation,
-            scope,
-            sandboxId,
-            resourceKey: JSON.stringify([scope, sandboxId]),
-          }),
-      );
+            AND json_extract(d.binding,'$.resourceScope')=@scope ORDER BY d.id LIMIT 33`)
+        .all({
+          id,
+          generation,
+          scope,
+          sandboxId,
+          resourceKey: JSON.stringify([scope, sandboxId]),
+        }) as { id: string; binding: string }[];
     },
     assertSandboxUnshared(id: string, sandboxId: string) {
       if (

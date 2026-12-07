@@ -108,8 +108,21 @@ from Kill, with its own key and data-loss acknowledgement.
 Keep the printed request key. After a lost reply, read the receipt before submitting
 anything else. Azure Kill previews are single-use and expire on daemon restart.
 `--observe` only reads Azure, including after daemon restart. It never sends another
-DELETE. Already admitted
-publication/merge or other external effects cannot be undone or promised prevented:
+DELETE. After an interruption, startup can resume a previously admitted read-only
+verification against the same selection. A legacy Kill/Delete fence alone is not
+an observation request. For a confirmed Azure Kill the exact confirmation already
+authorizes absence verification, but the original execution binding must still
+match. A missing formerly active worker, changed allocation or active control
+can leave it pending. Use `ap disposal POD --observe` for a fresh authenticated
+Azure check; it still requires the exact original subject, nonconflicting claims,
+provider absence and consistent inventory. It may still refuse. For Docker,
+`ap abandon` can preview an explicit execution-only recheck. Startup verification never
+dispatches a stop, wake, removal or DELETE, or starts a disposed run.
+
+A recovered observation identifies the daemon and the sequence number of the
+original authorization. Neither that authorization nor a finished check is
+closure evidence. Only a separate verified observation changes the receipt.
+Already admitted publication/merge or other external effects cannot be undone or promised prevented:
 their owning ledgers require reconciliation, without replay or inferred approval.
 
 Execution stop uses positive exact local Docker ownership and namespace evidence,
