@@ -7,6 +7,7 @@ import type Dockerode from 'dockerode';
 import type { FastifyInstance } from 'fastify';
 import { inspectNetworkCapacity } from '../../containers/docker-network-capacity.js';
 import type { DbBackupManager } from '../../db/backup.js';
+import type { HostedRestartObserverHealth } from '../../pods/hosted-restart-observer-readiness.js';
 import type { PodQueue } from '../../pods/index.js';
 import { daemonRelease } from '../../release.js';
 import type { ModelManager } from '../../security/model-manager.js';
@@ -51,6 +52,7 @@ export interface HealthDeps {
   backupManager?: DbBackupManager;
   /** Current process memory and how the previous daemon process ended. */
   processHealth?: () => DaemonProcessHealth;
+  hostedRestartObserver?: () => HostedRestartObserverHealth;
 }
 
 export function healthRoutes(app: FastifyInstance, deps: HealthDeps = {}): void {
@@ -166,6 +168,7 @@ export function healthRoutes(app: FastifyInstance, deps: HealthDeps = {}): void 
       release: daemonRelease,
       uptime_seconds: Math.floor(process.uptime()),
       ...(deps.processHealth ? { process: deps.processHealth() } : {}),
+      ...(deps.hostedRestartObserver && { hostedRestartObserver: deps.hostedRestartObserver() }),
       docker: {
         connected: dockerConnected,
         containers_running: containersRunning,

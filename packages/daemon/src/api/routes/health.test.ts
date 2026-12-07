@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DbBackupManager } from '../../db/backup.js';
+import { createHostedRestartObserverReadiness } from '../../pods/hosted-restart-observer-readiness.js';
 import { healthRoutes } from './health.js';
 
 describe('healthRoutes', () => {
@@ -236,6 +237,7 @@ describe('healthRoutes', () => {
       expect(body.queue.active_sessions).toBe(0);
       expect(body.queue.queued_sessions).toBe(0);
       expect(body.queue.max_concurrency).toBe(3);
+      expect(body).not.toHaveProperty('hostedRestartObserver');
 
       await bare.close();
     });
@@ -261,6 +263,54 @@ describe('healthRoutes', () => {
       expect(res.statusCode).toBe(200);
       expect(res.json().version).toBe('0.0.1');
     });
+  });
+});
+
+describe('hosted restart observer readiness', () => {
+  it('reports unset flags as disabled only in detailed health', async () => {
+    const readiness = createHostedRestartObserverReadiness({});
+    const health = vi.fn(readiness.health);
+    const app = Fastify();
+    healthRoutes(app, { hostedRestartObserver: health });
+    try {
+      expect((await app.inject('/health')).json()).not.toHaveProperty('hostedRestartObserver');
+      expect(health).not.toHaveBeenCalled();
+      expect((await app.inject('/health?detail=full')).json()).toMatchObject({
+        status: 'ok',
+        hostedRestartObserver: { azure: 'disabled', inventory: 'disabled' },
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    { azure: true, inventory: false },
+    { azure: false, inventory: true },
+    { azure: true, inventory: true },
+  ])('reports only capabilities bound to the listening server: %o', async (capabilities) => {
+    const readiness = createHostedRestartObserverReadiness({
+      AUTOPOD_HOSTED_RESTART_AZURE: '1',
+      AUTOPOD_HOSTED_RESTART_INVENTORY: '1',
+    });
+    const app = Fastify();
+    healthRoutes(app, { hostedRestartObserver: readiness.health });
+    const full = async () => (await app.inject('/health?detail=full')).json();
+    const unavailable = { azure: 'unavailable', inventory: 'unavailable' };
+    try {
+      // Flags alone, including after a failed bind, do not claim readiness.
+      expect(await full()).toMatchObject({ status: 'ok', hostedRestartObserver: unavailable });
+      const server = { listening: true };
+      readiness.recordStart(server, capabilities);
+      expect((await full()).hostedRestartObserver).toEqual({
+        azure: capabilities.azure ? 'started' : 'unavailable',
+        inventory: capabilities.inventory ? 'started' : 'unavailable',
+      });
+      server.listening = false;
+      expect((await full()).hostedRestartObserver).toEqual(unavailable);
+    } finally {
+      await app.close();
+    }
   });
 });
 
