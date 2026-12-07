@@ -174,17 +174,6 @@ async function fixture(options: { legacy?: boolean; dirty?: boolean } = {}) {
   });
   pods.update(podId, { containerId: allocationId, worktreePath: host, startCommitSha: base });
   db.prepare('UPDATE pods SET launch_config_digest=? WHERE id=?').run(launchDigest, podId);
-  const pod = () => pods.getOrThrow(podId);
-  const completion = present(pods.completionJournal);
-  const tasks = present(pods.taskExecutions);
-  completion.begin(pod());
-  const runId = tasks.beginRun(podId, 1, 1, {
-    runtime: 'codex',
-    model: 'fixture',
-    providerAccountId: null,
-    resource: { executionTarget: 'sandbox', containerId: allocationId },
-  });
-  const membership = tasks.snapshot(podId);
   const cm = createMockContainerManager();
   // Transport stub supplies a real Git bundle, never executes a guest command.
   cm.execInContainer = vi.fn(async (id, argv) => {
@@ -211,6 +200,38 @@ async function fixture(options: { legacy?: boolean; dirty?: boolean } = {}) {
   );
   const records = createWorkspaceCheckpointRepository(db);
   const observed = { head, tree, dirty: options.dirty ?? false };
+  if (options.legacy) {
+    // Record the old projection against the old schema. The modern pod and
+    // completion readers require the fully upgraded schema.
+    const noWitness = new WorkspaceCheckpointController({
+      records,
+      captureAuthority: () => () => {},
+      observe: async () => observed,
+      checkpoint: (id, _reason, sequence, assertCurrent) =>
+        checkpointSandboxWorkspace({
+          containerManager: cm,
+          containerId: allocationId,
+          podId: id,
+          worktreePath: host,
+          sequence,
+          assertCurrent,
+        }),
+    });
+    expect((await noWitness.request(podId, 'completion')).checkpointed).toBe(true);
+    await records.save({ ...present(await records.latest(podId)), verifiedAt: null });
+    runMigrations(db, migrations, logger);
+  }
+  const pod = () => pods.getOrThrow(podId);
+  const completion = present(pods.completionJournal);
+  const tasks = present(pods.taskExecutions);
+  completion.begin(pod());
+  const runId = tasks.beginRun(podId, 1, 1, {
+    runtime: 'codex',
+    model: 'fixture',
+    providerAccountId: null,
+    resource: { executionTarget: 'sandbox', containerId: allocationId },
+  });
+  const membership = tasks.snapshot(podId);
   const controller = (options?: {
     driftAfterCheckpoint?(): void;
     driftAtSave?(): void;
@@ -341,24 +362,6 @@ describe('prospective saved checkpoint capture (not checks admission)', () => {
 
   it('never promotes an old checkpoint projection, including reconciliation on upgrade', async () => {
     const f = await fixture({ legacy: true });
-    const noWitness = new WorkspaceCheckpointController({
-      records: f.records,
-      captureAuthority: () => () => {},
-      observe: async () => f.observed,
-      checkpoint: (id, _reason, sequence, assertCurrent) =>
-        checkpointSandboxWorkspace({
-          containerManager: f.cm,
-          containerId: allocationId,
-          podId: id,
-          worktreePath: f.host,
-          sequence,
-          assertCurrent,
-        }),
-    });
-    const old = await noWitness.request(podId, 'completion');
-    expect(old.checkpointed).toBe(true);
-    await f.records.save({ ...present(await f.records.latest(podId)), verifiedAt: null });
-    runMigrations(f.db, migrations, logger);
     await new WorkspaceCheckpointController({
       records: f.records,
       captureAuthority: () => () => {},

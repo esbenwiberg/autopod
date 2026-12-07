@@ -248,7 +248,6 @@ describe('provider portability integration', () => {
       {
         profileName: 'test-profile',
         task: 'Exercise manifest-only provider orchestration',
-        skipValidation: true,
       },
       'fixture-user',
     );

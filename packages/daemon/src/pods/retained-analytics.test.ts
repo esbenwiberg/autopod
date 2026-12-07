@@ -73,6 +73,7 @@ it.each([
   'throughput',
 ] as const)('retains %s observations and denominator after actual pod deletion', (metric) => {
   const ctx = seed();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
   try {
     const measure = () =>
       metric === 'reliability'
@@ -88,6 +89,7 @@ it.each([
     expect(measurements(after)).toEqual(measurements(before));
     expect(JSON.stringify(after)).toContain('"historyArchived":true');
   } finally {
+    clock.mockRestore();
     ctx.db.close();
   }
 });

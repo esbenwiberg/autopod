@@ -4,6 +4,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  dockerFixtureResourceKey,
   materializeCheckpointFixture,
   retainedCheckpointFixture,
 } from '../test-utils/retained-checkpoint-helpers.js';
@@ -52,8 +53,8 @@ async function fixture(fault?: string) {
   const source = await f.worktrees.inspectSourceAdoption(p.worktreePath!, p.branch);
   const archive = path.join(f.root, 'retained-archive');
   await cp(p.worktreePath!, archive, { recursive: true });
-  const resourceKey = JSON.stringify(['docker', 'fixture-engine', f.containerId]);
-  f.cm.getResourceKey = vi.fn(async () => resourceKey);
+  const resourceKey = dockerFixtureResourceKey(f.containerId);
+  f.cm.getResourceKey = vi.fn(async (id) => dockerFixtureResourceKey(id));
   const run = f.ctx.db.prepare('SELECT binding FROM task_agent_runs WHERE id=?').get(runId) as {
     binding: string;
   };

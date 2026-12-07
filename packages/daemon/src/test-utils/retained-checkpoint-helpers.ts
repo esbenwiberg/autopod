@@ -10,6 +10,7 @@ import { deriveLaunch } from '../configuration/derive-launch.js';
 import { admitLaunch } from '../configuration/launch-admission.js';
 import { resolveLaunchExecutionSettings } from '../configuration/launch-execution-settings.js';
 import { createLaunchSnapshotRepository } from '../configuration/launch-snapshot.js';
+import type { ContainerManager } from '../interfaces/container-manager.js';
 import { createCompletionEvents } from '../pods/completion-events.js';
 import { createPodManager } from '../pods/pod-manager.js';
 import { createProviderAttemptRepository } from '../pods/provider-attempt-repository.js';
@@ -29,6 +30,11 @@ import {
 } from './mock-helpers.js';
 
 const exec = promisify(execFile);
+/** Test identity with the same wire shape as the Docker adapter. */
+export function dockerFixtureResourceKey(containerId: string): string {
+  return JSON.stringify(['docker', 'fixture-engine', containerId]);
+}
+
 export async function materializeCheckpointFixture(
   f: Awaited<ReturnType<typeof retainedCheckpointFixture>>,
   { legacyNoop = false } = {},
@@ -131,7 +137,14 @@ export async function materializeCheckpointFixture(
     executionResourceScope:
       'https://management.example.invalid/subscriptions/test/resourcegroups/test/sandboxgroups/test',
   });
-  vi.mocked(f.cm.spawn).mockResolvedValue('22222222-2222-4222-8222-222222222222');
+  const local = f.pod().executionTarget === 'local';
+  const replacement = local ? '2'.repeat(64) : '22222222-2222-4222-8222-222222222222';
+  vi.mocked(f.cm.spawn).mockResolvedValue(replacement);
+  if (local) {
+    f.cm.getResourceKey = vi.fn(async (id) =>
+      id === replacement ? dockerFixtureResourceKey(id) : f.resourceKey,
+    );
+  }
   vi.mocked(f.ctx.validationEngine.validate).mockImplementation(async (config) => {
     // Real report files exercise the post-check Git cleanliness and custody gates.
     // Neither incident requires its repository to already ignore daemon evidence.
@@ -505,8 +518,11 @@ export async function retainedCheckpointFixture(
       message: 'Original buffered response missing',
       retryable: false,
     };
-  const containerId = '9d1515b6-2ea6-4fde-8641-2723925d014a';
-  const resourceKey = `https://management.swedencentral.azuredevcompute.io/subscriptions/test/resourcegroups/test/sandboxgroups/test/sandboxes/${containerId}`;
+  const containerId = target === 'local' ? '1'.repeat(64) : '9d1515b6-2ea6-4fde-8641-2723925d014a';
+  const resourceKey =
+    target === 'local'
+      ? dockerFixtureResourceKey(containerId)
+      : `https://management.swedencentral.azuredevcompute.io/subscriptions/test/resourcegroups/test/sandboxgroups/test/sandboxes/${containerId}`;
   ctx.podRepo.update(created.id, {
     status:
       kind === 'prevalidation' ? 'failed' : kind === 'validation' ? 'review_required' : 'validated',
@@ -524,7 +540,7 @@ export async function retainedCheckpointFixture(
     wakeups.beginDispatch(wakeups.claim(resourceKey, containerId, created.id).id);
   }
   const cm = Object.assign(ctx.containerManager, {
-    getResourceKey: vi.fn(async () => resourceKey),
+    getResourceKey: vi.fn<NonNullable<ContainerManager['getResourceKey']>>(async () => resourceKey),
   });
   vi.mocked(cm.getStatus).mockResolvedValue('stopped');
   const head = 'a'.repeat(40);
