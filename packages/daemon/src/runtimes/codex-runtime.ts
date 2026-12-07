@@ -28,6 +28,7 @@ import {
   unverifiedExecExit,
 } from '../containers/exec-exit-evidence.js';
 import { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
+import { sandboxStreamCleanupDetail } from '../containers/sandbox-stream-cleanup.js';
 import type {
   ContainerManager,
   ExecOptions,
@@ -910,14 +911,16 @@ export class CodexRuntime implements Runtime {
       }
 
       if (interrupted && !this.intentionalTerminations.has(handle) && !outputState.sawComplete) {
-        const settlement = await this.settleInterruptedInvocation(podId, handle);
+        const settlement = await this.settleInterruptedInvocation(
+          podId,
+          handle,
+          Boolean(recovery && !recovery.strictExitReceipt),
+        );
         if (settlement !== 'verified') {
-          // Expose the bounded outcome, not the backend exception or command output.
-          const detail = settlement === 'timed-out' ? 'timed out' : 'failed';
           yield {
             type: 'error',
             timestamp: new Date().toISOString(),
-            message: `Codex turn was interrupted, but the previous invocation could not be terminated safely. Termination verification ${detail}.`,
+            message: `Codex turn was interrupted, but the previous invocation could not be terminated safely. Termination verification ${settlement.detail}.`,
             fatal: true,
             executionTermination: 'unverified',
           };
@@ -974,7 +977,8 @@ export class CodexRuntime implements Runtime {
   private async settleInterruptedInvocation(
     podId: string,
     handle: StreamingExecResult,
-  ): Promise<'verified' | 'rejected' | 'timed-out'> {
+    ordinarySandbox: boolean,
+  ): Promise<'verified' | { detail: string }> {
     try {
       const exitResult = await awaitExitCodeBounded(handle.exitCode, {
         runtimeName: 'codex-runtime',
@@ -992,16 +996,22 @@ export class CodexRuntime implements Runtime {
     const killResult = await settlePromiseWithin(handle.kill(), stalledExecKillTimeoutMs());
     if (killResult.status === 'fulfilled') return 'verified';
 
+    const cleanupDetail =
+      ordinarySandbox && killResult.status === 'rejected'
+        ? sandboxStreamCleanupDetail(killResult.reason)
+        : undefined;
     this.logger.warn(
       {
         component: 'codex-runtime',
         podId,
         status: killResult.status,
-        ...(killResult.status === 'rejected' ? { err: killResult.reason } : {}),
+        ...(cleanupDetail ? { cleanupDetail } : {}),
+        ...(!ordinarySandbox && killResult.status === 'rejected' ? { err: killResult.reason } : {}),
       },
       'Failed to terminate interrupted Codex invocation before automatic recovery',
     );
-    return killResult.status;
+    const detail = killResult.status === 'timed-out' ? 'timed out' : 'failed';
+    return { detail: cleanupDetail ? `${detail} (${cleanupDetail})` : detail };
   }
 
   private async *recoverInterruptedTurn(

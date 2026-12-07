@@ -2238,13 +2238,32 @@ describe('AzureSandboxApiClient', () => {
     expect(String((requests[0] ?? failRequest()).init?.body)).toContain('setsid -w "$0"');
   });
 
-  it('rejects cancellation when a child survives process-group termination', async () => {
+  it.each([
+    [71, 'AZURE_SANDBOX_CLEANUP_RECORD_UNAVAILABLE'],
+    [72, 'AZURE_SANDBOX_CLEANUP_IDENTITY_UNVERIFIED'],
+    [73, 'AZURE_SANDBOX_CLEANUP_GROUP_UNVERIFIED'],
+    [1, 'AZURE_SANDBOX_CLEANUP_UNKNOWN'],
+    [undefined, 'AZURE_SANDBOX_CLEANUP_UNKNOWN'],
+    [null, 'AZURE_SANDBOX_CLEANUP_UNKNOWN'],
+  ])('reports only an allowlisted cancellation reason for %s', async (exitCode, code) => {
     let cancel: (() => Promise<void>) | undefined;
-    const { client } = makeStreamingClient(
+    const { client, requests } = makeStreamingClient(
       (socket) => {
         socket.onopen?.({});
       },
-      [...STREAM_SETUP_RESPONSES, { status: 200, body: { stdout: '', stderr: '', exitCode: 1 } }],
+      [
+        ...STREAM_SETUP_RESPONSES,
+        exitCode === null
+          ? { status: 500, body: 'private helper exception' }
+          : {
+              status: 200,
+              body: {
+                stdout: 'AZURE_SANDBOX_CLEANUP_RECORD_UNAVAILABLE /private/record',
+                stderr: 'private stderr',
+                exitCode,
+              },
+            },
+      ],
     );
     const iterator = client
       .execStream('sbx-1', ['pi', 'rpc'], {
@@ -2256,8 +2275,16 @@ describe('AzureSandboxApiClient', () => {
     const pending = iterator.next();
     await new Promise((resolve) => setImmediate(resolve));
 
-    await expect(cancel?.()).rejects.toThrow(/termination was not verified/);
-    await expect(pending).rejects.toThrow(/closed before reporting an exit code/);
+    const streamFailure = expect(pending).rejects.toThrow(/closed before reporting an exit code/);
+    const cancellation = cancel?.();
+    expect(cancel?.()).toBe(cancellation);
+    await expect(cancellation).rejects.toMatchObject({
+      code,
+      message: 'Remote sandbox exec termination was not verified',
+    });
+    await expect(cancellation).rejects.not.toHaveProperty('cause');
+    await streamFailure;
+    expect(requests).toHaveLength(3);
   });
 
   it('terminates the recorded process when a streaming exec times out', async () => {

@@ -260,6 +260,13 @@ bound to immutable execution identity and read without stopping/restarting work.
 Existing incidents cannot be backfilled with such receipts. Do not infer success,
 respawn work or delete a sandbox to settle an unknown exit.
 
+For an interrupted ordinary Sandbox Codex turn with no observed exit, automatic
+continuation requires verified termination. If the single bounded cancellation
+cannot verify termination, the diagnostic may report an unavailable process
+record, a rejected record or unverified identity, or unverified group absence
+after cleanup. An unrecognized result leaves the cleanup evidence unknown.
+Each of these outcomes blocks automatic continuation.
+
 These adapter regressions are local protocol/receipt tests. They do not qualify
 native process behavior or transport reliability against the live Azure service.
 
