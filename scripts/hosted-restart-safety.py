@@ -1408,7 +1408,7 @@ def preview_ledger(db, scope):
                 type(p["lifecycle_generation"]) is int for p in pods), "invalid pod inventory")
     subjects = [p for p in pods if p["status"] in BLOCKING or p["status"] == "queued"]
     require(len(subjects) <= 64, "too many cutover subjects")
-    issues, selection, targets = [], [], {}
+    issues, selection, targets, fence_bindings = [], [], {}, {}
 
     def claim(sid, owner):
         require(isinstance(sid, str) and SANDBOX_ID.fullmatch(sid), "invalid scoped Azure ID")
@@ -1419,6 +1419,8 @@ def preview_ledger(db, scope):
         fence = preview_fence(db, pod)
         if fence is None:
             issues.append(pid + ": exact disposal fence unavailable")
+        else:
+            fence_bindings[pid] = fence.pop("binding")
         params = {"pod": pid}
         holds = [reason for reason, clause in UNSUPPORTED.items()
                  if db.execute("SELECT 1 FROM " + HISTORICAL_ONLY.get(reason, clause) + " LIMIT 1",
@@ -1486,6 +1488,7 @@ def preview_ledger(db, scope):
     drain = db.execute("SELECT actor_user_id,expires_at FROM hosted_deploy_drain WHERE singleton=1").fetchone()
     # Bind non-blocking rows too, so new pods cannot disappear into an unchanged blocker count.
     return {"fleetDigest": preview_digest([list(p) for p in pods]), "subjects": selection,
+            "fenceEvidenceDigest": preview_digest(fence_bindings),
             "drain": preview_digest(dict(drain)) if drain else None}, targets, issues
 
 
@@ -1674,9 +1677,23 @@ def preview_output(report, encode):
     if encode:
         encoded = base64.b64encode(zlib.compress(payload.encode(), 9)).decode("ascii")
         if len(encoded) > 3500:
-            # Run Command caps output. A truncated snapshot is never evidence.
-            report = preview_report(None, ["snapshot exceeds Run Command transport limit"], None)
-            encoded = base64.b64encode(zlib.compress(json.dumps(report).encode())).decode("ascii")
+            # Keep compact operator diagnostics rather than issuing a digest for a
+            # snapshot the operator cannot see. The full report remains stdout
+            # JSON when collected outside this bounded transport.
+            selection = report.get("selection") or {}
+            reason = "snapshot exceeds Run Command transport limit"
+            report = preview_report(None, [*report["blockers"], reason], None)
+            report["diagnosticSummary"] = {
+                "subjects": [
+                    {k: pod[k] for k in ("id", "status", "target", "generation", "holds")}
+                    for pod in (selection.get("ledger") or {}).get("subjects", [])
+                ],
+                "knownAzure": len((selection.get("azure") or {}).get("exact", [])),
+            }
+            encoded = base64.b64encode(zlib.compress(json.dumps(report).encode(), 9)).decode("ascii")
+            if len(encoded) > 3500:
+                report = preview_report(None, [reason], None)
+                encoded = base64.b64encode(zlib.compress(json.dumps(report).encode())).decode("ascii")
         payload = "CUTOVER_PREVIEW_ZLIB_BASE64=" + encoded
     print(payload)
     return report["state"] != "blocked"

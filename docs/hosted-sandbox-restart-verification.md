@@ -189,8 +189,9 @@ observation is a refusal, not an empty inventory.
 
 Retain the complete JSON privately. With VM Run Command, add
 `--encode-for-run-command` and decode the `CUTOVER_PREVIEW_ZLIB_BASE64=` line
-(base64, then zlib). The helper refuses if a complete encoded report would
-exceed its transport limit; a missing or truncated line is not a snapshot.
+(base64, then zlib). If the complete encoded report exceeds its transport
+limit, the helper returns a blocked diagnostic summary without a digest.
+A missing or truncated line is not a snapshot.
 `snapshot` means the observations can be reviewed. Rerun with
 `--expect-digest <digest>` to compare a fresh observation against that exact
 selection. `matches_snapshot` only means the digest matched. The digest includes

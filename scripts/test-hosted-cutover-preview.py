@@ -74,6 +74,10 @@ class PreviewTest(unittest.TestCase):
         report = self.capture()
         self.assertEqual(report["state"], "snapshot")
         self.assertEqual(len(report["selection"]["azure"]["exact"]), 2)
+        ledger = report["selection"]["ledger"]
+        self.assertRegex(ledger["fenceEvidenceDigest"], r"^[0-9a-f]{64}$")
+        for pod in ledger["subjects"]:
+            self.assertNotIn("binding", pod["fence"])
         self.assertEqual(self.db.total_changes, before)
         self.assertEqual(self.capture(report["digest"])["state"], "matches_snapshot")
         self.assertFalse(report["restartAuthorized"])
@@ -228,8 +232,9 @@ class PreviewTest(unittest.TestCase):
     def test_run_command_encoding_preserves_digest_or_refuses_oversize(self):
         emit = self.gate["preview_output"]
         compressible = self.capture()
-        large = self.gate["preview_report"]({"many": [hashlib.sha256(str(n).encode()).hexdigest()
-                                                       for n in range(600)]}, [], None)
+        selection = {**compressible["selection"],
+                     "many": [hashlib.sha256(str(n).encode()).hexdigest() for n in range(600)]}
+        large = self.gate["preview_report"](selection, ["database changed during preview"], None)
         for original, allowed in ((compressible, True), (large, False)):
             with redirect_stdout(io.StringIO()) as buff:
                 self.assertEqual(emit(original, True), allowed)
@@ -242,6 +247,11 @@ class PreviewTest(unittest.TestCase):
             else:
                 self.assertEqual(value["state"], "blocked")
                 self.assertIsNone(value["selection"])
+                self.assertIsNone(value["digest"])
+                self.assertIn("database changed during preview", value["blockers"])
+                self.assertEqual(value["diagnosticSummary"]["knownAzure"], 2)
+                self.assertEqual(len(value["diagnosticSummary"]["subjects"]),
+                                 len(compressible["selection"]["ledger"]["subjects"]))
 
     def test_provider_inventory_drift_blocks(self):
         changed = [{"id": "20000000-0000-0000-0000-000000000001", "state": "Stopped", "labels": {}}]
