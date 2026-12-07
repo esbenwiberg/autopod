@@ -428,6 +428,9 @@ export class DockerContainerManager implements ContainerManager {
               this.managedDatabase ? (id) => this.assertNotRetained(id) : undefined,
               createOnce,
             );
+    const reviewerEngine = config.onReviewerDockerBinding
+      ? await observeDockerEngine(this.docker, this.logger)
+      : null;
     const container = await create(
       this.docker,
       {
@@ -461,6 +464,28 @@ export class DockerContainerManager implements ContainerManager {
     try {
       assertAllocationAvailable();
       config.onCreated?.(container.id);
+      if (
+        config.onReviewerDockerBinding &&
+        reviewerEngine &&
+        config.resourceIdentity === config.podId &&
+        isDockerNativeId(container.id)
+      ) {
+        // A create reply alone does not bind this ID to an engine. Observe the
+        // exact labeled allocation while present, bracketed by engine identity.
+        const observed = await boundedDockerCall(container.inspect(), {
+          label: 'container.inspect (reviewer creation)',
+          timeoutMs: DOCKER_CALL_TIMEOUTS.inspect,
+          logger: this.logger,
+          containerId: container.id,
+        }).catch(() => null);
+        if (
+          observed?.Id === container.id &&
+          observed.Config?.Labels?.['com.autopod.pod-id'] === config.podId &&
+          observed.Config.Labels['com.autopod.resource-identity'] === config.resourceIdentity &&
+          (await observeDockerEngine(this.docker, this.logger)) === reviewerEngine
+        )
+          config.onReviewerDockerBinding(reviewerEngine, container.id);
+      }
       this.assertNotRetained(container.id);
       await boundedDockerCall(container.start(), {
         label: 'container.start (spawn)',

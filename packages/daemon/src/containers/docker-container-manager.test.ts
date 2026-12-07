@@ -250,6 +250,54 @@ describe('DockerContainerManager', () => {
       env: { POD_ID: 'sess-abc', PORT: '3000' },
     };
 
+    it.each([
+      'bound',
+      'changed engine',
+      'unknown engine',
+      'wrong ID',
+      'wrong run',
+      '404',
+    ])('records reviewer custody only at exact labeled creation: %s', async (result) => {
+      container.id = 'b'.repeat(64);
+      const run = 'review-fixture';
+      const labels = {
+        'com.autopod.pod-id': run,
+        'com.autopod.resource-identity': result === 'wrong run' ? 'other' : run,
+      };
+      container.inspect.mockResolvedValue({
+        Id: result === 'wrong ID' ? 'a'.repeat(64) : container.id,
+        Config: { Labels: labels },
+      });
+      if (result === '404') container.inspect.mockRejectedValue({ statusCode: 404 });
+      if (result === 'changed engine')
+        docker.info = vi
+          .fn()
+          .mockResolvedValueOnce({ ID: 'before' })
+          .mockResolvedValue({ ID: 'after' });
+      if (result === 'unknown engine')
+        docker.info = vi.fn().mockRejectedValue(new Error('unavailable'));
+      const created = vi.fn();
+      const bind = vi.fn(() => {
+        expect(created).toHaveBeenCalledWith(container.id);
+        expect(container.start).not.toHaveBeenCalled();
+      });
+      await manager.spawn({
+        ...baseConfig,
+        podId: run,
+        resourceIdentity: run,
+        env: {},
+        onCreated: created,
+        onReviewerDockerBinding: bind,
+      });
+      expect(docker.createContainer).toHaveBeenCalledWith(
+        expect.objectContaining({
+          Labels: { 'com.autopod.pod-id': run, 'com.autopod.resource-identity': run },
+        }),
+      );
+      if (result === 'bound') expect(bind).toHaveBeenCalledWith('fixture-engine-1', container.id);
+      else expect(bind).not.toHaveBeenCalled();
+    });
+
     it('creates and starts a container with correct name', async () => {
       const id = await manager.spawn(baseConfig);
 
