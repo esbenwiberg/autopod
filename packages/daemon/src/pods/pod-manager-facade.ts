@@ -98,6 +98,8 @@ export function createPodManagerFacade(captured: PodFacadeOwners) {
     observeOperatorDisposal(podId: string, key: string, actor: OperatorActor) {
       return captured.operatorDisposal.observe(podId, key, actor);
     },
+    resumeInterruptedDisposalVerifications:
+      captured.operatorDisposal.resumeInterruptedDisposalVerifications,
     observeOperatorExecutionClosure: captured.operatorDisposal.observeExecution,
     previewAzureSandboxKill: captured.operatorDisposal.previewAzureSandboxKill,
     confirmAzureSandboxKill: captured.operatorDisposal.confirmAzureSandboxKill,

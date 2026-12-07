@@ -1839,6 +1839,13 @@ if (securityMlEnabled && modelManager) {
 // Start screenshot retention sweeper — runs immediately then hourly
 if (!candidate) screenshotRetention.start();
 
+// An interrupted verification authorizes reads only. A candidate has no custody of the fleet.
+if (!candidate) {
+  void podManager.resumeInterruptedDisposalVerifications().catch((err) => {
+    logger.error({ err }, 'Startup disposal verification did not finish');
+  });
+}
+
 // Start scheduled job scheduler AFTER server is listening
 if (!candidate) scheduledJobScheduler.start();
 
