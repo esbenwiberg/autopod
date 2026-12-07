@@ -338,12 +338,14 @@ describe('Azure Facts observed proof', () => {
       rejectPath = false,
       target = 'sandbox',
       staleAfterStage,
+      missingPrerequisite,
     }: {
       enrollment?: 'exact' | 'off' | 'other';
       loseCommand?: boolean;
       rejectPath?: boolean;
       target?: 'sandbox' | 'local';
       staleAfterStage?: 'source' | 'worker';
+      missingPrerequisite?: 'observer' | 'owner';
     } = {},
   ) {
     const f = fixture(target === 'sandbox');
@@ -490,6 +492,9 @@ describe('Azure Facts observed proof', () => {
       sandbox,
       resolveTarget: (id) => f.repo.list().find((pod) => pod.containerId === id)?.executionTarget,
     });
+    if (missingPrerequisite === 'observer') {
+      vi.spyOn(router, 'getSandboxFactsArtifactObserver').mockReturnValue(undefined);
+    }
     const enrolledId =
       enrollment === 'exact' ? f.config.containerId : '22222222-2222-4222-8222-222222222222';
     const engine = createLocalValidationEngine(
@@ -500,7 +505,12 @@ describe('Azure Facts observed proof', () => {
       undefined,
       enrollment === 'off' ? undefined : { azureFactsObservedProof: (id) => id === enrolledId },
     );
-    f.engine.mockImplementation((...args) => engine.validate(...args));
+    f.engine.mockImplementation((config, ...args) =>
+      engine.validate(
+        missingPrerequisite === 'owner' ? { ...config, assertReviewerCurrent: undefined } : config,
+        ...args,
+      ),
+    );
     return { ...f, calls, review, azureExec: vi.spyOn(client, 'exec') };
   }
 
@@ -517,6 +527,29 @@ describe('Azure Facts observed proof', () => {
         'fact command',
         'attachments',
       ]);
+    } finally {
+      f.close();
+    }
+  });
+
+  it.each([
+    'observer',
+    'owner',
+  ] as const)('does not fall back when an enrolled Sandbox lacks its %s', async (missingPrerequisite) => {
+    const f = setup('match', { missingPrerequisite });
+    try {
+      const output = await f.run();
+      expect(output.overall).toBe('fail');
+      expect(output.infrastructureFailure).toMatchObject({
+        phase: 'facts',
+        factOperation: 'artifact-hash',
+        code: 'FACTS_ARTIFACT_OBSERVER_UNAVAILABLE',
+        retryable: false,
+        command: { dispatch: 'not_attempted_proven' },
+      });
+      expect(f.calls).toEqual([]);
+      expect(f.cm.execInContainer).not.toHaveBeenCalled();
+      expect(f.review).not.toHaveBeenCalled();
     } finally {
       f.close();
     }

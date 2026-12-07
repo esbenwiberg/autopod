@@ -868,25 +868,24 @@ export function createLocalValidationEngine(
           if (tier1Pass) {
             try {
               const assertOwner = config.assertReviewerCurrent;
-              let probe: SandboxFactsArtifactObserver | null | undefined;
+              let probe: SandboxFactsArtifactObserver | undefined;
               const observeArtifact =
                 config.executionTarget === 'sandbox' &&
-                assertOwner &&
                 internalCapabilities?.azureFactsObservedProof?.(config.containerId)
                   ? async (artifactPath: string) => {
+                      if (!assertOwner) throw factsArtifactObserverUnavailable('ownership guard');
                       const assertCurrent = () => {
                         boundary?.assertVerified();
                         checkAbort();
                         assertOwner();
                       };
-                      // Resolve once, only for eligible artifacts. A stale owner must
-                      // not be mistaken for an unsupported route and fall back.
+                      // Resolve once, only for eligible artifacts. Explicit enrollment
+                      // never falls back to the legacy buffered artifact commands.
                       assertCurrent();
-                      if (probe === undefined)
-                        probe =
-                          containerManager.getSandboxFactsArtifactObserver?.(config.containerId) ??
-                          null;
-                      if (probe === null) return undefined;
+                      probe ??= containerManager.getSandboxFactsArtifactObserver?.(
+                        config.containerId,
+                      );
+                      if (!probe) throw factsArtifactObserverUnavailable('Sandbox route');
                       const proof = await probe(artifactPath, assertCurrent).catch(
                         (error: unknown) => {
                           const failure = classifyValidationInfrastructureFailure(
@@ -2362,6 +2361,17 @@ function classifyBufferedExecutionFailure(
 
 type FactOperation = NonNullable<ValidationInfrastructureFailure['factOperation']>;
 
+function factsArtifactObserverUnavailable(prerequisite: 'ownership guard' | 'Sandbox route') {
+  return new ValidationCommandInfrastructureError({
+    phase: 'facts',
+    factOperation: 'artifact-hash',
+    code: 'FACTS_ARTIFACT_OBSERVER_UNAVAILABLE',
+    message: `Observed Facts artifact proof is enrolled but has no ${prerequisite}. No artifact probe or Fact command was started.`,
+    retryable: false,
+    command: { dispatch: 'not_attempted_proven' },
+  });
+}
+
 function throwFactHelperInfrastructureFailure(
   factOperation: Exclude<FactOperation, 'command'>,
   error: unknown,
@@ -2380,7 +2390,7 @@ async function runFactValidation(
   config: ValidationEngineConfig,
   log?: Logger,
   hostBrowserRunner?: HostBrowserRunner,
-  observeArtifact?: (artifactPath: string) => Promise<SandboxFactsArtifactProof | undefined>,
+  observeArtifact?: (artifactPath: string) => Promise<SandboxFactsArtifactProof>,
 ): Promise<FactValidationResult> {
   const facts = config.contract?.requiredFacts ?? [];
   const factDeviationMap = new Map(

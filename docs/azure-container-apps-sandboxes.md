@@ -275,7 +275,9 @@ native process behavior or transport reliability against the live Azure service.
 The internal validation engine seam can enroll an exact Azure Sandbox for a
 single observed probe per required artifact through the final-validation router.
 Only that Sandbox route supplies the probe; unenrolled targets retain their
-existing artifact checks. Production supplies no enrollment. The existing
+existing artifact checks. If an enrolled check has no routed observer or
+ownership guard, it stays incomplete without running a legacy artifact helper
+or starting the fact command. Production supplies no enrollment. The existing
 root-private supervisor starts a fixed isolated Python invocation
 as the workspace user (UID and GID 1000, no supplementary groups). The child
 resolves a relative path under a pinned `/workspace` descriptor with Linux
