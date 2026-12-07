@@ -3581,8 +3581,24 @@ describe('CodexRuntime', () => {
     });
     it.each([
       ['verified', null],
-      ['rejected', 'Termination verification failed'],
+      ['rejected', 'Termination verification failed.'],
       ['timed-out', 'Termination verification timed out'],
+      [
+        'AZURE_SANDBOX_CLEANUP_RECORD_UNAVAILABLE',
+        'Termination verification failed (process record unavailable)',
+      ],
+      [
+        'AZURE_SANDBOX_CLEANUP_IDENTITY_UNVERIFIED',
+        'Termination verification failed (process record rejected or identity unverified)',
+      ],
+      [
+        'AZURE_SANDBOX_CLEANUP_GROUP_UNVERIFIED',
+        'Termination verification failed (process group absence unverified after bounded cleanup)',
+      ],
+      [
+        'AZURE_SANDBOX_CLEANUP_UNKNOWN',
+        'Termination verification failed (cleanup evidence unknown)',
+      ],
     ] as const)('handles %s termination verification after an interrupted turn', async (outcome, diagnostic) => {
       const first = createMockHandle();
       first.exitCode = Promise.reject(
@@ -3592,6 +3608,8 @@ describe('CodexRuntime', () => {
       vi.mocked(first.kill).mockImplementation(async () => {
         if (outcome === 'rejected') throw new Error('private backend termination detail');
         if (outcome === 'timed-out') await new Promise<void>(() => {});
+        if (outcome.startsWith('AZURE_SANDBOX_'))
+          throw new AutopodError('private backend termination detail', outcome, 500);
       });
       (first.stdout as PassThrough).end(
         `${JSON.stringify({ id: 'abort', msg: { type: 'turn_aborted', reason: 'interrupted', turn_id: 't1' } })}\n`,
@@ -3603,7 +3621,9 @@ describe('CodexRuntime', () => {
       (second as StreamingExecResult & { finish(code: number): void }).finish(0);
       const cm = createMockContainerManager(first);
       vi.mocked(cm.execStreaming).mockResolvedValueOnce(first).mockResolvedValueOnce(second);
-      const repo = createMockPodRepo('session-123');
+      const repo = createMockPodRepo('session-123', {
+        executionTarget: outcome.startsWith('AZURE_SANDBOX_') ? 'sandbox' : 'local',
+      });
       const events: AgentEvent[] = [];
       const timeoutKey = 'AUTOPOD_CODEX_STALLED_EXEC_KILL_TIMEOUT_MS';
       const previousTimeout = process.env[timeoutKey];

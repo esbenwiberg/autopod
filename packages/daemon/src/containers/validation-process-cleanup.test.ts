@@ -23,6 +23,24 @@ import {
 
 const exec = promisify(execFile);
 
+it('reports unverified group absence when the bounded stop cannot settle the probe', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'validation-cleanup-probe-'));
+  const receipt = join(root, 'process.pid');
+  try {
+    await mkdir(join(root, 'proc/1'), { recursive: true });
+    await mkdir(join(root, 'proc/222'));
+    await writeFile(receipt, '222 123\n', { mode: 0o600 });
+    await writeFile(join(root, 'proc/222/stat'), `222 (fixture) S 1 222${' 0'.repeat(16)} 123\n`);
+    const cleanup = cancelStreamExecScript(receipt).replaceAll('/proc/', `${root}/proc/`);
+    // Keep the process table unchanged, and stub signals and waits in this shell only.
+    const stubs = 'stat() { echo 0:600; }; kill() { :; }; sleep() { :; };';
+    await expect(exec('sh', ['-c', `${stubs}\n${cleanup}`])).rejects.toMatchObject({ code: 73 });
+    expect(await readFile(receipt, 'utf8')).toBe('222 123\n');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it.each([
   'gone',
   'unreadable',
@@ -110,9 +128,15 @@ it.each([
   }
 });
 
-it.skipIf(process.platform !== 'linux').each(['graceful', 'forced', 'stale'] as const)(
+it.skipIf(process.platform !== 'linux').each([
+  ['graceful', 0],
+  ['forced', 0],
+  ['missing', 71],
+  ['untrusted', 72],
+  ['stale', 72],
+] as const)(
   'verifies owned process group cleanup: %s',
-  async (mode) => {
+  async (mode, code) => {
     const dir = await mkdtemp(join(tmpdir(), 'validation-cleanup-'));
     const receipt = join(dir, 'process.pid');
     const child = spawn(
@@ -146,13 +170,21 @@ it.skipIf(process.platform !== 'linux').each(['graceful', 'forced', 'stale'] as 
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
       expect(identity.trim()).not.toBe('');
-      if (mode === 'stale') {
-        await writeFile(receipt, `${child.pid} 0\n`);
-        await expect(exec('sh', ['-c', terminatePidFileScript(receipt)])).rejects.toThrow();
+      // The deployed helper runs as root. On an unprivileged Linux host,
+      // simulate only the authority lookup and keep real /proc checks and signals.
+      const cleanup = cancelStreamExecScript(receipt).replace(
+        'if [ "$receipt_authority" = 0:600 ]; then',
+        `if [ "$receipt_authority" = ${process.getuid?.()}:600 ]; then`,
+      );
+      if (code !== 0) {
+        if (mode === 'missing') await rm(receipt);
+        if (mode === 'untrusted') await chmod(receipt, 0o644);
+        if (mode === 'stale') await writeFile(receipt, `${child.pid} 0\n`);
+        await expect(exec('sh', ['-c', cleanup])).rejects.toMatchObject({ code });
         expect(child.exitCode).toBeNull();
         expect(child.signalCode).toBeNull();
       } else {
-        await exec('sh', ['-c', terminatePidFileScript(receipt)], { timeout: 6000 });
+        await exec('sh', ['-c', cleanup], { timeout: 6000 });
         await exited;
         expect(child.exitCode === 0 || child.signalCode === 'SIGKILL').toBe(true);
         if (mode === 'forced') expect(child.signalCode).toBe('SIGKILL');
