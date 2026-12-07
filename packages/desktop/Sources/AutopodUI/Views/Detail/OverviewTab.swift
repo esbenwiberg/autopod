@@ -716,7 +716,7 @@ struct OverviewTab: View {
     }
 
     private func monitorActivity(expanded: Bool) -> some View {
-        let rows = groupReviewCouncilActivity(events.filter { $0.type.isOverviewWorthy }).suffix(5).reversed()
+        let rows = OverviewActivity.recentEvents(events)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text("Recent activity").font(.system(size: 16, weight: .semibold))
@@ -744,7 +744,7 @@ struct OverviewTab: View {
     private func monitorActivityRow(_ event: AgentEvent, now: Date, expanded: Bool) -> some View {
         let text = [event.summary, event.detail].compactMap { $0 }.joined(separator: "\n\n")
         let timestamp = event.timestamp.formatted(date: .abbreviated, time: .standard)
-        let age = OverviewActivityAge.label(since: event.timestamp, now: now)
+        let age = OverviewActivity.age(since: event.timestamp, now: now)
         let row = HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: event.displayIcon)
                 .font(.system(size: 12, weight: .medium))

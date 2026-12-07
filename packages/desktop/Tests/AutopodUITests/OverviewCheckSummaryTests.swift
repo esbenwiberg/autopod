@@ -184,6 +184,16 @@ import Testing
         #expect(host.accessibilityFrame("overview-commits") == before)
     }
 
+    @Test func recentActivityUsesEventTimeAndBreaksTiesByStreamOrder() {
+        let start = Date(timeIntervalSince1970: 100_000)
+        let events: [AgentEvent] = [1, 2, 3, 4, 5, 5, 0].enumerated().map { index, seconds in
+            AgentEvent(id: index + 1, timestamp: start.addingTimeInterval(Double(seconds)),
+                       type: .status, summary: "Event \(index + 1)")
+        }
+        let noise = AgentEvent(id: 8, timestamp: start.addingTimeInterval(6), type: .toolResult, summary: "Result")
+        #expect(OverviewActivity.recentEvents(events + [noise]).map(\.id) == [6, 5, 4, 3, 2])
+    }
+
     @Test func activityAgesUseCompactElapsedUnits() {
         let now = Date(timeIntervalSince1970: 100_000)
         let cases: [(TimeInterval, String)] = [
@@ -191,7 +201,7 @@ import Testing
             (360, "6m"), (3_599, "59m"), (3_600, "1h"), (86_399, "23h"), (86_400, "1d"),
         ]
         for (elapsed, label) in cases {
-            #expect(OverviewActivityAge.label(since: now.addingTimeInterval(-elapsed), now: now) == label)
+            #expect(OverviewActivity.age(since: now.addingTimeInterval(-elapsed), now: now) == label)
         }
     }
 

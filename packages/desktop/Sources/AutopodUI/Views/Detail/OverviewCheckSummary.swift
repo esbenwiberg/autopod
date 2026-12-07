@@ -128,8 +128,17 @@ struct OverviewEventTimeline: View {
     }
 }
 
-enum OverviewActivityAge {
-    static func label(since timestamp: Date, now: Date) -> String {
+enum OverviewActivity {
+    static func recentEvents(_ events: [AgentEvent]) -> ArraySlice<AgentEvent> {
+        // Sort by the timestamp shown in the row, not arrival order. Swift's
+        // stable sort keeps the newer stream entry first when timestamps tie.
+        groupReviewCouncilActivity(events.filter { $0.type.isOverviewWorthy })
+            .reversed()
+            .sorted { $0.timestamp > $1.timestamp }
+            .prefix(5)
+    }
+
+    static func age(since timestamp: Date, now: Date) -> String {
         let seconds = Int(max(0, now.timeIntervalSince(timestamp)))
         switch seconds {
         case ..<60: return "\(seconds)s"
