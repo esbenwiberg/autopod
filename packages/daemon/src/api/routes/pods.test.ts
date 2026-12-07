@@ -583,6 +583,30 @@ describe('GET /pods/:podId provider-attempt projection', () => {
     ).toEqual(parents);
   });
 
+  it.each([
+    false,
+    true,
+  ])('includes the pause reason in compact pod discovery (paged=%s)', async (paged) => {
+    for (const [id, reason] of [
+      ['budget-hold', 'budget'],
+      ['manual-hold', 'manual'],
+    ]) {
+      insertPod(db, { id, status: 'paused', completedAt: undefined });
+      db.prepare('UPDATE pods SET pause_reason = ? WHERE id = ?').run(reason, id);
+    }
+    const response = await app.inject({
+      url: `/pods?compact=true${paged ? '&page=true&limit=10' : ''}`,
+    });
+    expect(response.statusCode).toBe(200);
+    const records = paged ? response.json().pods : response.json();
+    expect(records).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: 'budget-hold', status: 'paused', pauseReason: 'budget' }),
+        expect.objectContaining({ id: 'manual-hold', status: 'paused', pauseReason: 'manual' }),
+      ]),
+    );
+  });
+
   it('omits oversized dependency metadata instead of emitting a false root or partial legacy chain', async () => {
     insertPod(db, { id: 'legacy-parent', status: 'complete' });
     insertPod(db, { id: 'huge-parents', status: 'complete' });

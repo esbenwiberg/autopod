@@ -4,6 +4,18 @@ import Testing
 @testable import AutopodUI
 
 @Suite @MainActor struct DesktopFleetPresentationTests {
+    @Test func budgetPauseAppearsInNeedsAttentionButManualPauseDoesNot() {
+        var budget = DesktopPerformanceFixtures.pods[0]
+        budget.status = .paused
+        budget.pauseReason = "budget"
+        var manual = DesktopPerformanceFixtures.pods[1]
+        manual.status = .paused
+        manual.pauseReason = "manual"
+        let fleet = DesktopFleetPresentation(pods: [budget, manual], index: .init(), selection: .attention,
+            browseScope: .recent, query: "", sortOrder: .created, selectedPodID: nil, repositoryID: nil)
+        #expect(fleet.attention.map(\.id) == [budget.id])
+    }
+
     @Test func duplicateIdentityUsesCurrentFirstPodWithoutReparsingOnReorder() throws {
         let captured = DesktopPerformanceFixtures.pods[0]
         var legacy = DesktopPerformanceFixtures.pods[1]

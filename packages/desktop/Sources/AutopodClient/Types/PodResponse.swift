@@ -126,6 +126,7 @@ public struct CompactPodResponse: Codable, Sendable {
   public let profileDisplay: PodProfileDisplayResponse?
   public let profileName: String
   public let status: String
+  public let pauseReason: String?
   public let model: String
   public let runtime: String
   public let executionTarget: String

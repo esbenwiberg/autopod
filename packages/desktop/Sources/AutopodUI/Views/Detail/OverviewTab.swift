@@ -347,7 +347,7 @@ struct OverviewTab: View {
     // MARK: - Overview summary
 
     private var overviewStatusStrip: some View {
-        let accent = redesign ? DesktopTheme.statusColor(pod.status) : pod.status.color
+        let accent = pod.desktopStatusColor(redesigned: redesign)
         return HStack(alignment: .top, spacing: 12) {
             Image(systemName: overviewStatusIcon)
                 .font(.system(size: 18, weight: .semibold))
@@ -363,7 +363,7 @@ struct OverviewTab: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            Text(pod.status.label)
+            Text(pod.isBudgetPaused ? pod.desktopStatusLabel : pod.status.label)
                 .font(.system(.caption2, design: .monospaced).weight(.semibold))
                 .foregroundStyle(accent)
                 .padding(.horizontal, 7)
@@ -377,7 +377,7 @@ struct OverviewTab: View {
     }
 
     private var overviewStatusIcon: String {
-        if pod.needsExecutionInspection { return "exclamationmark.triangle.fill" }
+        if pod.needsExecutionInspection || pod.isBudgetPaused { return "exclamationmark.triangle.fill" }
         return switch pod.status {
         case .failed: "xmark.seal.fill"
         case .reviewRequired, .awaitingInput: "exclamationmark.triangle.fill"
@@ -391,6 +391,7 @@ struct OverviewTab: View {
     private var overviewStatusTitle: String {
         if let title = pod.failureWarningTitle { return title }
         if let title = pod.failureOverviewTitle { return title }
+        if pod.isBudgetPaused { return "Worker finished over the token limit" }
         switch pod.status {
         case .failed: return "Pod failed"
         case .reviewRequired: return "Human review required"
@@ -411,6 +412,7 @@ struct OverviewTab: View {
             return pod.latestActivity ?? "Retry delivery to push the validated fix branch."
         }
         if let caption = pod.questionActivityCaption { return caption }
+        if pod.isBudgetPaused { return "Approve a budget extension to start validation." }
         if [.failed, .reviewRequired, .killed].contains(pod.status) {
             return "See recorded reason and validation evidence below."
         }
@@ -607,9 +609,9 @@ struct OverviewTab: View {
     }
 
     private var monitorStatus: some View {
-        let accent = DesktopTheme.statusColor(pod.status)
+        let accent = pod.desktopStatusColor()
         return HStack(spacing: 12) {
-            Text(pod.status.label.capitalized)
+            Text(pod.desktopStatusLabel)
                 .font(.system(size: 12, weight: .semibold))
                 .padding(.horizontal, 8).padding(.vertical, 4)
                 .foregroundStyle(accent)

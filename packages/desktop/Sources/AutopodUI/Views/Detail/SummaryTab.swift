@@ -19,6 +19,7 @@ struct WorkTab: View {
     var loadQuality: ((String) async throws -> PodQualitySignals)? = nil
     var loadCost: ((String) async throws -> PodCostBreakdownResponse)? = nil
     var configurationActions: LaunchConfigurationActions? = nil
+    var showsBudgetPauseApproval = true
 
     var requestedSection: Binding<WorkSectionRequest?> = .constant(nil)
 
@@ -207,7 +208,8 @@ struct WorkTab: View {
                 }
                 // The task budget loads independently, so it stays available (with its
                 // own loading/unavailable state) when cost telemetry is missing.
-                TaskTokenLimitCostSection(pod: pod, actions: actions.taskBudget)
+                TaskTokenLimitCostSection(pod: pod, actions: actions.taskBudget,
+                    showsPauseApproval: showsBudgetPauseApproval)
                     .id("\(pod.id).\(actions.taskBudget.scope)")
             }
             .task(id: pod.id) { await fetchCost() }

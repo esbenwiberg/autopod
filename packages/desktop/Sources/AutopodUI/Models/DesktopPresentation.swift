@@ -178,7 +178,7 @@ extension Pod {
         return "M\(phase.current)/\(phase.total)"
     }
     var desktopLifecycleLabel: String {
-        if status == .reviewRequired { return status.label.capitalized }
+        if isBudgetPaused || status == .reviewRequired { return desktopStatusLabel }
         return desktopLifecycleStage?.rawValue ?? status.label.capitalized
     }
     var desktopLifecycleStage: DesktopLifecycleStage? {

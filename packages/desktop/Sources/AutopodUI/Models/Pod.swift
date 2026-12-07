@@ -939,7 +939,7 @@ public struct Pod: Identifiable, Sendable {
         operatorDisposal?.intent == "azure-sandbox-kill" && operatorDisposal?.state == "cleanup_pending"
     }
     public var needsAttention: Bool {
-        hasPendingAzureKill || (status.needsAttention && !isClosedFailure && operatorDisposal == nil)
+        hasPendingAzureKill || ((status.needsAttention || isBudgetPaused) && !isClosedFailure && operatorDisposal == nil)
     }
     public var isInCompletedFleet: Bool { status == .complete || status == .killed || isClosedFailure }
     public let id: String

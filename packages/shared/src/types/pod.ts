@@ -834,6 +834,8 @@ export interface CompactPod {
   profileName: string;
   profileDisplay?: PodProfileDisplay;
   status: PodStatus;
+  /** Absent on older daemons. Distinguishes budget approval from a manual pause. */
+  pauseReason?: Pod['pauseReason'];
   model: string;
   runtime: RuntimeType;
   executionTarget: ExecutionTarget;

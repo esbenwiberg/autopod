@@ -434,6 +434,7 @@ public struct DetailPanelView: View {
                     loadQuality: loadQuality,
                     loadCost: loadCost,
                     configurationActions: configurationActions,
+                    showsBudgetPauseApproval: false,
                     requestedSection: $requestedWorkSection
                 )
                 case .validation: ValidationTab(
@@ -699,8 +700,10 @@ public struct DetailPanelView: View {
             }.font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
             Text(pod.desktopTitle).font(.system(size: 23, weight: .semibold)).tracking(-0.45)
                 .lineLimit(3).textSelection(.enabled)
-            if activeTab != .overview {
-                Text(pod.status.label.capitalized).font(.caption.weight(.medium)).foregroundStyle(DesktopTheme.statusColor(pod.status))
+            if pod.isBudgetPaused {
+                budgetApprovalHeader
+            } else if activeTab != .overview {
+                Text(pod.desktopStatusLabel).font(.caption.weight(.medium)).foregroundStyle(pod.desktopStatusColor())
             }
             creationTimestamp
             if pod.worktreeCompromised && offersSavedWorkDraft { savedWorkDraftAction }
@@ -749,6 +752,7 @@ public struct DetailPanelView: View {
                 }
             }
 
+            if pod.isBudgetPaused { budgetApprovalHeader.padding(.top, 6) }
             if let pendingControl {
                 PendingControlNotice(kind: pendingControl, podId: pod.id)
                     .padding(.top, 6)
@@ -757,6 +761,11 @@ public struct DetailPanelView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var budgetApprovalHeader: some View {
+        BudgetPauseApprovalHeader(pod: pod, actions: actions.taskBudget)
+            .id("\(pod.id).\(actions.taskBudget.scope)")
     }
 
     @ViewBuilder private var closeButton: some View {
@@ -1090,14 +1099,16 @@ public struct DetailPanelView: View {
                 .help("Force-fail this pod so its slot frees up. The worktree is preserved for Resume.")
 
             case .paused:
-                Button {
-                    showResumeInput = true
-                } label: {
-                    Label("Resume", systemImage: "play.circle")
+                if !pod.isBudgetPaused {
+                    Button {
+                        showResumeInput = true
+                    } label: {
+                        Label("Resume", systemImage: "play.circle")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(.green)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .tint(.green)
                 if !unifiedDisposalMenu { killAction }
 
             case .awaitingInput:

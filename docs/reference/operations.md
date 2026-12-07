@@ -288,10 +288,12 @@ preset limit, or `--token-budget 500000` to choose a limit explicitly.
 `ap budget <pod> off` removes an existing whole-task limit; a larger integer raises
 it. Linked repair pods share that change. `--resume` also resumes a stopped native
 Goal, while a running native Goal receives the new allowance without a restart.
-A soft limit pauses the pod when the worker finishes over budget (`ap status`
-shows `Paused: token budget (used/limit counted)`). Raising the limit alone does not
-continue it: `ap budget <pod> <tokens> --continue` raises the limit and approves one
-extension in one step, and `ap resume <pod>` approves without changing the limit.
+A soft limit pauses the pod when the worker finishes over budget. Desktop shows
+**Awaiting budget approval** in **Needs attention**, with **Approve and start validation**
+in the pod header. `ap status` shows `Paused: token budget (used/limit counted)`.
+Raising the limit alone does not continue it. `ap budget <pod> <tokens> --continue`
+raises the limit and approves one extension in one step; `ap resume <pod>` approves
+without changing the limit.
 `ap tell` still approves for compatibility. Approval returns once it is recorded;
 validation then runs in the background, so follow `ap status` or `ap logs -f` for the
 outcome. A failure in that validation is recorded on the pod. `maxBudgetExtensions`,

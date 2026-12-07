@@ -31,6 +31,7 @@ export const COMPACT_POD_COLUMNS = [
   'id',
   'profile_name',
   'status',
+  'pause_reason',
   'model',
   'runtime',
   'execution_target',

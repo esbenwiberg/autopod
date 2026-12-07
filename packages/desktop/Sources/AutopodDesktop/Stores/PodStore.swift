@@ -209,6 +209,7 @@ public final class PodStore {
       merged.latestActivity = current.latestActivity
       merged.failureClosedAt = current.failureClosedAt
       merged.failureRevision = current.failureRevision
+      merged.pauseReason = current.pauseReason
     }
     if preserveCurrentStatus {
       merged.status = current.status
@@ -274,6 +275,7 @@ public final class PodStore {
     var merged = hydrated
     if !preserveCurrentStatus {
       merged.status = incoming.status
+      merged.pauseReason = incoming.pauseReason
       merged.fleetBlocker = incoming.fleetBlocker
       merged.failureClosedAt = incoming.failureClosedAt
       merged.failureRevision = incoming.failureRevision
@@ -546,6 +548,8 @@ public final class PodStore {
       pods[index].fleetBlocker = nil
       pods[index].failureClosedAt = nil
       pods[index].failureRevision = nil
+      // The WebSocket event carries only the new status; refresh supplies its reason.
+      pods[index].pauseReason = nil
     }
     pods[index].status = status
     statusRevisions[podId, default: 0] += 1

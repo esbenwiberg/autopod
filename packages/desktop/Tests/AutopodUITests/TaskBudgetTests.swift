@@ -509,6 +509,32 @@ import Testing
       try fixture.snapshot().budgetUsageDetail == "200 recorded incl. 89 cache reads at 0.1×")
   }
 
+  @Test func logsHeaderShowsBudgetApprovalAndStartsValidation() async throws {
+    let fixture = TaskBudgetUIFixture()
+    var actions = PodActions()
+    actions.taskBudget = fixture.actions
+    let host = LaunchComposerHost(DetailPanelView(
+      pod: pod(status: .paused, pauseReason: "budget"), events: [], actions: actions,
+      selectedTab: .constant(.logs)), width: 760)
+    defer { host.close() }
+    try await host.wait { host.containsText("Awaiting budget approval") }
+    #expect(host.containsText("Approve and start validation"))
+    try host.press("detail-budget-approve")
+    try await host.wait { host.containsText("Budget extension approved") }
+    #expect(!host.enabled("detail-budget-approve"))
+    #expect(fixture.events == ["continue"] && fixture.requests.isEmpty)
+  }
+
+  @Test func logsHeaderKeepsManualPauseDistinct() async throws {
+    let host = LaunchComposerHost(DetailPanelView(
+      pod: pod(status: .paused, pauseReason: "manual"), events: [],
+      selectedTab: .constant(.logs)), width: 760)
+    defer { host.close() }
+    try await host.wait { host.containsText("Paused") }
+    #expect(!host.containsText("Awaiting budget approval"))
+    #expect(!host.has("detail-budget-approve"))
+  }
+
   @Test func budgetPausedPodCanBeApprovedFromCostTab() async throws {
     let fixture = TaskBudgetUIFixture()
     let host = try await costTab(fixture, pod: pod(status: .paused, pauseReason: "budget"))
