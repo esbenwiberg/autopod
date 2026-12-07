@@ -184,6 +184,17 @@ import Testing
         #expect(host.accessibilityFrame("overview-commits") == before)
     }
 
+    @Test func activityAgesUseCompactElapsedUnits() {
+        let now = Date(timeIntervalSince1970: 100_000)
+        let cases: [(TimeInterval, String)] = [
+            (-2, "0s"), (0, "0s"), (1, "1s"), (59.9, "59s"), (60, "1m"),
+            (360, "6m"), (3_599, "59m"), (3_600, "1h"), (86_399, "23h"), (86_400, "1d"),
+        ]
+        for (elapsed, label) in cases {
+            #expect(OverviewActivityAge.label(since: now.addingTimeInterval(-elapsed), now: now) == label)
+        }
+    }
+
     @Test func compactPreviewAndLongActivityRemainActionable() async throws {
         let fixture = try OverviewFixture(milestones: true, validation: false)
         let host = LaunchComposerHost(OverviewFixtureView(fixture: fixture), width: 388, height: 552)
@@ -195,10 +206,18 @@ import Testing
         try await host.wait { fixture.openedPreview }
         try host.press("overview-next")
         try await host.wait { host.has("overview-event-5") }
+        #expect(host.containsText("Newest first"))
+        let newest = try #require(host.accessibilityFrame("overview-event-5"))
+        let oldest = try #require(host.accessibilityFrame("overview-event-1"))
+        #expect(newest.minY > oldest.maxY)
+        let event = try #require(fixture.events.last)
+        let timestamp = event.timestamp.formatted(date: .abbreviated, time: .standard)
+        #expect(!host.containsText(timestamp))
         try host.press("overview-event-5")
         try await host.wait {
             guard let content = host.window.attachedSheet?.contentView else { return false }
             return host.containsText("The complete event payload", in: content)
+                && host.containsText(timestamp, in: content)
         }
     }
 

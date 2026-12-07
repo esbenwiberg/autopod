@@ -128,10 +128,23 @@ struct OverviewEventTimeline: View {
     }
 }
 
+enum OverviewActivityAge {
+    static func label(since timestamp: Date, now: Date) -> String {
+        let seconds = Int(max(0, now.timeIntervalSince(timestamp)))
+        switch seconds {
+        case ..<60: return "\(seconds)s"
+        case ..<3_600: return "\(seconds / 60)m"
+        case ..<86_400: return "\(seconds / 3_600)h"
+        default: return "\(seconds / 86_400)d"
+        }
+    }
+}
+
 struct OverviewReading: Identifiable {
     let id = UUID()
     let title: String
     let text: String
+    var timestamp: Date? = nil
 }
 
 /// Reports the height of both regions when measured without a height proposal.

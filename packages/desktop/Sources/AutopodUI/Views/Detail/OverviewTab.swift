@@ -148,7 +148,16 @@ struct OverviewTab: View {
         }
         .sheet(isPresented: $reviewingQuestion) { monitorReplySheet($reviewingQuestion) }
         .sheet(item: $reading) { item in
-            monitorSheet(item.title) { Text(verbatim: item.text).textSelection(.enabled) }
+            monitorSheet(item.title) {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let timestamp = item.timestamp {
+                        Text(timestamp.formatted(date: .abbreviated, time: .standard))
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    Text(verbatim: item.text).textSelection(.enabled)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
         .task(id: validationHistoryKey) {
             guard redesign, let loadOutputArtifacts else { return }
@@ -711,34 +720,65 @@ struct OverviewTab: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text("Recent activity").font(.system(size: 16, weight: .semibold))
-                Spacer()
+                Spacer(minLength: 8)
+                if !rows.isEmpty {
+                    Text("Newest first").font(.caption).foregroundStyle(.secondary)
+                }
                 OverviewDestination("View full logs", action: onOpenLogs)
             }
             if rows.isEmpty {
                 Text("No activity yet").font(.system(size: 14)).foregroundStyle(.secondary)
-            }
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(rows) { event in
-                    monitorRule
-                    let text = [event.summary, event.detail].compactMap { $0 }.joined(separator: "\n\n")
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        monitorCaption(event.timeString).fixedSize()
-                        Circle().fill(DesktopTheme.accent.opacity(0.65)).frame(width: 5, height: 5)
-                            .alignmentGuide(.firstTextBaseline) { $0.height + 2 }
-                            .accessibilityHidden(true)
-                        if expanded {
-                            Text(verbatim: text).textSelection(.enabled)
-                        } else {
-                            Button { reading = OverviewReading(title: event.type.label, text: text) } label: {
-                                Text(verbatim: event.summary).lineLimit(2)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }.buttonStyle(.plain).help("Read event")
-                                .accessibilityIdentifier("overview-event-\(event.id)")
+            } else {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(rows) { event in
+                            monitorRule
+                            monitorActivityRow(event, now: context.date, expanded: expanded)
                         }
-                    }.font(.system(size: 14)).padding(.vertical, 7)
+                    }
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func monitorActivityRow(_ event: AgentEvent, now: Date, expanded: Bool) -> some View {
+        let text = [event.summary, event.detail].compactMap { $0 }.joined(separator: "\n\n")
+        let timestamp = event.timestamp.formatted(date: .abbreviated, time: .standard)
+        let age = OverviewActivityAge.label(since: event.timestamp, now: now)
+        let row = HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: event.displayIcon)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(event.displayColor)
+                .frame(width: 16)
+                .accessibilityLabel(event.type.label)
+            if expanded {
+                Text(verbatim: text).textSelection(.enabled)
+            } else {
+                Text(verbatim: event.summary).lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            monitorCaption(age)
+                .fixedSize()
+                .frame(minWidth: 30, alignment: .trailing)
+                .accessibilityLabel("\(age) ago")
+        }
+        .font(.system(size: 14))
+        .padding(.vertical, 7)
+        .contentShape(Rectangle())
+
+        return Group {
+            if expanded {
+                row
+            } else {
+                Button {
+                    reading = OverviewReading(title: event.type.label, text: text, timestamp: event.timestamp)
+                } label: { row }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens the event and its exact timestamp")
+                .accessibilityIdentifier("overview-event-\(event.id)")
+            }
+        }.help(timestamp)
     }
 
     private var validationHistoryKey: String {
