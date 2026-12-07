@@ -168,7 +168,7 @@ public struct SessionCardFinal: View {
                         : isHovered
                             ? Color.accentColor.opacity(0.4)
                             : (pod.needsAttention || pod.status == .complete)
-                                ? pod.status.color.opacity(0.35)
+                                ? pod.desktopStatusColor(redesigned: false).opacity(0.35)
                                 : Color.white.opacity(0.15),
                     lineWidth: isSelected ? 2 : 1.5
                 )
@@ -303,7 +303,7 @@ public struct SessionCardFinal: View {
     private var legacyCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Accent stripe
-            pod.status.color
+            pod.desktopStatusColor(redesigned: false)
                 .frame(height: 2)
                 .opacity(isSelected ? 0.8 : (pod.needsAttention || pod.status == .complete) ? 0.9 : 0.25)
 
@@ -323,11 +323,11 @@ public struct SessionCardFinal: View {
             HStack(spacing: 6) {
                 HStack(spacing: 5) {
                     Circle().frame(width: 5, height: 5)
-                    Text(pod.status.label.capitalized).font(.caption.weight(.semibold))
+                    Text(pod.desktopStatusLabel).font(.caption.weight(.semibold))
                 }
-                .foregroundStyle(DesktopTheme.statusColor(pod.status))
+                .foregroundStyle(pod.desktopStatusColor())
                 .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(DesktopTheme.statusColor(pod.status).opacity(0.14), in: Capsule())
+                .background(pod.desktopStatusColor().opacity(0.14), in: Capsule())
                 .allowsHitTesting(false)
                 Spacer(minLength: 0)
                 let host = FleetExecutionHost(target: pod.executionTarget, daemon: daemonURL)
@@ -736,12 +736,13 @@ public struct SessionCardFinal: View {
     }
 
     private var statusBadge: some View {
-        Text(pod.status.label)
+        let color = pod.desktopStatusColor(redesigned: false)
+        return Text(pod.isBudgetPaused ? pod.desktopStatusLabel : pod.status.label)
             .font(.system(.caption2).weight(.medium))
             .padding(.horizontal, 5)
             .padding(.vertical, 2)
-            .background(pod.status.color.opacity(0.08))
-            .foregroundStyle(pod.status.color.opacity(0.85))
+            .background(color.opacity(0.08))
+            .foregroundStyle(color.opacity(0.85))
             .clipShape(RoundedRectangle(cornerRadius: 4))
     }
 
@@ -956,6 +957,10 @@ public struct SessionCardFinal: View {
                 .help("Suspend the agent — container stays alive for quick resume")
             }
 
+        case .paused where pod.isBudgetPaused:
+            Text("Open pod details to approve the budget extension and start validation.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         case .paused:
             VStack(alignment: .leading, spacing: 8) {
                 Text("Pod paused — agent suspended, container alive")

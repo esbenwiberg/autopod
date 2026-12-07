@@ -834,6 +834,8 @@ export interface CompactPod {
   profileName: string;
   profileDisplay?: PodProfileDisplay;
   status: PodStatus;
+  /** Present for paused pods; missing on older daemons. Null means no recorded reason. */
+  pauseContext?: { reason: Pod['pauseReason'] };
   model: string;
   runtime: RuntimeType;
   executionTarget: ExecutionTarget;

@@ -9,13 +9,15 @@ import SwiftUI
 struct TaskTokenLimitCostSection: View {
   let pod: Pod
   let actions: TaskBudgetActions
+  var showsPauseApproval: Bool
   @State var model: TaskBudgetModel
   @State private var editing = false
   @State private var confirmRemoval = false
 
-  init(pod: Pod, actions: TaskBudgetActions, model: TaskBudgetModel? = nil) {
+  init(pod: Pod, actions: TaskBudgetActions, model: TaskBudgetModel? = nil, showsPauseApproval: Bool = true) {
     self.pod = pod
     self.actions = actions
+    self.showsPauseApproval = showsPauseApproval
     self._model = State(initialValue: model ?? TaskBudgetModel(podId: pod.id, scope: actions.scope))
   }
 
@@ -24,7 +26,7 @@ struct TaskTokenLimitCostSection: View {
       header
       if let snapshot = model.snapshot {
         usage(snapshot)
-        if pod.isBudgetPaused && !model.pauseApproved { pauseApproval }
+        if showsPauseApproval && pod.isBudgetPaused && !model.pauseApproved { pauseApproval }
         if snapshot.tokenBudget != nil {
           if editing { editor } else { limitActions }
         }
@@ -173,7 +175,7 @@ struct TaskTokenLimitCostSection: View {
 
   private var pauseApproval: some View {
     VStack(alignment: .leading, spacing: 6) {
-      Label("Paused on its token budget", systemImage: "pause.circle")
+      Label(pod.desktopStatusLabel, systemImage: "exclamationmark.circle")
         .font(.subheadline.weight(.semibold))
         .foregroundStyle(.orange)
       Text(
@@ -182,7 +184,7 @@ struct TaskTokenLimitCostSection: View {
       .font(.caption)
       .foregroundStyle(.secondary)
       .fixedSize(horizontal: false, vertical: true)
-      Button("Approve budget & continue") {
+      Button("Approve and start validation") {
         Task { _ = await model.approvePause(actions) }
       }
       .buttonStyle(.borderedProminent)
@@ -318,6 +320,45 @@ struct TaskTokenLimitCostSection: View {
     Task {
       if await model.save(actions) { editing = false }
       model.removeLimit = false
+    }
+  }
+}
+
+/// The detail header stays visible across tabs and does not depend on Cost telemetry.
+struct BudgetPauseApprovalHeader: View {
+  let pod: Pod
+  let actions: TaskBudgetActions
+  @State private var model: TaskBudgetModel
+
+  init(pod: Pod, actions: TaskBudgetActions) {
+    self.pod = pod
+    self.actions = actions
+    _model = State(initialValue: TaskBudgetModel(podId: pod.id, scope: actions.scope))
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      if !model.pauseApproved {
+        HStack(spacing: 10) {
+          Label(pod.desktopStatusLabel, systemImage: "exclamationmark.circle")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(pod.desktopStatusColor())
+          Button(model.busy ? "Approving…" : "Approve and start validation") {
+            Task { _ = await model.approvePause(actions) }
+          }
+          .buttonStyle(.borderedProminent)
+          .controlSize(.small)
+          .disabled(model.busy)
+          .accessibilityIdentifier("detail-budget-approve")
+          .help("Approve one budget extension without changing the token limit.")
+        }
+      }
+      if let message = model.message {
+        Text(message).font(.caption).foregroundStyle(.secondary)
+      }
+      if let error = model.error {
+        Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+      }
     }
   }
 }

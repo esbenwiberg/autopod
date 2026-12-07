@@ -240,6 +240,7 @@ public enum PodMapper {
     result.createdAt = parseCreationTime(response.createdAt)
     result.profileDisplay = response.profileDisplay
     result.executionTarget = response.executionTarget
+    result.pauseReason = response.pauseContext?.reason
     result.fleetArchivedAt = response.fleetArchivedAt
     result.operatorDisposal = response.operatorDisposal
     result.retainedDockerCustody = response.retainedDockerCustody

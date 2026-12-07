@@ -6,6 +6,69 @@ import AutopodUI
 
 @Suite(.serialized)
 struct PodStoreFleetTests {
+@MainActor @Test func compactDiscoveryKeepsBudgetApprovalVisibleAndClearsItOnManualPause() async throws {
+  let mode = FleetMode()
+  let configuration = URLSessionConfiguration.ephemeral
+  configuration.protocolClasses = [FleetURLProtocol.self]
+  FleetURLProtocol.handler = { request in
+    if request.url?.path == "/pods/scores" { return SelfResponse.json("[]", for: request) }
+    if request.url?.path == "/pods/held" {
+      let detail = fullPod(id: "held").replacingOccurrences(
+        of: "\"status\":\"complete\"", with: "\"status\":\"paused\",\"pauseReason\":\"budget\"")
+      return SelfResponse.json(detail, for: request)
+    }
+    let newer = await mode.isNewer
+    let page = compactPage(id: "held", hasNext: false, status: "paused",
+      updatedAt: newer ? "2026-07-01T00:20:00Z" : "2026-07-01T00:00:00Z")
+      .replacingOccurrences(of: "\"status\":", with: "\"pauseContext\":{\"reason\":\"\(newer ? "manual" : "budget")\"},\"status\":")
+    return SelfResponse.json(page, for: request)
+  }
+  defer { FleetURLProtocol.handler = nil }
+  let store = PodStore()
+  store.configure(api: DaemonAPI(baseURL: URL(string: "https://daemon.example.com")!, token: "test", session: URLSession(configuration: configuration)))
+  await store.loadSessions()
+  #expect(store.pods.first?.pauseReason == "budget")
+  #expect(store.pods.first?.needsAttention == true)
+  await store.hydrateSessionIfNeeded("held")
+  #expect(store.pods.first?.pauseReason == "budget")
+  await mode.advance()
+  await store.loadSessions()
+  #expect(store.pods.first?.pauseReason == "manual")
+  #expect(store.pods.first?.needsAttention == false)
+}
+
+@MainActor @Test func legacyCompactRefreshRetainsKnownBudgetPauseUntilContextIsExplicit() async throws {
+  let mode = FleetMode()
+  let configuration = URLSessionConfiguration.ephemeral
+  configuration.protocolClasses = [FleetURLProtocol.self]
+  FleetURLProtocol.handler = { request in
+    if request.url?.path == "/pods/scores" { return SelfResponse.json("[]", for: request) }
+    if request.url?.path == "/pods/held" {
+      let detail = fullPod(id: "held").replacingOccurrences(
+        of: "\"status\":\"complete\"", with: "\"status\":\"paused\",\"pauseReason\":\"budget\"")
+      return SelfResponse.json(detail, for: request)
+    }
+    var page = compactPage(id: "held", hasNext: false,
+      status: "paused", updatedAt: "2026-07-01T00:20:00Z")
+    if await mode.isNewer {
+      page = page.replacingOccurrences(of: "\"status\":", with: "\"pauseContext\":{\"reason\":null},\"status\":")
+    }
+    return SelfResponse.json(page, for: request)
+  }
+  defer { FleetURLProtocol.handler = nil }
+  let store = PodStore()
+  store.configure(api: DaemonAPI(baseURL: URL(string: "https://daemon.example.com")!, token: "test", session: URLSession(configuration: configuration)))
+  await store.refreshSession("held")
+  #expect(store.pods.first?.needsAttention == true)
+  await store.loadSessions()
+  #expect(store.pods.first?.pauseReason == "budget")
+  #expect(store.pods.first?.needsAttention == true)
+  await mode.advance()
+  await store.loadSessions()
+  #expect(store.pods.first?.pauseReason == nil)
+  #expect(store.pods.first?.needsAttention == false)
+}
+
 @MainActor @Test func compactDiscoveryBuildsDependencyDAGWithoutDetailRequests() async throws {
   let recorder = FleetRequestRecorder()
   let mode = FleetMode()
