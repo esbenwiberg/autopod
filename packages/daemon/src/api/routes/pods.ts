@@ -217,7 +217,7 @@ function compactPod(
     profileName: pod.profileName,
     profileDisplay: pod.profileDisplay,
     status: pod.status,
-    pauseReason: pod.pauseReason,
+    pauseContext: pod.status === 'paused' ? { reason: pod.pauseReason } : undefined,
     model: pod.model,
     runtime: pod.runtime,
     executionTarget: pod.executionTarget,

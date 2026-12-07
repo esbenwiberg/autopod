@@ -590,6 +590,7 @@ describe('GET /pods/:podId provider-attempt projection', () => {
     for (const [id, reason] of [
       ['budget-hold', 'budget'],
       ['manual-hold', 'manual'],
+      ['unclassified-hold', null],
     ]) {
       insertPod(db, { id, status: 'paused', completedAt: undefined });
       db.prepare('UPDATE pods SET pause_reason = ? WHERE id = ?').run(reason, id);
@@ -601,8 +602,21 @@ describe('GET /pods/:podId provider-attempt projection', () => {
     const records = paged ? response.json().pods : response.json();
     expect(records).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ id: 'budget-hold', status: 'paused', pauseReason: 'budget' }),
-        expect.objectContaining({ id: 'manual-hold', status: 'paused', pauseReason: 'manual' }),
+        expect.objectContaining({
+          id: 'budget-hold',
+          status: 'paused',
+          pauseContext: { reason: 'budget' },
+        }),
+        expect.objectContaining({
+          id: 'manual-hold',
+          status: 'paused',
+          pauseContext: { reason: 'manual' },
+        }),
+        expect.objectContaining({
+          id: 'unclassified-hold',
+          status: 'paused',
+          pauseContext: { reason: null },
+        }),
       ]),
     );
   });

@@ -331,6 +331,7 @@ public final class PodStore {
       guard epoch == configurationEpoch else { return }
       let fresh = PodMapper.map(responses, baseURL: api.baseURL)
       let dependencyMetadataIds = Set(responses.filter { $0.dependsOnPodIds != nil }.map(\.id))
+      let pauseContextIds = Set(responses.filter { $0.pauseContext != nil }.map(\.id))
       let currentById = Dictionary(uniqueKeysWithValues: pods.map { ($0.id, $0) })
       let staleHydratedIds: Set<String> = Set(
         fresh.compactMap { pod -> String? in
@@ -359,13 +360,22 @@ public final class PodStore {
           // Equal-version refreshes can enrich records discovered before a daemon upgrade.
           current?.dependsOnPodIds = pod.dependsOnPodIds
         }
+        let preserveCurrentStatus = statusRevisions[pod.id, default: 0]
+          > statusRevisionSnapshot[pod.id, default: 0]
+        if pod.status == .paused, let existing = current, existing.status == .paused {
+          if !pauseContextIds.contains(pod.id) {
+            // Older daemons omit context. Keep the known reason while the status still matches.
+            pod.pauseReason = existing.pauseReason
+          } else if !preserveCurrentStatus && pod.updatedAt == existing.updatedAt {
+            // An upgraded daemon can supply or clear a reason without changing the timestamp.
+            current?.pauseReason = pod.pauseReason
+          }
+        }
         if hydratedPodIds.contains(pod.id), let current {
           return mergeCompactPod(
             pod,
             with: current,
-            preserveCurrentStatus:
-              statusRevisions[pod.id, default: 0]
-                > statusRevisionSnapshot[pod.id, default: 0],
+            preserveCurrentStatus: preserveCurrentStatus,
             preserveCurrentDecision: decisionRevisions[pod.id, default: 0]
               != decisionRevisionSnapshot[pod.id, default: 0]
           )
@@ -374,9 +384,7 @@ public final class PodStore {
           pod,
           with: current,
           preferIncomingOnEqual: false,
-          preserveCurrentStatus:
-            statusRevisions[pod.id, default: 0]
-              > statusRevisionSnapshot[pod.id, default: 0],
+          preserveCurrentStatus: preserveCurrentStatus,
           preserveCurrentDecision: decisionRevisions[pod.id, default: 0]
             != decisionRevisionSnapshot[pod.id, default: 0]
         )

@@ -8,6 +8,7 @@ export type CompactPodSource = Pick<
   | 'briefTitle'
   | 'progress'
   | 'pendingEscalation'
+  | 'pauseReason'
   | 'validationAttempts'
 > & {
   repositoryDisplay?: PodRepositoryDisplay;

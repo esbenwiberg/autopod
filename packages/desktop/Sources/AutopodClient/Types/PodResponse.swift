@@ -107,6 +107,10 @@ public struct PodFleetDisplayResponse: Codable, Sendable {
 }
 
 public struct CompactPodResponse: Codable, Sendable {
+  public struct PauseContext: Codable, Sendable {
+    public let reason: String?
+  }
+
   public let operatorDisposal: OperatorDisposalReceipt?
   // nil means an older daemon did not provide dependency metadata; [] is a root.
   public let dependsOnPodIds: [String]?
@@ -126,7 +130,8 @@ public struct CompactPodResponse: Codable, Sendable {
   public let profileDisplay: PodProfileDisplayResponse?
   public let profileName: String
   public let status: String
-  public let pauseReason: String?
+  // Missing context is different from a current pause with no recorded reason.
+  public let pauseContext: PauseContext?
   public let model: String
   public let runtime: String
   public let executionTarget: String
