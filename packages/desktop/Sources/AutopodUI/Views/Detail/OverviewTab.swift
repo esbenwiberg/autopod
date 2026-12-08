@@ -1060,7 +1060,7 @@ struct OverviewTab: View {
         VStack(alignment: .leading, spacing: 9) {
             Text("Details").font(.system(size: 16, weight: .semibold))
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 0) {
-                monitorDetailRow("Profile") {
+                monitorDetailRow("Profile", fillHeight: fillHeight) {
                     if let profile = pod.profileDisplay, profile.canOpen, let id = profile.id, let openProfile {
                         Button { openProfile(id) } label: {
                             HStack(alignment: .firstTextBaseline, spacing: 5) {
@@ -1079,11 +1079,11 @@ struct OverviewTab: View {
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                monitorDetailRow("Branch") {
+                monitorDetailRow("Branch", fillHeight: fillHeight) {
                     Text(verbatim: pod.branch).font(.system(size: 12, design: .monospaced))
                         .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 }
-                monitorDetailRow("Diff") {
+                monitorDetailRow("Diff", fillHeight: fillHeight) {
                     if let diff = pod.diffStats {
                         Text("\(diff.files) files · +\(diff.added) / −\(diff.removed)")
                             .monospacedDigit().textSelection(.enabled)
@@ -1091,7 +1091,7 @@ struct OverviewTab: View {
                         Text("Not reported").foregroundStyle(.secondary)
                     }
                 }
-                monitorDetailRow("Deviations") {
+                monitorDetailRow("Deviations", fillHeight: fillHeight) {
                     if let summary = pod.taskSummary {
                         let count = summary.deviationCount
                         if count > 0 {
@@ -1189,16 +1189,19 @@ struct OverviewTab: View {
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder private func monitorDetailRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+    @ViewBuilder private func monitorDetailRow<Content: View>(
+        _ label: String, fillHeight: Bool, @ViewBuilder content: () -> Content
+    ) -> some View {
         monitorRule.gridCellUnsizedAxes(.horizontal)
         GridRow(alignment: .firstTextBaseline) {
             Text(label)
                 .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(.vertical, 5)
+                .accessibilityIdentifier("overview-detail-\(label.lowercased())")
             content()
                 .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: fillHeight ? .infinity : nil, alignment: .leading)
                 .padding(.vertical, 5)
         }
     }

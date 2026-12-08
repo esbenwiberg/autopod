@@ -217,13 +217,19 @@ import Testing
         #expect(fixture.openedDeviations)
     }
 
-    @Test func wideDetailsMetricsStayAtTheBottomAsActivityGrows() async throws {
+    @Test func wideDetailsRowsSpreadOutAndMetricsStayAtTheBottomAsActivityGrows() async throws {
         let fixture = try OverviewFixture(milestones: true, validation: false)
         fixture.pod.hasWebUi = false
         fixture.events = Array(fixture.events.prefix(1))
         let host = LaunchComposerHost(OverviewFixtureView(fixture: fixture), width: 850, height: 820)
         defer { host.close() }
         try await host.wait { host.has("overview-event-1") && host.containsText("Green") }
+        func detailRowSpan() throws -> CGFloat {
+            let profile = try #require(host.accessibilityFrame("overview-detail-profile"))
+            let deviations = try #require(host.accessibilityFrame("overview-detail-deviations"))
+            return profile.midY - deviations.midY
+        }
+        let rowSpanBefore = try detailRowSpan()
         let metricsBefore = try #require(host.accessibilityFrame("overview-active-time"))
         let commitsBefore = try #require(host.accessibilityFrame("overview-commits"))
         let renders = ProcessInfo.processInfo.environment["AUTOPOD_OVERVIEW_RENDER_DIR"]
@@ -238,6 +244,7 @@ import Testing
         let metricsAfter = try #require(host.accessibilityFrame("overview-active-time"))
         let commitsAfter = try #require(host.accessibilityFrame("overview-commits"))
         #expect(commitsAfter.minY < commitsBefore.minY)
+        #expect(try detailRowSpan() > rowSpanBefore)
         #expect(abs((metricsAfter.minY - commitsAfter.maxY) - (metricsBefore.minY - commitsBefore.maxY)) < 1)
         try host.capture("wide-cards-tall-activity", outputDirectory: renders)
     }
