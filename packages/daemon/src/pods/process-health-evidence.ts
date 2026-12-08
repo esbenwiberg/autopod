@@ -31,6 +31,7 @@ export interface TimedOperation {
   start: number;
   end: number;
   activities: QualityActivity[];
+  projection?: string;
 }
 
 export interface PaginatedTurnEvidence {

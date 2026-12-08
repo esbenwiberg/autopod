@@ -159,8 +159,9 @@ export function collectCodexPublicOperations() {
   let started = false;
   let complete = false;
   let invalid = false;
-  const completions = new Map<string, string>();
-  const starts = new Map<string, string>();
+  const completions = new Map<string, string | null>();
+  const starts = new Map<string, string | null>();
+  const disputed = new Set<string>();
   const shape = (item: RecordValue) =>
     publicProjection({
       ...item,
@@ -169,7 +170,14 @@ export function collectCodexPublicOperations() {
     });
   return {
     append(env: RecordValue) {
+      if (invalid) return;
       if (!env?.type) {
+        invalid = true;
+      } else if (
+        env.type !== 'thread.started' &&
+        env.thread_id !== undefined &&
+        env.thread_id !== thread
+      ) {
         invalid = true;
       } else if (env.type === 'thread.started') {
         if (thread || !id(env.thread_id)) invalid = true;
@@ -192,40 +200,59 @@ export function collectCodexPublicOperations() {
         if (env.type === 'item.started') {
           const value = shape(item);
           const previous = starts.get(item.id);
-          if (!value || starts.size >= MAX_OPERATIONS || (previous && previous !== value))
-            invalid = true;
-          else starts.set(item.id, value);
+          if (starts.size >= MAX_OPERATIONS || completions.has(item.id)) invalid = true;
+          else if (previous !== undefined && previous !== value) {
+            if (previous) disputed.add(previous);
+            if (value) disputed.add(value);
+            starts.set(item.id, null);
+          } else starts.set(item.id, value);
+          if (disputed.size > MAX_OPERATIONS) invalid = true;
           return;
         }
         const projected = publicProjection(item);
         const previous = completions.get(item.id);
         const start = starts.get(item.id);
-        if (
-          !projected ||
-          (previous && previous !== projected) ||
-          (start && start !== shape(item)) ||
-          completions.size >= MAX_OPERATIONS
-        )
-          invalid = true;
-        else completions.set(item.id, projected);
+        if (completions.size >= MAX_OPERATIONS) invalid = true;
+        else if (
+          (previous !== undefined && previous !== projected) ||
+          (start !== undefined && start !== shape(item))
+        ) {
+          if (previous) disputed.add(previous);
+          if (projected) disputed.add(projected);
+          if (start) disputed.add(start);
+          completions.set(item.id, null);
+        } else completions.set(item.id, projected);
+        if (disputed.size > MAX_OPERATIONS) invalid = true;
       }
     },
-    matches(session: string, projections: string[]) {
-      if (
-        invalid ||
-        thread !== session ||
-        !complete ||
-        [...starts.keys()].some((key) => !completions.has(key))
-      )
-        return false;
+    reconcile(
+      session: string,
+      turn: PaginatedTurnEvidence,
+      projections: string[],
+    ): PaginatedTurnEvidence | undefined {
+      if (invalid || thread !== session) return undefined;
       const expected = new Map<string, number>();
       for (const value of projections) expected.set(value, (expected.get(value) ?? 0) + 1);
+      const observed = new Map<string, number>();
       for (const value of completions.values()) {
-        const remaining = expected.get(value) ?? 0;
-        if (remaining === 0) return false;
-        expected.set(value, remaining - 1);
+        if (value) observed.set(value, (observed.get(value) ?? 0) + 1);
       }
-      return true;
+      const pending = !complete || turn.finishedAt === undefined;
+      // Repeated projections have no cross-stream IDs. A multiplicity conflict
+      // disputes the whole group while leaving independent projections intact.
+      const matched = (value: string) =>
+        !disputed.has(value) && expected.has(value) && expected.get(value) === observed.get(value);
+      const fullyMatched =
+        !pending &&
+        disputed.size === 0 &&
+        [...starts.keys()].every((key) => completions.has(key)) &&
+        completions.size === projections.length &&
+        [...expected.keys()].every(matched);
+      return {
+        ...turn,
+        unresolvedWrite: turn.unresolvedWrite || !fullyMatched,
+        operations: turn.operations.filter(({ projection }) => projection && matched(projection)),
+      };
     },
   };
 }
@@ -299,6 +326,7 @@ export function collectCodexPaginatedTurn(session: string, boundary: Boundary) {
         if (
           turn ||
           !id(payload.turn_id) ||
+          (payload.thread_id !== undefined && payload.thread_id !== session) ||
           payload.root_turn_id !== payload.turn_id ||
           (attribution &&
             (attribution.turn_id !== payload.turn_id ||
@@ -380,7 +408,12 @@ export function collectCodexPaginatedTurn(session: string, boundary: Boundary) {
       }
       if (env.type !== 'event_msg') return;
       if (payload.type === 'task_complete') {
-        terminal = payload.turn_id === turn && payload.root_turn_id === turn ? observed : 0;
+        terminal =
+          payload.turn_id === turn &&
+          payload.root_turn_id === turn &&
+          (payload.thread_id === undefined || payload.thread_id === session)
+            ? observed
+            : 0;
         if (!terminal) invalid = true;
         return;
       }
@@ -399,6 +432,7 @@ export function collectCodexPaginatedTurn(session: string, boundary: Boundary) {
       if (
         payload.thread_id !== session ||
         payload.turn_id !== turn ||
+        (payload.root_turn_id !== undefined && payload.root_turn_id !== turn) ||
         !item ||
         !id(item.id) ||
         !id(item.type)
@@ -461,13 +495,15 @@ export function collectCodexPaginatedTurn(session: string, boundary: Boundary) {
           ambiguousInspection = true;
           return;
         }
-        if (!cwd || !read.paths?.length || read.paths.some((p) => !path(p))) {
+        if (!cwd || !read.paths || read.paths.some((p) => !path(p))) {
           ambiguousInspection = true;
           return;
         }
+        if (!projection || read.paths.length === 0) return;
         addOperation({
           start,
           end,
+          projection,
           activities: read.paths.map((path) => ({
             kind: 'inspection',
             path,
@@ -480,14 +516,13 @@ export function collectCodexPaginatedTurn(session: string, boundary: Boundary) {
           unresolvedWrite = true;
           return;
         }
-        projections.push(
-          patchProjection(
-            activities.flatMap((activity) =>
-              activity.kind === 'mutation' ? [[activity.path, activity.action]] : [],
-            ),
+        const projection = patchProjection(
+          activities.flatMap((activity) =>
+            activity.kind === 'mutation' ? [[activity.path, activity.action]] : [],
           ),
         );
-        addOperation({ start, end, activities });
+        projections.push(projection);
+        addOperation({ start, end, activities, projection });
       } else {
         unresolvedWrite = true;
       }
@@ -497,12 +532,14 @@ export function collectCodexPaginatedTurn(session: string, boundary: Boundary) {
       processHealth?: PaginatedTurnEvidence;
       projections?: string[];
     } {
-      if (invalid || !turn || !terminal) return { paginated };
+      if (invalid || !turn) return { paginated };
+      // A pinned prefix may end before task_complete. Reconciliation can still
+      // verify completed operations, but cannot certify coverage of that turn.
       return {
         paginated,
         processHealth: {
           startedAt: startTime,
-          finishedAt: terminal,
+          finishedAt: terminal || undefined,
           operations,
           ambiguousInspection,
           unresolvedWrite:

@@ -26,7 +26,7 @@ public struct SessionQualityCard: View {
                    let score = signals.score {
                     qualityScoreBadge(score)
                 } else if signals.inspectionAvailability == .unavailable {
-                    Text("Unavailable")
+                    Text(signals.operationEvidenceStatus ?? "Unavailable")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                         .help(Self.unavailableReasonDescription(signals.inspectionUnavailableReason))
@@ -44,8 +44,16 @@ public struct SessionQualityCard: View {
                 .foregroundStyle(.tertiary)
 
             if signals.inspectionAvailability == .unavailable {
-                Text(Self.unavailableReasonDescription(signals.inspectionUnavailableReason))
+                Text(signals.operationEvidenceStatus == "Pending"
+                     ? "Operation evidence is still being collected."
+                     : Self.unavailableReasonDescription(signals.inspectionUnavailableReason))
                     .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let counts = signals.verifiedOperationCounts {
+                Text(counts)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
@@ -178,5 +186,26 @@ public struct SessionQualityCard: View {
                 .stroke(color.opacity(0.42), lineWidth: 1)
         )
         .help("Process health \(score)/100")
+    }
+}
+
+extension PodQualitySignals {
+    var operationEvidenceStatus: String? {
+        switch operationEvidence?.coverage {
+        case "pending": return "Pending"
+        case "partial": return "Partial"
+        default: return nil
+        }
+    }
+
+    var verifiedOperationCounts: String? {
+        guard let evidence = operationEvidence,
+              evidence.coverage == "partial" || evidence.coverage == "pending" else { return nil }
+        let reads = evidence.verifiedReads ?? 0
+        let edits = evidence.verifiedEdits ?? 0
+        var counts: [String] = []
+        if reads > 0 { counts.append("At least \(reads) verified \(reads == 1 ? "read" : "reads")") }
+        if edits > 0 { counts.append("At least \(edits) verified \(edits == 1 ? "edit" : "edits")") }
+        return counts.isEmpty ? nil : counts.joined(separator: " · ")
     }
 }
