@@ -166,13 +166,93 @@ export function nativeInspection(
     : command;
   if (!tokens?.length) return null;
   const [reader] = tokens;
-  if (!['cat', 'head', 'tail', 'sed'].includes(reader ?? '')) return null;
   const directory = typeof cwd === 'string' && posix.isAbsolute(cwd) ? posix.normalize(cwd) : null;
+  if (paginated && reader === 'rg') return nativeRipgrep(tokens.slice(1), directory);
+  if (!['cat', 'head', 'tail', 'sed'].includes(reader ?? '')) return null;
   const inspection = inspectedTokensEvidence(tokens, directory, paginated);
   // sed may execute a shell or write a file. Only its explicit display form
   // qualifies, independent of whether the operand resolves to a repo path.
   if (reader === 'sed' && sedOperands(tokens.slice(1)).length !== 1) return null;
-  return { paths: inspection.resolved ? inspection.paths : null };
+  return {
+    paths:
+      inspection.resolved && (!paginated || inspection.paths.length > 0) ? inspection.paths : null,
+  };
+}
+
+// Only options with known argument boundaries and no external execution qualify.
+const RG_SWITCHES = new Set([
+  '--line-number',
+  '--no-line-number',
+  '--with-filename',
+  '--no-filename',
+  '--smart-case',
+  '--ignore-case',
+  '--case-sensitive',
+  '--fixed-strings',
+  '--word-regexp',
+  '--line-regexp',
+  '--hidden',
+  '--no-ignore',
+  '--files-with-matches',
+  '--count',
+]);
+const RG_VALUES = new Set(['-g', '--glob', '-t', '--type', '-T', '--type-not', '-e', '--regexp']);
+
+function nativeRipgrep(args: string[], cwd: string | null): { paths: string[] | null } | null {
+  const operands: string[] = [];
+  let list = false;
+  let configDisabled = false;
+  let pattern = false;
+  let depth: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] ?? '';
+    if (arg === '--') {
+      operands.push(...args.slice(i + 1));
+      break;
+    }
+    if (arg === '--files') {
+      list = true;
+      continue;
+    }
+    if (arg === '--no-config') {
+      configDisabled = true;
+      continue;
+    }
+    if (RG_SWITCHES.has(arg) || /^-[nNHSisFwxlc]+$/.test(arg)) continue;
+    const equals = arg.startsWith('--') ? arg.indexOf('=') : -1;
+    const flag = equals < 0 ? arg : arg.slice(0, equals);
+    if (RG_VALUES.has(flag) || flag === '--max-depth') {
+      const value = equals < 0 ? args[++i] : arg.slice(equals + 1);
+      if (!value) return null;
+      if (flag === '--max-depth') {
+        if (!/^\d+$/.test(value)) return null;
+        depth = value;
+      }
+      if (flag === '-e' || flag === '--regexp') pattern = true;
+    } else if (arg.startsWith('-')) {
+      return null;
+    } else {
+      operands.push(arg);
+    }
+  }
+  // RIPGREP_CONFIG_PATH can supply --pre independently of argv.
+  if (!configDisabled || (!list && !pattern && operands.shift() === undefined)) return null;
+  const [operand] = operands;
+  // A successful search at depth zero can match a single file operand, but
+  // cannot match files below a directory operand. Ordinary searches and file
+  // listings establish read-only behavior without identifying files inspected.
+  if (
+    list ||
+    depth !== '0' ||
+    operands.length !== 1 ||
+    !operand ||
+    operand === '-' ||
+    /[\\\p{Cc}\ufffd]/u.test(operand) ||
+    operand.split('/').some((part) => part === '..' || part === '.git')
+  )
+    return { paths: [] };
+  const classified = classifyOperandPath(operand, cwd);
+  return { paths: classified.kind === 'repo' ? [classified.path] : [] };
 }
 
 export function canonicalRepositoryPath(

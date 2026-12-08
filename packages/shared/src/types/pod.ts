@@ -891,6 +891,13 @@ export type QualityInspectionUnavailableReason =
 
 export interface QualitySignals {
   podId: string;
+  /** Coverage of current operation evidence. Omitted on legacy responses. */
+  operationEvidence?: {
+    coverage: 'complete' | 'partial' | 'pending' | 'unavailable';
+    /** Positive lower bounds when coverage is incomplete. Null means no verified count. */
+    verifiedReads: number | null;
+    verifiedEdits: number | null;
+  };
   /** Whether retained events support inspection-dependent judgments. */
   inspectionAvailability: QualityInspectionAvailability;
   /** Non-sensitive explanation when inspection evidence is unavailable. */

@@ -204,18 +204,29 @@ scoring. Validation results and delivery outcomes are tracked separately.
 - Codex paginated history supplies verified reads and edits from the current invocation's bounded,
   contiguous native turn. Codex 0.171.0 records completed commands with argv, result, guest cwd,
   and timing. Completed patches supply canonical paths, exact actions, and mutation evidence.
-  The daemon checks available stdout mirrors by their content. The stdout `item_…` IDs identify
+  The daemon matches stdout mirrors by their content and multiplicity. An opaque or mismatched
+  mirror leaves coverage incomplete, while independently matched operations remain visible.
+  Foreign or corrupt turn boundaries invalidate the turn. The stdout `item_…` IDs identify
   display activity, and Code Mode `exec` and `wait` carry the outer invocation. The daemon derives
   operations from native completions and never executes logged commands or interprets Code Mode text.
+  Supported `rg --no-config` searches and file listings can establish that a command did no writes.
+  Without `--no-config`, an inherited ripgrep configuration may invoke a preprocessor; the operation stays unverified.
+  A successful search with one explicit file operand at depth zero can establish a path read.
+  Recursive searches and file listings alone establish no individual path reads.
 - Paginated scoring uses guest capture bounds and operation time, so a delayed rollout batch can
   corroborate an earlier workspace interval. Each write must fit one interval and its net path
   and action must reconcile there. Read-before-edit requires the read to end before the edit
   starts. A resumed turn needs a verified rollout append boundary. A run with missing native
-  or public turn evidence, overlapping captures, or clock mismatch remains Partial.
+  or public turn evidence, overlapping captures, or clock mismatch has incomplete coverage.
 - Summary can show churn with complete mutation evidence even when inspections are ambiguous.
   Unsupported read/edit and blind-edit metrics remain unavailable. For API compatibility, numeric
   edit and churn fields retain counts of proven operations and must be treated as incomplete when
   the availability reason is `unresolved_write`. Snapshot-only runs receive no operation credit.
+  The quality API's optional `operationEvidence` reports `complete`, `partial`, `pending`, or
+  `unavailable` coverage. The Session Process Health card shows positive verified counts as
+  lower bounds during incomplete coverage. An active run can be pending even before any operation
+  is verified. Once settlement finishes, missing evidence is unavailable and verified subsets
+  remain partial. These lower bounds do not qualify a run for scoring or scored analytics.
 
 When scoring is unavailable, Readiness can show **Partial evidence** with recorded human
 interruptions, signs of confusion and the coverage gap. Approval policy is unchanged.

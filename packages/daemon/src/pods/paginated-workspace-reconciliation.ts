@@ -43,8 +43,27 @@ export function trackPaginatedWorkspace() {
           Number(a.activity.kind === 'inspection') - Number(b.activity.kind === 'inspection')
         );
       });
-      const activities = ordered.map(({ activity }) => activity);
-      const result = () => ({ activities, unresolvedWrite, ambiguousInspection });
+      const disputed = new Set<number>();
+      const lastMutation = new Map<string, { index: number; end: number }>();
+      for (const [index, { start, end, activity }] of ordered.entries()) {
+        if (activity.kind !== 'mutation') continue;
+        const previous = lastMutation.get(activity.path);
+        if (previous && previous.end >= start) {
+          // The previous mutation and this one belong to the same overlapping
+          // group, including when an earlier operation spans both of them.
+          disputed.add(previous.index);
+          disputed.add(index);
+          unresolvedWrite = true;
+        }
+        lastMutation.set(activity.path, { index, end: Math.max(previous?.end ?? 0, end) });
+      }
+      const result = () => ({
+        activities: ordered.flatMap(({ activity }, index) =>
+          disputed.has(index) ? [] : [activity],
+        ),
+        unresolvedWrite,
+        ambiguousInspection,
+      });
       const baseline = captures[0]?.bounds;
       const final = captures.at(-1);
       if (
@@ -80,10 +99,18 @@ export function trackPaginatedWorkspace() {
 
       const writes = captures.map(
         () =>
-          new Map<string, { first: Mutation['action']; last: Mutation['action']; end: number }>(),
+          new Map<
+            string,
+            {
+              first: Mutation['action'];
+              last: Mutation['action'];
+              indices: number[];
+              contradictory: boolean;
+            }
+          >(),
       );
       const inspections = new Map<string, Array<{ start: number; end: number }>>();
-      for (const { start, end, activity } of ordered) {
+      for (const [index, { start, end, activity }] of ordered.entries()) {
         if (start <= baseline.end || end >= final.bounds.start) unresolvedWrite = true;
         if (activity.kind === 'inspection') {
           const reads = inspections.get(activity.path) ?? [];
@@ -103,16 +130,21 @@ export function trackPaginatedWorkspace() {
           continue;
         }
         const previous = byPath.get(activity.path);
-        if (
-          previous &&
-          (previous.end >= start || (previous.last === 'delete') !== (activity.action === 'create'))
-        )
-          unresolvedWrite = true;
-        byPath.set(activity.path, {
-          first: previous?.first ?? activity.action,
-          last: activity.action,
-          end,
-        });
+        const contradictory =
+          previous !== undefined && (previous.last === 'delete') !== (activity.action === 'create');
+        if (contradictory) unresolvedWrite = true;
+        if (previous) {
+          previous.last = activity.action;
+          previous.indices.push(index);
+          previous.contradictory ||= contradictory;
+        } else {
+          byPath.set(activity.path, {
+            first: activity.action,
+            last: activity.action,
+            indices: [index],
+            contradictory: false,
+          });
+        }
       }
       for (const { start, end, activity } of ordered) {
         if (
@@ -125,7 +157,7 @@ export function trackPaginatedWorkspace() {
         const capture = captures[i];
         const byPath = writes[i];
         if (!capture || !byPath) continue;
-        for (const [path, { first, last }] of byPath) {
+        for (const [path, { first, last, indices, contradictory }] of byPath) {
           const net =
             first === 'create'
               ? last === 'delete'
@@ -134,7 +166,10 @@ export function trackPaginatedWorkspace() {
               : last === 'delete'
                 ? 'delete'
                 : 'modify';
-          if (capture.changes.get(path) !== net) unresolvedWrite = true;
+          if (contradictory || capture.changes.get(path) !== net) {
+            unresolvedWrite = true;
+            for (const index of indices) disputed.add(index);
+          }
         }
         for (const path of capture.changes.keys()) {
           if (!byPath.has(path)) unresolvedWrite = true;

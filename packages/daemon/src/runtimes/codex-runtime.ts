@@ -1194,6 +1194,26 @@ export class CodexRuntime implements Runtime {
         finish();
       };
     };
+    const publicProof: CodexQualityCompletionProof = {
+      operations: collectCodexPublicOperations(),
+      ownsInvocation,
+      accept(snapshot, session) {
+        if (!snapshot.paginated || !ownsInvocation()) return;
+        // Public evidence may continue to drain after terminal acceptance.
+        // Resolve the private verdict at settlement, using the whole stream.
+        setQualityReader?.(
+          () =>
+            (snapshot.qualitySession === session &&
+              snapshot.processHealth &&
+              snapshot.projections &&
+              this.operations.reconcile(session, snapshot.processHealth, snapshot.projections)) || {
+              operations: [],
+              unresolvedWrite: true,
+              ambiguousInspection: false,
+            },
+        );
+      },
+    };
     const stdoutIterator = this.parseCodexLines(
       handle.stdout,
       podId,
@@ -1203,23 +1223,7 @@ export class CodexRuntime implements Runtime {
       sandboxRollout,
       false,
       sandboxRollout ? trackStdoutFinalProof : undefined,
-      {
-        operations: collectCodexPublicOperations(),
-        ownsInvocation,
-        accept(snapshot, session) {
-          if (!snapshot.paginated || !ownsInvocation()) return;
-          // Public evidence may continue to drain after terminal acceptance.
-          // Resolve the private verdict at settlement, using the whole stream.
-          setQualityReader?.(() =>
-            snapshot.qualitySession === session &&
-            snapshot.processHealth &&
-            snapshot.projections &&
-            this.operations.matches(session, snapshot.projections)
-              ? snapshot.processHealth
-              : { operations: [], unresolvedWrite: true, ambiguousInspection: false },
-          );
-        },
-      },
+      publicProof,
     )[Symbol.asyncIterator]();
     const rolloutIterator = this.pollLatestRollout(
       podId,
@@ -1265,6 +1269,8 @@ export class CodexRuntime implements Runtime {
       sleep(Math.ceil(observeUntil - performance.now()), abortSummaryObservation.signal).then(
         () => ({ source: 'summary-recovery' as const }),
       );
+    const readRolloutQuality = (event: AgentCompleteEvent) =>
+      this.readRolloutQuality(podId, event, publicProof);
     async function* mergeRollout(event: AgentEvent) {
       try {
         sandboxRollout?.assertCurrent();
@@ -1275,6 +1281,7 @@ export class CodexRuntime implements Runtime {
       if (shouldSkipMergedEvent(event, key, seen, outputState)) return;
       seen.add(key);
       noteProgress(event);
+      if (event.type === 'complete') await readRolloutQuality(event);
       yield event;
       recordOutputEvent(outputState, event);
       lastMergedEventAt = Date.now();
@@ -1455,7 +1462,7 @@ export class CodexRuntime implements Runtime {
       await rolloutIterator.return?.();
       if (outputState.sawComplete || (stdoutStats.sawComplete && stdoutStats.nonStatusEvents > 0))
         return;
-      yield* this.replayLatestRollout(
+      for await (const event of this.replayLatestRollout(
         podId,
         seen,
         stdoutStats,
@@ -1463,7 +1470,10 @@ export class CodexRuntime implements Runtime {
         modelHint,
         rolloutTail,
         sandboxRollout,
-      );
+      )) {
+        if (event.type === 'complete') await readRolloutQuality(event);
+        yield event;
+      }
     } finally {
       if (this.suspensionSignals.get(podId) === suspend) this.suspensionSignals.delete(podId);
       abortLiveRollout.abort();
@@ -1860,7 +1870,7 @@ export class CodexRuntime implements Runtime {
     );
   }
 
-  private async checkAlreadyAcceptedCompletion(
+  private async readRolloutQuality(
     podId: string,
     completion: AgentCompleteEvent,
     proof: CodexQualityCompletionProof,
@@ -1869,8 +1879,8 @@ export class CodexRuntime implements Runtime {
     if (!session || !proof.ownsInvocation()) return;
     const deadline = Date.now() + 1000;
     try {
-      // The rollout already won the race to finality. Reuse its mounted or
-      // mirrored bytes. Do not start a second remote snapshot or usage drain.
+      // Reuse mounted or mirrored bytes without starting a second remote
+      // snapshot or usage drain.
       const rollout = await findLatestCodexRollout(
         codexStateDirForPod(this.podRepo.retainedCoding?.sessionNamespace(podId) ?? podId),
         session,
@@ -1921,7 +1931,7 @@ export class CodexRuntime implements Runtime {
       const key = dedupeKey(event);
       if (shouldSkipMergedEvent(event, key, seen, outputState)) {
         if (event.type === 'complete' && publicProof && outputState.sawComplete)
-          await this.checkAlreadyAcceptedCompletion(podId, event, publicProof);
+          await this.readRolloutQuality(podId, event, publicProof);
         continue;
       }
       if (event.type === 'complete' && event.usageSegmentId !== 'codex-parser') {

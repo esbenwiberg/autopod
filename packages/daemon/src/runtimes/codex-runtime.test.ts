@@ -276,7 +276,13 @@ describe('CodexRuntime', () => {
         totalOutputTokens: 10,
       });
       const covered = mode === 'covered' || sandbox || rolloutFirst || mode === 'quoted stdout';
-      expect(getPaginatedTurn(completion)?.operations.length ?? 0).toBe(covered ? 5 : 0);
+      const partial = mode === 'extra stdout' || mode === 'mismatched stdout';
+      const operations = getPaginatedTurn(completion)?.operations ?? [];
+      expect(operations).toHaveLength(covered ? 5 : partial ? 4 : 0);
+      if (partial)
+        expect(operations.flatMap(({ activities }) => activities.map(({ kind }) => kind))).toEqual(
+          Array(4).fill('mutation'),
+        );
       expect(getPaginatedTurn(completion)?.unresolvedWrite ?? true).toBe(!covered);
       if (sandbox) expect(cm.extractDirectoryFromContainer).toHaveBeenCalled();
     } finally {

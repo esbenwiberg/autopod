@@ -6,10 +6,17 @@ public enum QualityInspectionAvailability: String, Codable, Equatable, Sendable 
   case unavailable
 }
 
+public struct QualityOperationEvidence: Codable, Sendable {
+  public let coverage: String
+  public let verifiedReads: Int?
+  public let verifiedEdits: Int?
+}
+
 /// Response from GET /pods/:id/quality — per-pod behavioural telemetry
 /// derived from the agent event stream plus escalation/pod state.
 public struct PodQualitySignals: Codable, Sendable {
   public let podId: String
+  public let operationEvidence: QualityOperationEvidence?
   public let inspectionAvailability: QualityInspectionAvailability
   public let inspectionUnavailableReason: String?
   public let ambiguousInspectionCount: Int?

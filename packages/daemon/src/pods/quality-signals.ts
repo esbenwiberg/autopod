@@ -305,6 +305,24 @@ export function computeQualitySignals(podId: string, deps: QualitySignalsDeps): 
         : readCount
       : null;
   const editsWithoutPriorRead = inspectionAvailability === 'available' ? blindPaths.size : null;
+  const pending =
+    (run !== null || (!hasTrackedRun && !hasHistoricalActivity)) &&
+    (pod.status === 'running' || pod.status === 'awaiting_input');
+  const operationEvidence: QualitySignals['operationEvidence'] =
+    hasTrackedRun || pending
+      ? {
+          coverage:
+            inspectionAvailability === 'available'
+              ? 'complete'
+              : pending
+                ? 'pending'
+                : correlatedActivities.length > 0
+                  ? 'partial'
+                  : 'unavailable',
+          verifiedReads: inspectionAvailability === 'available' || readCount > 0 ? readCount : null,
+          verifiedEdits: inspectionAvailability === 'available' || editCount > 0 ? editCount : null,
+        }
+      : undefined;
 
   const tellsCount = detectTells(textSamples);
   const prFixAttempts = pod.prFixAttempts ?? 0;
@@ -333,6 +351,7 @@ export function computeQualitySignals(podId: string, deps: QualitySignalsDeps): 
 
   return {
     podId,
+    ...(operationEvidence && { operationEvidence }),
     inspectionAvailability,
     inspectionUnavailableReason,
     ambiguousInspectionCount,
@@ -365,7 +384,11 @@ export function computeQualitySignals(podId: string, deps: QualitySignalsDeps): 
           })
         : null,
     ),
-    score: persisted?.algorithmVersion === QUALITY_SCORE_ALGORITHM_VERSION ? persisted.score : null,
+    score:
+      (!hasTrackedRun || inspectionAvailability === 'available') &&
+      persisted?.algorithmVersion === QUALITY_SCORE_ALGORITHM_VERSION
+        ? persisted.score
+        : null,
     model: persisted?.model ?? pod.model,
   };
 }
