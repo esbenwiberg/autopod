@@ -130,8 +130,6 @@ export class DockerReferenceRenderer implements ReferenceRenderer {
   ): Promise<ReferencePreview> {
     const preset = referencePreviewPresetSchema.parse(rawPreset);
     const ref = inputBundleRefSchema.parse(input);
-    if (preset === 'narrow' && !(await this.available(preset)))
-      throw referenceViewUnavailable(preset);
     if (this.cleanupUncertain)
       throw new AutopodError(
         'Reference renderer cleanup requires reconciliation',
@@ -152,6 +150,9 @@ export class DockerReferenceRenderer implements ReferenceRenderer {
     let expired = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const run = async (): Promise<ReferencePreview> => {
+      if (preset === 'narrow' && (!(await this.available(preset)) || this.cleanupUncertain))
+        throw referenceViewUnavailable(preset);
+      if (expired) throw new Error('Reference allocation expired');
       container = await this.docker.createContainer({
         Image: this.image,
         User: '1000:1000',
