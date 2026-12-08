@@ -115,8 +115,10 @@ runtime with synthetic frames. On the incident baseline the 1006 case
 reproduced the generic exit error and issued a cleanup command. With a buffered
 interruption record it also tried to admit recovery. The fixed path is exercised
 by `codex-sandbox-stream-loss.test.ts`, including observed exit, terminal record
-without exit, and superseded ownership. Live Azure process and release
-qualification remain operator checks.
+without exit, and superseded ownership. The same fixture drives the production
+event consumer and task ledger to verify retention and refusal of repeated
+worker, validation and PR requests. Live Azure process and release qualification
+remain operator checks.
 
 ## Current readiness and automatic retention
 

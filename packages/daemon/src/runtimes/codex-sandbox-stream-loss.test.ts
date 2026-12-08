@@ -7,35 +7,23 @@ import {
   type WebSocketLike,
 } from '../containers/azure-sandbox-api-client.js';
 import { SandboxContainerManager } from '../containers/sandbox-container-manager.js';
+import { createPodManager } from '../pods/pod-manager.js';
 import type { PodRepository } from '../pods/pod-repository.js';
+import { createTestContext } from '../test-utils/mock-helpers.js';
 import { CodexRuntime } from './codex-runtime.js';
 
 const logger = pino({ level: 'silent' });
 
 afterEach(() => vi.unstubAllEnvs());
 
-async function run(
-  end: 'complete' | 'lost' | 'superseded' | 'interrupted' | 'terminal-without-exit',
-  stopReading = false,
+type Ending = 'complete' | 'lost' | 'superseded' | 'interrupted' | 'terminal-without-exit';
+
+function streamFixture(
+  end: Ending,
+  pod: { id: string; containerId: string; lifecycleGeneration: number },
+  repo: PodRepository,
 ) {
   vi.stubEnv('AUTOPOD_CODEX_SANDBOX_FINAL_USAGE_TIMEOUT_MS', '100');
-  const pod = {
-    id: randomUUID(),
-    containerId: 'fixture-sandbox',
-    status: 'running',
-    runtime: 'codex',
-    executionTarget: 'sandbox',
-    lifecycleGeneration: 1,
-    codexSessionId: null,
-  };
-  const admit = vi.fn(() => {
-    throw new Error('Unexpected Codex recovery admission');
-  });
-  const repo = {
-    getOrThrow: () => pod,
-    update: vi.fn(),
-    codexInterruptionRetries: { admit },
-  } as unknown as PodRepository;
   const connected = vi.fn();
   const start = vi.fn();
   const client = new AzureSandboxApiClient(
@@ -98,19 +86,62 @@ async function run(
   const manager = new SandboxContainerManager(client, logger);
   const snapshot = vi.spyOn(manager, 'extractDirectoryFromContainer').mockResolvedValue(undefined);
   const runtime = new CodexRuntime(logger, manager, repo);
-  const events: RuntimeEvent[] = [];
-  const stream = runtime.spawn({
-    podId: pod.id,
-    containerId: pod.containerId,
+  return {
+    snapshot,
+    command,
+    stream: () =>
+      runtime.spawn({
+        podId: pod.id,
+        containerId: pod.containerId,
+        executionTarget: 'sandbox',
+        task: 'Correct pre-submit review findings',
+        model: 'gpt-test',
+        reasoningEffort: 'auto',
+        workDir: '/workspace',
+        env: { OPENAI_API_KEY: 'fixture-only' },
+      }),
+    expectOneStart() {
+      expect(connected).toHaveBeenCalledOnce();
+      expect(start).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          start: expect.objectContaining({
+            command: expect.stringMatching(/^\/tmp\/\.autopod-execstream-/),
+          }),
+        }),
+      );
+      expect(write).toHaveBeenCalledOnce();
+      expect(command).toHaveBeenNthCalledWith(
+        1,
+        pod.containerId,
+        ['chmod', '0755', expect.stringMatching(/^\/tmp\/\.autopod-execstream-/)],
+        expect.anything(),
+      );
+    },
+  };
+}
+
+async function run(end: Ending, stopReading = false) {
+  const pod = {
+    id: randomUUID(),
+    containerId: 'fixture-sandbox',
+    status: 'running',
+    runtime: 'codex',
     executionTarget: 'sandbox',
-    task: 'Correct pre-submit review findings',
-    model: 'gpt-test',
-    reasoningEffort: 'auto',
-    workDir: '/workspace',
-    env: { OPENAI_API_KEY: 'fixture-only' },
+    lifecycleGeneration: 1,
+    codexSessionId: null,
+  };
+  const admit = vi.fn(() => {
+    throw new Error('Unexpected Codex recovery admission');
   });
+  const repo = {
+    getOrThrow: () => pod,
+    update: vi.fn(),
+    codexInterruptionRetries: { admit },
+  } as unknown as PodRepository;
+  const fixture = streamFixture(end, pod, repo);
+  const events: RuntimeEvent[] = [];
   const consume = async () => {
-    for await (const event of stream) {
+    for await (const event of fixture.stream()) {
       events.push(event);
       if (stopReading) {
         pod.lifecycleGeneration++;
@@ -127,22 +158,8 @@ async function run(
     await consume();
   }
 
-  expect(connected).toHaveBeenCalledOnce();
-  expect(start).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({
-      start: expect.objectContaining({
-        command: expect.stringMatching(/^\/tmp\/\.autopod-execstream-/),
-      }),
-    }),
-  );
-  expect(write).toHaveBeenCalledOnce();
-  expect(command).toHaveBeenNthCalledWith(
-    1,
-    pod.containerId,
-    ['chmod', '0755', expect.stringMatching(/^\/tmp\/\.autopod-execstream-/)],
-    expect.anything(),
-  );
-  return { events, snapshot, command, admit };
+  fixture.expectOneStart();
+  return { events, snapshot: fixture.snapshot, command: fixture.command, admit };
 }
 
 it('preserves ordinary completion when the terminal record and exit frame arrive', async () => {
@@ -190,4 +207,63 @@ it.each([
   ]);
   expect(command).toHaveBeenCalledOnce();
   expect(admit).not.toHaveBeenCalled();
+});
+
+it('retains the unresolved run in the task ledger and blocks worker, validation and PR retry', async () => {
+  const ctx = createTestContext();
+  try {
+    const manager = createPodManager(ctx.deps);
+    const pod = manager.createSession(
+      { profileName: 'test-profile', task: 'Correct pre-submit review findings' },
+      'operator',
+    );
+    const containerId = randomUUID();
+    const worktreePath = '/fixture/retained-source';
+    ctx.podRepo.update(pod.id, {
+      runtime: 'codex',
+      executionTarget: 'sandbox',
+      status: 'running',
+      containerId,
+      worktreePath,
+    });
+    const { lifecycleGeneration } = ctx.podRepo.getOrThrow(pod.id);
+    const fixture = streamFixture(
+      'terminal-without-exit',
+      { id: pod.id, containerId, lifecycleGeneration },
+      ctx.podRepo,
+    );
+
+    expect(await manager.consumeAgentEvents(pod.id, fixture.stream())).toBe('failed');
+    expect(manager.getSession(pod.id)).toMatchObject({
+      status: 'failed',
+      containerId,
+      worktreePath,
+      failureReason: expect.stringContaining('WebSocket close 1006'),
+      lastValidationResult: null,
+      prUrl: null,
+    });
+    expect(ctx.podRepo.taskExecutions?.terminationReconciliations(pod.id).pending).toEqual([
+      expect.objectContaining({
+        podId: pod.id,
+        generation: lifecycleGeneration,
+        resource: { executionTarget: 'sandbox', containerId },
+      }),
+    ]);
+    expect(ctx.podRepo.taskExecutions?.snapshot(pod.id).agentRunCount).toBe(1);
+    await expect(manager.consumeAgentEvents(pod.id, fixture.stream())).rejects.toMatchObject({
+      code: 'TASK_AGENT_RUN_ACTIVE',
+    });
+    await expect(manager.triggerValidation(pod.id)).rejects.toMatchObject({
+      code: 'TASK_EXECUTION_TERMINATION_UNVERIFIED',
+    });
+    await expect(manager.retryCreatePr(pod.id)).rejects.toMatchObject({ code: 'INVALID_STATE' });
+    expect(ctx.validationEngine.validate).not.toHaveBeenCalled();
+    expect(ctx.worktreeManager.pushBranch).not.toHaveBeenCalled();
+    expect(ctx.containerManager.kill).not.toHaveBeenCalled();
+    expect(ctx.podRepo.taskExecutions?.snapshot(pod.id).agentRunCount).toBe(1);
+    fixture.expectOneStart();
+    expect(fixture.command).toHaveBeenCalledOnce();
+  } finally {
+    ctx.db.close();
+  }
 });
