@@ -34,9 +34,11 @@ import {
   ExecNotDispatchedError,
   isObservedExitCode,
 } from '../containers/exec-exit-evidence.js';
-import { SandboxContainerManager } from '../containers/sandbox-container-manager.js';
-import type { SandboxFactsArtifactProof } from '../containers/sandbox-facts-artifact.js';
-import type { ContainerManager } from '../interfaces/container-manager.js';
+import type {
+  ContainerManager,
+  SandboxFactsArtifactObserver,
+  SandboxFactsArtifactProof,
+} from '../interfaces/container-manager.js';
 import { REVIEW_ADMISSION_BLOCKED, REVIEW_RETRY_BLOCKED } from '../interfaces/reviewer-executor.js';
 import type {
   ValidationEngine,
@@ -866,19 +868,26 @@ export function createLocalValidationEngine(
           if (tier1Pass) {
             try {
               const assertOwner = config.assertReviewerCurrent;
+              let probe: SandboxFactsArtifactObserver | undefined;
               const observeArtifact =
                 config.executionTarget === 'sandbox' &&
-                containerManager instanceof SandboxContainerManager &&
-                assertOwner &&
                 internalCapabilities?.azureFactsObservedProof?.(config.containerId)
                   ? async (artifactPath: string) => {
+                      if (!assertOwner) throw factsArtifactObserverUnavailable('ownership guard');
                       const assertCurrent = () => {
+                        boundary?.assertVerified();
                         checkAbort();
                         assertOwner();
                       };
-                      const proof = await containerManager
-                        .observeFactsArtifact(config.containerId, artifactPath, assertCurrent)
-                        .catch((error: unknown) => {
+                      // Resolve once, only for eligible artifacts. Explicit enrollment
+                      // never falls back to the legacy buffered artifact commands.
+                      assertCurrent();
+                      probe ??= containerManager.getSandboxFactsArtifactObserver?.(
+                        config.containerId,
+                      );
+                      if (!probe) throw factsArtifactObserverUnavailable('Sandbox route');
+                      const proof = await probe(artifactPath, assertCurrent).catch(
+                        (error: unknown) => {
                           const failure = classifyValidationInfrastructureFailure(
                             'facts',
                             error,
@@ -891,7 +900,8 @@ export function createLocalValidationEngine(
                               factOperation: 'artifact-hash',
                             });
                           throw error;
-                        });
+                        },
+                      );
                       assertCurrent();
                       return proof;
                     }
@@ -2350,6 +2360,17 @@ function classifyBufferedExecutionFailure(
 // ── Required facts phase ───────────────────────────────────────────────────
 
 type FactOperation = NonNullable<ValidationInfrastructureFailure['factOperation']>;
+
+function factsArtifactObserverUnavailable(prerequisite: 'ownership guard' | 'Sandbox route') {
+  return new ValidationCommandInfrastructureError({
+    phase: 'facts',
+    factOperation: 'artifact-hash',
+    code: 'FACTS_ARTIFACT_OBSERVER_UNAVAILABLE',
+    message: `Observed Facts artifact proof is enrolled but has no ${prerequisite}. No artifact probe or Fact command was started.`,
+    retryable: false,
+    command: { dispatch: 'not_attempted_proven' },
+  });
+}
 
 function throwFactHelperInfrastructureFailure(
   factOperation: Exclude<FactOperation, 'command'>,

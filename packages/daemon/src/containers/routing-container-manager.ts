@@ -6,6 +6,7 @@ import type {
   DirectoryExtractionOptions,
   ExecOptions,
   FileWriteOptions,
+  SandboxFactsArtifactObserver,
 } from '../interfaces/container-manager.js';
 
 export interface RoutingContainerManagerOptions {
@@ -129,6 +130,23 @@ export class RoutingContainerManager implements ContainerManager {
 
   execStreaming(containerId: string, command: string[], options?: ExecOptions) {
     return this.delegate(containerId).execStreaming(containerId, command, options);
+  }
+
+  getSandboxFactsArtifactObserver(containerId: string): SandboxFactsArtifactObserver | undefined {
+    if (this.resolveTarget(containerId) !== 'sandbox') return undefined;
+    const observe = this.sandbox?.getSandboxFactsArtifactObserver?.(containerId);
+    if (!observe) return undefined;
+    return async (path, assertCurrent) => {
+      const assertRouteCurrent = () => {
+        assertCurrent();
+        if (this.resolveTarget(containerId) !== 'sandbox')
+          throw new Error('Sandbox Facts artifact probe route is no longer current');
+      };
+      assertRouteCurrent();
+      const proof = await observe(path, assertRouteCurrent);
+      assertRouteCurrent();
+      return proof;
+    };
   }
 
   execObserved(containerId: string, command: string[], options: ExecOptions) {

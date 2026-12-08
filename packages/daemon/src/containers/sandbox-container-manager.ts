@@ -39,6 +39,8 @@ import type {
   ExposePortOptions,
   FileWriteOptions,
   RetainedSandboxCreate,
+  SandboxFactsArtifactObserver,
+  SandboxFactsArtifactProof,
   StreamingExecResult,
   TerminalSession,
   TerminalSessionOptions,
@@ -89,7 +91,6 @@ import {
 import {
   FACTS_ARTIFACT_OUTPUT_BYTES,
   FACTS_ARTIFACT_TIMEOUT_MS,
-  type SandboxFactsArtifactProof,
   sandboxFactsArtifactCommand,
   sandboxFactsArtifactProof,
 } from './sandbox-facts-artifact.js';
@@ -1167,6 +1168,10 @@ for root in sys.argv[1:]:
       { ...options, assertCurrent },
       requireStartedChild,
     );
+  }
+
+  getSandboxFactsArtifactObserver(containerId: string): SandboxFactsArtifactObserver {
+    return (path, assertCurrent) => this.observeFactsArtifact(containerId, path, assertCurrent);
   }
 
   async observeFactsArtifact(
