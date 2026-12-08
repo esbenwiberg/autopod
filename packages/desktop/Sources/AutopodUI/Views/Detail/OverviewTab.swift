@@ -5,9 +5,9 @@ import SwiftUI
 
 private extension View {
     /// Keep a visible gutter outside each section as well as space inside its border.
-    func overviewInsetBox() -> some View {
+    func overviewInsetBox(fillHeight: Bool = false) -> some View {
         self.padding(.horizontal, 14).padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: fillHeight ? .infinity : nil, alignment: .topLeading)
             .background(DesktopTheme.canvas.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(DesktopTheme.line) }
             .padding(.horizontal, 12).padding(.vertical, 5)
@@ -494,12 +494,11 @@ struct OverviewTab: View {
                     VStack(alignment: .leading, spacing: 0) {
                             monitorSummary(wide: true)
                             if !runDetails.sections.isEmpty { runDetailsCard.padding(.horizontal, 12) }
-                            HStack(alignment: .top, spacing: 0) {
-                                monitorDetails
-                                    .overviewInsetBox()
-                                    .frame(width: pane.size.width * 0.46, alignment: .leading)
+                            OverviewCardPairLayout(width: pane.size.width) {
+                                monitorDetails(fillHeight: true)
+                                    .overviewInsetBox(fillHeight: true)
                                 monitorActivity(expanded: false)
-                                    .overviewInsetBox()
+                                    .overviewInsetBox(fillHeight: true)
                             }
                             .padding(.vertical, 4)
                             monitorFooter
@@ -576,7 +575,7 @@ struct OverviewTab: View {
         case .summary: monitorSummary(wide: wide, expanded: expanded)
         case .details:
             VStack(alignment: .leading, spacing: 6) {
-                monitorDetails
+                monitorDetails()
                 monitorCaption(commitCaption)
             }.padding(.horizontal, wide ? 30 : 16).padding(.vertical, 14)
         case .activity:
@@ -1057,42 +1056,66 @@ struct OverviewTab: View {
         OverviewContentSheet(title: title, content: content())
     }
 
-    private var monitorDetails: some View {
+    private func monitorDetails(fillHeight: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             Text("Details").font(.system(size: 16, weight: .semibold))
-            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 9) {
-                GridRow {
-                    Text("Profile").foregroundStyle(.secondary)
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 0) {
+                monitorDetailRow("Profile", fillHeight: fillHeight) {
                     if let profile = pod.profileDisplay, profile.canOpen, let id = profile.id, let openProfile {
                         Button { openProfile(id) } label: {
-                            Text(pod.profileLabel).fixedSize(horizontal: false, vertical: true)
-                        }.buttonStyle(.link)
-                            .accessibilityIdentifier("pod-open-profile")
-                    } else { Text(pod.profileLabel).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+                            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                Text(verbatim: pod.profileLabel).fixedSize(horizontal: false, vertical: true)
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .accessibilityHidden(true)
+                            }
+                            .foregroundStyle(DesktopTheme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Open profile")
+                        .accessibilityIdentifier("pod-open-profile")
+                    } else {
+                        Text(verbatim: pod.profileLabel)
+                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                GridRow {
-                    Text("Branch").foregroundStyle(.secondary)
+                monitorDetailRow("Branch", fillHeight: fillHeight) {
                     Text(verbatim: pod.branch).font(.system(size: 12, design: .monospaced))
                         .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 }
-                snapshotRow("Diff", pod.diffStats.map { "\($0.files) files · +\($0.added) / −\($0.removed)" } ?? "Not reported")
-                GridRow {
-                    Text("Deviations").foregroundStyle(.secondary).frame(minHeight: 24)
-                    if let count = pod.taskSummary?.deviationCount, count > 0 {
-                        Button(action: onOpenDeviations) {
-                            Text(count.formatted())
-                                .font(.system(size: 12, weight: .semibold)).monospacedDigit()
-                                .frame(minWidth: 22)
-                                .padding(.horizontal, 4).padding(.vertical, 2)
-                        }
-                        .buttonStyle(.bordered).buttonBorderShape(.capsule)
-                        .controlSize(.small).tint(DesktopTheme.accent)
-                        .help("View deviations").accessibilityLabel("View \(count) deviations")
-                    } else { Text(pod.taskSummary == nil ? "Not reported" : "0") }
+                monitorDetailRow("Diff", fillHeight: fillHeight) {
+                    if let diff = pod.diffStats {
+                        Text("\(diff.files) files · +\(diff.added) / −\(diff.removed)")
+                            .monospacedDigit().textSelection(.enabled)
+                    } else {
+                        Text("Not reported").foregroundStyle(.secondary)
+                    }
                 }
-            }.font(.system(size: 14))
+                monitorDetailRow("Deviations", fillHeight: fillHeight) {
+                    if let summary = pod.taskSummary {
+                        let count = summary.deviationCount
+                        if count > 0 {
+                            Button(action: onOpenDeviations) {
+                                Text(count.formatted())
+                                    .font(.system(size: 12, weight: .semibold)).monospacedDigit()
+                                    .frame(minWidth: 22)
+                                    .padding(.horizontal, 4).padding(.vertical, 2)
+                            }
+                            .buttonStyle(.bordered).buttonBorderShape(.capsule)
+                            .controlSize(.small).tint(DesktopTheme.accent)
+                            .help("View deviations").accessibilityLabel("View \(count) deviations")
+                        } else {
+                            Text("0")
+                        }
+                    } else {
+                        Text("Not reported").foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .font(.system(size: 13))
+            .frame(maxHeight: fillHeight ? .infinity : nil, alignment: .top)
             HStack(alignment: .top, spacing: 12) {
-                overviewActiveTime { metric("Active time", $0) }
+                overviewActiveTime { metric("Active time", $0).accessibilityIdentifier("overview-active-time") }
                 metric("Cost", String(format: "$%.3f", pod.costUsd))
                 metric("Process grade", quality?.grade.capitalized ?? "Not reported",
                        color: quality.map { $0.grade.lowercased() == "green" ? DesktopTheme.success : qualityColor($0.grade) } ?? .primary)
@@ -1166,8 +1189,21 @@ struct OverviewTab: View {
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func snapshotRow(_ label: String, _ value: String) -> some View {
-        GridRow { Text(label).foregroundStyle(.secondary); Text(value).textSelection(.enabled) }
+    @ViewBuilder private func monitorDetailRow<Content: View>(
+        _ label: String, fillHeight: Bool, @ViewBuilder content: () -> Content
+    ) -> some View {
+        monitorRule.gridCellUnsizedAxes(.horizontal)
+        GridRow(alignment: .firstTextBaseline) {
+            Text(label)
+                .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.vertical, 5)
+                .accessibilityIdentifier("overview-detail-\(label.lowercased())")
+            content()
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, maxHeight: fillHeight ? .infinity : nil, alignment: .leading)
+                .padding(.vertical, 5)
+        }
     }
 
     private var showsMonitorQuestion: Bool {

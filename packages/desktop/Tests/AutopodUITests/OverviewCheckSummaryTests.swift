@@ -9,10 +9,11 @@ import Testing
     static let milestone = PhaseProgress(current: 3, total: 3, description: "Reviewing the updated import path.")
     var pod: Pod
     let history: [StoredValidationResponse]
-    let events: [AgentEvent]
+    var events: [AgentEvent]
     let quality: PodQualitySignals
     var openedPreview = false
     var openedTask = false
+    var openedDeviations = false
 
     init(milestones: Bool, validation: Bool) throws {
         let now = Date()
@@ -69,7 +70,9 @@ import Testing
         actions.openLiveApp = { [weak self] _ in self?.openedPreview = true }
         let history = history, quality = quality
         return OverviewTab(pod: pod, events: events, actions: actions,
-                           loadQuality: { _ in quality }, onOpenTask: { [weak self] in self?.openedTask = true },
+                           loadQuality: { _ in quality },
+                           onOpenDeviations: { [weak self] in self?.openedDeviations = true },
+                           onOpenTask: { [weak self] in self?.openedTask = true },
                            loadValidationHistory: { _ in history })
     }
 }
@@ -169,6 +172,81 @@ import Testing
             #expect(host.containsText("8 commits"))
             try capture("1-overview")
         }
+    }
+
+    @Test(arguments: [388.0, 850.0])
+    func detailsKeepLongValuesAndActionsInBothLayouts(width: Double) async throws {
+        let fixture = try OverviewFixture(milestones: true, validation: false)
+        let profileID = "agent-pods-local"
+        let profile = "Agent Pods - local first slice and integration checks"
+        let branch = "fix/home-route-logs-and-create-conflict-diagnostics"
+        fixture.pod.profileDisplay = .init(id: profileID, name: profile, state: "active")
+        fixture.pod.branch = branch
+        fixture.pod.hasWebUi = false
+        fixture.pod.fleetDisplay = .init(repository: .init(kind: "empty"), activeTime: .init(elapsedMs: 1_260_000))
+        fixture.pod.costUsd = 0
+        fixture.pod.diffStats = nil
+        fixture.pod.taskSummary = nil
+        var openedProfile: String?
+        let host = LaunchComposerHost(OverviewFixtureView(fixture: fixture)
+            .environment(\.desktopOpenProfile, { openedProfile = $0 }), width: width, height: 820)
+        defer { host.close() }
+        if width < 700 {
+            try await host.wait { host.enabled("overview-next") }
+            try host.press("overview-next")
+        }
+        try await host.wait { host.has("pod-open-profile") && host.containsText("Green") }
+        #expect(host.containsText(profile))
+        #expect(host.containsText(branch))
+        #expect(host.containsText("Not reported"))
+        #expect(host.containsText("Active time"))
+        #expect(host.containsText("21m"))
+        #expect(host.containsText("$0.000"))
+        #expect(host.containsText("Process grade"))
+        try host.capture("details-metadata-\(Int(width))", outputDirectory: ProcessInfo.processInfo.environment["AUTOPOD_OVERVIEW_RENDER_DIR"])
+        try host.press("pod-open-profile")
+        #expect(openedProfile == profileID)
+
+        fixture.pod.diffStats = DiffStats(added: 118, removed: 24, files: 8)
+        fixture.pod.taskSummary = TaskSummary(actualSummary: "Updated diagnostics", deviations: [
+            DeviationItem(step: "Test", planned: "Run the smoke suite", actual: "Ran focused tests", reason: "Local fixture")
+        ])
+        try await host.wait { host.containsText("8 files · +118 / −24") && host.containsText("View 1 deviations") }
+        #expect(!host.containsText("Not reported"))
+        try host.pressLabel("View 1 deviations")
+        #expect(fixture.openedDeviations)
+    }
+
+    @Test func wideDetailsRowsSpreadOutAndMetricsStayAtTheBottomAsActivityGrows() async throws {
+        let fixture = try OverviewFixture(milestones: true, validation: false)
+        fixture.pod.hasWebUi = false
+        fixture.events = Array(fixture.events.prefix(1))
+        let host = LaunchComposerHost(OverviewFixtureView(fixture: fixture), width: 850, height: 820)
+        defer { host.close() }
+        try await host.wait { host.has("overview-event-1") && host.containsText("Green") }
+        func detailRowSpan() throws -> CGFloat {
+            let profile = try #require(host.accessibilityFrame("overview-detail-profile"))
+            let deviations = try #require(host.accessibilityFrame("overview-detail-deviations"))
+            return profile.midY - deviations.midY
+        }
+        let rowSpanBefore = try detailRowSpan()
+        let metricsBefore = try #require(host.accessibilityFrame("overview-active-time"))
+        let commitsBefore = try #require(host.accessibilityFrame("overview-commits"))
+        let renders = ProcessInfo.processInfo.environment["AUTOPOD_OVERVIEW_RENDER_DIR"]
+        try host.capture("wide-cards-short-activity", outputDirectory: renders)
+
+        let now = Date()
+        fixture.events = (10...14).map { id in
+            AgentEvent(id: id, timestamp: now.addingTimeInterval(Double(-id)), type: .fileChange,
+                       summary: "Modified Sources/AutopodUI/Views/Detail/OverviewCheckSummaryForLongActivityRows\(id).swift")
+        }
+        try await host.wait { host.has("overview-event-14") }
+        let metricsAfter = try #require(host.accessibilityFrame("overview-active-time"))
+        let commitsAfter = try #require(host.accessibilityFrame("overview-commits"))
+        #expect(commitsAfter.minY < commitsBefore.minY)
+        #expect(try detailRowSpan() > rowSpanBefore)
+        #expect(abs((metricsAfter.minY - commitsAfter.maxY) - (metricsBefore.minY - commitsBefore.maxY)) < 1)
+        try host.capture("wide-cards-tall-activity", outputDirectory: renders)
     }
 
     @Test func loadingValidationDoesNotMoveCommitsInFullOverview() async throws {
