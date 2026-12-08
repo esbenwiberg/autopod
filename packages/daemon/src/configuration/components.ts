@@ -28,7 +28,10 @@ import type { GitHubMutationClient } from '../github/mutation-broker.js';
 import type { GitHubDownloadClient } from '../github/read-broker.js';
 import type { ImageBuilder } from '../images/image-builder.js';
 import { InputBundleStore } from '../inputs/input-bundle-store.js';
-import { ReferencePreviewService } from '../inputs/reference-preview-service.js';
+import {
+  ReferencePreviewService,
+  referenceRenderingCapabilities,
+} from '../inputs/reference-preview-service.js';
 import type { ReferenceRenderer } from '../inputs/reference-renderer.js';
 import { createWatcherBindingRepository } from '../issue-watcher/watcher-binding-repository.js';
 import { createPimActivationRepository } from '../pim/activation-repository.js';
@@ -722,12 +725,7 @@ export function createConfigurationComponents(options: ConfigurationComponentsOp
           maxBundleBytes: MAX_INPUT_BUNDLE_BYTES,
           visualReview: { available: true, automatic: false, requiresAdvisoryBrowserQa: true },
           isolatedImageReview: { maxImages: 8, maxBytes: 8 * 1024 * 1024 },
-          htmlRendering: {
-            configured: !!referencePreviews,
-            available: referencePreviews ? await referencePreviews.available() : false,
-            viewport: { width: 1280, height: 900 },
-            network: 'none',
-          },
+          htmlRendering: await referenceRenderingCapabilities(referencePreviews),
         },
         launchAvailable: ready.ready && !suspended,
         launchUnavailableReason: suspended

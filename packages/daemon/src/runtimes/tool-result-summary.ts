@@ -40,7 +40,7 @@ export function toolResultSummary(value: unknown, referenceContent = false): str
     if (Array.isArray(item)) return item.map((entry) => walk(entry, depth + 1));
     const record = item as Record<string, unknown>;
     if (
-      record.rendererProtocol === 1 &&
+      typeof record.rendererProtocol === 'number' &&
       typeof record.bundleDigest === 'string' &&
       'entrypoint' in record
     ) {

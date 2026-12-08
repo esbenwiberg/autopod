@@ -24,6 +24,7 @@ import type {
   MemoryUsageOutcome,
   PimActivationConfig,
   Pod,
+  ReferencePreviewPreset,
   ReviewFeedbackResponseItem,
 } from '@autopod/shared';
 import {
@@ -273,7 +274,7 @@ export function createSessionBridge(deps: SessionBridgeDependencies): PodBridge 
   return {
     ...(referencePreviews
       ? {
-          async renderReference(podId: string, path: string) {
+          async renderReference(podId: string, path: string, preset?: ReferencePreviewPreset) {
             assertAgentWriteAllowed(podId, 'render_reference');
             const pod = podRepo.getOrThrow(podId);
             const generation = pod.lifecycleGeneration;
@@ -287,7 +288,7 @@ export function createSessionBridge(deps: SessionBridgeDependencies): PodBridge 
                 400,
               );
             podManager.touchHeartbeat(podId);
-            const preview = await referencePreviews.renderAdmitted(ref, pod.userId, path);
+            const preview = await referencePreviews.renderAdmitted(ref, pod.userId, path, preset);
             assertAgentWriteAllowed(podId, 'render_reference');
             const current = podRepo.getOrThrow(podId);
             if (

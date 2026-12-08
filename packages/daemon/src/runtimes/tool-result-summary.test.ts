@@ -129,9 +129,11 @@ describe('native image activity summaries', () => {
     expect(JSON.stringify(events)).not.toContain('private-product');
     expect(toolResultSummary(source)).toBe(source);
   });
-  it('withholds owner-only paths from generated render receipts and tool inputs', () => {
+  it.each([
+    1, 2,
+  ])('withholds owner-only paths from protocol %i render receipts and tool inputs', (rendererProtocol) => {
     const receipt = {
-      rendererProtocol: 1,
+      rendererProtocol,
       bundleDigest: 'a'.repeat(64),
       sourceSha256: 'b'.repeat(64),
       entrypoint: 'private-product/wireframe.html',

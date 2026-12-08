@@ -6,7 +6,7 @@ import { createEscalationMcpServer } from './server.js';
 import { createMockBridge } from './test-utils/mock-bridge.js';
 
 it('delivers isolated reference raster bytes as an MCP native image, never text-encoded base64', async () => {
-  const renderReference = vi.fn<NonNullable<PodBridge['renderReference']>>().mockResolvedValue({
+  const desktop = {
     receipt: {
       bundleDigest: 'a'.repeat(64),
       sourceSha256: 'b'.repeat(64),
@@ -26,7 +26,26 @@ it('delivers isolated reference raster bytes as an MCP native image, never text-
       capturedAt: '2026-05-01T12:00:00.000Z',
     },
     base64: 'anBn',
-  });
+  } as const;
+  const renderReference = vi.fn<NonNullable<PodBridge['renderReference']>>(
+    async (_podId, _path, preset) =>
+      preset === 'narrow'
+        ? {
+            receipt: {
+              ...desktop.receipt,
+              resourceSha256s: [...desktop.receipt.resourceSha256s],
+              rendererProtocol: 2,
+              preset,
+              width: 390,
+              height: 844,
+            },
+            base64: 'bmFycm93',
+          }
+        : {
+            ...desktop,
+            receipt: { ...desktop.receipt, resourceSha256s: [...desktop.receipt.resourceSha256s] },
+          },
+  );
   const guidance = vi.fn<PodBridge['readOperatorGuidance']>().mockReturnValue(null);
   const { server } = createEscalationMcpServer({
     podId: 'scoped-pod',
@@ -42,12 +61,22 @@ it('delivers isolated reference raster bytes as an MCP native image, never text-
       arguments: { path: '../outside.html' },
     });
     expect(invalid.isError).toBe(true);
+    for (const extra of [{ preset: 'mobile' }, { width: 390, height: 844 }]) {
+      expect(
+        (
+          await client.callTool({
+            name: 'render_reference',
+            arguments: { path: 'design.html', ...extra },
+          })
+        ).isError,
+      ).toBe(true);
+    }
     expect(renderReference).not.toHaveBeenCalled();
     const response = await client.callTool({
       name: 'render_reference',
       arguments: { path: 'design.html' },
     });
-    expect(renderReference).toHaveBeenCalledExactlyOnceWith('scoped-pod', 'design.html');
+    expect(renderReference).toHaveBeenCalledExactlyOnceWith('scoped-pod', 'design.html', undefined);
     expect(response.content).toEqual(
       expect.arrayContaining([{ type: 'image', mimeType: 'image/jpeg', data: 'anBn' }]),
     );
@@ -57,6 +86,29 @@ it('delivers isolated reference raster bytes as an MCP native image, never text-
       .join('');
     expect(text).not.toContain('anBn');
     expect(text).toContain('not the application');
+    const explicitDesktop = await client.callTool({
+      name: 'render_reference',
+      arguments: { path: 'design.html', preset: 'desktop' },
+    });
+    expect(explicitDesktop.content).toEqual(response.content);
+    const narrow = await client.callTool({
+      name: 'render_reference',
+      arguments: { path: 'design.html', preset: 'narrow' },
+    });
+    expect(renderReference).toHaveBeenLastCalledWith('scoped-pod', 'design.html', 'narrow');
+    expect(narrow.content).toContainEqual({
+      type: 'image',
+      mimeType: 'image/jpeg',
+      data: 'bmFycm93',
+    });
+    expect(JSON.stringify(narrow.content)).toContain('390');
+    renderReference.mockRejectedValueOnce(new Error('Narrow unavailable'));
+    const unavailable = await client.callTool({
+      name: 'render_reference',
+      arguments: { path: 'design.html', preset: 'narrow' },
+    });
+    expect(unavailable.isError).toBe(true);
+    expect(unavailable.content).toEqual([{ type: 'text', text: 'Narrow unavailable' }]);
     renderReference.mockClear();
     guidance.mockReturnValue({
       deliveryId: 'operator-message',

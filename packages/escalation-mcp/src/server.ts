@@ -6,6 +6,7 @@ import {
   githubReadSchema,
   inputPathSchema,
   prerequisiteBlockerV1Schema,
+  referencePreviewPresetSchema,
   serviceReadSchema,
 } from '@autopod/shared';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -78,13 +79,17 @@ export function createEscalationMcpServer(deps: EscalationMcpDeps): {
   }
 
   if (bridge.renderReference)
-    server.tool(
+    server.registerTool(
       'render_reference',
-      'Inspect an admitted HTML reference as a native image, rendered offline in a separate sandbox at 1280x900. Use its bundle-relative path, never a URL. This is not the application browser and does not prove application fidelity. Blocked resources are coverage limitations.',
       {
-        path: inputPathSchema.describe(
-          'Exact bundle-relative HTML path from /autopod/inputs/manifest.json',
-        ),
+        description:
+          'Inspect an admitted HTML reference as a native image in a separate offline sandbox. Desktop (1280x900) is the default. Narrow (390x844) requires a compatible renderer and fails if unavailable. Use a bundle-relative path. Blocked resources limit visual coverage.',
+        inputSchema: z.strictObject({
+          path: inputPathSchema.describe(
+            'Exact bundle-relative HTML path from /autopod/inputs/manifest.json',
+          ),
+          preset: referencePreviewPresetSchema.optional(),
+        }),
       },
       async (input) => {
         const rendered = await renderReference(podId, input, bridge);
