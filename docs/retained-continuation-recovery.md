@@ -57,7 +57,9 @@ the original resource and marks the worker termination unverified. Any observed
 terminal record is retained. The unresolved worker remains in the task execution
 ledger, with no validation, delivery or automatic interruption admission. An
 exit frame accepted before the close follows the existing exit path. Intentional
-stop still uses its own settlement path.
+stop still uses its own settlement path. If ownership changes and the event
+consumer closes before the adapter learns about the disconnect, the old run
+stays held while its exit is unknown.
 
 The separately qualified ordinary Codex supervisor can observe a private child
 receipt bound to the exact exec and current owner. That mode requires both a

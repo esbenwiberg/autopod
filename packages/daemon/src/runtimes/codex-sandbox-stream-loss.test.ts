@@ -16,7 +16,7 @@ const logger = pino({ level: 'silent' });
 
 afterEach(() => vi.unstubAllEnvs());
 
-type Ending = 'complete' | 'lost' | 'superseded' | 'interrupted' | 'terminal-without-exit';
+type Ending = 'complete' | 'lost' | 'superseded' | 'interrupted' | 'terminal-without-exit' | 'open';
 
 function streamFixture(
   end: Ending,
@@ -26,6 +26,7 @@ function streamFixture(
   vi.stubEnv('AUTOPOD_CODEX_SANDBOX_FINAL_USAGE_TIMEOUT_MS', '100');
   const connected = vi.fn();
   const start = vi.fn();
+  let closeRemote = () => {};
   const client = new AzureSandboxApiClient(
     {
       subscriptionId: 'fixture-sub',
@@ -67,9 +68,10 @@ function streamFixture(
             });
             if (end === 'superseded') pod.lifecycleGeneration++;
             if (end === 'complete') emit({ type: 'exit_code', exitCode: 0 });
-            socket.onclose?.({ code: end === 'complete' ? 1000 : 1006 });
+            if (end !== 'open') socket.onclose?.({ code: end === 'complete' ? 1000 : 1006 });
           },
         };
+        closeRemote = () => socket.onclose?.({ code: 1006 });
         queueMicrotask(() => socket.onopen?.({}));
         return socket;
       },
@@ -89,6 +91,7 @@ function streamFixture(
   return {
     snapshot,
     command,
+    closeRemote: () => closeRemote(),
     stream: () =>
       runtime.spawn({
         podId: pod.id,
@@ -209,7 +212,10 @@ it.each([
   expect(admit).not.toHaveBeenCalled();
 });
 
-it('retains the unresolved run in the task ledger and blocks worker, validation and PR retry', async () => {
+it.each([
+  'terminal-without-exit',
+  'open',
+] as const)('retains the unresolved run in the task ledger and blocks worker, validation and PR retry (%s)', async (ending) => {
   const ctx = createTestContext();
   try {
     const manager = createPodManager(ctx.deps);
@@ -228,20 +234,29 @@ it('retains the unresolved run in the task ledger and blocks worker, validation 
     });
     const { lifecycleGeneration } = ctx.podRepo.getOrThrow(pod.id);
     const fixture = streamFixture(
-      'terminal-without-exit',
+      ending,
       { id: pod.id, containerId, lifecycleGeneration },
       ctx.podRepo,
     );
 
-    expect(await manager.consumeAgentEvents(pod.id, fixture.stream())).toBe('failed');
+    const stream = (async function* () {
+      for await (const event of fixture.stream()) {
+        if (ending === 'open') ctx.podRepo.incrementLifecycleGeneration(pod.id);
+        yield event;
+      }
+    })();
+    expect(await manager.consumeAgentEvents(pod.id, stream)).toBe(
+      ending === 'open' ? 'stopped' : 'failed',
+    );
     expect(manager.getSession(pod.id)).toMatchObject({
-      status: 'failed',
+      status: ending === 'open' ? 'running' : 'failed',
       containerId,
       worktreePath,
-      failureReason: expect.stringContaining('WebSocket close 1006'),
       lastValidationResult: null,
       prUrl: null,
     });
+    if (ending !== 'open')
+      expect(manager.getSession(pod.id).failureReason).toContain('WebSocket close 1006');
     expect(ctx.podRepo.taskExecutions?.terminationReconciliations(pod.id).pending).toEqual([
       expect.objectContaining({
         podId: pod.id,
@@ -250,6 +265,7 @@ it('retains the unresolved run in the task ledger and blocks worker, validation 
       }),
     ]);
     expect(ctx.podRepo.taskExecutions?.snapshot(pod.id).agentRunCount).toBe(1);
+    if (ending === 'open') fixture.closeRemote();
     await expect(manager.consumeAgentEvents(pod.id, fixture.stream())).rejects.toMatchObject({
       code: 'TASK_AGENT_RUN_ACTIVE',
     });

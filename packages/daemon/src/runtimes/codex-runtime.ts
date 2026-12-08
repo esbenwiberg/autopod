@@ -789,11 +789,14 @@ export class CodexRuntime implements Runtime {
     let interrupted = false;
     let sawNonRecoverableFatal = false;
     let reportedStreamLoss = false;
-    const checkOrdinaryStreamLoss = async () => {
+    let outputDrained = false;
+    const checkOrdinaryStreamLoss = async (abandoned = false) => {
       if (!recovery || recovery.strictExitReceipt || this.intentionalTerminations.has(handle))
         return;
       const exit = await settledOrNull(handle.exitCode).catch((error: unknown) => error);
       if (exit instanceof OrdinarySandboxStreamLostError) throw exit;
+      if (abandoned && !isObservedExitCode(exit) && !(exit instanceof ExecNotDispatchedError))
+        throw unverifiedExecExit();
     };
 
     try {
@@ -899,6 +902,7 @@ export class CodexRuntime implements Runtime {
         }
       }
 
+      outputDrained = true;
       await checkOrdinaryStreamLoss();
       // A summary is a recovery hint, not completion or exit proof. A native
       // invocation with measured responses and no terminal record must not replay coding.
@@ -974,9 +978,10 @@ export class CodexRuntime implements Runtime {
         this.usageAccumulators.delete(podId);
         this.usageBoundaries.delete(podId);
       }
-      // An event consumer can stop reading when ownership changes. Preserve an
-      // already-observed loss for that run even if it never reached EOF.
-      if (!reportedStreamLoss) await checkOrdinaryStreamLoss();
+      // A stale event consumer can close the iterator before the adapter learns
+      // about the disconnect. Keep its old run held unless exit was observed.
+      if (!reportedStreamLoss)
+        await checkOrdinaryStreamLoss(!outputDrained && !sawNonRecoverableFatal);
     }
   }
 
