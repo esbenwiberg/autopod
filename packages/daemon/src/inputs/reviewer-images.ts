@@ -7,7 +7,7 @@ import {
   referenceRendererImageSchema,
 } from '@autopod/shared';
 import type { ContainerManager } from '../interfaces/container-manager.js';
-import { inputImageDimensions } from './image-dimensions.js';
+import { assertInputImageSize } from './image-dimensions.js';
 
 export type ReviewerImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp';
 export interface ReviewerImageDerivation {
@@ -62,7 +62,7 @@ export function freezeReviewerImages(images: readonly ReviewerImage[] = []): Rev
           : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP';
     if (!signature)
       throw new AutopodError('Invalid reviewer image bytes', 'REVIEW_IMAGE_INVALID', 400);
-    const dimensions = inputImageDimensions(bytes, image.mediaType);
+    const dimensions = assertInputImageSize(bytes, image.mediaType);
     if (image.derivation) {
       const { sourceSha256, rendererImage, preset = 'desktop', width, height } = image.derivation;
       const selection = referencePreviewPresetSchema.safeParse(preset);

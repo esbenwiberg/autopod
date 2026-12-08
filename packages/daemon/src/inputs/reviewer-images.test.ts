@@ -45,5 +45,8 @@ describe('native reviewer image inputs', () => {
     expect(() =>
       freezeReviewerImages([referenceImage({ bytes: Buffer.alloc(8 * 1024 * 1024 + 1) })]),
     ).toThrow('8 MiB');
+    const oversized = referenceImage();
+    oversized.bytes.writeUInt32BE(16_385, 16);
+    expect(() => freezeReviewerImages([oversized])).toThrow('16,384');
   });
 });
