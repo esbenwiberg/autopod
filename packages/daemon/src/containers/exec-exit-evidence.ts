@@ -55,8 +55,42 @@ export class ExecInterruptedError extends AutopodError {
   }
 }
 
+/** A start was attempted on the PID-only wrapper, and the transport lost exit evidence. */
+export class OrdinarySandboxStreamLostError extends ExecInterruptedError {
+  constructor(closeCode?: number) {
+    super();
+    const close = closeCode === undefined ? '' : ` (WebSocket close ${closeCode})`;
+    this.message = `Azure exec stream lost after start was attempted${close}. Process exit is unverified.`;
+  }
+}
+
 /** A transport failure is not an observed process exit, including nonzero exit. */
 export function unverifiedExecExit(cause?: unknown, cancelled = false): AutopodError {
+  if (!cancelled && cause instanceof AutopodError && cause.code === 'AZURE_SANDBOX_EXEC_STREAM') {
+    const { transport } = cause as AutopodError & {
+      transport?: {
+        operation?: unknown;
+        startSent?: unknown;
+        nativeExecId?: unknown;
+        closeCode?: unknown;
+      };
+    };
+    if (
+      transport?.operation === 'execStream' &&
+      transport.startSent === true &&
+      transport.nativeExecId === undefined
+    ) {
+      const { closeCode } = transport;
+      return new OrdinarySandboxStreamLostError(
+        typeof closeCode === 'number' &&
+          Number.isInteger(closeCode) &&
+          closeCode >= 1000 &&
+          closeCode <= 4999
+          ? closeCode
+          : undefined,
+      );
+    }
+  }
   const execution = (cause as { execution?: ExecInterruption } | undefined)?.execution;
   return new ExecInterruptedError(
     execution ?? (cancelled ? { cause: 'cancelled', cleanup: 'unverified' } : undefined),
