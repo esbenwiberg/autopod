@@ -1,16 +1,19 @@
 import { createHash } from 'node:crypto';
 import {
   AutopodError,
-  REFERENCE_PREVIEW_VIEWPORT,
+  REFERENCE_PREVIEW_VIEWPORTS,
+  type ReferencePreviewPreset,
+  referencePreviewPresetSchema,
   referenceRendererImageSchema,
 } from '@autopod/shared';
 import type { ContainerManager } from '../interfaces/container-manager.js';
-import { assertInputImageSize } from './image-dimensions.js';
+import { inputImageDimensions } from './image-dimensions.js';
 
 export type ReviewerImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp';
 export interface ReviewerImageDerivation {
   sourceSha256: string;
   rendererImage: string;
+  preset?: ReferencePreviewPreset;
   width: number;
   height: number;
 }
@@ -50,14 +53,6 @@ export function freezeReviewerImages(images: readonly ReviewerImage[] = []): Rev
       /\p{Cc}/u.test(image.label)
     )
       throw new AutopodError('Invalid reviewer image metadata', 'REVIEW_IMAGE_INVALID', 400);
-    if (
-      image.derivation &&
-      (!/^[a-f0-9]{64}$/.test(image.derivation.sourceSha256) ||
-        !referenceRendererImageSchema.safeParse(image.derivation.rendererImage).success ||
-        image.derivation.width !== REFERENCE_PREVIEW_VIEWPORT.width ||
-        image.derivation.height !== REFERENCE_PREVIEW_VIEWPORT.height)
-    )
-      throw new AutopodError('Invalid rendered reference provenance', 'REVIEW_IMAGE_INVALID', 400);
     const bytes = Buffer.from(image.bytes);
     const signature =
       image.mediaType === 'image/png'
@@ -67,7 +62,27 @@ export function freezeReviewerImages(images: readonly ReviewerImage[] = []): Rev
           : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP';
     if (!signature)
       throw new AutopodError('Invalid reviewer image bytes', 'REVIEW_IMAGE_INVALID', 400);
-    assertInputImageSize(bytes, image.mediaType);
+    const dimensions = inputImageDimensions(bytes, image.mediaType);
+    if (image.derivation) {
+      const { sourceSha256, rendererImage, preset = 'desktop', width, height } = image.derivation;
+      const selection = referencePreviewPresetSchema.safeParse(preset);
+      const viewport = selection.success ? REFERENCE_PREVIEW_VIEWPORTS[selection.data] : undefined;
+      if (
+        image.role !== 'reference' ||
+        image.mediaType !== 'image/jpeg' ||
+        !/^[a-f0-9]{64}$/.test(sourceSha256) ||
+        !referenceRendererImageSchema.safeParse(rendererImage).success ||
+        viewport?.width !== width ||
+        viewport?.height !== height ||
+        dimensions?.width !== width ||
+        dimensions?.height !== height
+      )
+        throw new AutopodError(
+          'Invalid rendered reference provenance',
+          'REVIEW_IMAGE_INVALID',
+          400,
+        );
+    }
     return {
       ...image,
       bytes,

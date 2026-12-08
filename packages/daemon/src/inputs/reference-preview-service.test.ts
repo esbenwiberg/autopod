@@ -2,25 +2,34 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import type { InputBundleRef } from '@autopod/shared';
 import type Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
-import { openTestDiskDatabase } from '../test-utils/disk-database.js';
-import { createTestDb } from '../test-utils/mock-helpers.js';
+import { runMigrations } from '../db/migrate.js';
+import {
+  createHistoricalDiskDatabase,
+  MIGRATIONS_DIR,
+  openTestDiskDatabase,
+} from '../test-utils/disk-database.js';
+import { createTestDb, logger } from '../test-utils/mock-helpers.js';
 import { referencePreview } from '../test-utils/reference-preview-helpers.js';
 import { deferred } from '../test-utils/resource-helpers.js';
 import { InputBundleStore } from './input-bundle-store.js';
-import { ReferencePreviewService } from './reference-preview-service.js';
+import {
+  ReferencePreviewService,
+  referenceRenderingCapabilities,
+} from './reference-preview-service.js';
 import {
   DockerReferenceRenderer,
   type ReferencePreview,
   verifyReferencePreview,
 } from './reference-renderer.js';
+import { freezeReviewerImages } from './reviewer-images.js';
 
 const image = `sha256:${'a'.repeat(64)}`;
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
-function setup(additionalHtml = 0) {
-  const db = createTestDb();
+function setup(additionalHtml = 0, db = createTestDb()) {
   const store = new InputBundleStore(db);
   const bytes = Buffer.from('<!doctype html><p>Reference</p>');
   const { id } = store.create(
@@ -45,10 +54,210 @@ function setup(additionalHtml = 0) {
     ref,
     preview,
     render,
+    originals: bytes,
     service: new ReferencePreviewService(store, { image, render }),
   };
 }
 describe('source-bound reference previews', () => {
+  it('migrates legacy desktop pixels verbatim and independently caches narrow across reopen and image upgrades', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'reference-preview-upgrade-'));
+    const filename = path.join(root, 'legacy.db');
+    let db = createHistoricalDiskDatabase(filename, [{ dir: MIGRATIONS_DIR, through: 300 }]);
+    try {
+      const { ref, preview, originals } = setup(0, db);
+      const receiptJson = JSON.stringify(preview.receipt, null, 2);
+      db.prepare('INSERT INTO input_reference_previews VALUES (?,?,?,?,?)').run(
+        ref.id,
+        'design.html',
+        image,
+        receiptJson,
+        preview.bytes,
+      );
+      db.close();
+      db = openTestDiskDatabase(filename);
+      runMigrations(db, MIGRATIONS_DIR, logger);
+      const store = new InputBundleStore(db);
+      const upgradedImage = `sha256:${'b'.repeat(64)}`;
+      const narrow = referencePreview(ref, 'design.html', upgradedImage, 'narrow');
+      const render = vi.fn().mockResolvedValue(narrow);
+      const supportedPresets = async () => ['desktop', 'narrow'] as const;
+      const service = new ReferencePreviewService(store, {
+        image: upgradedImage,
+        render,
+        supportedPresets,
+      });
+      const [a, b, desktop] = await Promise.all([
+        service.render(ref.id, 'owner', 'design.html', 'narrow'),
+        service.render(ref.id, 'owner', 'design.html', 'narrow'),
+        service.render(ref.id, 'owner', 'design.html', 'desktop'),
+      ]);
+      expect([a, b]).toEqual([narrow, narrow]);
+      expect(desktop).toEqual(preview);
+      expect(render).toHaveBeenCalledExactlyOnceWith(ref, 'design.html', [originals], 'narrow');
+      expect(await service.forReview(ref, 'owner')).toEqual([preview]);
+      const narrowImages = store.reviewInputs(ref, 'owner', [a]).images;
+      expect(narrowImages[0]).toMatchObject({
+        label: expect.stringContaining('390x844'),
+        derivation: { preset: 'narrow', width: 390, height: 844 },
+      });
+      expect(() =>
+        freezeReviewerImages(
+          narrowImages.map((item) => ({
+            ...item,
+            bytes: desktop.bytes,
+          })),
+        ),
+      ).toThrow('provenance');
+      db.close();
+      db = openTestDiskDatabase(filename);
+      const reopened = new ReferencePreviewService(new InputBundleStore(db), {
+        image: `sha256:${'c'.repeat(64)}`,
+        render,
+        supportedPresets,
+      });
+      expect(await reopened.render(ref.id, 'owner', 'design.html')).toEqual(preview);
+      expect(await reopened.render(ref.id, 'owner', 'design.html', 'narrow')).toEqual(narrow);
+      expect(render).toHaveBeenCalledTimes(1);
+      expect(
+        db
+          .prepare("SELECT receipt FROM input_reference_previews WHERE preset='desktop'")
+          .pluck()
+          .get(),
+      ).toBe(receiptJson);
+      expect(new InputBundleStore(db).read(ref.id, 'owner', 0)).toEqual(originals);
+    } finally {
+      db.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  it('rejects crossed and mismatched viewport evidence without poisoning the other preset', async () => {
+    const s = setup();
+    try {
+      const narrow = referencePreview(s.ref, 'design.html', image, 'narrow');
+      const service = new ReferencePreviewService(s.store, {
+        image,
+        render: s.render,
+        supportedPresets: async () => ['desktop', 'narrow'],
+      });
+      s.render.mockResolvedValueOnce({ ...narrow, receipt: { ...narrow.receipt, width: 391 } });
+      await expect(service.render(s.ref.id, 'owner', 'design.html', 'narrow')).rejects.toThrow();
+      await expect(
+        service.render(s.ref.id, 'owner', 'design.html', 'narrow'),
+      ).rejects.toMatchObject({
+        code: 'REFERENCE_PREVIEW_MISMATCH',
+      });
+      expect(s.store.preview(s.ref, 'owner', 'design.html', undefined, 'narrow')).toBeNull();
+      const retry = deferred<ReferencePreview>();
+      s.render.mockReturnValueOnce(retry.promise);
+      const narrowed = service.render(s.ref.id, 'owner', 'design.html', 'narrow');
+      // Narrow pauses on capability discovery; keep the two jobs independently observable.
+      await vi.waitFor(() => expect(s.render).toHaveBeenCalledTimes(3));
+      expect(await service.render(s.ref.id, 'owner', 'design.html')).toEqual(s.preview);
+      retry.resolve(narrow);
+      expect(await narrowed).toEqual(narrow);
+    } finally {
+      s.db.close();
+    }
+  });
+  it('advertises narrow only for a locally present compatible image and explicitly refuses legacy narrow jobs', async () => {
+    const s = setup();
+    const inspect = vi.fn().mockResolvedValue({ Config: { Labels: {} } });
+    const createContainer = vi.fn();
+    const renderer = new DockerReferenceRenderer(
+      {
+        getImage: vi.fn().mockReturnValue({ inspect }),
+        createContainer,
+      } as unknown as ConstructorParameters<typeof DockerReferenceRenderer>[0],
+      image,
+    );
+    const service = new ReferencePreviewService(s.store, renderer);
+    try {
+      expect(await referenceRenderingCapabilities(service)).toMatchObject({
+        configured: true,
+        available: true,
+        presets: { desktop: { width: 1280, height: 900 } },
+      });
+      expect((await referenceRenderingCapabilities(service)).presets).not.toHaveProperty('narrow');
+      s.store.savePreview(s.ref, 'owner', s.preview);
+      await expect(
+        service.render(s.ref.id, 'owner', 'design.html', 'narrow'),
+      ).rejects.toMatchObject({
+        code: 'REFERENCE_RENDER_UNAVAILABLE',
+      });
+      expect(await service.render(s.ref.id, 'owner', 'design.html')).toEqual(s.preview);
+      expect(createContainer).not.toHaveBeenCalled();
+      inspect.mockResolvedValueOnce({
+        Config: { Labels: { 'io.autopod.reference-renderer.narrow-protocol': '2' } },
+      });
+      expect((await referenceRenderingCapabilities(service)).presets).toEqual({
+        desktop: { width: 1280, height: 900 },
+        narrow: { width: 390, height: 844 },
+      });
+      inspect.mockRejectedValueOnce(new Error('image not present'));
+      expect(await referenceRenderingCapabilities(service)).toMatchObject({
+        configured: true,
+        available: false,
+        presets: {},
+      });
+    } finally {
+      s.db.close();
+    }
+  });
+  it.each([
+    'desktop',
+    'narrow',
+  ] as const)('sends and verifies the %s Docker wire protocol', async (preset) => {
+    const s = setup();
+    const preview = referencePreview(s.ref, 'design.html', image, preset);
+    const stream = new PassThrough();
+    const receive = vi.fn();
+    const docker = {
+      getImage: () => ({
+        inspect: async () => ({
+          Config: {
+            Labels:
+              preset === 'narrow' ? { 'io.autopod.reference-renderer.narrow-protocol': '2' } : {},
+          },
+        }),
+      }),
+      createContainer: async () => ({
+        attach: async () => stream,
+        start: async () => {},
+        wait: async () => ({ StatusCode: 0 }),
+        remove: async () => {},
+      }),
+      modem: {
+        demuxStream: (transport: PassThrough, stdout: PassThrough, stderr: PassThrough) => {
+          transport.once('data', (payload: Buffer) => {
+            receive(JSON.parse(payload.toString()));
+            stdout.end(
+              JSON.stringify({
+                receipt: preview.receipt,
+                base64: preview.bytes.toString('base64'),
+              }),
+            );
+            stderr.end();
+          });
+        },
+      },
+    } as unknown as ConstructorParameters<typeof DockerReferenceRenderer>[0];
+    try {
+      const renderer = new DockerReferenceRenderer(docker, image);
+      expect(await renderer.render(s.ref, 'design.html', [s.originals], preset)).toEqual(preview);
+      expect(receive).toHaveBeenCalledExactlyOnceWith({
+        protocol: preview.receipt.rendererProtocol,
+        ...(preset === 'narrow' && { preset }),
+        viewport: { width: preview.receipt.width, height: preview.receipt.height },
+        bundleDigest: s.ref.digest,
+        rendererImage: image,
+        entrypoint: 'design.html',
+        files: [{ ...s.ref.files[0], base64: s.originals.toString('base64') }],
+      });
+    } finally {
+      stream.destroy();
+      s.db.close();
+    }
+  });
   it('authorizes before reading/running, coalesces concurrent renders, and caches immutable bytes', async () => {
     const s = setup();
     try {

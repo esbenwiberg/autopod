@@ -18,6 +18,7 @@ import {
   type InputBundleResponse,
   type InputFile,
   inputBundleRefSchema,
+  type ReferencePreviewPreset,
 } from '@autopod/shared';
 import type Database from 'better-sqlite3';
 import { configurationDigest } from '../configuration/configuration-digest.js';
@@ -261,15 +262,17 @@ export class InputBundleStore {
         ref,
         preview.receipt.entrypoint,
         preview.receipt.rendererImage,
+        preview.receipt.preset ?? 'desktop',
       );
       images.push({
-        label: `Rendered HTML: ${verified.receipt.entrypoint} (1280x900, JPEG quality 80)`,
+        label: `Rendered HTML: ${verified.receipt.entrypoint} (${verified.receipt.width}x${verified.receipt.height}, JPEG quality 80)`,
         role: 'reference',
         mediaType: 'image/jpeg',
         bytes: verified.bytes,
         derivation: {
           sourceSha256: verified.receipt.sourceSha256,
           rendererImage: verified.receipt.rendererImage,
+          ...(verified.receipt.preset && { preset: verified.receipt.preset }),
           width: verified.receipt.width,
           height: verified.receipt.height,
         },
@@ -288,13 +291,14 @@ export class InputBundleStore {
     owner: string,
     entrypoint: string,
     rendererImage?: string,
+    preset: ReferencePreviewPreset = 'desktop',
   ): ReferencePreview | null {
     this.assert(ref, owner);
     const row = this.db
       .prepare(
-        'SELECT receipt,bytes,renderer_image FROM input_reference_previews WHERE bundle_id=? AND entrypoint=? AND (? IS NULL OR renderer_image=?)',
+        'SELECT receipt,bytes,renderer_image FROM input_reference_previews WHERE bundle_id=? AND entrypoint=? AND preset=? AND (? IS NULL OR renderer_image=?)',
       )
-      .get(ref.id, entrypoint, rendererImage ?? null, rendererImage ?? null) as
+      .get(ref.id, entrypoint, preset, rendererImage ?? null, rendererImage ?? null) as
       | { receipt: string; bytes: Buffer; renderer_image: string }
       | undefined;
     return row
@@ -303,23 +307,28 @@ export class InputBundleStore {
           ref,
           entrypoint,
           row.renderer_image,
+          preset,
         )
       : null;
   }
-  savePreview(ref: InputBundleRef, owner: string, preview: ReferencePreview): ReferencePreview {
-    const verified = verifyReferencePreview(
-      preview,
-      ref,
-      preview.receipt.entrypoint,
-      preview.receipt.rendererImage,
-    );
+  savePreview(
+    ref: InputBundleRef,
+    owner: string,
+    preview: ReferencePreview,
+    entrypoint = preview.receipt.entrypoint,
+    image = preview.receipt.rendererImage,
+    preset: ReferencePreviewPreset = 'desktop',
+  ): ReferencePreview {
+    const verified = verifyReferencePreview(preview, ref, entrypoint, image, preset);
     return this.db.transaction(() => {
       this.assert(ref, owner);
-      const existing = this.preview(ref, owner, verified.receipt.entrypoint);
+      const existing = this.preview(ref, owner, entrypoint, undefined, preset);
       if (existing) return existing;
       const count = this.db
-        .prepare('SELECT COUNT(*) AS count FROM input_reference_previews WHERE bundle_id=?')
-        .get(ref.id) as { count: number };
+        .prepare(
+          'SELECT COUNT(*) AS count FROM input_reference_previews WHERE bundle_id=? AND preset=?',
+        )
+        .get(ref.id, preset) as { count: number };
       const ownerUsage = this.db
         .prepare(
           'SELECT COALESCE(SUM(length(p.bytes)),0) AS bytes FROM input_reference_previews p JOIN input_bundles b ON b.id=p.bundle_id WHERE b.owner_id=?',
@@ -338,11 +347,12 @@ export class InputBundleStore {
         fail('Reference preview storage quota reached', 'INPUT_PREVIEW_QUOTA', 413);
       this.db
         .prepare(
-          'INSERT INTO input_reference_previews(bundle_id,entrypoint,renderer_image,receipt,bytes) VALUES(?,?,?,?,?)',
+          'INSERT INTO input_reference_previews(bundle_id,entrypoint,preset,renderer_image,receipt,bytes) VALUES(?,?,?,?,?,?)',
         )
         .run(
           ref.id,
           verified.receipt.entrypoint,
+          preset,
           verified.receipt.rendererImage,
           JSON.stringify(verified.receipt),
           verified.bytes,

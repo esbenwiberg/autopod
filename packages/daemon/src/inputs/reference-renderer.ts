@@ -5,9 +5,12 @@ import {
   type InputBundleRef,
   inputBundleRefSchema,
   MAX_REFERENCE_PREVIEW_BYTES,
-  REFERENCE_PREVIEW_VIEWPORT,
+  REFERENCE_PREVIEW_VIEWPORTS,
+  REFERENCE_RENDERER_NARROW_PROTOCOL,
   REFERENCE_RENDERER_PROTOCOL,
+  type ReferencePreviewPreset,
   type ReferencePreviewReceipt,
+  referencePreviewPresetSchema,
   referencePreviewReceiptSchema,
   referenceRendererImageSchema,
 } from '@autopod/shared';
@@ -21,10 +24,12 @@ export interface ReferencePreview {
 export interface ReferenceRenderer {
   readonly image: string;
   available?(): Promise<boolean>;
+  supportedPresets?(): Promise<readonly ReferencePreviewPreset[]>;
   render(
     ref: InputBundleRef,
     entrypoint: string,
     files: readonly Buffer[],
+    preset?: ReferencePreviewPreset,
   ): Promise<ReferencePreview>;
 }
 export function verifyReferencePreview(
@@ -32,6 +37,7 @@ export function verifyReferencePreview(
   ref: InputBundleRef,
   entrypoint: string,
   image: string,
+  preset: ReferencePreviewPreset = 'desktop',
 ): ReferencePreview {
   const receipt = referencePreviewReceiptSchema.parse(preview.receipt);
   const source = ref.files.find((file) => file.path === entrypoint);
@@ -45,6 +51,7 @@ export function verifyReferencePreview(
     receipt.bundleDigest !== ref.digest ||
     receipt.sourceSha256 !== source.sha256 ||
     receipt.rendererImage !== image ||
+    (receipt.preset ?? 'desktop') !== preset ||
     preview.bytes.length !== receipt.byteLength ||
     preview.bytes[0] !== 0xff ||
     preview.bytes[1] !== 0xd8 ||
@@ -66,6 +73,16 @@ export interface ReferenceRendererDocker {
   modem: Pick<Dockerode['modem'], 'demuxStream'>;
 }
 
+export function referenceViewUnavailable(preset: ReferencePreviewPreset): AutopodError {
+  return new AutopodError(
+    `Isolated reference rendering is unavailable for the ${preset} preset`,
+    'REFERENCE_RENDER_UNAVAILABLE',
+    503,
+  );
+}
+
+const NARROW_PROTOCOL_LABEL = 'io.autopod.reference-renderer.narrow-protocol';
+
 /** A separate short-lived Docker sandbox: no worker mounts, tokens, ports, Docker socket or egress. */
 export class DockerReferenceRenderer implements ReferenceRenderer {
   readonly image: string;
@@ -78,31 +95,43 @@ export class DockerReferenceRenderer implements ReferenceRenderer {
   ) {
     this.image = referenceRendererImageSchema.parse(image);
   }
-  async available(): Promise<boolean> {
-    if (this.cleanupUncertain) return false;
+  async supportedPresets(): Promise<ReferencePreviewPreset[]> {
+    if (this.cleanupUncertain) return [];
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
         this.docker
           .getImage(this.image)
           .inspect()
-          .then(() => true),
-        new Promise<boolean>((resolve) => {
-          timer = setTimeout(() => resolve(false), 1000);
+          .then((image): ReferencePreviewPreset[] =>
+            image.Config?.Labels?.[NARROW_PROTOCOL_LABEL] ===
+            String(REFERENCE_RENDERER_NARROW_PROTOCOL)
+              ? ['desktop', 'narrow']
+              : ['desktop'],
+          ),
+        new Promise<ReferencePreviewPreset[]>((resolve) => {
+          timer = setTimeout(() => resolve([]), 1000);
         }),
       ]);
     } catch {
-      return false;
+      return [];
     } finally {
       if (timer) clearTimeout(timer);
     }
+  }
+  async available(preset: ReferencePreviewPreset = 'desktop'): Promise<boolean> {
+    return (await this.supportedPresets()).includes(preset);
   }
   async render(
     input: InputBundleRef,
     entrypoint: string,
     files: readonly Buffer[],
+    rawPreset: ReferencePreviewPreset = 'desktop',
   ): Promise<ReferencePreview> {
+    const preset = referencePreviewPresetSchema.parse(rawPreset);
     const ref = inputBundleRefSchema.parse(input);
+    if (preset === 'narrow' && !(await this.available(preset)))
+      throw referenceViewUnavailable(preset);
     if (this.cleanupUncertain)
       throw new AutopodError(
         'Reference renderer cleanup requires reconciliation',
@@ -195,7 +224,7 @@ export class DockerReferenceRenderer implements ReferenceRenderer {
       const stopped = target.wait();
       void stopped.catch(() => {});
       if (expired) throw new Error('Reference allocation expired');
-      const payload = renderPayload(ref, entrypoint, files, this.image);
+      const payload = renderPayload(ref, entrypoint, files, this.image, preset);
       await new Promise<void>((resolve, reject) =>
         stream.write(payload, (error?: Error | null) => (error ? reject(error) : resolve())),
       );
@@ -227,6 +256,7 @@ export class DockerReferenceRenderer implements ReferenceRenderer {
         ref,
         entrypoint,
         this.image,
+        preset,
       );
     };
     let result: ReferencePreview | undefined;
@@ -319,6 +349,7 @@ function renderPayload(
   entrypoint: string,
   files: readonly Buffer[],
   image: string,
+  preset: ReferencePreviewPreset,
 ): string {
   const payload = ref.files.map((file, index) => {
     const bytes = files[index];
@@ -330,5 +361,14 @@ function renderPayload(
       throw new Error('Reference input bytes changed');
     return { ...file, base64: bytes.toString('base64') };
   });
-  return `${JSON.stringify({ protocol: REFERENCE_RENDERER_PROTOCOL, bundleDigest: ref.digest, entrypoint, rendererImage: image, viewport: REFERENCE_PREVIEW_VIEWPORT, files: payload })}\n`;
+  return `${JSON.stringify({
+    protocol:
+      preset === 'desktop' ? REFERENCE_RENDERER_PROTOCOL : REFERENCE_RENDERER_NARROW_PROTOCOL,
+    ...(preset === 'narrow' && { preset }),
+    bundleDigest: ref.digest,
+    entrypoint,
+    rendererImage: image,
+    viewport: REFERENCE_PREVIEW_VIEWPORTS[preset],
+    files: payload,
+  })}\n`;
 }
