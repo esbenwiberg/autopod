@@ -5,9 +5,9 @@ import SwiftUI
 
 private extension View {
     /// Keep a visible gutter outside each section as well as space inside its border.
-    func overviewInsetBox() -> some View {
+    func overviewInsetBox(fillHeight: Bool = false) -> some View {
         self.padding(.horizontal, 14).padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: fillHeight ? .infinity : nil, alignment: .topLeading)
             .background(DesktopTheme.canvas.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(DesktopTheme.line) }
             .padding(.horizontal, 12).padding(.vertical, 5)
@@ -494,12 +494,11 @@ struct OverviewTab: View {
                     VStack(alignment: .leading, spacing: 0) {
                             monitorSummary(wide: true)
                             if !runDetails.sections.isEmpty { runDetailsCard.padding(.horizontal, 12) }
-                            HStack(alignment: .top, spacing: 0) {
-                                monitorDetails
-                                    .overviewInsetBox()
-                                    .frame(width: pane.size.width * 0.46, alignment: .leading)
+                            OverviewCardPairLayout(width: pane.size.width) {
+                                monitorDetails(fillHeight: true)
+                                    .overviewInsetBox(fillHeight: true)
                                 monitorActivity(expanded: false)
-                                    .overviewInsetBox()
+                                    .overviewInsetBox(fillHeight: true)
                             }
                             .padding(.vertical, 4)
                             monitorFooter
@@ -576,7 +575,7 @@ struct OverviewTab: View {
         case .summary: monitorSummary(wide: wide, expanded: expanded)
         case .details:
             VStack(alignment: .leading, spacing: 6) {
-                monitorDetails
+                monitorDetails()
                 monitorCaption(commitCaption)
             }.padding(.horizontal, wide ? 30 : 16).padding(.vertical, 14)
         case .activity:
@@ -1057,7 +1056,7 @@ struct OverviewTab: View {
         OverviewContentSheet(title: title, content: content())
     }
 
-    private var monitorDetails: some View {
+    private func monitorDetails(fillHeight: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             Text("Details").font(.system(size: 16, weight: .semibold))
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 0) {
@@ -1112,9 +1111,11 @@ struct OverviewTab: View {
                         Text("Not reported").foregroundStyle(.secondary)
                     }
                 }
-            }.font(.system(size: 13))
+            }
+            .font(.system(size: 13))
+            .frame(maxHeight: fillHeight ? .infinity : nil, alignment: .top)
             HStack(alignment: .top, spacing: 12) {
-                overviewActiveTime { metric("Active time", $0) }
+                overviewActiveTime { metric("Active time", $0).accessibilityIdentifier("overview-active-time") }
                 metric("Cost", String(format: "$%.3f", pod.costUsd))
                 metric("Process grade", quality?.grade.capitalized ?? "Not reported",
                        color: quality.map { $0.grade.lowercased() == "green" ? DesktopTheme.success : qualityColor($0.grade) } ?? .primary)

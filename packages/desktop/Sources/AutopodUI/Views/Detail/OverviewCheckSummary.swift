@@ -156,6 +156,29 @@ struct OverviewReading: Identifiable {
     var timestamp: Date? = nil
 }
 
+/// Fit the wide card row to its taller card, then give both cards that height.
+struct OverviewCardPairLayout: Layout {
+    let width: CGFloat
+
+    private var columnWidths: [CGFloat] { [width * 0.46, width * 0.54] }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let height = zip(subviews, columnWidths).map { card, width in
+            card.sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+        }.max() ?? 0
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        for (card, width) in zip(subviews, columnWidths) {
+            card.place(at: CGPoint(x: x, y: bounds.minY), anchor: .topLeading,
+                       proposal: ProposedViewSize(width: width, height: bounds.height))
+            x += width
+        }
+    }
+}
+
 /// Reports the height of both regions when measured without a height proposal.
 /// With a finite proposal, reserves the footer before offering space to the content.
 struct OverviewFooterLayout: Layout {

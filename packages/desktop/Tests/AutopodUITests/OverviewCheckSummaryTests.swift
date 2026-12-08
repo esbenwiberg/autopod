@@ -9,7 +9,7 @@ import Testing
     static let milestone = PhaseProgress(current: 3, total: 3, description: "Reviewing the updated import path.")
     var pod: Pod
     let history: [StoredValidationResponse]
-    let events: [AgentEvent]
+    var events: [AgentEvent]
     let quality: PodQualitySignals
     var openedPreview = false
     var openedTask = false
@@ -215,6 +215,31 @@ import Testing
         #expect(!host.containsText("Not reported"))
         try host.pressLabel("View 1 deviations")
         #expect(fixture.openedDeviations)
+    }
+
+    @Test func wideDetailsMetricsStayAtTheBottomAsActivityGrows() async throws {
+        let fixture = try OverviewFixture(milestones: true, validation: false)
+        fixture.pod.hasWebUi = false
+        fixture.events = Array(fixture.events.prefix(1))
+        let host = LaunchComposerHost(OverviewFixtureView(fixture: fixture), width: 850, height: 820)
+        defer { host.close() }
+        try await host.wait { host.has("overview-event-1") && host.containsText("Green") }
+        let metricsBefore = try #require(host.accessibilityFrame("overview-active-time"))
+        let commitsBefore = try #require(host.accessibilityFrame("overview-commits"))
+        let renders = ProcessInfo.processInfo.environment["AUTOPOD_OVERVIEW_RENDER_DIR"]
+        try host.capture("wide-cards-short-activity", outputDirectory: renders)
+
+        let now = Date()
+        fixture.events = (10...14).map { id in
+            AgentEvent(id: id, timestamp: now.addingTimeInterval(Double(-id)), type: .fileChange,
+                       summary: "Modified Sources/AutopodUI/Views/Detail/OverviewCheckSummaryForLongActivityRows\(id).swift")
+        }
+        try await host.wait { host.has("overview-event-14") }
+        let metricsAfter = try #require(host.accessibilityFrame("overview-active-time"))
+        let commitsAfter = try #require(host.accessibilityFrame("overview-commits"))
+        #expect(commitsAfter.minY < commitsBefore.minY)
+        #expect(abs((metricsAfter.minY - commitsAfter.maxY) - (metricsBefore.minY - commitsBefore.maxY)) < 1)
+        try host.capture("wide-cards-tall-activity", outputDirectory: renders)
     }
 
     @Test func loadingValidationDoesNotMoveCommitsInFullOverview() async throws {
