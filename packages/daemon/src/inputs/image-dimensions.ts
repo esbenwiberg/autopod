@@ -67,6 +67,6 @@ export function inputImageDimensions(
     );
   return { width, height };
 }
-export function assertInputImageSize(bytes: Buffer, mediaType: string): void {
-  inputImageDimensions(bytes, mediaType);
+export function assertInputImageSize(bytes: Buffer, mediaType: string) {
+  return inputImageDimensions(bytes, mediaType);
 }

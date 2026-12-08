@@ -1,4 +1,9 @@
-import { AutopodError, inputPathSchema, MAX_INPUT_FILE_BYTES } from '@autopod/shared';
+import {
+  AutopodError,
+  inputPathSchema,
+  MAX_INPUT_FILE_BYTES,
+  referencePreviewPresetSchema,
+} from '@autopod/shared';
 import type { FastifyError, FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { InputBundleStore } from '../../inputs/input-bundle-store.js';
@@ -92,7 +97,9 @@ export async function inputBundleRoutes(
     );
     scope.post('/input-bundles/:id/render', async (request, reply) => {
       const { id } = request.params as { id: string };
-      const { path } = z.object({ path: inputPathSchema }).strict().parse(request.body);
+      const { path, preset } = z
+        .strictObject({ path: inputPathSchema, preset: referencePreviewPresetSchema.optional() })
+        .parse(request.body);
       // Authorize before capability errors so probing cannot reveal another owner's inputs.
       store.get(id, request.user.oid);
       if (!previews)
@@ -101,7 +108,7 @@ export async function inputBundleRoutes(
           'REFERENCE_RENDER_UNAVAILABLE',
           503,
         );
-      const preview = await previews.render(id, request.user.oid, path);
+      const preview = await previews.render(id, request.user.oid, path, preset);
       reply.header('Cache-Control', 'private, no-store');
       reply.header('X-Content-Type-Options', 'nosniff');
       reply.header('Content-Security-Policy', "default-src 'none'; sandbox");

@@ -46,7 +46,19 @@ describe('pod-scoped HTML reference rendering', () => {
       base64: s.preview.bytes.toString('base64'),
       receipt: s.preview.receipt,
     });
-    expect(s.renderAdmitted).toHaveBeenCalledExactlyOnceWith(s.ref, 'operator', 'design.html');
+    expect(s.renderAdmitted).toHaveBeenCalledExactlyOnceWith(
+      s.ref,
+      'operator',
+      'design.html',
+      undefined,
+    );
+    const narrow = referencePreview(s.ref, 'design.html', undefined, 'narrow');
+    s.renderAdmitted.mockResolvedValueOnce(narrow);
+    expect(await s.bridge.renderReference?.('reference', 'design.html', 'narrow')).toEqual({
+      base64: narrow.bytes.toString('base64'),
+      receipt: narrow.receipt,
+    });
+    expect(s.renderAdmitted).toHaveBeenLastCalledWith(s.ref, 'operator', 'design.html', 'narrow');
     s.f.podRepo.update('reference', { status: 'paused' });
     await expect(s.bridge.renderReference?.('reference', 'design.html')).rejects.toThrow(
       'only accepted while',

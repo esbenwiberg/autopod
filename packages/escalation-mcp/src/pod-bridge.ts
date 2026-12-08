@@ -14,6 +14,7 @@ import type {
   MemoryScope,
   OperatorGuidanceDelivery,
   PimSelection,
+  ReferencePreviewPreset,
   ReferencePreviewResponse,
   ReviewFeedbackResponseItem,
   ScreenshotRef,
@@ -60,7 +61,11 @@ export interface DeclaredExternalChecks {
 export interface PodBridge {
   /** Scope captured by the MCP server; verified again by the daemon on report. */
   getDeclaredExternalChecks?(podId: string): DeclaredExternalChecks | null;
-  renderReference?(podId: string, path: string): Promise<ReferencePreviewResponse>;
+  renderReference?(
+    podId: string,
+    path: string,
+    preset?: ReferencePreviewPreset,
+  ): Promise<ReferencePreviewResponse>;
   getScopedTools?(podId: string): ScopedPodTools | undefined;
   /** Read-only declaration for the report tool schema; never qualification, status or authority. */
   getExecutionPrerequisites?(podId: string): {

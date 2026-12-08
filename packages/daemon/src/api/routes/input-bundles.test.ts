@@ -192,11 +192,21 @@ describe('owner-scoped reference uploads', () => {
   });
   it('returns only owner-authorized source-bound raster previews, never active HTML', async () => {
     const image = `sha256:${'a'.repeat(64)}`;
-    const render = vi.fn(async (ref: InputBundleRef, path: string) =>
-      referencePreview(ref, path, image),
+    const render = vi.fn(
+      async (
+        ref: InputBundleRef,
+        path: string,
+        _files: readonly Buffer[],
+        preset?: 'desktop' | 'narrow',
+      ) => referencePreview(ref, path, image, preset),
     );
     const { app, store } = await fixture(
-      (store) => new ReferencePreviewService(store, { image, render }),
+      (store) =>
+        new ReferencePreviewService(store, {
+          image,
+          render,
+          supportedPresets: async () => ['desktop', 'narrow'],
+        }),
     );
     const bytes = Buffer.from('<!doctype html><h1>Untrusted source</h1>');
     const bundle = store.create(
@@ -233,6 +243,29 @@ describe('owner-scoped reference uploads', () => {
     expect(rendered.headers['cache-control']).toContain('private');
     expect(rendered.headers['content-type']).toContain('application/json');
     expect(rendered.body).not.toContain('Untrusted source');
+    const explicitDesktop = await app.inject({
+      method: 'POST',
+      url,
+      payload: { path: 'design.html', preset: 'desktop' },
+    });
+    expect(explicitDesktop.json()).toEqual(rendered.json());
+    const narrow = await app.inject({
+      method: 'POST',
+      url,
+      payload: { path: 'design.html', preset: 'narrow' },
+    });
+    expect(narrow.statusCode).toBe(200);
+    expect(narrow.json().receipt).toMatchObject({ preset: 'narrow', width: 390, height: 844 });
+    expect(narrow.json().base64).not.toBe(rendered.json().base64);
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url,
+          payload: { path: 'design.html', preset: 'mobile' },
+        })
+      ).statusCode,
+    ).toBe(400);
     expect(
       (
         await app.inject({
@@ -242,7 +275,7 @@ describe('owner-scoped reference uploads', () => {
         })
       ).statusCode,
     ).toBe(400);
-    expect(render).toHaveBeenCalledTimes(1);
+    expect(render).toHaveBeenCalledTimes(2);
   });
   it('fails explicitly when isolated rendering is unavailable without revealing other owners', async () => {
     const { app, store } = await fixture();

@@ -105,14 +105,23 @@ must allow one CPU and 1 GiB; enabling the renderer never raises them. Example:
 The renderer is not a repository/environment image. Runtime requests never pull
 images or receive registry credentials. Without a configured Docker-backed
 renderer, HTML remains available as source and no privileged browser fallback is
-attempted. `inputBundles.htmlRendering` reports configuration/availability.
+attempted. In `GET /configuration/capabilities`, `inputBundles.htmlRendering.presets`
+maps locally available preset names to their dimensions. The legacy `available`
+and `viewport` fields still describe desktop. A locally present legacy image
+supplies desktop. For narrow, configure a trusted digest built from the updated
+renderer template, whose image label `io.autopod.reference-renderer.narrow-protocol`
+is `2`. A missing image advertises no presets.
 
 - Coding workers get `render_reference({ path: "folder/design.html" })` when
-  configured. It selects only that pod's admitted originals and returns a native
+  configured. Omission and `preset: "desktop"` select the canonical desktop
+  view. Pass `preset: "narrow"` for the 390×844 view. An unsupported name or
+  unavailable narrow renderer fails explicitly. The tool selects only that
+  pod's admitted originals and returns a native
   JPEG image, not base64 text. Native tool images are limited to 512 KiB; larger
   results fail explicitly and remain available through the owner API.
-- Isolated reviewers prepare the same source-bound HTML views automatically when
-  the renderer is configured. Images consumed as local HTML assets are identified
+- Isolated reviewers prepare the desktop view for up to four HTML files per
+  bundle when the renderer is configured. The review cap remains eight images
+  and 8 MiB total. Images consumed as local HTML assets are identified
   in provenance, not redundantly attached as separate full-image inspections.
   Pixels outside the captured viewport are explicitly **not** attested.
 - Each job runs as UID 1000 in a separate disposable container: network `none`,
@@ -123,10 +132,11 @@ attempted. `inputBundles.htmlRendering` reports configuration/availability.
   External/metadata/loopback/file requests, WebSockets, service workers, frames,
   popups and main-frame escapes are denied. HTML scripts may run **inside this
   boundary**; application ports, runtime egress and validation policy are unchanged.
-- The initial view is fixed at **1280×900**, scale 1, light scheme, en-US/UTC,
-  reduced motion, JPEG quality 80. It waits for page load, fonts and decoding of
-  supplied local images before caching a view. It is not a full-page/interactive/mobile capture
-  or pixel-equality oracle. Missing remote assets/fonts may materially change it.
+- The fixed presets are **desktop (1280×900)** and **narrow (390×844)**. Both use
+  desktop browser defaults at scale 1, light scheme, en-US/UTC, reduced motion and
+  JPEG quality 80. Capture waits for page load, fonts and decoding of supplied
+  local images. Each result is a static viewport screenshot. Missing remote
+  assets/fonts may materially change it.
   Blocked resources and script errors are recorded as coverage limitations, never
   fidelity proof. User console/error contents are not written to renderer logs.
 - Two jobs maximum, 1 GiB memory without swap, one CPU, 256 processes, 256 MiB
@@ -134,15 +144,17 @@ attempted. `inputBundles.htmlRendering` reports configuration/availability.
   deadline. A cancelled review does not schedule more reference renders.
   Unconfirmed cleanup blocks further allocations rather than pretending success.
 
-Migration 240 stores immutable raster derivatives and source/bundle/resource
-hashes, renderer image/protocol, browser version, viewport/quality and capture
-time. The **first successful view is canonical** for an entrypoint: retries,
-restarts and renderer-image upgrades cannot silently replace its pixels. Upload a
-new bundle to intentionally obtain a fresh reference snapshot. Originals are
-unchanged. At most four HTML previews per bundle and 100 MiB derivative bytes per
-owner are retained; derivatives share the global 2 GiB quota, backup and pin/GC
-boundary with originals. Required missing/corrupt source or derivative bytes fail
-closed.
+Receipts bind raster bytes to source, bundle and resource hashes, the renderer
+digest and protocol, browser version, preset dimensions, quality and capture
+time. Protocol 1 identifies desktop through its fixed dimensions. Protocol 2
+records the `narrow` preset explicitly. Migration 301 retains existing desktop
+receipts and pixels verbatim. Each bundle, HTML path and preset has its own
+canonical first successful capture, which survives retries, restarts and
+renderer-image upgrades. Upload a new bundle to intentionally obtain a fresh
+reference snapshot. Storage allows four HTML previews per bundle per preset and
+100 MiB of derivative bytes per owner. Derivatives share the global 2 GiB quota,
+backup and pin/GC boundary with originals. Missing or corrupt source or
+derivative bytes fail closed.
 
 The desktop composer still does not execute HTML locally or embed active HTML.
 Renderer availability does not establish deployed-worker model comprehension or
@@ -227,9 +239,11 @@ Human/operator bearer authentication is required throughout:
    downloads verified sealed raw bytes to any authenticated operator.
 6. Optional `POST /input-bundles/:id/render` with `{ "path": "folder/design.html" }`
    returns `{ receipt, base64 }` for a source-bound JPEG, at most 2 MiB decoded.
-   Owner authentication and `private, no-store` apply; no arbitrary URLs, browser
-   settings, image selectors or runtime authority are accepted. This API may serve
-   an already-canonical cached raster without re-executing HTML.
+   Add `"preset": "desktop"` or `"preset": "narrow"` to select a view. Invalid
+   selectors return HTTP 400. Unavailable narrow rendering returns HTTP 503.
+   Owner authentication and `private, no-store` apply. The only request fields
+   are the bundle-relative HTML path and optional named preset. The endpoint can
+   serve a canonical raster without re-executing HTML.
 
 A replay of an already-sealed file upload succeeds only for the same bytes. An
 admitted manifest mismatch, unavailable/corrupt input, unsafe cached copy, or

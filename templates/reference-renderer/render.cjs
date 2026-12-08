@@ -4,7 +4,6 @@ const crypto = require('node:crypto');
 const { chromium } = require('playwright-core');
 const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
 const origin = 'https://reference.invalid';
-const viewport = { width: 1280, height: 900 };
 let stage = 'input';
 const deadline = setTimeout(() => {
   process.stderr.write(`REFERENCE_RENDER_TIMEOUT:${stage}`);
@@ -35,7 +34,13 @@ let browser;
     process.stdin.on('error', reject);
     process.stdin.on('end', () => reject(new Error('incomplete job')));
   });
-  if (!job || job.protocol !== 1 || job.files.length > 50) throw new Error('invalid job');
+  if (!job || !Array.isArray(job.files) || job.files.length > 50) throw new Error('invalid job');
+  let viewport;
+  if (job.protocol === 1 && job.preset === undefined) viewport = { width: 1280, height: 900 };
+  else if (job.protocol === 2 && job.preset === 'narrow') viewport = { width: 390, height: 844 };
+  else throw new Error('invalid preset');
+  if (job.viewport?.width !== viewport.width || job.viewport?.height !== viewport.height)
+    throw new Error('invalid viewport');
   const resources = new Map();
   let total = 0;
   for (const file of job.files) {
@@ -180,7 +185,8 @@ let browser;
     resourceSha256s: [...resourceSha256s].sort(),
     entrypoint: job.entrypoint,
     rendererImage: job.rendererImage,
-    rendererProtocol: 1,
+    rendererProtocol: job.protocol,
+    ...(job.protocol === 2 && { preset: job.preset }),
     browserVersion: browser.version(),
     ...viewport,
     mediaType: 'image/jpeg',

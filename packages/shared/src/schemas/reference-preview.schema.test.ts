@@ -29,6 +29,20 @@ describe('bounded source-bound reference preview protocol', () => {
       referenceRendererImageSchema.parse(`registry.example/renderer@sha256:${'a'.repeat(64)}`),
     ).toContain('@sha256:');
   });
+  it('binds the narrow preset to its protocol and exact dimensions', () => {
+    const narrow = { ...receipt, rendererProtocol: 2, preset: 'narrow', width: 390, height: 844 };
+    expect(referencePreviewReceiptSchema.parse(narrow)).toEqual(narrow);
+    for (const override of [
+      { preset: undefined },
+      { preset: 'desktop' },
+      { rendererProtocol: 1 },
+      { width: 1280, height: 900 },
+    ]) {
+      expect(referencePreviewReceiptSchema.safeParse({ ...narrow, ...override }).success).toBe(
+        false,
+      );
+    }
+  });
   it.each([
     'renderer:latest',
     'registry.example/renderer',

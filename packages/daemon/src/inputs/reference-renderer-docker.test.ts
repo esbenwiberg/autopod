@@ -84,6 +84,27 @@ describe.skipIf(!image)('real isolated reference renderer', () => {
       expect(preview.receipt.blockedRequests).toBeGreaterThan(0);
       expect(preview.receipt.scriptErrors).toBeGreaterThan(0);
       expect(store.reviewInputs(ref, 'fixture', [preview]).images).toHaveLength(1);
+      if (await renderer.available('narrow')) {
+        const narrow = await service.render(id, 'fixture', 'design/index.html', 'narrow');
+        expect(narrow.receipt).toMatchObject({
+          preset: 'narrow',
+          width: 390,
+          height: 844,
+          rendererProtocol: 2,
+          rendererImage: image,
+          bundleDigest: ref.digest,
+          sourceSha256: preview.receipt.sourceSha256,
+        });
+        expect(narrow.receipt.blockedRequests).toBeGreaterThan(0);
+        expect(narrow.receipt.sha256).not.toBe(preview.receipt.sha256);
+        expect(await service.render(id, 'fixture', 'design/index.html')).toEqual(preview);
+      } else {
+        await expect(
+          service.render(id, 'fixture', 'design/index.html', 'narrow'),
+        ).rejects.toMatchObject({
+          code: 'REFERENCE_RENDER_UNAVAILABLE',
+        });
+      }
       const artifactDir = process.env.AUTOPOD_REFERENCE_RENDERER_ARTIFACTS;
       if (artifactDir) {
         await mkdir(artifactDir, { recursive: true });
