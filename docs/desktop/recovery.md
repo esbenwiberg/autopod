@@ -191,6 +191,13 @@ operation is **Discard unsaved data and delete…**, not archive-and-release. It
 also attempts pod deletion; a confirmed environment deletion with blocked pod
 cleanup remains a distinct partial result. Stop-and-retain does not free storage.
 
+An idle, manually paused Azure workspace with a recorded Delete can finish that
+Delete here. Recovery requires fresh Azure ownership and absence checks for the
+exact original sandbox. If it is already absent, no DELETE is sent. Once absence
+is confirmed, the workspace leaves the fleet for History; the host checkout,
+published branches and original receipts remain. Other execution or source
+custody still blocks this path.
+
 An unknown sandbox start can still have a separately reviewed loss-accepting
 delete path when the owning backend allows it. Other task, source and execution
 owners remain blockers. No unknown execution is called settled or preserved.

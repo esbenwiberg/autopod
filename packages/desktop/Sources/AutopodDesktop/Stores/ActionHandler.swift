@@ -339,12 +339,15 @@ public final class ActionHandler {
         return self.podStore.isCurrent(self.ownership)
       }, load: { [weak self] id in
         guard let self else { throw URLError(.notConnectedToInternet) }
-        return try await self.perform { try await self.api.getSandboxRecovery(id) }
+        let state = try await self.perform { try await self.api.getSandboxRecovery(id) }
+        if state.podArchived == true { await self.podStore.refreshSession(id) }
+        return state
       },
       submit: { [weak self] id, request in
         guard let self else { throw URLError(.notConnectedToInternet) }
         let result = try await self.perform { try await self.api.recoverSandbox(id, body: request) }
         if result.podDeleted { self.podStore.removeSession(id) }
+        else if result.podArchived == true { await self.podStore.refreshSession(id) }
         return result
       })
     result.repair = PodRepairActions(scope: replyContextID.uuidString, submit: { [weak self] id, kind, message in
@@ -722,7 +725,7 @@ public final class ActionHandler {
       podStore.recordOperatorDisposal(receipt)
       await podStore.refreshSession(podId)
       if receipt.cleanupBlocker == "sandbox_unsupported" {
-        lastError = "\(intent.capitalized) accepted for \(podId), but Autopod cannot clean up Azure sandboxes. Retrying won’t release it. Read History/Recovery. Request \(key)."
+        lastError = "\(intent.capitalized) recorded for \(podId); no Azure cleanup started. Retrying won’t release it. Open History/Recovery to check whether Free storage is available. Request \(key)."
       } else if receipt.state == "cleanup_pending" {
         lastError = "\(intent.capitalized) accepted for \(podId). Cleanup pending; physical completion is unconfirmed. Read History/Recovery. Request \(key)."
       }

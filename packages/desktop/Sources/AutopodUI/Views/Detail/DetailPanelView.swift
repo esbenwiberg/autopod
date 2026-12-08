@@ -676,7 +676,7 @@ public struct DetailPanelView: View {
                 .id(actions.recoverableWork.scope + ":" + pod.id)
         }
         if RecoveryHubModel.available(actions, workspace: pod.isWorkspace) &&
-            (pod.usesDedicatedDockerControls || [.running, .failed, .reviewRequired, .validated, .complete, .killed].contains(pod.status)) {
+            (pod.usesDedicatedDockerControls || pod.status == .running || RecoveryHubModel.canInspectSandbox(pod)) {
             RecoveryHubCard(pod: pod, actions: actions, requestedRecovery: requestedRecovery,
                 onOpenValidation: { selectedTab = .validation },
                 onOpenEvidence: isEvidenceAvailable ? { selectedTab = .evidence } : nil)

@@ -6,6 +6,49 @@ import Testing
 @testable import AutopodUI
 
 @MainActor @Suite(.serialized) struct RecoveryHubTests {
+  @Test func pausedAzureWorkspaceShowsRecoveryOnlyWithAPendingDelete() throws {
+    var pod = MockData.workspaceActive
+    pod.status = .paused
+    pod.executionTarget = "sandbox"
+    #expect(pod.isWorkspace && !RecoveryHubModel.canInspectSandbox(pod))
+    pod.operatorDisposal = try JSONDecoder().decode(OperatorDisposalReceipt.self, from: JSONSerialization.data(withJSONObject: [
+      "contract": "operator-disposal-v1", "podId": pod.id, "generation": 1, "requestKey": "legacy-delete",
+      "intent": "delete", "acceptedAt": "2026-12-08T14:00:00Z", "state": "cleanup_pending", "diagnostics": []]))
+    #expect(RecoveryHubModel.canInspectSandbox(pod))
+    pod.executionTarget = "local"
+    #expect(!RecoveryHubModel.canInspectSandbox(pod))
+  }
+
+  @Test func verifiedSandboxArchiveClosesRecoveryWithoutClaimingPodDeletion() async throws {
+    let f = RecoverySandboxFixture(); defer { f.clean() }
+    f.failPost = false; f.archiveResult = true
+    let model = SandboxRecoveryModel(podId: "pod", actions: f.actions)
+    await model.refresh(f.actions)
+    let resource = try #require(model.snapshot?.resources.first)
+    model.reason = "Discard this exact workspace"
+    model.acknowledgeLoss = true
+    await model.submit(resource, action: "abandon", actions: f.actions)
+    #expect(model.podClosed && model.podArchived && !model.podDeleted)
+    #expect(model.pendingAbandon == nil && f.requests.count == 1)
+  }
+
+  @Test func observationClearsTheSavedDecisionAfterAnArchiveReplyWasLost() async throws {
+    let f = RecoverySandboxFixture(); defer { f.clean() }
+    let model = SandboxRecoveryModel(podId: "pod", actions: f.actions)
+    await model.refresh(f.actions)
+    let resource = try #require(model.snapshot?.resources.first)
+    model.reason = "Discard this exact workspace"
+    model.acknowledgeLoss = true
+    await model.submit(resource, action: "abandon", actions: f.actions)
+    let request = try #require(model.pendingAbandon)
+    f.operations = [try f.receipt(request, completed: true)]
+    f.archiveResult = true
+    let reopened = SandboxRecoveryModel(podId: "pod", actions: f.actions)
+    await reopened.refresh(f.actions)
+    #expect(reopened.podClosed && reopened.podArchived && !reopened.podDeleted)
+    #expect(reopened.pendingAbandon == nil && f.requests.count == 1)
+  }
+
   @Test(arguments: ["observed", "settled", "preserved", "stale", "missing"])
   func monitorQuestionActivityUsesOnlyBoundEvidence(scenario: String) async throws {
     var pod = MockData.awaitingInput
@@ -761,6 +804,7 @@ private struct HubStatusView: View {
   var requests: [SandboxRecoveryRequest] = []
   var failPost = true
   var wrongReceipt = false
+  var archiveResult = false
   var definiteRejection = false
   var current = true
   var unknownStart = false
@@ -769,11 +813,11 @@ private struct HubStatusView: View {
   var returnedPod = "pod"
   var onLoad: (() -> Void)?
   func clean() { try? FileManager.default.removeItem(at: folder) }
-  func receipt(_ request: SandboxRecoveryRequest) throws -> SandboxRecoveryReceipt {
+  func receipt(_ request: SandboxRecoveryRequest, completed: Bool = false) throws -> SandboxRecoveryReceipt {
     try JSONDecoder().decode(SandboxRecoveryReceipt.self, from: JSONSerialization.data(withJSONObject: [
       "id": request.id, "podId": "pod", "sandboxId": request.sandboxId, "resourceKey": request.expectedResourceKey,
       "generation": request.expectedGeneration, "action": request.action, "userId": "human", "reason": request.reason,
-      "createdAt": "2026-11-10T06:00:00Z", "completedAt": NSNull()]))
+      "createdAt": "2026-11-10T06:00:00Z", "completedAt": completed ? "2026-11-10T06:01:00Z" : NSNull()]))
   }
   var podActions: PodActions { var value = PodActions.preview; value.sandboxRecovery = actions; return value }
   var actions: SandboxRecoveryActions {
@@ -785,7 +829,8 @@ private struct HubStatusView: View {
           "observedAt": "2026-11-10T06:00:00Z", "pendingIntentIds": self.unknownStart ? ["unknown-start"] : [],
           "startBlocked": self.unknownStart ? "Original start outcome is unknown" : NSNull(), "abandonBlocked": NSNull(), "abandonment": NSNull()]
         return try JSONDecoder().decode(SandboxRecoveryState.self, from: JSONSerialization.data(withJSONObject:
-          ["podId": self.returnedPod, "generation": self.generation, "currentUserId": "human", "resources": self.emptyResources ? [] : [resource],
+          ["podId": self.returnedPod, "generation": self.generation, "currentUserId": "human", "podArchived": self.archiveResult,
+            "resources": self.emptyResources ? [] : [resource],
             "operations": try self.operations.map { try JSONSerialization.jsonObject(with: JSONEncoder().encode($0)) }, "wakeups": []]))
       }, submit: { _, request in
         self.requests.append(request)
@@ -797,7 +842,8 @@ private struct HubStatusView: View {
           "operation": ["id": request.id, "podId": "pod", "sandboxId": request.sandboxId,
             "resourceKey": request.expectedResourceKey, "generation": request.expectedGeneration, "action": self.wrongReceipt ? "abandon" : request.action, "userId": "human",
             "reason": request.reason, "createdAt": "2026-11-10T06:00:00Z", "completedAt": "2026-11-10T06:01:00Z"],
-          "podDeleted": false, "cleanupError": "Another owner still holds task evidence"
+          "podDeleted": false, "podArchived": self.archiveResult,
+          "cleanupError": self.archiveResult ? NSNull() : "Another owner still holds task evidence"
         ]))
       })
   }

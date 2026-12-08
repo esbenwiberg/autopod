@@ -1946,6 +1946,8 @@ export function createPodManager(
       deps.launchConfiguration?.read(id)?.intent === 'goal' ||
       Boolean(deps.launchConfiguration?.goals?.get(id)),
     deleteSession: workspaceDeletion.deleteSession,
+    onArchived: (podId) =>
+      eventBus.emit({ type: 'pod.disposal_changed', podId, timestamp: new Date().toISOString() }),
     worktreeManager,
   });
   const stalledWorkerRecovery: ReturnType<typeof createStalledWorkerRecovery> | undefined =

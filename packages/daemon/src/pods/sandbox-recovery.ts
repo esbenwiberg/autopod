@@ -17,6 +17,7 @@ import type { WorktreeManager } from '../interfaces/worktree-manager.js';
 import { createApprovalRewriteAbandonment } from './approval-rewrite-abandonment.js';
 import { createFileRecovery, fileRecoveryHash } from './file-recovery.js';
 import type { PodRepository } from './pod-repository.js';
+import { createFencedSandboxRecovery } from './sandbox-recovery-fenced.js';
 import { assertValidationMutationSettled } from './validation-recovery-policy.js';
 
 export function createSandboxRecovery(deps: {
@@ -25,10 +26,12 @@ export function createSandboxRecovery(deps: {
   isIdle(podId: string): boolean;
   isGoal(podId: string): boolean;
   deleteSession(podId: string): Promise<void>;
+  onArchived?(podId: string): void;
   worktreeManager?: Pick<WorktreeManager, 'cleanup'>;
 }) {
   const journal = deps.podRepo.sandboxWakeups;
   const ledger = journal?.recovery;
+  const fenced = createFencedSandboxRecovery(deps.podRepo);
   const flights = new Map<string, Promise<void>>();
   const active = new Map<string, string>();
   const binding = (p: Pod) =>
@@ -53,8 +56,11 @@ export function createSandboxRecovery(deps: {
       deps.getContainerManager().executionResourceScope,
     );
   };
-  const selectionBinding = (pod: Pod, evidence: string | null) =>
-    evidence ? recoveryHash([binding(pod), evidence]) : binding(pod);
+  const selectionBinding = (pod: Pod, evidence: string | null) => {
+    const legacy = fenced.legacyDelete(pod);
+    if (legacy) return recoveryHash([binding(pod), evidence, legacy.requestKey]);
+    return evidence ? recoveryHash([binding(pod), evidence]) : binding(pod);
+  };
   function policy(
     podId: string,
     action: 'start' | 'abandon',
@@ -67,9 +73,11 @@ export function createSandboxRecovery(deps: {
       recoveryError('Another sandbox recovery is in flight');
     const pod = deps.podRepo.getOrThrow(podId);
     if (!journal || !ledger) recoveryError('Durable sandbox recovery is unavailable');
+    const finishLegacyDelete = action === 'abandon' && fenced.legacyDelete(pod);
     if (
       pod.executionTarget !== 'sandbox' ||
-      !['failed', 'review_required', 'validated', 'complete', 'killed'].includes(pod.status)
+      (!['failed', 'review_required', 'validated', 'complete', 'killed'].includes(pod.status) &&
+        !(finishLegacyDelete && pod.status === 'paused' && pod.pauseReason === 'manual'))
     )
       recoveryError(
         'Recovery requires an idle retained sandbox pod. Pause/stop active work through its normal controls first.',
@@ -88,18 +96,25 @@ export function createSandboxRecovery(deps: {
     )
       recoveryError('Worker, source and delivery custody ledgers are required');
     deps.podRepo.taskExecutions.assertCanDelete(podId);
-    deps.podRepo.sourceAdoptions.assertDeletable(podId);
+    if (finishLegacyDelete) {
+      if (deps.podRepo.sourceAdoptions.hasCustody(podId))
+        recoveryError('Source adoption custody retains this workspace.');
+    } else deps.podRepo.sourceAdoptions.assertDeletable(podId);
     deps.podRepo.externalDeliveries.assertDeletable(podId);
     deps.podRepo.approvalRewrites?.assertDeletable(podId);
-    // Post-404 cleanup resumes through deleteSession's exact durable cleanup
-    // claim. That claim, not a blanket availability check, fences active attempts.
-    if (
+    if (finishLegacyDelete) {
+      // This never enters normal deleteSession or relaxes its ownership check.
+      // The exact legacy fence remains in place for all other operations.
+      fenced.select(pod, sandboxId ?? '', deps.getContainerManager());
+    } else if (
       !completedCleanup?.completedAt ||
       completedCleanup.sandboxId !== sandboxId ||
       selectionBinding(pod, validationEvidence(pod, completedCleanup.sandboxId)) !==
         completedCleanup.binding
-    )
+    ) {
+      // Post-404 cleanup resumes through deleteSession's exact durable cleanup claim.
       deps.podRepo.deletionOwnership?.assertTaskAvailable(podId);
+    }
     if (deps.podRepo.retainedCheckpoints?.latest(podId))
       recoveryError('Retained checkpoint recovery still owns original evidence');
     if (pod.pendingEscalation || deps.podRepo.hasUnansweredDecision?.(podId))
@@ -118,6 +133,9 @@ export function createSandboxRecovery(deps: {
     const pod = deps.podRepo.getOrThrow(podId);
     if (!ledger || !journal) recoveryError('Durable sandbox recovery is unavailable');
     const original = binding(pod);
+    const podArchived = Boolean(
+      pod.fleetArchivedAt && fenced.legacyDelete(pod)?.state === 'sandbox_deleted',
+    );
     const resources = ledger.resources(podId);
     const cm =
       pod.executionTarget === 'sandbox' || resources.length
@@ -140,6 +158,7 @@ export function createSandboxRecovery(deps: {
       let providerState: 'running' | 'stopped' | 'deleted' | 'unknown' = 'unknown';
       let observationError: string | null = null;
       let namespaceVerified = false;
+      const finishLegacyDelete = fenced.legacyDelete(pod) && resource.sandboxId === pod.containerId;
       try {
         if (
           !cm?.getResourceKey ||
@@ -147,11 +166,21 @@ export function createSandboxRecovery(deps: {
         )
           recoveryError('Original resource belongs to a different provider namespace');
         namespaceVerified = true;
-        providerState = await cm.getStatus(resource.sandboxId);
+        if (finishLegacyDelete) {
+          if (podArchived) {
+            providerState = 'deleted';
+          } else {
+            const state = await fenced.observe(pod, resource.sandboxId, cm);
+            providerState =
+              state === 'absent' ? 'deleted' : state === 'deleting' ? 'unknown' : state;
+          }
+        } else {
+          providerState = await cm.getStatus(resource.sandboxId);
+        }
       } catch (error) {
         observationError = error instanceof Error ? error.message : 'Provider observation failed';
       }
-      if (binding(deps.podRepo.getOrThrow(podId)) !== original)
+      if (selectionBinding(deps.podRepo.getOrThrow(podId), null) !== selectionBinding(pod, null))
         recoveryError('Pod changed during inspection. Refresh.', 'STALE_SANDBOX_RECOVERY');
       if (providerState === 'running' && !observationError) {
         for (const operation of operations) {
@@ -201,11 +230,14 @@ export function createSandboxRecovery(deps: {
       // Explicit loss acceptance authorizes DELETE, not a readiness inference.
       // Unavailable state can never authorize START, but need not strand abandonment.
       const abandonBlocked =
-        (namespaceVerified ? null : observationError) ?? abandonmentPolicyBlock;
+        (namespaceVerified && !finishLegacyDelete ? null : observationError) ??
+        abandonmentPolicyBlock;
       observations.push({
         ...resource,
         providerState,
-        observedAt: new Date().toISOString(),
+        observedAt:
+          (podArchived ? pod.operatorDisposal?.executionClosure?.observedAt : undefined) ??
+          new Date().toISOString(),
         observationError,
         pendingIntentIds,
         startBlocked,
@@ -216,6 +248,7 @@ export function createSandboxRecovery(deps: {
     return {
       podId,
       generation: pod.lifecycleGeneration,
+      podArchived,
       resources: observations,
       operations: ledger.list(podId),
       wakeups: journal.listForPod(podId),
@@ -237,11 +270,17 @@ export function createSandboxRecovery(deps: {
           'Recovery selection was superseded. No mutation was authorized.',
           'STALE_SANDBOX_RECOVERY',
         );
+      return pod;
     };
     assertCurrent();
     if (!cm.getResourceKey || (await cm.getResourceKey(record.sandboxId)) !== record.resourceKey)
       recoveryError('Exact provider namespace changed', 'STALE_SANDBOX_RECOVERY');
-    assertCurrent();
+    const pod = assertCurrent();
+    if (record.action === 'abandon' && fenced.legacyDelete(pod)) {
+      await fenced.execute(record, cm, assertCurrent);
+      deps.onArchived?.(pod.id);
+      return;
+    }
     let status: Awaited<ReturnType<ContainerManager['getStatus']>>;
     try {
       status = await cm.getStatus(record.sandboxId);
@@ -311,7 +350,7 @@ export function createSandboxRecovery(deps: {
       const block = input.action === 'start' ? resource.startBlocked : resource.abandonBlocked;
       if (block) recoveryError(block);
       const current = policy(podId, input.action, undefined, input.sandboxId);
-      if (binding(current) !== binding(pod))
+      if (selectionBinding(current, null) !== selectionBinding(pod, null))
         recoveryError('Pod changed. Refresh.', 'STALE_SANDBOX_RECOVERY');
       record = ledger.admit({
         id: input.id,
@@ -353,6 +392,7 @@ export function createSandboxRecovery(deps: {
       }
     }
     let podDeleted = false;
+    let podArchived = false;
     let cleanupError: string | null = null;
     if (record.action === 'abandon' && ledger.get(record.id)?.completedAt) {
       let current: Pod | undefined;
@@ -362,7 +402,10 @@ export function createSandboxRecovery(deps: {
         if (!(error instanceof PodNotFoundError)) throw error;
       }
       if (!current) podDeleted = true;
-      else {
+      else if (fenced.legacyDelete(current)) {
+        podArchived =
+          Boolean(current.fleetArchivedAt) && current.operatorDisposal?.state === 'sandbox_deleted';
+      } else {
         try {
           const completed = record;
           const assertCleanupCurrent = () => {
@@ -389,6 +432,7 @@ export function createSandboxRecovery(deps: {
     return {
       operation: ledger.get(record.id) ?? recoveryError('Recovery receipt unavailable'),
       podDeleted,
+      podArchived,
       cleanupError,
     };
   }
