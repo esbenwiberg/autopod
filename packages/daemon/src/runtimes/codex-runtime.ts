@@ -25,6 +25,7 @@ import {
 import {
   ExecNotDispatchedError,
   isObservedExitCode,
+  OrdinarySandboxStreamLostError,
   unverifiedExecExit,
 } from '../containers/exec-exit-evidence.js';
 import { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
@@ -787,6 +788,13 @@ export class CodexRuntime implements Runtime {
     );
     let interrupted = false;
     let sawNonRecoverableFatal = false;
+    let reportedStreamLoss = false;
+    const checkOrdinaryStreamLoss = async () => {
+      if (!recovery || recovery.strictExitReceipt || this.intentionalTerminations.has(handle))
+        return;
+      const exit = await settledOrNull(handle.exitCode).catch((error: unknown) => error);
+      if (exit instanceof OrdinarySandboxStreamLostError) throw exit;
+    };
 
     try {
       const guarded = withPostCompleteGrace(
@@ -811,6 +819,7 @@ export class CodexRuntime implements Runtime {
           continue;
         }
         if (event.type === 'error' && event.fatal) {
+          await checkOrdinaryStreamLoss();
           sawNonRecoverableFatal = true;
           if ((event as CodexUsageConflictEvent).codexUsageConflict) {
             yield await stopUsageConflict(event as CodexUsageConflictEvent);
@@ -890,6 +899,7 @@ export class CodexRuntime implements Runtime {
         }
       }
 
+      await checkOrdinaryStreamLoss();
       // A summary is a recovery hint, not completion or exit proof. A native
       // invocation with measured responses and no terminal record must not replay coding.
       if (
@@ -942,6 +952,20 @@ export class CodexRuntime implements Runtime {
         !this.intentionalTerminations.has(handle) &&
         !outputState.sawComplete
       );
+    } catch (error) {
+      if (!(error instanceof OrdinarySandboxStreamLostError)) throw error;
+      reportedStreamLoss = true;
+      const completion = outputState.sawComplete
+        ? 'Terminal record retained.'
+        : 'No terminal completion was observed.';
+      yield {
+        type: 'error',
+        timestamp: new Date().toISOString(),
+        message: `${error.message} ${completion} Retain the sandbox and source. Inspect ap reconcile-termination ${podId} --json before validation or another execution.`,
+        fatal: true,
+        executionTermination: 'unverified',
+      };
+      return false;
     } finally {
       if (this.handles.get(podId) === handle) {
         this.handles.delete(podId);
@@ -950,6 +974,9 @@ export class CodexRuntime implements Runtime {
         this.usageAccumulators.delete(podId);
         this.usageBoundaries.delete(podId);
       }
+      // An event consumer can stop reading when ownership changes. Preserve an
+      // already-observed loss for that run even if it never reached EOF.
+      if (!reportedStreamLoss) await checkOrdinaryStreamLoss();
     }
   }
 
@@ -986,7 +1013,8 @@ export class CodexRuntime implements Runtime {
         logger: this.logger,
       });
       if (!exitResult.timedOut) return 'verified';
-    } catch {
+    } catch (error) {
+      if (error instanceof OrdinarySandboxStreamLostError) throw error;
       this.logger.warn(
         { podId },
         'Interrupted exec exit is unverified; requiring verified process-group termination',
@@ -1602,7 +1630,11 @@ export class CodexRuntime implements Runtime {
       podId,
       logger: this.logger,
     }).catch((error) => {
-      if (error instanceof ExecNotDispatchedError) throw error;
+      if (
+        error instanceof ExecNotDispatchedError ||
+        error instanceof OrdinarySandboxStreamLostError
+      )
+        throw error;
       return { code: null, timedOut: true };
     });
 
