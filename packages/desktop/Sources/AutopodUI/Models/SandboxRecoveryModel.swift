@@ -23,6 +23,8 @@ import Observation
   private(set) var error: String?
   private(set) var notice: String?
   private(set) var podDeleted = false
+  private(set) var podArchived = false
+  var podClosed: Bool { podDeleted || podArchived }
 
   var pending: SandboxRecoveryRequest? { pendingAbandon ?? pendingStart }
   var recordedPending: SandboxRecoveryReceipt? {
@@ -114,6 +116,11 @@ import Observation
           acknowledgeLoss = pendingAbandon.acknowledgeDataLoss
         }
         try loadRejectionEvidence()
+        if value.podArchived == true, let pendingAbandon,
+           value.operations.contains(where: { matches($0, pendingAbandon) && $0.completedAt != nil }) {
+          try clearDecision(pendingAbandon)
+          podArchived = true
+        }
       } catch { invalidJournal = true; throw error }
       if let pendingStart,
          value.operations.contains(where: { matches($0, pendingStart) && $0.completedAt != nil }) {
@@ -147,12 +154,15 @@ import Observation
     do {
       let result = try await actions.submit(podId, request)
       guard bind(actions), !Task.isCancelled else { busy = false; return }
-      guard matches(result.operation, request),
-        !result.podDeleted || (request.action == "abandon" && result.operation.completedAt != nil) else {
+      let archived = result.podArchived == true
+      guard matches(result.operation, request), !(result.podDeleted && archived),
+        !(result.podDeleted || archived) || (request.action == "abandon" && result.operation.completedAt != nil) else {
         throw DaemonError.networkError("Uncorrelated recovery receipt. Observe the saved decision.")
       }
       rejectedRequest = nil
-      if result.podDeleted { try clearDecision(request); podDeleted = true }
+      if result.podDeleted || archived {
+        try clearDecision(request); podDeleted = result.podDeleted; podArchived = archived
+      }
       else if action == "start", result.operation.completedAt != nil {
         try clearDecision(request); notice = "Machine start confirmed. The coding agent was not resumed."
       } else if action == "abandon", result.operation.completedAt != nil {
@@ -171,7 +181,7 @@ import Observation
     }
     busy = false
     let priorError = error
-    if !podDeleted { await refresh(actions) }
+    if !podClosed { await refresh(actions) }
     if let priorError { error = priorError }
   }
 

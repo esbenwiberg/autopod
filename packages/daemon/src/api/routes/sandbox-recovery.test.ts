@@ -18,7 +18,13 @@ describe('human sandbox recovery API', () => {
     f = sandboxRecoveryFixture();
     app = Fastify();
     app.setErrorHandler(errorHandler);
-    authPlugin(app, terminationAuth());
+    const auth = terminationAuth();
+    authPlugin(app, {
+      validateToken: async (token) => ({
+        ...(await auth.validateToken(token === 'application-token' ? 'human-token' : token)),
+        ...(token === 'human-token' && { operatorPrincipal: 'delegated-user' as const }),
+      }),
+    });
     sandboxRecoveryRoutes(app, {
       getSandboxRecovery: (id) => f.recovery.inspect(id),
       recoverSandbox: (id, input, actor) => f.recovery.submit(id, input, actor),
@@ -40,7 +46,11 @@ describe('human sandbox recovery API', () => {
     expect(f.cm.kill).not.toHaveBeenCalled();
   });
   it('requires a human identity; refuses force, actor and invented provider evidence', async () => {
-    for (const auth of [{}, { authorization: 'Bearer pod-token' }])
+    for (const auth of [
+      {},
+      { authorization: 'Bearer pod-token' },
+      { authorization: 'Bearer application-token' },
+    ])
       expect(
         (await app.inject({ method: 'POST', url, headers: auth, payload: f.input })).statusCode,
       ).toBe(401);

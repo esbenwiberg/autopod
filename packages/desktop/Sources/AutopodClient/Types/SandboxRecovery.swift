@@ -2,6 +2,7 @@ import Foundation
 
 public struct SandboxRecoveryState: Decodable, Sendable {
   public let podId: String
+  public let podArchived: Bool?
   public let generation: Int
   public let currentUserId: String?
   public let resources: [SandboxRecoveryResource]
@@ -80,5 +81,6 @@ public struct SandboxRecoveryRequest: Codable, Sendable, Equatable {
 public struct SandboxRecoveryResult: Decodable, Sendable {
   public let operation: SandboxRecoveryReceipt
   public let podDeleted: Bool
+  public let podArchived: Bool?
   public let cleanupError: String?
 }

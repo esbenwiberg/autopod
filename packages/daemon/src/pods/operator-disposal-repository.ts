@@ -87,8 +87,14 @@ export function createOperatorDisposalRepository(db: Database.Database) {
       : selected
         ? (JSON.parse(selected.evidence) as { kind: string; id: string; namespace: string }[])
         : [];
-    const stopTargets = events
-      .filter((e) => e.kind.startsWith('stop:') || e.kind.startsWith('stopped:'))
+    const recoveryDispatched = events.some((e) => e.kind.startsWith('azure-recovery-delete:'));
+    const effectTargets = events
+      .filter(
+        (e) =>
+          e.kind.startsWith('stop:') ||
+          e.kind.startsWith('stopped:') ||
+          e.kind.startsWith('azure-recovery-delete:'),
+      )
       .map((e) => JSON.parse(e.evidence).target)
       .filter(
         (t) =>
@@ -99,7 +105,7 @@ export function createOperatorDisposalRepository(db: Database.Database) {
       subjectAbsence && JSON.parse(subjectAbsence.evidence).target;
     const targets = [
       ...selectedTargets,
-      ...stopTargets,
+      ...effectTargets,
       ...(absentTarget ? [absentTarget] : []),
     ].filter((t, i, all) => all.findIndex((q) => q.kind === t.kind && q.id === t.id) === i);
     const closure = events.find(
@@ -108,7 +114,11 @@ export function createOperatorDisposalRepository(db: Database.Database) {
     const executionClosure = closure && JSON.parse(closure.evidence);
     const dockerClosure = events.find((e) => e.kind === 'docker-execution-closed');
     const sandboxUnsupported =
-      !azure && !complete && !closure && JSON.parse(r.subject).execution_target === 'sandbox';
+      !azure &&
+      !complete &&
+      !closure &&
+      !recoveryDispatched &&
+      JSON.parse(r.subject).execution_target === 'sandbox';
     const diagnostics = events
       .filter((e) => e.kind === 'diagnostic')
       .map((e) => JSON.parse(e.evidence).message);
@@ -145,13 +155,16 @@ export function createOperatorDisposalRepository(db: Database.Database) {
         kind: t.kind,
         id: t.id,
         namespace: t.namespace,
-        stopDispatched: events.some((e) => e.kind === 'stop:' + t.id),
+        stopDispatched: events.some((e) => e.kind === `stop:${t.id}`),
         discardDispatched: events.some(
-          (e) => e.kind === 'remove:' + t.id || e.kind === 'azure-delete:' + t.id,
+          (e) =>
+            e.kind === `remove:${t.id}` ||
+            e.kind === `azure-delete:${t.id}` ||
+            e.kind === `azure-recovery-delete:${t.id}`,
         ),
-        observedStopped: events.some((e) => e.kind === 'stopped:' + t.id),
+        observedStopped: events.some((e) => e.kind === `stopped:${t.id}`),
         observedAbsent:
-          events.some((e) => e.kind === 'absent:' + t.id) ||
+          events.some((e) => e.kind === `absent:${t.id}`) ||
           (t.kind === 'azure_sandbox' &&
             absentTarget?.id === t.id &&
             absentTarget?.namespace === t.namespace),

@@ -85,6 +85,14 @@ The receipt records physical closure while cleanup remains pending. The
 original validation result, publication state and retained source custody remain
 in place.
 
+For an idle, manually paused interactive Azure workspace with an exact legacy
+Delete, use **Recovery → Free storage** to finish the recorded disposal. It
+requires a fresh explicit Recovery decision, checks the exact standalone workspace
+and provider allocation, and dispatches at most one Azure DELETE. An already
+absent sandbox needs no DELETE. Verified absence completes the sandbox scope and
+moves the card to History without deleting host source or task history. An
+unconfirmed DELETE is observation-only, including on restart or a new decision.
+
 If linked pods or a separate unsettled execution still block closure, checking Azure
 cleanup (`ap disposal POD --observe`) can record that the exact fenced sandbox
 is absent, without closing the pod's execution. It needs an immutable validation

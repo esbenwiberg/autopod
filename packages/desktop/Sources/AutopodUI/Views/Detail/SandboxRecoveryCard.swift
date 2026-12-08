@@ -146,7 +146,7 @@ struct SandboxRecoverySheet: View {
     .interactiveDismissDisabled(model.busy)
     .task { await model.refresh(actions) }
     .onChange(of: model.snapshot?.generation) { _, _ in reviewingKey = nil; confirmation = nil }
-    .onChange(of: model.podDeleted) { _, deleted in if deleted { dismiss() } }
+    .onChange(of: model.podClosed) { _, closed in if closed { dismiss() } }
     .confirmationDialog("Discard unsaved data and delete?", isPresented: Binding(
       get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }), titleVisibility: .visible) {
         if let resource = confirmation {

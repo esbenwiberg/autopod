@@ -71,7 +71,9 @@ func repairProgressDescription(_ state: RepairContinuationStateV1) -> String {
   }
 
   static func canInspectSandbox(_ pod: Pod) -> Bool {
-    [.failed, .reviewRequired, .validated, .complete, .killed].contains(pod.status)
+    [.failed, .reviewRequired, .validated, .complete, .killed].contains(pod.status) ||
+      (pod.status == .paused && pod.isWorkspace && pod.executionTarget == "sandbox" &&
+        pod.operatorDisposal?.intent == "delete" && pod.operatorDisposal?.state == "cleanup_pending")
   }
 
   var busy: Bool { refreshing || heldDocker.busy || retainedChecks.busy || memoryChecks.busy || repair.busy || stalled.busy || finalization.busy || sandbox.busy || files.busy || fork.busy || cleanup.busy }

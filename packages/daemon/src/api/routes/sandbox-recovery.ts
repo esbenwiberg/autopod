@@ -16,8 +16,11 @@ export function sandboxRecoveryRoutes(
     return { ...(await manager.getSandboxRecovery(podId)), currentUserId: request.user.oid };
   });
   app.post('/pods/:podId/sandbox-recovery', async (request, reply) => {
-    if (!request.user?.oid)
-      throw new AutopodError('Authenticated human identity required', 'UNAUTHORIZED', 401);
+    if (
+      !request.user?.oid ||
+      !['delegated-user', 'local-dev'].includes(request.user.operatorPrincipal ?? '')
+    )
+      throw new AutopodError('Authenticated human operator required', 'UNAUTHORIZED', 401);
     const { podId } = params.parse(request.params);
     const input = z
       .object({
