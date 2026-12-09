@@ -204,6 +204,18 @@ nonzero on `blocked`, including any digest mismatch. A blocked report can retain
 partial diagnosis but emits no comparison digest. A previous report is always
 just a past observation; it is not permission to stage, restart, or clear a hold.
 
+## Scoped force for an already closed interactive workspace
+
+Free storage retains the historical `paused` status of a manually paused
+interactive Azure workspace even after verified sandbox deletion. It still
+counts as a restart subject. An operator can name that exact workspace in
+`--force --force-only` if the live database binds its current generation,
+original Delete, completed Free storage request, exact Azure absence receipt,
+and archive. The gate rejects incomplete or superseded evidence and competing
+execution. Ordinary pauses and archives without this proof are not eligible.
+This only allows a named force subject; it does not claim a fresh Azure
+observation or dispatch cleanup. The same drain and final-switch checks apply.
+
 ## Forced restart without historical local disposal qualification
 
 Unscoped `--force` counts exact local Docker disposal subjects as restart

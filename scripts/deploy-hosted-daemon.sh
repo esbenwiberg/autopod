@@ -302,7 +302,7 @@ restart_safety
         /^RESTART_SAFETY=[0-9]+$/ { n++; sub(/^RESTART_SAFETY=/, ""); count=$0 }
         END { if (n == 1) print count; else print "?" }')"
     if [ "$count" != '?' ]; then
-      printf '%s\n' "$raw" | awk '/^Restart blocker: |^Restart qualification refused |^Azure qualification |^Fresh restart comparison: |^FORCE: verified idle local Docker/' >&2
+      printf '%s\n' "$raw" | awk '/^Restart blocker: |^Restart qualification refused |^Azure qualification |^Fresh restart comparison: |^FORCE: verified (idle local Docker|completed workspace recovery)/' >&2
       printf '%s\n' "$count"
       return
     fi

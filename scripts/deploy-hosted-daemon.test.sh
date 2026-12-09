@@ -452,6 +452,23 @@ refused_gate 'inventory-held: restart blocker outside approved held-pod scope' -
 start_gate_fixture archived-ordinary
 refused_gate 'ordinary-archive: restart blocker outside approved held-pod scope' --force --force-only ordinary-archive
 
+# A historical pause is only acceptable with exact, completed Free storage
+# evidence AND the workspace explicitly named in the scoped force request.
+saved_review_page="$review_page"
+review_page='[{"id":"closed-workspace","status":"paused"}]'
+start_gate_fixture closed-workspace
+refused_gate '1 restart-blocking pod(s)'
+refused_gate 'closed-workspace: restart blocker outside approved held-pod scope' --force --force-only another-pod
+reset_fixture
+run_real_gate --force --force-only closed-workspace >"$tmp/real-gate-out" 2>&1 || { cat "$tmp/real-gate-out" >&2; exit 1; }
+grep -qF 'FORCE: verified completed workspace recovery for closed-workspace' "$tmp/real-gate-out"
+grep -qF 'DEPLOYED deadbeef -> cafebabe' "$tmp/real-gate-out"
+for mode in closed-workspace-stale closed-workspace-no-proof closed-workspace-wrong-scope closed-workspace-worker; do
+  start_gate_fixture "$mode"
+  refused_gate 'closed-workspace: restart blocker outside approved held-pod scope' --force --force-only closed-workspace
+done
+review_page="$saved_review_page"
+
 # Compatible schema and an older daemon process without the observer stay blocking.
 start_gate_fixture azure-old
 refused_gate 'Restart blocker: inventory-held (review_required, sandbox)'

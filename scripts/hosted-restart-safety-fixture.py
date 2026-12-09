@@ -216,6 +216,48 @@ def seed_azure(db, mode, pid, path):
             VALUES ('wake',?,?,?,?)""", (resource, AZURE_CURRENT, pid, NOW))
 
 
+def seed_closed_workspace(db, mode):
+    pid, sid, generation = 'closed-workspace', AZURE_CURRENT, 1
+    user, key, recovery, reason = 'fixture-operator', 'delete', 'free-storage', 'Workspace no longer needed'
+    path, branch = '/example/worktrees/closed-workspace', 'fixture-branch'
+    actor = {"type": "human", "userId": user}
+    db.execute("""INSERT INTO pods(id,profile_name,task,model,branch,user_id,status,pause_reason,
+        container_id,worktree_path,execution_target,lifecycle_generation,agent_mode)
+        VALUES (?,'fixture','synthetic work','fixture-model',?,?,'paused','manual',?,?,'sandbox',?,'interactive')""",
+        (pid, branch, user, sid, path, generation))
+    db.execute("INSERT INTO pod_fleet_archives VALUES (?,?,?,?,NULL)", (pid, NOW, user, reason))
+    request = {"requestKey": key, "expectedGeneration": generation, "intent": "delete", "acknowledgeDataLoss": True}
+    subject = {"id": pid, "status": "paused", "lifecycle_generation": generation,
+               "container_id": sid, "execution_target": "sandbox", "worktree_path": path,
+               "branch": branch, "scope": "exact-pod-unpublished-resources"}
+    if mode == 'closed-workspace-stale':
+        subject['container_id'] = AZURE_PRIOR
+    db.execute("INSERT INTO operator_disposal_intents VALUES (?,?,?,?,?,?,?,?)",
+        (pid, key, generation, None, compact(request), compact(actor), compact(subject), NOW))
+    uri_group = 'another-group' if mode == 'closed-workspace-wrong-scope' else 'sandbox-group'
+    uri = f'https://example.invalid/subscriptions/subscription/resourcegroups/resource/sandboxgroups/{uri_group}/sandboxes/{sid}'
+    db.execute("""INSERT INTO sandbox_recovery_requests
+        (id,pod_id,sandbox_id,resource_key,generation,action,user_id,reason,request_hash,binding,intent_ids,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (recovery, pid, sid, uri, generation, 'abandon', user, reason, 'request', '0' * 64, '[]', NOW))
+    db.execute("INSERT INTO sandbox_recovery_events(request_id,kind,recorded_at) VALUES (?,'deleted',?)", (recovery, NOW))
+    db.execute("UPDATE sandbox_recovery_requests SET completed_at=? WHERE id=?", (NOW, recovery))
+    events = [('complete', {'state': 'sandbox_deleted', 'recoveryId': recovery})]
+    if mode != 'closed-workspace-no-proof':
+        events.append(('sandbox-execution-closed', {'proof': 'azure-sandboxes-absent',
+            'scope': AZURE_SCOPE, 'sandboxIds': [sid], 'observedAt': NOW, 'observedBy': actor}))
+    for kind, proof in events:
+        db.execute("""INSERT INTO operator_disposal_events(pod_id,request_key,kind,evidence,recorded_at)
+            VALUES (?,?,?,?,?)""", (pid, key, kind, compact(proof), NOW))
+    if mode == 'closed-workspace-worker':
+        task = 'task:' + pid
+        db.execute('INSERT INTO logical_tasks VALUES (?,?,?)', (task, pid, NOW))
+        db.execute('INSERT INTO task_executions VALUES (?,?,?,NULL,?)',
+            (pid, 'execution:' + pid, task, NOW))
+        db.execute("""INSERT INTO task_agent_runs(id,pod_id,generation,cycle,binding,started_at)
+            VALUES ('worker',?,1,1,'{}',?)""", (pid, NOW))
+
+
 def seed(database, mode):
     migrations = Path(__file__).resolve().parents[1] / "packages/daemon/src/db/migrations"
     with sqlite3.connect(database) as db:
@@ -241,6 +283,9 @@ def seed(database, mode):
             db.execute("INSERT INTO hosted_deploy_drain(singleton,actor_user_id,expires_at) VALUES (1,'fixture',?)",
                        (EXPIRY,))
         db.execute("INSERT INTO profiles(name) VALUES ('fixture')")
+        if mode.startswith('closed-workspace'):
+            seed_closed_workspace(db, mode)
+            return
         db.execute("INSERT INTO pod_fleet_archives VALUES ('inventory-held',?,'fixture','fixture',NULL)",
                    (NOW,))
         if mode == "archived-ordinary":
