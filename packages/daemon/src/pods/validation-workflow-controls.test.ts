@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { OperatorActor, Pod, ValidationResult } from '@autopod/shared';
+import { AutopodError, type OperatorActor, type Pod, type ValidationResult } from '@autopod/shared';
 import type Database from 'better-sqlite3';
 import pino from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -414,6 +414,19 @@ describe('validation workflow controls', () => {
     expect(f.pod().status).toBe(kind === 'conflict' ? 'review_required' : 'failed');
     expect(follow).toHaveBeenCalledTimes(kind === 'clean' ? 1 : 0);
     expect(f.captured.forceWithLeaseAllowances.has('controls')).toBe(kind === 'clean');
+  });
+  it('holds a Git execution failure after an update abort without restarting validation', async () => {
+    const f = fixture();
+    const reason =
+      'Git rebase failed during replay. Original checkout restoration could not be verified.';
+    vi.mocked(f.worktree.rebaseOntoBase).mockRejectedValueOnce(
+      new AutopodError(reason, 'GIT_REBASE_FAILED', 409),
+    );
+    const follow = vi.fn();
+    await f.owner.runUpdateFromBaseAfterAbort('controls', follow);
+    expect(f.pod()).toMatchObject({ status: 'review_required', failureReason: reason });
+    expect(follow).not.toHaveBeenCalled();
+    expect(f.captured.forceWithLeaseAllowances.has('controls')).toBe(false);
   });
   it('keeps an accepted extension coalesced until its current receiver finishes', async () => {
     const f = fixture('review_required');

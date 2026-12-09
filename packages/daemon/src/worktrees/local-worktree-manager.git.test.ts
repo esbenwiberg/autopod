@@ -75,6 +75,56 @@ describe('LocalWorktreeManager real Git regressions', () => {
     await rm(root, { recursive: true, force: true });
   });
 
+  async function createDivergedFeature() {
+    const { worktreePath } = await manager.create({
+      repoUrl: 'https://github.com/org/repo.git',
+      branch: 'feature',
+      baseBranch: 'main',
+      sessionId: 'legacy-rebase',
+    });
+    const head = await commitFile(worktreePath, 'base.txt', 'feature\n', 'feature');
+    const base = await commitFile(seed, 'base.txt', 'new base\n', 'new base');
+    await git(seed, ['push', 'origin', 'HEAD:refs/heads/main']);
+    return { worktreePath, head, base };
+  }
+
+  it('only reports an observed conflict and verifies the original clean source after abort', async () => {
+    const { worktreePath, head, base } = await createDivergedFeature();
+    await expect(manager.rebaseOntoBase({ worktreePath, baseBranch: 'main' })).resolves.toEqual({
+      rebased: false,
+      alreadyUpToDate: false,
+      baseCommitSha: base,
+      conflicts: ['base.txt'],
+    });
+    expect(await git(worktreePath, ['rev-parse', 'HEAD'])).toBe(head);
+    expect(await git(worktreePath, ['symbolic-ref', 'HEAD'])).toBe('refs/heads/feature');
+    expect(await git(worktreePath, ['status', '--porcelain=v1'])).toBe('');
+  });
+
+  it('checks ADO base ancestry without rewriting a checked source when the base advanced', async () => {
+    const { worktreePath, head } = await createDivergedFeature();
+    await expect(
+      manager.rebaseOntoBase({ worktreePath, baseBranch: 'main', requireUnchanged: true }),
+    ).rejects.toMatchObject({ code: 'REBASE_REQUIRES_FRESH_CHECKS' });
+    expect(await git(worktreePath, ['rev-parse', 'HEAD'])).toBe(head);
+    expect(await git(worktreePath, ['status', '--porcelain=v1'])).toBe('');
+  });
+
+  it('reports a non-conflict Git failure and verifies restoration without leaking command output', async () => {
+    const { worktreePath, head, base } = await createDivergedFeature();
+    await git(worktreePath, ['config', 'rebase.backend', 'invalid-ghp_this_must_not_appear']);
+    const result = manager.rebaseOntoBase({ worktreePath, baseBranch: 'main' });
+    await expect(result).rejects.toMatchObject({
+      code: 'GIT_REBASE_FAILED',
+      message: expect.stringMatching(
+        new RegExp(`Git rebase failed.*${base}.*restoration verified`, 'i'),
+      ),
+    });
+    await expect(result).rejects.not.toThrow('this_must_not_appear');
+    expect(await git(worktreePath, ['rev-parse', 'HEAD'])).toBe(head);
+    expect(await git(worktreePath, ['status', '--porcelain=v1'])).toBe('');
+  });
+
   async function createRebasedFeature(sessionId: string) {
     const result = await manager.create({
       repoUrl: 'https://github.com/org/repo.git',

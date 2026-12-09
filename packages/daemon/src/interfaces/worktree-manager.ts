@@ -168,6 +168,8 @@ export interface RebaseOntoBaseConfig {
   baseBranch: string;
   /** PAT for the fetch — required when the in-memory cache may be cold (post-restart). */
   pat?: string;
+  /** Check base ancestry without replaying and invalidating an already checked source. */
+  requireUnchanged?: boolean;
 }
 
 export interface RebaseOntoBaseResult {
@@ -175,7 +177,7 @@ export interface RebaseOntoBaseResult {
   baseCommitSha?: string;
   /** True when origin/<baseBranch> is already an ancestor of HEAD; no rebase performed. */
   alreadyUpToDate: boolean;
-  /** True when a rebase replayed cleanly (or was unnecessary). False on conflict. */
+  /** True on success/no-op. False only for observed conflicts with verified restoration. */
   rebased: boolean;
   /** Files with conflict markers when the rebase aborts. Empty when rebased=true. */
   conflicts: string[];

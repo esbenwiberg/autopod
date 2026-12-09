@@ -1,5 +1,6 @@
+import { AutopodError } from '@autopod/shared';
 import { describe, expect, it, vi } from 'vitest';
-import { createFixCycleFixture } from '../test-utils/fix-cycle-helpers.js';
+import { createFixCycleFixture, pendingStatus } from '../test-utils/fix-cycle-helpers.js';
 import { mockFixBranchPublication } from '../test-utils/mock-helpers.js';
 
 async function fixture(disk = false) {
@@ -99,6 +100,63 @@ describe('validated fix delivery leaves parent merge ownership intact', () => {
     expect(f.db.pragma('integrity_check', { simple: true })).toBe('ok');
     expect(f.db.pragma('foreign_key_check')).toEqual([]);
   });
+  it('hands off the unchanged checked GitHub fix even when a rebase onto new main would fail', async () => {
+    const f = await fixture();
+    const fix = f.insertFix();
+    const rebase = vi.mocked(f.worktreeManager.rebaseOntoBase);
+    rebase.mockResolvedValue({ rebased: false, alreadyUpToDate: false, conflicts: ['overlap.ts'] });
+    const owner = createFixDelivery({
+      ...f.deliveryCaptured,
+      executionForPod: (pod) => ({ ...f.deliveryCaptured.executionForPod(pod), prProvider: null }),
+    });
+    await owner.completeFixPodAfterPush(fix);
+    expect(rebase).not.toHaveBeenCalled();
+    expect(f.worktreeManager.pushBranch).toHaveBeenCalledWith(
+      f.directory,
+      'branch',
+      expect.objectContaining({ expectedRemoteCommitSha: 'a'.repeat(40) }),
+    );
+    expect(f.podRepo.sourcePublications?.fixForMerge(f.pod())).toMatchObject({
+      confirmed: true,
+      source: { commitSha: 'c'.repeat(40), treeSha: 'd'.repeat(40) },
+    });
+    expect(f.fix().status).toBe('complete');
+    expect(f.provider.mergePr).not.toHaveBeenCalled();
+  });
+
+  it('rejects GitHub source changed at preparation before admitting or dispatching a push', async () => {
+    const f = await fixture();
+    const fix = f.insertFix();
+    const dispatch = vi.fn();
+    vi.mocked(f.worktreeManager.pushBranch).mockImplementationOnce(async (_path, branch, opts) => {
+      opts?.onPrepared?.({
+        branch,
+        repository: 'https://github.com/org/repo',
+        remoteRef: `refs/heads/${branch}`,
+        commitSha: 'e'.repeat(40),
+        treeSha: 'd'.repeat(40),
+        worktreeClean: true,
+      });
+      dispatch();
+      throw new Error('test must not dispatch');
+    });
+    await createFixDelivery({
+      ...f.deliveryCaptured,
+      executionForPod: (pod) => ({
+        ...f.deliveryCaptured.executionForPod(pod),
+        prProvider: 'github',
+      }),
+    }).completeFixPodAfterPush(fix);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(f.podRepo.sourcePublications?.fixForMerge(f.pod())).toBeNull();
+    expect(f.fix()).toMatchObject({
+      status: 'validated',
+      lastValidationResult: fix.lastValidationResult,
+    });
+    expect(f.pod().mergeBlockReason).toMatch(/validated.*publication blocked.*no longer matches/i);
+    expect(f.admissionCaptured.cleanupContainer).not.toHaveBeenCalled();
+  });
+
   it('publishes the human-bound fix through the parent lease without rewriting or merging', async () => {
     const f = await fixture();
     const fix = f.insertFix();
@@ -162,15 +220,22 @@ describe('validated fix delivery leaves parent merge ownership intact', () => {
     expect(f.worktreeManager.pushBranch).not.toHaveBeenCalled();
     expect(f.fix().status).toBe('complete');
   });
-  it('retains a conflicting checked fix without force-push or review replies', async () => {
-    const f = await fixture();
+  it('retains blocked checked publication across polling and reopen, without retry or cleanup', async () => {
+    vi.useFakeTimers();
+    const f = await fixture(true);
     const fix = f.insertFix();
-    const replies = vi.fn(async () => {});
-    vi.mocked(f.worktreeManager.rebaseOntoBase).mockResolvedValueOnce({
-      rebased: false,
-      alreadyUpToDate: false,
-      conflicts: ['a.ts'],
+    f.podRepo.update('prepare', {
+      prFixAttempts: 1,
+      mergeBlockReason: 'Fix attempt 1/3 in progress',
     });
+    const replies = vi.fn(async () => {});
+    vi.mocked(f.worktreeManager.rebaseOntoBase).mockRejectedValueOnce(
+      new AutopodError(
+        'Different source requires fresh checks.',
+        'REBASE_REQUIRES_FRESH_CHECKS',
+        409,
+      ),
+    );
     await createFixDelivery({
       ...f.deliveryCaptured,
       postFixPodReviewFeedbackReplies: replies,
@@ -178,7 +243,85 @@ describe('validated fix delivery leaves parent merge ownership intact', () => {
     expect(f.worktreeManager.pushBranch).not.toHaveBeenCalled();
     expect(replies).not.toHaveBeenCalled();
     expect(f.fix().status).toBe('validated');
-    expect(f.fix().failureReason).toContain('conflict');
+    expect(f.fix().failureReason).toContain('fresh checks');
+    const reason = f.pod().mergeBlockReason;
+    expect(reason).toMatch(/validated.*publication blocked.*fresh checks/i);
+    expect(f.worktreeManager.rebaseOntoBase).toHaveBeenCalledWith(
+      expect.objectContaining({ requireUnchanged: true }),
+    );
+    expect(f.admissionCaptured.cleanupContainer).not.toHaveBeenCalled();
+    const {
+      next: { pods },
+      poll,
+    } = f.reopenPolling();
+    f.provider.getPrStatus.mockResolvedValue(
+      pendingStatus({ blockReason: 'Still waiting for CI' }),
+    );
+    poll.resumeMergePolling();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(pods.getOrThrow('prepare')).toMatchObject({
+      mergeBlockReason: reason,
+      status: 'merge_pending',
+      prFixAttempts: 1,
+    });
+    expect(pods.getOrThrow(fix.id)).toMatchObject({
+      status: 'validated',
+      worktreePath: fix.worktreePath,
+      lastValidationResult: fix.lastValidationResult,
+    });
+    expect(f.worktreeManager.pushBranch).not.toHaveBeenCalled();
+    expect(f.provider.mergePr).not.toHaveBeenCalled();
+  });
+  it('holds an admitted push with unknown outcome across polling without retrying it', async () => {
+    vi.useFakeTimers();
+    const f = await fixture();
+    const fix = f.insertFix();
+    vi.mocked(f.worktreeManager.pushBranch).mockImplementationOnce(async (_path, branch, opts) => {
+      opts?.onPrepared?.({
+        branch,
+        repository: 'https://github.com/org/repo',
+        remoteRef: `refs/heads/${branch}`,
+        commitSha: 'c'.repeat(40),
+        treeSha: 'd'.repeat(40),
+        worktreeClean: true,
+      });
+      throw new AutopodError(
+        'Publication outcome is unknown; inspect the original lease.',
+        'SOURCE_PUBLICATION_RECONCILIATION_REQUIRED',
+        409,
+      );
+    });
+    await f.delivery().completeFixPodAfterPush(fix);
+    const handoff = f.podRepo.sourcePublications?.fixForMerge(f.pod());
+    expect(handoff).toMatchObject({ fixPodId: fix.id, confirmed: false });
+    const reason = f.pod().mergeBlockReason;
+    expect(reason).toMatch(/validated.*publication blocked.*outcome is unknown/i);
+    f.provider.getPrStatus.mockResolvedValue(pendingStatus({ headSha: 'a'.repeat(40) }));
+    f.polling().startMergePolling('prepare');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(f.pod().mergeBlockReason).toBe(reason);
+    expect(f.podRepo.sourcePublications?.fixForMerge(f.pod())).toEqual(handoff);
+    expect(f.worktreeManager.pushBranch).toHaveBeenCalledOnce();
+    expect(f.provider.mergePr).not.toHaveBeenCalled();
+    expect(f.admissionCaptured.cleanupContainer).not.toHaveBeenCalled();
+  });
+
+  it('does not overwrite a newer parent attempt after the old adapter rejects', async () => {
+    const f = await fixture();
+    const fix = f.insertFix();
+    vi.mocked(f.worktreeManager.rebaseOntoBase).mockImplementationOnce(async () => {
+      f.podRepo.update('prepare', {
+        fixPodId: null,
+        prFixAttempts: 2,
+        mergeBlockReason: 'Replacement attempt',
+      });
+      return { rebased: false, alreadyUpToDate: false, conflicts: ['a.ts'] };
+    });
+    await f.delivery().completeFixPodAfterPush(fix);
+    expect(f.pod().mergeBlockReason).toBe('Replacement attempt');
+    expect(f.fix().failureReason).toBeNull();
+    expect(f.worktreeManager.pushBranch).not.toHaveBeenCalled();
+    expect(f.admissionCaptured.cleanupContainer).not.toHaveBeenCalled();
   });
   it('parks failed delivery without cleanup or merging the parent PR', async () => {
     const f = await fixture();

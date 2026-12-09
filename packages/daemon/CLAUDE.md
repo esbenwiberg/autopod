@@ -88,8 +88,11 @@ requires reconciliation, not a status override.
 When a parent names its linked child as its canonical PR fix, the child publishes
 through the parent's source handoff using the exact checked commit and tree and
 the predecessor lease from the parent's merge intent. Resume requires the same
-proof. If a rebase changes the checked source, the daemon retains it for fresh
-checks. Ordinary approval on the child is refused. An authenticated human's
+proof. A checked GitHub fix does not rebase for base drift; the parent poller
+owns provider mergeability. A checked ADO fix must already include the pinned
+base or retain its original checkout for fresh checks on different source.
+A durable parent publication-block reason is fenced to the current fix attempt;
+no automatic push retry or coding follows a block. Ordinary approval on the child is refused. An authenticated human's
 exact-source validation waiver can use the same parent handoff. The child
 completes after delivery and the parent poller owns provider gates and merge.
 The handoff keeps the original merge intent in the journal. Already-merged ADO PRs

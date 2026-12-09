@@ -37,6 +37,7 @@ const {
   fsReadFileMock,
   fsWriteFileMock,
   fsStatMock,
+  fsLstatMock,
 } = vi.hoisted(() => ({
   execFileMock: vi.fn(),
   fsMkdirMock: vi.fn().mockResolvedValue(undefined),
@@ -45,6 +46,7 @@ const {
   fsReadFileMock: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
   fsWriteFileMock: vi.fn().mockResolvedValue(undefined),
   fsStatMock: vi.fn().mockResolvedValue({ size: 1024 }),
+  fsLstatMock: vi.fn(),
 }));
 
 vi.mock('node:child_process', async () => {
@@ -62,6 +64,7 @@ vi.mock('node:fs/promises', async () => {
       readFile: fsReadFileMock,
       writeFile: fsWriteFileMock,
       stat: fsStatMock,
+      lstat: fsLstatMock,
     },
     mkdir: fsMkdirMock,
     mkdtemp: fsMkdtempMock,
@@ -2662,9 +2665,14 @@ describe('LocalWorktreeManager', () => {
 
 describe('LocalWorktreeManager.rebaseOntoBase', () => {
   let manager: LocalWorktreeManager;
+  const base = 'a'.repeat(40);
+  const replay = `-c rebase.updateRefs=false rebase --no-autostash ${base}`;
+  const ancestor = `merge-base --is-ancestor ${base} HEAD`;
+  const missing = Object.assign(new Error('missing'), { code: 'ENOENT' });
 
   beforeEach(() => {
     vi.clearAllMocks();
+    fsLstatMock.mockRejectedValue(missing);
     fsMkdirMock.mockResolvedValue(undefined);
     fsRmMock.mockResolvedValue(undefined);
     fsReadFileMock.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
@@ -2690,9 +2698,12 @@ describe('LocalWorktreeManager.rebaseOntoBase', () => {
       (_file: string, args: string[], arg3: unknown, arg4?: unknown) => {
         const cb = resolveCallback(arg3, arg4);
         const cmd = args.join(' ');
-        const resp = handler(cmd) ?? { stdout: '' };
+        const resp = handler(cmd) ?? defaults(cmd);
         if (resp.error) {
-          cb(resp.error, { stdout: '', stderr: resp.stderr ?? '' });
+          cb(Object.assign(resp.error, { stderr: resp.stderr ?? '' }), {
+            stdout: '',
+            stderr: resp.stderr ?? '',
+          });
         } else {
           cb(null, { stdout: resp.stdout ?? '', stderr: resp.stderr ?? '' });
         }
@@ -2701,87 +2712,91 @@ describe('LocalWorktreeManager.rebaseOntoBase', () => {
     );
   }
 
-  it('returns alreadyUpToDate=true when origin/<base> is an ancestor of HEAD', async () => {
-    withGitHandler((cmd) => {
-      if (cmd.startsWith('rev-parse --git-common-dir')) return { stdout: '/tmp/bare/r.git\n' };
-      if (cmd.startsWith('remote get-url origin'))
-        return { stdout: 'https://github.com/o/r.git\n' };
-      if (cmd.startsWith('fetch ')) return { stdout: '' };
-      if (cmd === 'rev-parse --verify refs/remotes/origin/main') return { stdout: 'base-sha\n' };
-      if (cmd.startsWith('merge-base --is-ancestor')) return { stdout: '' };
-      // Reject anything else so an unexpected git call is loud
-      return { error: new Error(`unexpected git ${cmd}`) };
-    });
+  function defaults(cmd: string) {
+    if (cmd === 'rev-parse --git-common-dir') return { stdout: '/tmp/bare/r.git\n' };
+    if (cmd === 'remote get-url origin') return { stdout: 'https://github.com/o/r.git\n' };
+    if (cmd.startsWith('fetch ')) return { stdout: '' };
+    if (cmd === 'rev-parse --verify refs/remotes/origin/main^{commit}') return { stdout: base };
+    if (cmd === 'rev-parse --verify HEAD^{commit}') return { stdout: 'b'.repeat(40) };
+    if (cmd === 'rev-parse --symbolic-full-name HEAD') return { stdout: 'refs/heads/feature' };
+    if (cmd.startsWith('rev-parse --path-format=absolute --git-path '))
+      return { stdout: `/tmp/.git/${cmd.split(' ').at(-1)}` };
+    if (cmd.startsWith('status --porcelain')) return { stdout: '' };
+    if (cmd === ancestor)
+      return { error: Object.assign(new Error('not an ancestor'), { code: 1 }) };
+    return { error: new Error(`unexpected git ${cmd}`) };
+  }
+  const config = { worktreePath: '/tmp/wt', baseBranch: 'main' };
 
-    const result = await manager.rebaseOntoBase({
-      worktreePath: '/tmp/wt',
-      baseBranch: 'main',
-    });
-
-    expect(result).toEqual({
-      baseCommitSha: 'base-sha',
+  it('returns alreadyUpToDate when the observed commit is an ancestor', async () => {
+    withGitHandler((cmd) => (cmd === ancestor ? { stdout: '' } : undefined));
+    await expect(manager.rebaseOntoBase(config)).resolves.toEqual({
+      baseCommitSha: base,
       alreadyUpToDate: true,
       rebased: true,
       conflicts: [],
     });
   });
 
-  it('returns rebased=true after a clean rebase', async () => {
-    withGitHandler((cmd) => {
-      if (cmd.startsWith('rev-parse --git-common-dir')) return { stdout: '/tmp/bare/r.git\n' };
-      if (cmd.startsWith('remote get-url origin'))
-        return { stdout: 'https://github.com/o/r.git\n' };
-      if (cmd.startsWith('fetch ')) return { stdout: '' };
-      if (cmd === 'rev-parse --verify refs/remotes/origin/main') return { stdout: 'base-sha\n' };
-      if (cmd.startsWith('merge-base --is-ancestor'))
-        return { error: new Error('not an ancestor') };
-      if (cmd.startsWith('rebase ')) return { stdout: '' };
-      return { error: new Error(`unexpected git ${cmd}`) };
-    });
-
-    const result = await manager.rebaseOntoBase({
-      worktreePath: '/tmp/wt',
-      baseBranch: 'main',
-    });
-
-    expect(result).toEqual({
-      baseCommitSha: 'base-sha',
+  it('returns rebased=true after a clean replay of the pinned commit with daemon identity', async () => {
+    withGitHandler((cmd) => (cmd === replay ? { stdout: '' } : undefined));
+    await expect(manager.rebaseOntoBase(config)).resolves.toEqual({
+      baseCommitSha: base,
       alreadyUpToDate: false,
       rebased: true,
       conflicts: [],
     });
+    expect(execFileMock).toHaveBeenCalledWith(
+      'git',
+      replay.split(' '),
+      expect.objectContaining({
+        env: expect.objectContaining({
+          GIT_COMMITTER_NAME: 'Autopod',
+          GIT_COMMITTER_EMAIL: 'autopod@localhost',
+        }),
+      }),
+      expect.any(Function),
+    );
   });
 
-  it('aborts and returns conflicts when the rebase fails', async () => {
-    let rebaseAborted = false;
+  it('stops without replay on an ancestry command error', async () => {
+    withGitHandler((cmd) =>
+      cmd === ancestor
+        ? {
+            error: Object.assign(new Error('fatal'), { code: 128 }),
+            stderr: 'fatal: bad object',
+          }
+        : undefined,
+    );
+    await expect(manager.rebaseOntoBase(config)).rejects.toMatchObject({
+      code: 'GIT_REBASE_FAILED',
+      message: expect.stringMatching(/ancestry check.*exit 128.*Replay was not started/),
+    });
+    expect(execFileMock.mock.calls.some(([, args]) => args.includes('rebase'))).toBe(false);
+  });
+
+  it.each([
+    true,
+    false,
+  ])('distinguishes an unreadable index from a conflict and checks abort (%s)', async (abortOK) => {
     withGitHandler((cmd) => {
-      if (cmd.startsWith('rev-parse --git-common-dir')) return { stdout: '/tmp/bare/r.git\n' };
-      if (cmd.startsWith('remote get-url origin'))
-        return { stdout: 'https://github.com/o/r.git\n' };
-      if (cmd.startsWith('fetch ')) return { stdout: '' };
-      if (cmd === 'rev-parse --verify refs/remotes/origin/main') return { stdout: 'base-sha\n' };
-      if (cmd.startsWith('merge-base --is-ancestor'))
-        return { error: new Error('not an ancestor') };
-      if (cmd === 'rebase refs/remotes/origin/main')
-        return { error: new Error('CONFLICT (content): merge conflict in src/foo.ts') };
-      if (cmd.startsWith('diff --name-only --diff-filter=U'))
-        return { stdout: 'src/foo.ts\nsrc/bar.ts\n' };
-      if (cmd.startsWith('rebase --abort')) {
-        rebaseAborted = true;
-        return { stdout: '' };
+      if (cmd === replay) {
+        fsLstatMock.mockResolvedValueOnce({});
+        return { error: Object.assign(new Error('failure'), { code: 128 }) };
       }
-      return { error: new Error(`unexpected git ${cmd}`) };
+      if (cmd === 'diff --name-only --diff-filter=U -z')
+        return { error: new Error('index unavailable') };
+      if (cmd === 'rebase --abort')
+        return abortOK ? { stdout: '' } : { error: new Error('abort failed') };
     });
-
-    const result = await manager.rebaseOntoBase({
-      worktreePath: '/tmp/wt',
-      baseBranch: 'main',
+    await expect(manager.rebaseOntoBase(config)).rejects.toMatchObject({
+      code: 'GIT_REBASE_FAILED',
+      message: expect.stringMatching(
+        abortOK
+          ? /Unmerged paths could not be inspected.*restoration verified/
+          : /Unmerged paths could not be inspected.*restoration could not be verified/,
+      ),
     });
-
-    expect(result.rebased).toBe(false);
-    expect(result.alreadyUpToDate).toBe(false);
-    expect(result.conflicts).toEqual(['src/foo.ts', 'src/bar.ts']);
-    expect(rebaseAborted).toBe(true);
   });
 });
 

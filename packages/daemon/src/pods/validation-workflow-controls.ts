@@ -95,11 +95,20 @@ export function createValidationWorkflowControls(
 
     const pat = await resolveGitCredential(profile);
     assertCurrent();
-    const rebaseResult = await worktreeManager.rebaseOntoBase({
-      worktreePath: pod.worktreePath,
-      baseBranch,
-      pat,
-    });
+    let rebaseResult: Awaited<ReturnType<typeof worktreeManager.rebaseOntoBase>>;
+    try {
+      rebaseResult = await worktreeManager.rebaseOntoBase({
+        worktreePath: pod.worktreePath,
+        baseBranch,
+        pat,
+      });
+    } catch (error) {
+      const current = assertCurrent();
+      if (!(error instanceof AutopodError) || error.code !== 'GIT_REBASE_FAILED') throw error;
+      transition(current, 'review_required', { failureReason: error.message });
+      emitActivityStatus(podId, error.message);
+      return;
+    }
 
     const freshPod = assertCurrent();
 

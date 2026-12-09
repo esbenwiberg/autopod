@@ -52,6 +52,7 @@ import {
 } from './diff-utils.js';
 import { GRAFT_ADVICE_CONFIG_KEY, GRAFT_ADVICE_CONFIG_VALUE } from './graft-file-isolation.js';
 import { assertMergeRepository } from './merge-source-identity.js';
+import { GitRebaseError } from './rebase-git-diagnostic.js';
 import { prepareRetainedCheckpointWorkspace } from './retained-checkpoint-workspace.js';
 import {
   AutoCommitIgnoreError,
@@ -2268,74 +2269,137 @@ export class LocalWorktreeManager implements WorktreeManager {
       throw sanitizeGitError(err);
     }
 
-    const baseRef = `refs/remotes/origin/${baseBranch}`;
-    const { stdout: baseCommitStdout } = await git(['rev-parse', '--verify', baseRef], {
-      cwd: worktreePath,
-    });
-    const baseCommitSha = baseCommitStdout.trim();
-
-    // Fast-forward check: if origin/<base> is already an ancestor of HEAD, the
-    // branch is up to date — skip the rebase entirely.
+    const run = (args: string[], env = SOURCE_GIT_ENV) =>
+      git(args, { cwd: worktreePath, env: { ...env, LC_ALL: 'C' } });
+    const read = async (args: string[]) => (await run(args)).stdout.trim();
+    let baseCommitSha: string;
     try {
-      await git(['merge-base', '--is-ancestor', baseRef, 'HEAD'], { cwd: worktreePath });
-      this.logger.info(
-        { worktreePath, baseBranch },
-        'rebaseOntoBase: branch already includes base tip — no rebase needed',
+      baseCommitSha = await read([
+        'rev-parse',
+        '--verify',
+        `refs/remotes/origin/${baseBranch}^{commit}`,
+      ]);
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommitSha)) throw new Error('Invalid base');
+    } catch (error) {
+      throw new GitRebaseError(
+        'base lookup',
+        null,
+        error,
+        'Could not verify the observed base commit.',
       );
+    }
+
+    try {
+      // Use the observed object, not a tracking ref another fetch could move.
+      await run(['merge-base', '--is-ancestor', baseCommitSha, 'HEAD']);
       return { baseCommitSha, alreadyUpToDate: true, rebased: true, conflicts: [] };
-    } catch {
-      // Non-zero exit means base has commits not in HEAD — proceed with rebase.
+    } catch (error) {
+      if ((error as { code?: unknown }).code !== 1)
+        throw new GitRebaseError('ancestry check', baseCommitSha, error, 'Replay was not started.');
+    }
+    if (config.requireUnchanged)
+      throw new AutopodError(
+        `Checked repair does not include ${baseBranch} at ${baseCommitSha}. Preparing different source requires fresh checks; the checked checkout was not rewritten.`,
+        'REBASE_REQUIRES_FRESH_CHECKS',
+        409,
+      );
+
+    const snapshot = async () => ({
+      head: await read(['rev-parse', '--verify', 'HEAD^{commit}']),
+      ref: await read(['rev-parse', '--symbolic-full-name', 'HEAD']),
+      clean: (await run(['status', '--porcelain=v1', '-z', '--untracked-files=all'])).stdout === '',
+    });
+    const rebaseInProgress = async () => {
+      for (const name of ['rebase-merge', 'rebase-apply']) {
+        const statePath = await read(['rev-parse', '--path-format=absolute', '--git-path', name]);
+        if (!path.isAbsolute(statePath)) throw new Error('Missing Git operation path');
+        try {
+          await fs.lstat(statePath);
+          return true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+      }
+      return false;
+    };
+    let original: Awaited<ReturnType<typeof snapshot>>;
+    try {
+      original = await snapshot();
+      if (!original.clean || (await rebaseInProgress()))
+        throw new GitRebaseError(
+          'checkout preflight',
+          baseCommitSha,
+          null,
+          'Checkout is dirty or a rebase is already active. Replay was not started.',
+        );
+    } catch (error) {
+      if (error instanceof GitRebaseError) throw error;
+      throw new GitRebaseError(
+        'checkout preflight',
+        baseCommitSha,
+        error,
+        'Replay was not started.',
+      );
     }
 
     this.logger.info(
-      { worktreePath, baseBranch, baseRef },
-      'rebaseOntoBase: rebasing branch onto latest base',
+      { worktreePath, baseBranch, baseCommitSha },
+      'rebaseOntoBase: replaying onto pinned base',
     );
-
     try {
-      await git(['rebase', baseRef], { cwd: worktreePath });
-      return { baseCommitSha, alreadyUpToDate: false, rebased: true, conflicts: [] };
-    } catch (rebaseErr) {
-      // Conflict (or other failure). Capture conflicting files, then abort so
-      // the worktree is restored to its pre-rebase state. We never leave a
-      // worktree in a partial rebase — callers either get a clean rebased
-      // branch or the original branch back, never half-applied state.
-      const conflicts = await this.getRebaseConflicts(worktreePath);
-      try {
-        await git(['rebase', '--abort'], { cwd: worktreePath });
-      } catch (abortErr) {
-        this.logger.warn(
-          { err: sanitizeGitError(abortErr), worktreePath },
-          'rebaseOntoBase: rebase --abort failed after a conflict — worktree may be in inconsistent state',
-        );
-      }
-      this.logger.warn(
-        { worktreePath, baseBranch, conflicts },
-        'rebaseOntoBase: rebase aborted due to conflicts',
-      );
-      // Surface the underlying error in debug logs so operators can diagnose
-      // non-conflict failures (e.g. corrupt index) — but don't throw, since
-      // returning a structured result is the contract.
-      this.logger.debug(
-        { err: sanitizeGitError(rebaseErr), worktreePath },
-        'rebaseOntoBase: underlying rebase error',
-      );
-      return { baseCommitSha, alreadyUpToDate: false, rebased: false, conflicts };
-    }
-  }
-
-  /** Returns the list of files reported by `git diff --name-only --diff-filter=U`. */
-  private async getRebaseConflicts(worktreePath: string): Promise<string[]> {
-    try {
-      const { stdout } = await git(['diff', '--name-only', '--diff-filter=U'], {
-        cwd: worktreePath,
+      await run(['-c', 'rebase.updateRefs=false', 'rebase', '--no-autostash', baseCommitSha], {
+        ...SOURCE_GIT_ENV,
+        GIT_COMMITTER_NAME: 'Autopod',
+        GIT_COMMITTER_EMAIL: 'autopod@localhost',
       });
-      return stdout
-        .split('\n')
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0);
-    } catch {
-      return [];
+      return { baseCommitSha, alreadyUpToDate: false, rebased: true, conflicts: [] };
+    } catch (error) {
+      let conflicts: string[] | undefined;
+      try {
+        const { stdout } = await run(['diff', '--name-only', '--diff-filter=U', '-z']);
+        conflicts = stdout.split('\0').filter(Boolean);
+      } catch {
+        // Missing observations are not negative evidence or proof of a conflict.
+      }
+      let restored = false;
+      try {
+        if (await rebaseInProgress()) await run(['rebase', '--abort']);
+        const after = await snapshot();
+        restored =
+          after.clean &&
+          after.head === original.head &&
+          after.ref === original.ref &&
+          !(await rebaseInProgress());
+      } catch {
+        // An unsuccessful abort or read cannot certify restoration.
+      }
+      if (restored && conflicts?.length) {
+        this.logger.warn(
+          { worktreePath, baseBranch, baseCommitSha },
+          'rebaseOntoBase: conflict observed; restoration verified',
+        );
+        return { baseCommitSha, alreadyUpToDate: false, rebased: false, conflicts };
+      }
+      const failure = new GitRebaseError(
+        'replay',
+        baseCommitSha,
+        error,
+        [
+          conflicts === undefined
+            ? 'Unmerged paths could not be inspected.'
+            : conflicts.length
+              ? 'Unmerged paths were observed.'
+              : 'No unmerged paths were observed.',
+          restored
+            ? 'Original checkout restoration verified.'
+            : 'Original checkout restoration could not be verified; inspect retained source before proceeding.',
+        ].join(' '),
+      );
+      this.logger.warn(
+        { worktreePath, baseBranch, baseCommitSha, diagnostic: failure.message },
+        'rebaseOntoBase: replay failed',
+      );
+      throw failure;
     }
   }
 

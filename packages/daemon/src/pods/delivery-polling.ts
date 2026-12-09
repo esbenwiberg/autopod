@@ -18,7 +18,7 @@ import {
   RetainedSourceInspectionError,
 } from '../worktrees/source-inspection-diagnostic.js';
 import type { DeliveryPollingCaptured } from './delivery-contracts.js';
-import { hasActionablePrFailures } from './fix-policy.js';
+import { hasActionablePrFailures, hasCurrentFixPublicationBlock } from './fix-policy.js';
 import type { MergeJournalEntry } from './merge-journal.js';
 import type { PollOwnership } from './polling-coordinator.js';
 
@@ -236,6 +236,15 @@ export function createDeliveryPolling(captured: DeliveryPollingCaptured) {
           }
         } catch (error) {
           assertCurrent();
+          // Keep the current child's persisted pre-delivery block while an open PR
+          // has no positive reconciliation (e.g. an admitted push still differs
+          // from the provider head). A confirmed merge has its own recovery path.
+          if (
+            status.open &&
+            !status.merged &&
+            hasCurrentFixPublicationBlock(podRepo, podRepo.getOrThrow(podId))
+          )
+            return;
           if (error instanceof RetainedSourceInspectionError) {
             logger.debug(
               {
