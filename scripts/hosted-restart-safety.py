@@ -1354,6 +1354,87 @@ def fresh_count(pid, db_name, socket_name, expected_reviews, drain, phase):
     return 0
 
 
+def closed_workspace_for_scoped_force(db, pod):
+    """Recognize the exact atomic Free storage closeout, not an ordinary archive."""
+    if (pod["status"], pod["pause_reason"], pod["agent_mode"], pod["execution_target"]) != (
+        "paused", "manual", "interactive", "sandbox"
+    ):
+        return False
+    pid, sid, generation = (pod[k] for k in ("id", "container_id", "lifecycle_generation"))
+    if not isinstance(sid, str) or not SANDBOX_ID.fullmatch(sid):
+        return False
+    if any(pod[k] is not None for k in (
+        "linked_pod_id", "fix_pod_id", "depends_on_pod_id", "series_id", "recovery_worktree_path", "pr_url"
+    )):
+        return False
+    for key, empty in (("depends_on_pod_ids", []), ("require_sidecars", []),
+                       ("sidecar_container_ids", {}), ("test_run_branches", [])):
+        if pod[key] is not None and decode(pod[key]) != empty:
+            return False
+    selection = db.execute("""SELECT i.request_key,i.request,i.actor,i.subject,
+            r.id AS recovery_id,r.user_id,r.resource_key,r.created_at,a.archived_at
+        FROM operator_disposal_intents i
+        JOIN sandbox_recovery_requests r ON r.pod_id=i.pod_id AND r.generation=i.generation
+        JOIN operator_disposal_events e ON e.pod_id=i.pod_id AND e.request_key=i.request_key
+            AND e.kind='complete' AND json_extract(e.evidence,'$.state')='sandbox_deleted'
+            AND json_extract(e.evidence,'$.recoveryId')=r.id
+        JOIN pod_fleet_archives a ON a.pod_id=i.pod_id AND a.restored_at IS NULL
+            AND a.actor_id=r.user_id AND a.reason=r.reason
+        WHERE i.pod_id=? AND i.generation=? AND i.rowid=(SELECT max(x.rowid)
+            FROM operator_disposal_intents x WHERE x.pod_id=i.pod_id)
+            AND r.sandbox_id=? AND r.action='abandon' AND r.completed_at IS NOT NULL
+            AND julianday(i.accepted_at)<=julianday(r.created_at)
+            AND julianday(r.created_at)<=julianday(r.completed_at)
+            AND julianday(r.completed_at)<=julianday(a.archived_at)
+            AND EXISTS(SELECT 1 FROM sandbox_recovery_events s
+                WHERE s.request_id=r.id AND s.kind='deleted') LIMIT 2""", (pid, generation, sid)).fetchall()
+    if len(selection) != 1:
+        return False
+    row = selection[0]
+    request, actor, subject = (object_of(row[k]) for k in ("request", "actor", "subject"))
+    if (request != {"requestKey": row["request_key"], "expectedGeneration": generation,
+                    "intent": "delete", "acknowledgeDataLoss": True}
+            or actor.get("type") != "human" or not isinstance(actor.get("userId"), str)
+            or not actor["userId"].strip() or not row["user_id"].strip()
+            or subject.get("scope") != "exact-pod-unpublished-resources"
+            or any(k not in subject or subject[k] != pod[k] for k in (
+                "id", "status", "execution_target", "lifecycle_generation", "container_id",
+                "worktree_path", "branch"))):
+        return False
+    closures = db.execute("""SELECT evidence FROM operator_disposal_events WHERE pod_id=?
+        AND request_key=? AND kind='sandbox-execution-closed' LIMIT 2""",
+        (pid, row["request_key"])).fetchall()
+    if len(closures) != 1:
+        return False
+    closure = object_of(closures[0]["evidence"])
+    if (closure.get("proof") != "azure-sandboxes-absent" or closure.get("sandboxIds") != [sid]
+            or not human(closure)):
+        return False
+    scope = decode(closure.get("scope"))
+    if not isinstance(scope, list) or len(scope) != 4 or not all(isinstance(v, str) and v for v in scope):
+        return False
+    endpoint, subscription, resource_group, group = scope
+    # Recovery stores getResourceKey() (the lowercased data-plane URI), not
+    # the compute allocation's JSON [namespace, sandboxId] key.
+    subscription, resource_group, group = (urllib.parse.quote(value, safe="-_.!~*'()")
+                                          for value in (subscription, resource_group, group))
+    expected_key = (f"{endpoint}/subscriptions/{subscription}/resourceGroups/{resource_group}"
+                    f"/sandboxGroups/{group}/sandboxes/{sid}").lower()
+    if not endpoint.startswith("https://") or row["resource_key"] != expected_key:
+        return False
+    for reason, query in {
+        **UNSUPPORTED,
+        "sandbox recovery": "sandbox_recovery_requests WHERE pod_id=:pod AND id<>:recovery",
+        "worker history": "task_agent_runs WHERE pod_id=:pod",
+        "validation history": "validation_dispatches WHERE pod_id=:pod",
+        "other sandbox owner": "pods WHERE id<>:pod AND container_id=:sandbox",
+    }.items():
+        if db.execute("SELECT 1 FROM " + query + " LIMIT 1",
+                      {"pod": pid, "recovery": row["recovery_id"], "sandbox": sid}).fetchone():
+            return False
+    return True
+
+
 def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_holds="",
              *, force_idle=False):
     require(not force_idle or not forced_holds, "scoped force requires historical qualification")
@@ -1394,8 +1475,9 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_h
                 if not ordinary or not db.execute("""SELECT 1 FROM operator_disposal_intents
                         WHERE pod_id=? LIMIT 1""", (pod["id"],)).fetchone():
                     blockers.append(pod)
-                    print(f'Restart qualification refused for {pod["id"]}: exact disposal fence unavailable',
-                          file=sys.stderr)
+                    if ordinary:
+                        print(f'Restart qualification refused for {pod["id"]}: exact disposal fence unavailable',
+                              file=sys.stderr)
                     continue
             if pod["execution_target"] == "sandbox":
                 try:
@@ -1455,6 +1537,11 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_h
                     docker.inspect_exited(cid)
             require(docker.inventory() == inventory and docker.identity() == identity,
                     "Docker inventory or engine changed during qualification")
+        scoped_workspaces = set()
+        if forced_holds:
+            for pod in blockers:
+                if pod["id"] in forced_holds.split(",") and closed_workspace_for_scoped_force(db, pod):
+                    scoped_workspaces.add(pod["id"])
         db.rollback()
         require(file_identity(db_path) == db_identity
                 and service_config(pid, db_path, socket_path if candidates else None) == start,
@@ -1482,10 +1569,12 @@ def vm_count(pid, db_name, socket_name, expected_reviews, drain, phase, forced_h
             require(len(set(allowed)) == len(allowed) and len(allowed) <= 64
                     and all(POD_ID.fullmatch(pod_id) for pod_id in allowed), "invalid force scope")
             for pod in blockers:
-                if pod["id"] not in allowed or pod["status"] not in (
+                if pod["id"] not in allowed or (pod["status"] not in (
                     "review_required", "validated", "merge_pending"
-                ):
+                ) and pod["id"] not in scoped_workspaces):
                     raise Refusal(f'{pod["id"]}: restart blocker outside approved held-pod scope')
+            for pod_id in sorted(scoped_workspaces):
+                print(f"FORCE: verified completed workspace recovery for {pod_id}", file=sys.stderr)
         return len(blockers)
 
 
