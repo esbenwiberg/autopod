@@ -80,6 +80,13 @@ overwrite. Lost responses and daemon restarts preserve the original lease.
 Legacy explicit update-from-base allowances also require a genuine earlier
 publication receipt; a boolean allowance or tracking ref alone is insufficient.
 Parent-bound fix publication uses its recorded merge source as predecessor.
+A checked canonical GitHub fix preserves its exact passing commit and tree
+when the base moves; it does not fetch/rebase before the handoff. The parent
+continues to enforce the provider's merge gates. For an ADO checked fix the
+base-ancestry requirement remains: if the checkout does not include the
+observed base, delivery is blocked without rewriting the retained checkout.
+Different source needs fresh exact-source checks. A human waiver or a retry
+of an already admitted publication stays bound to its original source and lease.
 
 Original source/resources remain held independently of the candidate's current
 container. Neither completion nor these records authorizes deleting historical
@@ -184,6 +191,17 @@ legacy retained source, unowned checkpoint lookalikes, unavailable provider proo
 wrong targets and unrelated histories still require reconciliation.
 
 New fix pods publish through a durable parent-bound handoff before completing.
+If checked delivery cannot proceed, the parent shows **validated; publication
+blocked** with the reason for the current fix instead of reporting it as active.
+The child keeps its source and check result. Polling does not retry the push or
+start another fix; it can still reconcile positive source-bound provider evidence.
+The block is stored across daemon restarts. A pre-push refusal is not an admitted
+push or an isolated approval rewrite, so rewrite recovery may list no operation.
+
+Explicit update-from-base replay pins the observed base commit. Git execution
+or inspection failures are reported separately from observed content conflicts.
+A conflict permits no publication; when restoration cannot be verified, inspect
+the retained checkout before any subsequent operation.
 `fix_source_handoffs` records the originating fix lifecycle and superseded intent;
 source receipts and merge intents are append-only. Polling recovers the
 push/receipt/plan crash windows from exact provider evidence. An uncertain or

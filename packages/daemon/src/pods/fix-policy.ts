@@ -9,6 +9,34 @@ export const REVIEW_FEEDBACK_REPLY_MAX_CHARS = 2000;
 
 export const FIX_DELIVERY_FAILED_PREFIX = 'Validated fix could not be pushed';
 
+export function fixPublicationBlockReason(fixId: string, detail: string): string {
+  return `Fix ${fixId} validated; publication blocked: ${detail}`;
+}
+
+export function hasCurrentFixPublicationBlock(
+  repo: Pick<PodRepository, 'getOrThrow'>,
+  parent: Pod,
+): boolean {
+  if (
+    !parent.fixPodId ||
+    !parent.mergeBlockReason?.startsWith(fixPublicationBlockReason(parent.fixPodId, ''))
+  )
+    return false;
+  try {
+    const fix = repo.getOrThrow(parent.fixPodId);
+    return (
+      fix.linkedPodId === parent.id &&
+      ['validated', 'awaiting_input'].includes(fix.status) &&
+      fix.lastValidationResult?.overall === 'pass' &&
+      Boolean(fix.failureReason) &&
+      parent.mergeBlockReason === fixPublicationBlockReason(fix.id, fix.failureReason ?? '')
+    );
+  } catch (error) {
+    if (error instanceof PodNotFoundError) return false;
+    throw error;
+  }
+}
+
 export function canonicalFixParent(
   repo: Pick<PodRepository, 'getOrThrow'>,
   child: Pod,

@@ -21968,10 +21968,16 @@ describe('PodManager', () => {
       const { ctx, manager, fixId } = fixture;
       const entered = deferred<void>();
       const release = deferred<void>();
-      vi.mocked(ctx.worktreeManager.rebaseOntoBase).mockImplementationOnce(async () => {
-        entered.resolve();
-        await release.promise;
-        return { rebased: true, alreadyUpToDate: true, conflicts: [] };
+      const inspect = ctx.worktreeManager.inspectSourceAdoption;
+      if (!inspect) throw new Error('Missing host-source inspection fixture');
+      const implementation = vi.mocked(inspect).getMockImplementation();
+      if (!implementation) throw new Error('Missing host-source inspection implementation');
+      vi.mocked(inspect).mockImplementation(async (...args) => {
+        if (manager.getSession(fixId).status === 'validated') {
+          entered.resolve();
+          await release.promise;
+        }
+        return implementation(...args);
       });
       const validation =
         mode === 'validate'
@@ -21981,7 +21987,7 @@ describe('PodManager', () => {
         Promise.race([
           entered.promise,
           validation.then(() => {
-            throw new Error('Validation finished before the fix handoff entered rebase');
+            throw new Error('Validation finished before the fix handoff inspected host source');
           }),
         ]);
       return {
@@ -22005,6 +22011,7 @@ describe('PodManager', () => {
         await validation;
       }
       const fix = manager.getSession(fixId);
+      expect(ctx.worktreeManager.rebaseOntoBase).not.toHaveBeenCalled();
       expect(ctx.worktreeManager.pushBranch).toHaveBeenCalledOnce();
       expect(ctx.worktreeManager.pushBranch).toHaveBeenCalledWith(
         fix.worktreePath,
@@ -23374,12 +23381,7 @@ describe('PodManager', () => {
 
       expect(result).toEqual({ action: 'retry-fix-delivery' });
       expect(ctx.worktreeManager.pullBranch).not.toHaveBeenCalled();
-      expect(ctx.worktreeManager.rebaseOntoBase).toHaveBeenCalledWith(
-        expect.objectContaining({
-          worktreePath: '/tmp/worktree/fix',
-          baseBranch: 'main',
-        }),
-      );
+      expect(ctx.worktreeManager.rebaseOntoBase).not.toHaveBeenCalled();
       expect(ctx.worktreeManager.pushBranch).toHaveBeenCalledWith(
         '/tmp/worktree/fix',
         fix.branch,
@@ -23417,8 +23419,8 @@ describe('PodManager', () => {
       expect(manager.getSession(fix.id).status).toBe('complete');
     });
 
-    it('does not push when the linked parent becomes terminal during retry rebase', async () => {
-      const ctx = createTestContext();
+    it('does not push when the linked parent becomes terminal during retry ancestry check', async () => {
+      const ctx = createTestContext(undefined, { prProvider: 'ado' });
       const { manager, parent, fix } = setupParkedFixDeliveryFailure(ctx);
       (ctx.worktreeManager.rebaseOntoBase as ReturnType<typeof vi.fn>).mockImplementationOnce(
         async () => {
@@ -23438,8 +23440,8 @@ describe('PodManager', () => {
       expect(manager.getSession(fix.id).status).toBe('complete');
     });
 
-    it('retains force-with-lease when retry rebase is already up to date', async () => {
-      const ctx = createTestContext();
+    it('retains force-with-lease when the ADO retry base is already included', async () => {
+      const ctx = createTestContext(undefined, { prProvider: 'ado' });
       const { manager, fix } = setupParkedFixDeliveryFailure(ctx);
       (ctx.worktreeManager.rebaseOntoBase as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
         rebased: true,
@@ -23450,6 +23452,9 @@ describe('PodManager', () => {
       await manager.resumePod(fix.id);
 
       expect(ctx.worktreeManager.pullBranch).not.toHaveBeenCalled();
+      expect(ctx.worktreeManager.rebaseOntoBase).toHaveBeenCalledWith(
+        expect.objectContaining({ requireUnchanged: true }),
+      );
       expect(ctx.worktreeManager.pushBranch).toHaveBeenCalledWith(
         '/tmp/worktree/fix',
         fix.branch,
