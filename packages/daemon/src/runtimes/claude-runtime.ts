@@ -24,6 +24,7 @@ import { withIdleLivenessProbe } from './stream-grace.js';
 
 /** Path inside the container where the MCP config JSON is written. */
 const MCP_CONFIG_PATH = '/home/autopod/.autopod/mcp-config.json';
+const FAST_MODE_ARGS = ['--settings', JSON.stringify({ fastMode: true })];
 
 /**
  * Substring Claude CLI emits to stderr when `--resume <id>` finds no matching
@@ -87,6 +88,7 @@ export class ClaudeRuntime implements Runtime {
   private mcpServersBySession = new Map<string, SpawnConfig['mcpServers']>();
   /** Maps autopod podId → portable effort so resume() preserves the initial invocation. */
   private reasoningEffortBySession = new Map<string, ReasoningEffort>();
+  private fastModelBySession = new Map<string, string>();
   private logger: Logger;
   private containerManager: ContainerManager;
   private options: ClaudeRuntimeOptions;
@@ -108,8 +110,12 @@ export class ClaudeRuntime implements Runtime {
     // via --mcp-config <path>. Passing inline JSON breaks due to shell escaping
     // inside containerManager.execStreaming().
     await this.writeMcpConfig(config.containerId, config.mcpServers);
-    this.mcpServersBySession.set(config.podId, config.mcpServers);
-    this.reasoningEffortBySession.set(config.podId, config.reasoningEffort);
+    this.setClaudeResumeConfig(
+      config.podId,
+      config.mcpServers,
+      config.reasoningEffort,
+      config.fastMode ? config.model : undefined,
+    );
 
     const args = this.buildSpawnArgs(config);
     const safeArgs = args.map((a, i) => (i === args.length - 1 ? `<task: ${a.length} bytes>` : a));
@@ -158,6 +164,7 @@ export class ClaudeRuntime implements Runtime {
       claudeSessionId,
       mcpServers,
       this.reasoningEffortBySession.get(podId),
+      this.fastModelBySession.get(podId),
     );
 
     this.logger.info({
@@ -366,6 +373,7 @@ export class ClaudeRuntime implements Runtime {
     this.claudeSessionIds.delete(podId);
     this.mcpServersBySession.delete(podId);
     this.reasoningEffortBySession.delete(podId);
+    this.fastModelBySession.delete(podId);
   }
 
   async suspend(podId: string): Promise<void> {
@@ -403,9 +411,12 @@ export class ClaudeRuntime implements Runtime {
     podId: string,
     mcpServers: SpawnConfig['mcpServers'],
     reasoningEffort: ReasoningEffort,
+    fastModel?: string,
   ): void {
     this.mcpServersBySession.set(podId, mcpServers);
     this.reasoningEffortBySession.set(podId, reasoningEffort);
+    if (fastModel) this.fastModelBySession.set(podId, fastModel);
+    else this.fastModelBySession.delete(podId);
   }
 
   /**
@@ -474,6 +485,8 @@ export class ClaudeRuntime implements Runtime {
       args.push('--effort', config.reasoningEffort);
     }
 
+    if (config.fastMode) args.push(...FAST_MODE_ARGS);
+
     // Deterministic Claude CLI session ID for tracking (Claude CLI flag name — not autopod's pod ID)
     args.push('--session-id', randomUUID());
 
@@ -499,6 +512,7 @@ export class ClaudeRuntime implements Runtime {
     claudeSessionId?: string,
     mcpServers?: SpawnConfig['mcpServers'],
     reasoningEffort?: ReasoningEffort,
+    fastModel?: string,
   ): string[] {
     const args = [
       '-p',
@@ -515,6 +529,8 @@ export class ClaudeRuntime implements Runtime {
     if (reasoningEffort && reasoningEffort !== 'auto') {
       args.push('--effort', reasoningEffort);
     }
+    // Also pin the model when there is no native session to restore it from.
+    if (fastModel) args.push('--model', this.resolveModelId(fastModel), ...FAST_MODE_ARGS);
 
     // Inject autopod system instructions without overwriting the repo's CLAUDE.md
     args.push('--append-system-prompt-file', AUTOPOD_INSTRUCTIONS_PATH);

@@ -2,6 +2,7 @@ import { rm } from 'node:fs/promises';
 import type { RuntimeEvent as AgentEvent, EscalationRequest } from '@autopod/shared';
 import { AutopodError, generateId, PROVIDER_FAILOVER_HANDOFF_PATH } from '@autopod/shared';
 import { isExecutionCapacityUnverified } from '../configuration/backend-capabilities.js';
+import { workerFastModeForPod } from '../configuration/worker-fast-mode.js';
 import { CodexSandboxStartRefusal } from '../containers/codex-sandbox-start-refusal.js';
 import { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
 import { type ClaudeRuntime, ResumeSessionNotFoundError } from '../runtimes/claude-runtime.js';
@@ -275,9 +276,10 @@ export function createAgentProcessWorkflow(
         return;
       }
 
+      const fastMode = workerFastModeForPod(launchConfig, pod);
       // Start the agent — recovery mode uses resume for Claude, fresh spawn for others
       emitStatus(
-        `Starting worker: provider=${profile.modelProvider ?? 'anthropic'}, runtime=${pod.runtime}, model=${pod.model}`,
+        `Starting worker: provider=${profile.modelProvider ?? 'anthropic'}, runtime=${pod.runtime}, model=${pod.model}${fastMode ? ', Fast requested' : ''}`,
       );
       const provenance = await inspectExecutionPreflight(
         containerManager,
@@ -286,7 +288,7 @@ export function createAgentProcessWorkflow(
         profile,
         'coding',
         'worker',
-        { assertCurrent: assertRepositoryOwner },
+        { assertCurrent: assertRepositoryOwner, fastMode },
       );
       assertRepositoryOwner();
       provenance.repositoryPreparation = repositoryPreparation;
@@ -341,12 +343,12 @@ export function createAgentProcessWorkflow(
         }
       };
       async function* spawnWorker(
-        ...args: Parameters<typeof runtime.spawn>
+        config: Parameters<typeof runtime.spawn>[0],
       ): AsyncIterable<AgentEvent> {
         await assertPrepared();
         assertRepositoryOwner();
         assertCodingNotHeld(podRepo, podId);
-        yield* runtime.spawn(...args);
+        yield* runtime.spawn(fastMode ? { ...config, fastMode } : config);
       }
       async function* resumeWorker(
         ...args: Parameters<typeof runtime.resume>
@@ -580,7 +582,12 @@ export function createAgentProcessWorkflow(
           (runtime as ClaudeRuntime).setClaudeSessionId(podId, pod.claudeSessionId);
         }
         if ('setClaudeResumeConfig' in runtime) {
-          (runtime as ClaudeRuntime).setClaudeResumeConfig(podId, mcpServers, reasoningEffort);
+          (runtime as ClaudeRuntime).setClaudeResumeConfig(
+            podId,
+            mcpServers,
+            reasoningEffort,
+            fastMode ? pod.model : undefined,
+          );
         }
 
         // biome-ignore lint/style/noNonNullAssertion: worktreePath is non-null for recovery pods (recovery requires a prior run with a worktree)
@@ -666,7 +673,12 @@ export function createAgentProcessWorkflow(
         }
         emitStatus('Resuming Codex pod…');
         if ('setCodexResumeConfig' in runtime) {
-          (runtime as CodexRuntime).setCodexResumeConfig(podId, mcpServers, reasoningEffort);
+          (runtime as CodexRuntime).setCodexResumeConfig(
+            podId,
+            mcpServers,
+            reasoningEffort,
+            fastMode,
+          );
         }
         // biome-ignore lint/style/noNonNullAssertion: worktreePath is non-null for recovery pods
         const codexContinuationPrompt = await buildContinuationPrompt(pod, worktreePath!);

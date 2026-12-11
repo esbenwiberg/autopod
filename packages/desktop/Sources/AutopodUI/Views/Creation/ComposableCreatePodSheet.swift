@@ -474,6 +474,10 @@ public struct ComposableCreatePodSheet: View {
         if let placementError { Text(placementError).font(.caption).foregroundStyle(.orange) }
         if let preview {
           Text("\(preview.mainModel) · \(preview.executionTarget) · \(preview.memoryGb.map { ExecutionMemoryLabel.text(memoryGb: $0, backend: ExecutionMemoryLabel.backend(actions.capabilities, target: preview.executionTarget)) } ?? "default GB") · \(preview.intent.capitalized)")
+          if preview.fields["ai"]?["mainFastMode"]?.bool == true {
+            Label("Fast requested · higher provider usage or cost", systemImage: "bolt")
+              .font(.caption).foregroundStyle(.secondary)
+          }
           if preview.nativeGoalRunOnly {
             Text("Single-agent Native Goal. No delegation or resume.")
               .font(.caption).foregroundStyle(.secondary)

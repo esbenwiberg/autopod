@@ -570,6 +570,47 @@ describe('shared launch request CLI', () => {
     expect(save).not.toHaveBeenCalled();
   });
   it.each([
+    ['--fast', true],
+    ['--no-fast', false],
+    [undefined, undefined],
+  ] as const)('previews %s without launching or rewriting defaults', async (flag, expected) => {
+    const client = {
+      listConfigurations: lookup,
+      previewDispatch: vi.fn(async () => null),
+      resolveLaunch: vi.fn(async (request: LaunchRequest) => ({
+        digest: 'a'.repeat(64),
+        profileId: 'profile',
+        revisions: [],
+        ai: { main: { runtime: 'codex', model: 'gpt-6.2-sol' }, ...request.overrides?.ai },
+        execution: { target: 'local' },
+        resolvedExecution: { main: { memoryGb: 8 } },
+        intent: 'task',
+        workflow: { completion: 'approval' },
+      })),
+      launchPod: vi.fn(),
+    };
+    const program = new Command().exitOverride();
+    registerLaunchCommand(program, () => client as unknown as AutopodClient, vi.fn());
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await program.parseAsync([
+      'node',
+      'ap',
+      'run',
+      '--repo',
+      'Project',
+      '--task',
+      'Preview only',
+      ...(flag ? [flag] : []),
+      '--preview',
+    ]);
+    expect(client.resolveLaunch.mock.calls[0]?.[0].overrides?.ai?.mainFastMode).toBe(expected);
+    expect(
+      log.mock.calls.flat().join('\n').includes('Fast requested (higher provider usage or cost)'),
+    ).toBe(expected === true);
+    expect(client.launchPod).not.toHaveBeenCalled();
+  });
+
+  it.each([
     ['run', 'off', null],
     ['run', '250000', 250000],
     ['start', 'off', null],

@@ -121,6 +121,7 @@ export async function preflightAgentContinuation(
     assertAvailable?(): void;
     resolveProfile(pod: Pod): PodExecutionSettings;
     provenance?: ExecutionProvenanceLedger;
+    fastMode?: boolean;
   },
 ): Promise<void> {
   const assertCurrent = () => assertAgentContinuationCurrent(pod, containerId, deps);
@@ -131,6 +132,8 @@ export async function preflightAgentContinuation(
     current,
     deps.resolveProfile(current),
     'coding',
+    'worker',
+    { fastMode: deps.fastMode },
   );
   // Probes await external infrastructure. Recheck ownership and the immutable
   // provider binding before retaining evidence or configuring another turn.

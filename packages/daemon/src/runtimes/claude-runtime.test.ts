@@ -1079,7 +1079,10 @@ describe('ClaudeRuntime', () => {
       );
     });
 
-    it('retains the configured effort through the public spawn and resume path', async () => {
+    it.each([
+      true,
+      false,
+    ])('keeps effort and the requested Fast setting (%s) through spawn and resume', async (fastMode) => {
       const first = createMockHandle();
       const second = createMockHandle();
       const cm = createMockContainerManager(first);
@@ -1092,6 +1095,7 @@ describe('ClaudeRuntime', () => {
           task: 'work',
           model: 'claude-opus-5',
           reasoningEffort: 'high',
+          fastMode,
           workDir: '/workspace',
           containerId: 'c1',
           env: {},
@@ -1110,19 +1114,22 @@ describe('ClaudeRuntime', () => {
       second.finish(0);
       await resumeDone;
 
-      expect(cm.execStreaming).toHaveBeenLastCalledWith(
-        'c2',
-        expect.arrayContaining(['--effort', 'high']),
-        expect.any(Object),
-      );
+      const calls = vi.mocked(cm.execStreaming).mock.calls;
+      expect(calls).toHaveLength(2);
+      for (const [, args] of calls) {
+        expect(args).toEqual(expect.arrayContaining(['--effort', 'high']));
+        const settingsIndex = args.indexOf('--settings');
+        if (fastMode) expect(JSON.parse(args[settingsIndex + 1] ?? '')).toEqual({ fastMode: true });
+        else expect(settingsIndex).toBe(-1);
+      }
     });
 
-    it('rehydrates reasoning effort for durable recovery in a fresh runtime', async () => {
+    it('rehydrates reasoning effort and Fast for durable recovery in a fresh runtime', async () => {
       const handle = createMockHandle();
       const cm = createMockContainerManager(handle);
       const runtime = new ClaudeRuntime(logger, cm);
       runtime.setClaudeSessionId('recovered-pod', 'claude-session');
-      runtime.setClaudeResumeConfig('recovered-pod', [], 'xhigh');
+      runtime.setClaudeResumeConfig('recovered-pod', [], 'xhigh', 'claude-opus-5');
 
       const resumeDone = (async () => {
         for await (const _ of runtime.resume('recovered-pod', 'continue', 'c2')) {
@@ -1134,7 +1141,16 @@ describe('ClaudeRuntime', () => {
 
       expect(cm.execStreaming).toHaveBeenCalledWith(
         'c2',
-        expect.arrayContaining(['--effort', 'xhigh', '--resume', 'claude-session']),
+        expect.arrayContaining([
+          '--effort',
+          'xhigh',
+          '--resume',
+          'claude-session',
+          '--settings',
+          '{"fastMode":true}',
+          '--model',
+          'claude-opus-5',
+        ]),
         expect.any(Object),
       );
     });

@@ -1329,7 +1329,17 @@ struct ConfigurationEditorSheet: View {
   private var aiForm: some View {
     VStack(alignment: .leading, spacing: 14) {
       if visible(.main) {
-        GroupBox("Main agent") { routeEditor(objectBinding("main"), role: .main, showFailover: !redesign) }
+        GroupBox("Main agent") {
+          VStack(alignment: .leading, spacing: 10) {
+            routeEditor(objectBinding("main"), role: .main, showFailover: !redesign)
+            if let runtime = payload["main"]?["runtime"]?.string,
+               runtime == "claude" || runtime == "codex" || payload["mainFastMode"]?.bool == true {
+              Toggle("Request Fast mode", isOn: boolBinding("mainFastMode"))
+              Text("Requires a supported OpenAI or Anthropic account and model. May increase usage or cost. Applies only to the main worker for Tasks.")
+                .font(.caption).foregroundStyle(.secondary)
+            }
+          }
+        }
         if redesign, let openProviderAccounts {
           Button("Manage provider accounts", systemImage: "person.2.badge.key") {
             requestClose {

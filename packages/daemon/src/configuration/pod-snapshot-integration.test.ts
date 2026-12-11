@@ -11,6 +11,91 @@ import { createLaunchSnapshotRepository } from './launch-snapshot.js';
 
 describe('pod manager launch snapshot integration', () => {
   it.each([
+    [undefined, '0.171.0', 'fast'],
+    [undefined, '0.170.9', 'blocked'],
+    [false, '0.170.9', 'standard'],
+  ] as const)('uses the frozen Fast selection (override=%s) with Codex %s', async (override, version, result) => {
+    const ctx = createTestContext();
+    try {
+      const { services, store } = createTestConfiguration(ctx.db);
+      const accounts = createProviderAccountStore(ctx.db);
+      accounts.create({
+        id: 'account',
+        name: 'Main',
+        provider: 'openai',
+        credentials: {
+          provider: 'openai',
+          authJson: JSON.stringify({ OPENAI_API_KEY: 'fixture' }),
+        },
+      });
+      services.resolveAgentRoute = async (route) => resolveLaunchAgentRoute(route, accounts);
+      const ai = store.get('ai', 'ai');
+      store.write({
+        ...ai,
+        expectedRevision: ai.revision,
+        payload: {
+          main: { providerAccountId: 'account', runtime: 'codex', model: 'gpt-5.6-sol' },
+          mainFastMode: true,
+        },
+      });
+      const exec = vi.mocked(ctx.containerManager.execInContainer).getMockImplementation();
+      if (!exec) throw new Error('Missing fixture exec');
+      vi.mocked(ctx.containerManager.execInContainer).mockImplementation((id, args, opts) =>
+        args.join(' ') === 'codex --version'
+          ? Promise.resolve({ stdout: `codex-cli ${version}\n`, stderr: '', exitCode: 0 })
+          : exec(id, args, opts),
+      );
+      const snapshots = createLaunchSnapshotRepository(ctx.db, store);
+      const manager = createPodManager({
+        ...ctx.deps,
+        providerAccountStore: accounts,
+        launchConfiguration: {
+          read: snapshots.get,
+          executionSettings: (config) =>
+            resolveLaunchExecutionSettings(config, { image: 'fixture' }),
+          assertCurrentCapabilities: async () => {},
+          prepareEnvironment: async () => 'fixture',
+        },
+      });
+      const launch = await admitLaunch({
+        request: {
+          emptyWorkspace: true,
+          profileId: 'profile',
+          task: 'Worker',
+          overrides: {
+            workflow: { output: 'none', validationPhases: [] },
+            ...(override === false && { ai: { mainFastMode: false } }),
+          },
+        },
+        actorId: 'user',
+        services,
+        snapshots,
+        createPod: (config) => {
+          if (!manager.createResolvedSession) throw new Error('Expected composable admission');
+          return manager.createResolvedSession(config, 'user').id;
+        },
+      });
+      await manager.processPod(launch.podId);
+      if (result === 'blocked') {
+        expect(ctx.runtime.spawn).not.toHaveBeenCalled();
+        expect(ctx.podRepo.getOrThrow(launch.podId).failureReason).toContain(
+          'Fast mode requires codex CLI',
+        );
+      } else {
+        expect(
+          ctx.runtime.spawn,
+          ctx.podRepo.getOrThrow(launch.podId).failureReason ?? '',
+        ).toHaveBeenCalledOnce();
+        expect(vi.mocked(ctx.runtime.spawn).mock.calls[0]?.[0].fastMode).toBe(
+          result === 'fast' ? true : undefined,
+        );
+      }
+    } finally {
+      ctx.db.close();
+    }
+  });
+
+  it.each([
     'queued',
     'validated',
   ] as const)('reconciles composed children admitted after a %s parent', async (parentStatus) => {

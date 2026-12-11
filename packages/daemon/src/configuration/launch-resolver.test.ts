@@ -73,6 +73,74 @@ describe('launch resolution and snapshots', () => {
     );
   });
 
+  it.each([
+    ['claude', 'claude-opus-5-5'],
+    ['codex', 'gpt-6.2-sol'],
+  ] as const)('freezes Fast for the %s primary without defaulting old launch snapshots', async (runtime, model) => {
+    const { services, store } = createTestConfiguration(db);
+    const request = { repositoryId: 'repo-a', task: 'Worker' };
+    const original = await resolveLaunch(request, services);
+    expect(original.ai).not.toHaveProperty('mainFastMode');
+    const main = { ...original.ai.main, runtime, model };
+    const standard = await resolveLaunch({ ...request, overrides: { ai: { main } } }, services);
+    const fasterRequest = { ...request, overrides: { ai: { main, mainFastMode: true } } };
+    const fast = await resolveLaunch(fasterRequest, services);
+    expect(fast.digest).not.toBe(standard.digest);
+    expect(fast.ai).toMatchObject({ main, mainFastMode: true });
+    const snapshots = createLaunchSnapshotRepository(db, store);
+    snapshots.admit({
+      config: fast,
+      requestDigest: 'fast-mode',
+      createPod: () => insertConfigurationTestPod(db, 'fast-mode'),
+    });
+    expect(snapshots.get('fast-mode')).toEqual(fast);
+    await expect(
+      resolveLaunch({ ...fasterRequest, expectedDigest: standard.digest }, services),
+    ).rejects.toMatchObject({ code: 'CONFIG_CHANGED' });
+    await expect(
+      resolveLaunch({ ...fasterRequest, intent: 'goal' }, services),
+    ).rejects.toMatchObject({ code: 'FAST_MODE_UNSUPPORTED' });
+    await expect(
+      resolveLaunch(
+        {
+          ...request,
+          overrides: { ai: { main: { ...main, model: 'not-fast' }, mainFastMode: true } },
+        },
+        services,
+      ),
+    ).rejects.toMatchObject({ code: 'FAST_MODE_UNSUPPORTED' });
+  });
+
+  it('rejects Fast on a third-party Codex provider and accepts an explicit override to turn it off', async () => {
+    const { services } = createTestConfiguration(db);
+    const request = { repositoryId: 'repo-a', task: 'Worker' };
+    const original = await resolveLaunch(request, services);
+    services.resolveAgentRoute = async (route) => ({
+      accountId: route.providerAccountId,
+      providerId: 'openrouter',
+      adapter: 'openrouter',
+      createdAt: '2026-09-13T00:00:00Z',
+    });
+    const main = { ...original.ai.main, runtime: 'codex' as const, model: 'gpt-6.2-sol' };
+    await expect(
+      resolveLaunch(
+        {
+          ...request,
+          overrides: { ai: { main, mainFastMode: true } },
+        },
+        services,
+      ),
+    ).rejects.toMatchObject({ code: 'FAST_MODE_UNSUPPORTED' });
+    const standard = await resolveLaunch(
+      {
+        ...request,
+        overrides: { ai: { main, mainFastMode: false } },
+      },
+      services,
+    );
+    expect(standard.ai.mainFastMode).toBe(false);
+  });
+
   it('dependency-audit-acceptance freezes opt-in policies without defaulting old snapshots', async () => {
     const { services, store } = createTestConfiguration(db);
     const request = { repositoryId: 'repo-a', task: 'Check dependencies' };

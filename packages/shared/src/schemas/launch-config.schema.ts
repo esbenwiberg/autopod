@@ -217,6 +217,8 @@ export const agentRouteSchema = agentTargetSchema
 export const aiPresetSchema = z
   .object({
     main: agentRouteSchema,
+    // Omit by default to preserve historical frozen snapshot bytes.
+    mainFastMode: z.boolean().optional(),
     // Absence preserves historical frozen snapshot bytes and means follow-reviewer.
     advisor: z
       .discriminatedUnion('mode', [

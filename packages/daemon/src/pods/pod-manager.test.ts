@@ -14124,6 +14124,7 @@ describe('PodManager', () => {
           pod.id,
           expect.any(Array),
           'auto',
+          undefined,
         );
 
         // resume should have been called (not spawn)
@@ -14164,6 +14165,7 @@ describe('PodManager', () => {
           pod.id,
           expect.any(Array),
           'auto',
+          false,
         );
         expect(runtime.resume).toHaveBeenCalled();
         expect(runtime.spawn).not.toHaveBeenCalled();
@@ -32497,7 +32499,13 @@ describe('runtime resume context compatibility', () => {
         expect(f.setters.setPiResumeConfig.mock.calls[0]?.[0]?.env).toBe(
           vi.mocked(f.ctx.runtime.resume).mock.calls[0]?.[3],
         );
-      } else expect(configure).toHaveBeenCalledWith(f.pod.id, mcp, 'xhigh');
+      } else
+        expect(configure).toHaveBeenCalledWith(
+          f.pod.id,
+          mcp,
+          'xhigh',
+          kind === 'claude' ? undefined : false,
+        );
       expect(f.ctx.runtime.spawn).not.toHaveBeenCalled();
     } finally {
       f.ctx.db.close();
@@ -32633,6 +32641,7 @@ describe('runtime resume context compatibility', () => {
             },
           ],
           'xhigh',
+          undefined,
         );
         expect(f.ctx.runtime.resume).toHaveBeenCalledOnce();
       }

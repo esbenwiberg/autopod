@@ -7,7 +7,11 @@ import type {
 } from '../interfaces/container-manager.js';
 import type { PodExecutionSettings } from '../interfaces/pod-execution-settings.js';
 import { daemonRelease } from '../release.js';
-import { describeAgentCliProbeFailure, verifyAgentCli } from '../runtimes/agent-cli-preflight.js';
+import {
+  assertFastModeCli,
+  describeAgentCliProbeFailure,
+  verifyAgentCli,
+} from '../runtimes/agent-cli-preflight.js';
 import { inspectRequiredCommands } from './required-command-preflight.js';
 
 /** Read-only CLI probes retried when no answer was observed (exec timeout/transport). */
@@ -17,6 +21,7 @@ export interface ExecutionPreflightOptions {
   assertCurrent?: () => void;
   user?: string;
   probeNodePath?: string;
+  fastMode?: boolean;
   /** Qualification never dispatches another probe after an uncertain CLI/metadata observation. */
   stopOnProbeError?: boolean;
 }
@@ -116,6 +121,7 @@ export async function inspectExecutionPreflight(
       }),
     );
     options.assertCurrent?.();
+    if (options.fastMode && result.cliVersion) assertFastModeCli(pod.runtime, result.cliVersion);
   } catch (error) {
     options.assertCurrent?.();
     if (options.stopOnProbeError) throw error;

@@ -19,6 +19,7 @@ export interface LaunchFlags {
   intent?: 'task' | 'goal';
   environment?: string;
   ai?: string;
+  fast?: boolean;
   workflow?: string;
   githubAccess?: string | false;
   sidecar?: string[];
@@ -79,6 +80,7 @@ export async function buildLaunchRequest(
     flags.intent,
     flags.environment,
     flags.ai,
+    flags.fast,
     flags.workflow,
     flags.githubAccess,
     flags.toolPack?.length ? flags.toolPack : undefined,
@@ -128,6 +130,7 @@ export async function buildLaunchRequest(
       }
     }),
   );
+  if (flags.fast !== undefined) overrides.ai = { ...overrides.ai, mainFastMode: flags.fast };
   if (flags.completion !== undefined)
     overrides.workflow = { ...overrides.workflow, completion: flags.completion };
   if (flags.output !== undefined)

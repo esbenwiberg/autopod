@@ -96,6 +96,8 @@ const INTERRUPTED_TURN_CONTINUATION = `The previous Codex turn was interrupted u
 
 Important: an MCP operation such as validation or pre-submit review may still be running or may have completed after the interruption. Inspect the current state and existing results before starting or repeating any tool call.`;
 
+// Per-invocation override; do not persist a paid tier in Codex's home configuration.
+const FAST_MODE_ARGS = ['-c', 'service_tier="priority"'];
 const TOML_BARE_KEY = /^[A-Za-z0-9_-]+$/;
 const ROLLOUT_FILE_RE = /^rollout-.*\.jsonl$/;
 
@@ -188,6 +190,7 @@ export class CodexRuntime implements Runtime {
   private mcpServersBySession = new Map<string, SpawnConfig['mcpServers']>();
   /** Maps autopod podId → portable effort so resumed invocations retain the same config. */
   private reasoningEffortBySession = new Map<string, ReasoningEffort>();
+  private fastModeBySession = new Map<string, boolean>();
   /** Maps autopod podId → generated Autopod instructions for no-session resume fallback. */
   private customInstructionsBySession = new Map<string, string>();
   /** Shared by stdout and rollout parsers for one invocation. */
@@ -353,6 +356,7 @@ export class CodexRuntime implements Runtime {
     }
     this.mcpServersBySession.set(config.podId, config.mcpServers);
     this.reasoningEffortBySession.set(config.podId, config.reasoningEffort);
+    this.fastModeBySession.set(config.podId, config.fastMode === true);
     if (config.customInstructions?.trim()) {
       this.customInstructionsBySession.set(config.podId, config.customInstructions);
     } else {
@@ -498,9 +502,16 @@ export class CodexRuntime implements Runtime {
     const prompt = sessionId
       ? message
       : composePrompt(message, this.customInstructionsBySession.get(podId));
-    const args = sessionId
-      ? ['exec', 'resume', sessionId, ...EXTERNAL_SANDBOX_ARGS, '--json', prompt]
-      : ['exec', ...EXTERNAL_SANDBOX_ARGS, '--json', prompt];
+    const fastMode = this.fastModeBySession.get(podId);
+    const args = [
+      ...(fastMode ? FAST_MODE_ARGS : []),
+      'exec',
+      ...(sessionId ? ['resume', sessionId] : []),
+      ...(fastMode ? ['--model', pod.model] : []),
+      ...EXTERNAL_SANDBOX_ARGS,
+      '--json',
+      prompt,
+    ];
 
     // Redact the message from logs; Codex options must stay before the prompt.
     const messageIndex = args.length - 1;
@@ -659,6 +670,7 @@ export class CodexRuntime implements Runtime {
     if (this.handles.get(podId) === handle) this.handles.delete(podId);
     this.mcpServersBySession.delete(podId);
     this.reasoningEffortBySession.delete(podId);
+    this.fastModeBySession.delete(podId);
     this.customInstructionsBySession.delete(podId);
   }
 
@@ -707,9 +719,11 @@ export class CodexRuntime implements Runtime {
     podId: string,
     mcpServers: SpawnConfig['mcpServers'],
     reasoningEffort: ReasoningEffort,
+    fastMode = false,
   ): void {
     this.mcpServersBySession.set(podId, mcpServers);
     this.reasoningEffortBySession.set(podId, reasoningEffort);
+    this.fastModeBySession.set(podId, fastMode);
   }
 
   private async *streamInvocation(
@@ -1121,7 +1135,7 @@ export class CodexRuntime implements Runtime {
   }
 
   private buildSpawnArgs(config: SpawnConfig): string[] {
-    const args = ['exec'];
+    const args = [...(config.fastMode ? FAST_MODE_ARGS : []), 'exec'];
     if (config.model !== 'auto') {
       args.push('--model', config.model);
     }

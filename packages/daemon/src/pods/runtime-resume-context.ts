@@ -9,6 +9,7 @@ import {
   type StdioInjectedMcpServer,
 } from '@autopod/shared';
 import type { LaunchExecutionCredentials } from '../configuration/execution-credentials.js';
+import { workerFastModeForPod } from '../configuration/worker-fast-mode.js';
 import type { PodExecutionSettings } from '../interfaces/pod-execution-settings.js';
 import type { ClaudeRuntime } from '../runtimes/claude-runtime.js';
 import type { CodexRuntime } from '../runtimes/codex-runtime.js';
@@ -135,6 +136,7 @@ export function createRuntimeResumeContext(
       profile,
       pod.profileSnapshot as unknown as Record<string, unknown> | null,
     );
+    const fastMode = workerFastModeForPod(launch, pod);
     if (pod.runtime === 'pi') {
       const piRuntime = runtime as PiRuntime;
       if (pod.piSessionId) piRuntime.setPiSessionId(pod.id, pod.piSessionId);
@@ -153,9 +155,14 @@ export function createRuntimeResumeContext(
       if (pod.claudeSessionId) {
         (runtime as ClaudeRuntime).setClaudeSessionId(pod.id, pod.claudeSessionId);
       }
-      (runtime as ClaudeRuntime).setClaudeResumeConfig(pod.id, mcpServers, reasoningEffort);
+      (runtime as ClaudeRuntime).setClaudeResumeConfig(
+        pod.id,
+        mcpServers,
+        reasoningEffort,
+        fastMode ? pod.model : undefined,
+      );
     } else if (pod.runtime === 'codex' && 'setCodexResumeConfig' in runtime) {
-      (runtime as CodexRuntime).setCodexResumeConfig(pod.id, mcpServers, reasoningEffort);
+      (runtime as CodexRuntime).setCodexResumeConfig(pod.id, mcpServers, reasoningEffort, fastMode);
     }
     return mcpServers;
   }

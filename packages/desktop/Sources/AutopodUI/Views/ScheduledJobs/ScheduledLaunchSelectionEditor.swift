@@ -123,6 +123,10 @@ struct ScheduledLaunchSelectionEditor: View {
       if let preview {
         Text("Ready: \(preview.fields["execution"]?["target"]?.string ?? "execution selected") · \(preview.fields["ai"]?["main"]?["model"]?.string ?? "AI selected")")
           .font(.caption).foregroundStyle(.secondary)
+        if preview.fields["ai"]?["mainFastMode"]?.bool == true {
+          Label("Fast requested · higher provider usage or cost", systemImage: "bolt")
+            .font(.caption).foregroundStyle(.secondary)
+        }
       }
     }
     .onAppear { advanced = ConfigurationJSON.object(selection).formatted() }

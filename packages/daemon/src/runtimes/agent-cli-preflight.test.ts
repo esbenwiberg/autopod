@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createMockContainerManager } from '../test-utils/mock-helpers.js';
-import { verifyAgentCli } from './agent-cli-preflight.js';
+import { assertFastModeCli, verifyAgentCli } from './agent-cli-preflight.js';
 
 function codexAt(version: string) {
   const cm = createMockContainerManager();
@@ -11,6 +11,18 @@ function codexAt(version: string) {
   );
   return cm;
 }
+
+describe('Fast mode CLI versions', () => {
+  it.each([
+    ['claude', '2.1.279', '2.1.280'],
+    ['codex', '0.170.9', '0.171.0'],
+  ] as const)('rejects stale %s CLIs before dispatch', (runtime, stale, supported) => {
+    expect(() => assertFastModeCli(runtime, stale)).toThrow(
+      `Fast mode requires ${runtime} CLI ${supported}`,
+    );
+    expect(() => assertFastModeCli(runtime, supported)).not.toThrow();
+  });
+});
 
 describe('verifyAgentCli', () => {
   it.each([
