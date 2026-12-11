@@ -4890,19 +4890,27 @@ describe('CodexRuntime', () => {
       );
     });
 
-    it('reuses the stored effort when resuming into a new container', async () => {
+    it.each([
+      true,
+      false,
+    ])('keeps effort and the requested Fast setting (%s) through spawn and resume', async (fastMode) => {
       const first = createMockHandle();
       const second = createMockHandle();
       const cm = createMockContainerManager(first);
       vi.mocked(cm.execStreaming).mockResolvedValueOnce(first).mockResolvedValueOnce(second);
-      const runtime = new CodexRuntime(logger, cm, createMockPodRepo());
+      const runtime = new CodexRuntime(
+        logger,
+        cm,
+        createMockPodRepo(null, { model: 'gpt-6.2-sol' }),
+      );
 
       const spawnDone = (async () => {
         for await (const _ of runtime.spawn({
           podId: 'sess-1',
           task: 'work',
-          model: 'gpt-5-codex',
+          model: 'gpt-6.2-sol',
           reasoningEffort: 'high',
+          fastMode,
           workDir: '/workspace',
           containerId: 'c1',
           env: {},
@@ -4926,17 +4934,28 @@ describe('CodexRuntime', () => {
       expect(cm.writeFile).toHaveBeenCalledWith(
         'c2',
         '/home/autopod/.codex/config.toml',
-        expect.stringContaining('model_reasoning_effort = "high"'),
+        'model_reasoning_effort = "high"\n',
         { mode: 0o600 },
       );
+      const calls = vi.mocked(cm.execStreaming).mock.calls;
+      expect(calls).toHaveLength(2);
+      for (const [, args] of calls) {
+        expect(args.slice(3, fastMode ? 6 : 4)).toEqual(
+          fastMode ? ['-c', 'service_tier="priority"', 'exec'] : ['exec'],
+        );
+      }
     });
 
-    it('rehydrates effort-only config for durable recovery in a fresh runtime', async () => {
+    it('rehydrates effort and Fast for durable recovery in a fresh runtime', async () => {
       const handle = createMockHandle();
       const cm = createMockContainerManager(handle);
-      const runtime = new CodexRuntime(logger, cm, createMockPodRepo());
+      const runtime = new CodexRuntime(
+        logger,
+        cm,
+        createMockPodRepo(null, { model: 'gpt-6.2-sol' }),
+      );
       runtime.codexSessionIds.set('sess-1', 'codex-session');
-      runtime.setCodexResumeConfig('sess-1', [], 'xhigh');
+      runtime.setCodexResumeConfig('sess-1', [], 'xhigh', true);
 
       const resumeDone = (async () => {
         for await (const _ of runtime.resume('sess-1', 'continue', 'c2', {})) {
@@ -4946,6 +4965,15 @@ describe('CodexRuntime', () => {
       handle.finish(0);
       await resumeDone;
 
+      expect(vi.mocked(cm.execStreaming).mock.calls[0]?.[1].slice(3, 10)).toEqual([
+        '-c',
+        'service_tier="priority"',
+        'exec',
+        'resume',
+        'codex-session',
+        '--model',
+        'gpt-6.2-sol',
+      ]);
       expect(cm.writeFile).toHaveBeenCalledWith(
         'c2',
         '/home/autopod/.codex/config.toml',

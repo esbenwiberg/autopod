@@ -22,6 +22,7 @@ Add one provider-neutral profile reasoning-effort setting with the values `auto`
 `high`, and `xhigh`. The four non-auto values are the common subset supported by Claude Code,
 Codex, GitHub Copilot CLI, and Pi. Do not expose provider-specific values such as `off`, `minimal`,
 `max`, or product modes such as OpenAI Pro and Claude fast mode through this contract.
+[Worker Fast mode](../composable-configuration.md#worker-fast-mode) is a separate launch setting.
 
 `auto` means Autopod omits the runtime-specific effort or thinking control so the selected
 runtime, model, and account retain their native default. Autopod does not translate `auto` into a

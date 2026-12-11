@@ -1,5 +1,6 @@
 import type { AgentEvent, Pod } from '@autopod/shared';
 import { AutopodError } from '@autopod/shared';
+import { workerFastModeForPod } from '../configuration/worker-fast-mode.js';
 import type { ContinuationCaptured, ContinuationLiveDependencies } from './continuation-ports.js';
 import {
   preflightAgentContinuation,
@@ -78,6 +79,7 @@ export function createContinuationContext(deps: ContinuationLiveDependencies, ca
         Boolean(podRepo.getOrThrow(pod.id).pendingEscalation),
       resolveProfile: resolveEffectiveBoundProfile,
       provenance: podRepo.executionProvenance,
+      fastMode: workerFastModeForPod(deps.launchConfiguration?.read(pod.id), pod),
     });
   }
 
@@ -135,6 +137,7 @@ export function createContinuationContext(deps: ContinuationLiveDependencies, ca
       task: continuationMessage,
       model: pod.model,
       reasoningEffort: resolvedReasoningEffort(profile),
+      ...(workerFastModeForPod(deps.launchConfiguration?.read(pod.id), pod) && { fastMode: true }),
       workDir: '/workspace',
       containerId: pod.containerId,
       env: env ?? {},

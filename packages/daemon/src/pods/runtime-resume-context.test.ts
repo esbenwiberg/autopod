@@ -107,12 +107,12 @@ async function fixture(kind: Pod['runtime'] = 'pi') {
       events.push('claude-session');
     }),
     setClaudeResumeConfig: vi.fn(
-      (_id: string, _mcp: McpServerConfig[], _reason: ReasoningEffort) => {
+      (_id: string, _mcp: McpServerConfig[], _reason: ReasoningEffort, _fastModel?: string) => {
         events.push('claude-config');
       },
     ),
     setCodexResumeConfig: vi.fn(
-      (_id: string, _mcp: McpServerConfig[], _reason: ReasoningEffort) => {
+      (_id: string, _mcp: McpServerConfig[], _reason: ReasoningEffort, _fast: boolean) => {
         events.push('codex-config');
       },
     ),
@@ -458,9 +458,45 @@ describe('runtime resume context contracts', () => {
     expect(f.runtime.setClaudeResumeConfig).toHaveBeenCalledTimes(kind === 'claude' ? 1 : 0);
     expect(f.runtime.setCodexResumeConfig).toHaveBeenCalledTimes(kind === 'codex' ? 1 : 0);
     if (kind === 'claude')
-      expect(f.runtime.setClaudeResumeConfig).toHaveBeenCalledWith(f.pod.id, list, 'xhigh');
+      expect(f.runtime.setClaudeResumeConfig).toHaveBeenCalledWith(
+        f.pod.id,
+        list,
+        'xhigh',
+        undefined,
+      );
     if (kind === 'codex')
-      expect(f.runtime.setCodexResumeConfig).toHaveBeenCalledWith(f.pod.id, list, 'xhigh');
+      expect(f.runtime.setCodexResumeConfig).toHaveBeenCalledWith(f.pod.id, list, 'xhigh', false);
+  });
+
+  it.each([
+    'claude',
+    'codex',
+  ] as const)('restores Fast for a %s primary, not its fallback account', async (kind) => {
+    const f = await fixture(kind);
+    const config = f.service.read(f.pod.id);
+    if (!config) throw new Error('Missing fixture launch config');
+    config.ai.mainFastMode = true;
+    config.ai.main.runtime = kind;
+    config.ai.main.model = f.pod.model;
+    f.pod.providerAccountIdSnapshot = config.ai.main.providerAccountId;
+    const setter =
+      kind === 'claude' ? f.runtime.setClaudeResumeConfig : f.runtime.setCodexResumeConfig;
+    expect(setter).not.toHaveBeenCalled();
+    const list = await f.run();
+    expect(setter).toHaveBeenLastCalledWith(
+      f.pod.id,
+      list,
+      'xhigh',
+      kind === 'claude' ? f.pod.model : true,
+    );
+    f.pod.providerAccountIdSnapshot = 'different-account';
+    await f.run();
+    expect(setter).toHaveBeenLastCalledWith(
+      f.pod.id,
+      list,
+      'xhigh',
+      kind === 'claude' ? undefined : false,
+    );
   });
 
   it.each([

@@ -296,6 +296,10 @@ internal struct LaunchResolvedReview: View {
       Text(series ? "Every brief has been checked. The daemon resolves the configuration again when admitting the series; edits require a fresh review." : "The preview pins the selected combination. Every edit requires a fresh preview.").font(.callout).foregroundStyle(.secondary)
       }
       HStack { Label(preview.mainModel, systemImage: "sparkles"); Spacer(); Text(preview.executionTarget == "local" ? "Docker" : preview.executionTarget) }
+      if preview.fields["ai"]?["mainFastMode"]?.bool == true {
+        Label("Fast requested · higher provider usage or cost", systemImage: "bolt")
+          .font(.callout).foregroundStyle(.secondary)
+      }
       if let bundle = preview.fields["work"]?["inputBundle"], let files = bundle["files"]?.array, !files.isEmpty {
         Text("Reference attachments · not added to source").font(.headline)
         ForEach(Array(files.enumerated()), id: \.offset) { _, file in

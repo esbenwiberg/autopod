@@ -50,6 +50,8 @@ export interface SpawnConfig {
   task: string;
   model: string;
   reasoningEffort: ReasoningEffort;
+  /** Request the provider's paid fast tier for this worker invocation. */
+  fastMode?: boolean;
   workDir: string;
   containerId: string;
   customInstructions?: string;

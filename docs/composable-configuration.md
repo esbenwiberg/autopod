@@ -229,6 +229,37 @@ An uncertain execution blocks the target across pods and request keys. After che
 
 Offline conversion requires an explicit `deploymentByProfile` mapping containing `source: "published-default"`, `targetId`, and `allowedScripts`; enroll the resulting repository/setup IDs on the target before launch. This does not modify any hosted profile by itself. Production admission remains closed pending the overall configuration cutover and live acceptance.
 
+### Worker Fast mode
+
+Fast is off by default. To request it for one automatic Task, preview the launch:
+
+```sh
+ap run --repo autopod --ai openai --task 'Investigate startup' --fast --preview
+```
+
+Remove `--preview` when you are ready to launch. To reuse the setting, enable
+**Request Fast mode** in Desktop → AI setup → Main agent, or set
+`"mainFastMode": true` in the AI preset JSON. A launch can override the preset
+with `--no-fast` or `"overrides": { "ai": { "mainFastMode": false } }`. An original
+configuration follow-up keeps the frozen setting; use `--source-config current`
+to change it.
+
+- **OpenAI (Codex 0.171.0 or later):** use an explicit coding model that advertises
+  Fast, such as `gpt-6.2-sol` or `gpt-6.2-astra`. Autopod requests the
+  [OpenAI priority tier](https://developers.openai.com/api/docs/guides/priority-processing)
+  through Codex. Third-party Codex providers are not supported.
+- **Anthropic (Claude Code 2.1.280 or later):** use Claude Opus 5.5 or Opus 5
+  with a direct Anthropic API account or an eligible Claude subscription.
+  [Claude Fast requirements](https://code.claude.com/docs/en/fast-mode#requirements)
+  include usage credits for subscribers.
+
+The provider can reject or downgrade the request. The launch preview shows
+**Fast requested**, not confirmation of the delivered tier. Fast may use credits
+or cost more per token; standard-rate cost estimates may not reflect the premium.
+It does not change reasoning effort or token limits. The primary worker retains
+the setting when resumed; backups, reviewers, and advisors don't inherit it.
+Native Goals and interactive workspaces do not support this setting.
+
 ### Advisor and Reviewer routes
 
 AI presets contain `main`, `reviewer`, and optional `advisor`. Reviewer runs automated

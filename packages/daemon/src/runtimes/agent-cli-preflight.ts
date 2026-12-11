@@ -19,14 +19,29 @@ const codexMinimum = (model: string | null | undefined) =>
       ? minimumCodexVersionForGpt6
       : minimumCodexVersion;
 export function supportsCodexModelVersion(cliVersion: string, model: string | null | undefined) {
+  return versionAtLeast(cliVersion, codexMinimum(model));
+}
+
+function versionAtLeast(cliVersion: string, minimum: readonly number[]) {
   if (!/^\d+\.\d+\.\d+$/.test(cliVersion)) return false;
   const version = cliVersion.split('.').map(Number);
   if (!version.every(Number.isSafeInteger)) return false;
-  for (const [index, required] of codexMinimum(model).entries()) {
+  for (const [index, required] of minimum.entries()) {
     const current = version[index] ?? 0;
     if (current !== required) return current > required;
   }
   return true;
+}
+
+/** Conservative floors: qualified Codex image pin and Claude Code's Opus 5.5 Fast release. */
+export function assertFastModeCli(runtime: RuntimeType, cliVersion: string): void {
+  const minimum = runtime === 'codex' ? minimumCodexVersionForGpt62 : [2, 1, 280];
+  if (!versionAtLeast(cliVersion, minimum))
+    throw new AutopodError(
+      `Fast mode requires ${runtime} CLI ${minimum.join('.')} or newer; found ${cliVersion}. Rebuild the base/warm image or disable Fast mode.`,
+      'PREFLIGHT_RUNTIME_INCOMPATIBLE',
+      409,
+    );
 }
 
 export interface VerifiedAgentCli {

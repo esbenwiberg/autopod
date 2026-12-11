@@ -415,6 +415,19 @@
       }
     },
     {
+      "id": "ai.mainFastMode",
+      "title": "Fast mode",
+      "summary": "Request faster generation from the primary worker's provider.",
+      "whenToUse": "Enable when lower response latency is worth higher provider usage or cost.",
+      "behavior": "Requests the native Fast tier on supported OpenAI Codex or Anthropic Claude Code accounts and models for automatic Tasks. The provider determines eligibility and actual speed.",
+      "defaultBehavior": "Off unless selected in the AI setup or the launch.",
+      "impact": "Does not change reasoning effort, reviewers, advisors, or backup targets. Standard-rate displayed cost estimates may not include the premium.",
+      "example": "ap run --repo autopod --task 'Investigate startup' --fast --preview",
+      "paths": ["mainFastMode"],
+      "areas": ["ai.sections.main"],
+      "options": {}
+    },
+    {
       "id": "ai.reviewer.mode",
       "title": "Reviewer mode",
       "summary": "Follow the main route or configure an independent reviewer route.",

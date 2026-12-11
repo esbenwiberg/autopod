@@ -1,8 +1,10 @@
 import type { EffectiveLaunchConfig } from '@autopod/shared';
 import { configurationError } from './configuration-store.js';
+import { assertWorkerFastMode } from './worker-fast-mode.js';
 
 /** Static comparison only: declarations never qualify an actual operation or validation result. */
 export function assertLaunchRequirements(config: EffectiveLaunchConfig): void {
+  assertWorkerFastMode(config);
   const requirements = config.work.contract?.executionRequirements;
   if (requirements?.version !== 2) return;
   if (requirements.requiresImageBuild)

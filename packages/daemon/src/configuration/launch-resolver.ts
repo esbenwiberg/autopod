@@ -33,6 +33,7 @@ import { type ConfigurationStore, configurationError } from './configuration-sto
 import { deriveLaunch } from './derive-launch.js';
 import { assertLaunchRequirements } from './launch-requirement-preflight.js';
 import { resolveExecution } from './resolve-execution.js';
+import { assertWorkerFastMode } from './worker-fast-mode.js';
 
 export { canonicalConfiguration, configurationDigest } from './configuration-digest.js';
 
@@ -542,6 +543,7 @@ async function resolve(
       config.agentAccounts[target.providerAccountId] = binding;
     }
   }
+  assertWorkerFastMode(config);
   if (profile.payload.workerProfileId) {
     config.worker = await resolve(
       {

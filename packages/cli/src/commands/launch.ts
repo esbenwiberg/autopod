@@ -24,6 +24,9 @@ function summarize(config: EffectiveLaunchConfig): string {
     `Repository: ${config.repository?.config.remote ?? 'Empty workspace'}`,
     `Profile: ${profile}`,
     `AI: ${config.ai.main.runtime} / ${config.ai.main.model}`,
+    ...(config.ai.mainFastMode
+      ? ['Worker speed: Fast requested (higher provider usage or cost)']
+      : []),
     `Execution: ${config.execution.target} / ${config.resolvedExecution.main.memoryGb} GB`,
     `Intent: ${config.intent}${config.nativeGoalRunOnly ? ' (single agent; no delegation or resume)' : ''}`,
     `Completion: ${config.workflow.completion}`,
@@ -94,6 +97,8 @@ export function registerLaunchCommand(
     .option('--base-branch <name>', 'Published remote base branch name')
     .option('--completion <policy>', 'Completion: approval, deliver, merge, accept-findings')
     .option('--output <target>', 'Output: pr, branch, artifact, none')
+    .option('--fast', 'Request Fast for the main worker (higher provider usage or cost)')
+    .option('--no-fast', 'Do not request Fast, even if the AI preset enables it')
     .option('--goal <objective>', 'Use a supported native Goal workflow')
     .option('--intent <task|goal>', 'Explicitly override workflow intent')
     .option('--config <file>', 'Full shared LaunchRequest JSON file')

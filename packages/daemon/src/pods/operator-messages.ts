@@ -5,6 +5,7 @@ import type {
   ValidationOverridePayload,
 } from '@autopod/shared';
 import { AutopodError } from '@autopod/shared';
+import { workerFastModeForPod } from '../configuration/worker-fast-mode.js';
 import { ResumeSessionNotFoundError } from '../runtimes/claude-runtime.js';
 import { GitCredentialError } from '../worktrees/local-worktree-manager.js';
 import type { AgentRunOutcome } from './agent-execution-contracts.js';
@@ -802,6 +803,9 @@ export function createOperatorMessages(
             resolveEffectiveBoundProfile(pod),
             pod.profileSnapshot as unknown as Record<string, unknown> | null,
           ),
+          ...(workerFastModeForPod(deps.launchConfiguration?.read(podId), pod) && {
+            fastMode: true,
+          }),
           workDir: '/workspace',
           containerId: pod.containerId,
           env: resumeEnv ?? {},
