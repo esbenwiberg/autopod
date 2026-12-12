@@ -12,6 +12,8 @@ import {
 
 describe('MODEL_PRICING', () => {
   it.each([
+    // Base/from estimate only: requests above 272k input tokens have higher rates.
+    ['gpt-6.3-astra', 8, 0.4, 40],
     ['gpt-6.2-astra', 8, 0.4, 40],
     ['gpt-6.2-sol', 2, 0.1, 10],
     ['gpt-6.1-terra', 1, 0.05, 5],

@@ -1,9 +1,10 @@
 import { CLAUDE_DEFAULT_MODEL, type EffectiveLaunchConfig, type Pod } from '@autopod/shared';
 import { configurationError } from './configuration-store.js';
 
-// Public coding models advertising the priority (Fast) tier in Codex 0.171.0's bundled catalog.
+// Public coding models with a priority (Fast) tier in the supported Codex catalogs.
 // The native CLI still negotiates availability with the active provider account.
 const codexFastModels = new Set([
+  'gpt-6.3-astra',
   'gpt-6.2-sol',
   'gpt-6.2-astra',
   'gpt-6.1-sol',

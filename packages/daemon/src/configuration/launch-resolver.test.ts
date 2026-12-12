@@ -76,6 +76,7 @@ describe('launch resolution and snapshots', () => {
   it.each([
     ['claude', 'claude-opus-5-5'],
     ['codex', 'gpt-6.2-sol'],
+    ['codex', 'gpt-6.3-astra'],
   ] as const)('freezes Fast for the %s primary without defaulting old launch snapshots', async (runtime, model) => {
     const { services, store } = createTestConfiguration(db);
     const request = { repositoryId: 'repo-a', task: 'Worker' };

@@ -26,6 +26,23 @@ describe('Fast mode CLI versions', () => {
 
 describe('verifyAgentCli', () => {
   it.each([
+    'gpt-6.3-astra',
+    'gpt-6.3',
+  ])('enforces the qualified GPT-6.3 Codex floor for %s', async (model) => {
+    for (const version of ['0.171.0', '0.177.2']) {
+      await expect(verifyAgentCli(codexAt(version), 'c', 'codex', model)).rejects.toMatchObject({
+        code: 'PREFLIGHT_RUNTIME_INCOMPATIBLE',
+        message: `Codex CLI ${version} is incompatible with ${model}; Autopod requires 0.177.3 or newer. Rebuild the codex base/warm image.`,
+      });
+    }
+    for (const version of ['0.177.3', '0.178.0']) {
+      await expect(verifyAgentCli(codexAt(version), 'c', 'codex', model)).resolves.toMatchObject({
+        cliVersion: version,
+      });
+    }
+  });
+
+  it.each([
     'gpt-6.2-sol',
     'gpt-6.2-astra',
     'gpt-6.2',

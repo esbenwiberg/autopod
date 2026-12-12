@@ -245,7 +245,7 @@ configuration follow-up keeps the frozen setting; use `--source-config current`
 to change it.
 
 - **OpenAI (Codex 0.171.0 or later):** use an explicit coding model that advertises
-  Fast, such as `gpt-6.2-sol` or `gpt-6.2-astra`. Autopod requests the
+  Fast, such as `gpt-6.2-sol` or `gpt-6.3-astra` (Astra 6.3 requires Codex 0.177.3 or later). Autopod requests the
   [OpenAI priority tier](https://developers.openai.com/api/docs/guides/priority-processing)
   through Codex. Third-party Codex providers are not supported.
 - **Anthropic (Claude Code 2.1.280 or later):** use Claude Opus 5.5 or Opus 5
