@@ -5,7 +5,7 @@ private let currentClaude = [
     "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5",
 ]
 private let currentCodex = [
-    "auto", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna",
+    "auto", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-luna",
 ]
 
 @Test func currentModelOptionsAndRoleOrdering() {
@@ -33,7 +33,7 @@ private let currentCodex = [
     ("claude-sonnet-5-5", "Sonnet 5.5", "$2 in / $0.20 cached / $10 out per 1M"),
     ("claude-haiku-5-5", "Haiku 5.5", "From $0.10 in / $0.01 cached / $0.50 out per 1M (prompts ≤100k tokens; above 100k: $0.50 in / $0.05 cached / $2.50 out)"),
     ("gpt-6.2-sol", "GPT-6.2 Sol", "$2 in / $0.10 cached / $10 out per 1M"),
-    ("gpt-6.2-astra", "GPT-6.2 Astra", "$8 in / $0.40 cached / $40 out per 1M"),
+    ("gpt-6.3-astra", "GPT-6.3 Astra", "From $8 in / $0.40 cached / $40 out per 1M (above 272k input tokens: $16 in / $0.80 cached / $60 out)"),
     ("gpt-6.1-terra", "GPT-6.1 Terra", "$1 in / $0.05 cached / $5 out per 1M"),
     ("gpt-6-luna", "GPT-6 Luna", "$0.10 in / $0.01 cached / $0.50 out per 1M"),
 ])
@@ -52,6 +52,7 @@ func currentLabelsAndPrices(input: (String, String, String)) {
     ("claude-sonnet-4-5", "Sonnet 4.5"), ("claude-haiku-4-5", "Haiku 4.5"),
     ("claude-fable-5", "Fable 5"), ("claude-fable-5-1", "Fable 5.1"),
     ("claude-opus-5", "Opus 5"), ("claude-sonnet-5", "Sonnet 5"),
+    ("gpt-6.2-astra", "GPT-6.2 Astra"),
     ("gpt-6.1-sol", "GPT-6.1 Sol"), ("gpt-6-astra", "GPT-6 Astra"),
     ("gpt-6-sol", "GPT-6 Sol"), ("gpt-5.6-sol", "GPT-5.6 Sol"),
     ("gpt-5.6-terra", "GPT-5.6 Terra"), ("gpt-5.6-luna", "GPT-5.6 Luna"),
@@ -82,6 +83,7 @@ func savedLegacyChoicesArePreservedOnce(input: (String, String)) {
     #expect(RuntimeModelOptions.priceSummary(for: "opus", runtime: .claude) == "$5 in / $0.50 cached / $25 out per 1M")
     #expect(RuntimeModelOptions.priceSummary(for: "claude-fable-5-1", runtime: .claude) == "$10 in / $0.25 cached / $50 out per 1M")
     #expect(RuntimeModelOptions.priceSummary(for: "gpt-6-astra", runtime: .codex) == "$10 in / $1 cached / $50 out per 1M")
+    #expect(RuntimeModelOptions.priceSummary(for: "gpt-6.2-astra", runtime: .codex) == "$8 in / $0.40 cached / $40 out per 1M")
 }
 
 @Test(arguments: [

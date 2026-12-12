@@ -9,9 +9,13 @@ afterEach(() => vi.useRealTimers());
 it.each([
   'worker',
   'reviewer',
-] as const)('blocks a stale GPT-6.2 %s image before launch and admits the pinned CLI', async (subject) => {
-  for (const model of ['gpt-6.2-sol', 'gpt-6.2-astra']) {
-    for (const version of ['0.170.9', '0.171.0']) {
+] as const)('blocks a stale %s image before launch and admits the model-specific floor', async (subject) => {
+  for (const [model, stale, floor] of [
+    ['gpt-6.2-sol', '0.170.9', '0.171.0'],
+    ['gpt-6.2-astra', '0.170.9', '0.171.0'],
+    ['gpt-6.3-astra', '0.171.0', '0.177.3'],
+  ] as const) {
+    for (const version of [stale, floor]) {
       const cm = createMockContainerManager();
       const original = cm.execInContainer;
       cm.execInContainer = vi.fn(async (id, command, options) =>
@@ -27,15 +31,15 @@ it.each([
         subject === 'reviewer' ? 'review' : 'coding',
         subject,
       );
-      if (version === '0.170.9') {
+      if (version === stale) {
         expect(result.status).toBe('blocked');
         expect(result.diagnostics).toContainEqual({
           code: 'PREFLIGHT_RUNTIME_INCOMPATIBLE',
-          detail: `Codex CLI ${version} is incompatible with ${model}; Autopod requires 0.171.0 or newer. Rebuild the codex base/warm image.`,
+          detail: `Codex CLI ${version} is incompatible with ${model}; Autopod requires ${floor} or newer. Rebuild the codex base/warm image.`,
         });
       } else {
         expect(result.status).toBe('checked');
-        expect(result.cliVersion).toBe('0.171.0');
+        expect(result.cliVersion).toBe(floor);
       }
     }
   }

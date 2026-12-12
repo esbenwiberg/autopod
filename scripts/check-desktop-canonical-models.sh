@@ -72,7 +72,7 @@ const sonnet = ['claude-sonnet-5-5', 'Sonnet 5.5'];
 const fable = ['claude-fable-5-2', 'Fable 5.2'];
 const haiku = ['claude-haiku-5-5', 'Haiku 5.5'];
 assert.deepEqual(options, [opus, sonnet, fable, haiku, sonnet, opus, fable, haiku,
-  ['auto', 'Auto'], ['gpt-6.2-sol', 'GPT-6.2 Sol'], ['gpt-6.2-astra', 'GPT-6.2 Astra'],
+  ['auto', 'Auto'], ['gpt-6.2-sol', 'GPT-6.2 Sol'], ['gpt-6.3-astra', 'GPT-6.3 Astra'],
   ['gpt-6.1-terra', 'GPT-6.1 Terra'], ['gpt-6-luna', 'GPT-6 Luna'],
   ['auto', 'Auto'], ['auto', 'Auto']], 'exact curated sets and role ordering');
 assert.equal((base.match(/RuntimeModelOption\(/g) || []).length, options.length,

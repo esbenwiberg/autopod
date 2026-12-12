@@ -56,6 +56,7 @@ public enum ClaudeModelCanonicalizer {
 
 public enum RuntimeModelOptions {
     private static let modelPricing: [String: RuntimeModelPrice] = [
+        "gpt-6.3-astra": RuntimeModelPrice(inputPer1M: 8, cachedInputPer1M: 0.4, outputPer1M: 40),
         "gpt-6.2-astra": RuntimeModelPrice(inputPer1M: 8, cachedInputPer1M: 0.4, outputPer1M: 40),
         "gpt-6.2-sol": RuntimeModelPrice(inputPer1M: 2, cachedInputPer1M: 0.1, outputPer1M: 10),
         "gpt-6.1-terra": RuntimeModelPrice(inputPer1M: 1, cachedInputPer1M: 0.05, outputPer1M: 5),
@@ -212,6 +213,7 @@ public enum RuntimeModelOptions {
         "anthropic/claude-sonnet-4": "Anthropic · Claude Sonnet 4",
         "openai-codex/gpt-5.3-codex": "OpenAI Codex · GPT-5.3-Codex",
         "github-copilot/gpt-5.2-codex": "GitHub Copilot · GPT-5.2-Codex",
+        "gpt-6.3-astra": "GPT-6.3 Astra",
         "gpt-6.2-astra": "GPT-6.2 Astra",
         "gpt-6.2-sol": "GPT-6.2 Sol",
         "gpt-6.1-terra": "GPT-6.1 Terra",
@@ -342,6 +344,9 @@ public enum RuntimeModelOptions {
         if canonicalModel == "claude-haiku-5-5", let price = modelPricing[canonicalModel] {
             return "From \(price.summary) (prompts ≤100k tokens; above 100k: $0.50 in / $0.05 cached / $2.50 out)"
         }
+        if canonicalModel == "gpt-6.3-astra", let price = modelPricing[canonicalModel] {
+            return "From \(price.summary) (above 272k input tokens: $16 in / $0.80 cached / $60 out)"
+        }
         return modelPricing[canonicalModel]?.summary ?? "Pricing not in local table"
     }
 
@@ -386,7 +391,7 @@ public enum RuntimeModelOptions {
             return [
                 RuntimeModelOption(value: "auto", label: "Auto"),
                 RuntimeModelOption(value: "gpt-6.2-sol", label: "GPT-6.2 Sol"),
-                RuntimeModelOption(value: "gpt-6.2-astra", label: "GPT-6.2 Astra"),
+                RuntimeModelOption(value: "gpt-6.3-astra", label: "GPT-6.3 Astra"),
                 RuntimeModelOption(value: "gpt-6.1-terra", label: "GPT-6.1 Terra"),
                 RuntimeModelOption(value: "gpt-6-luna", label: "GPT-6 Luna"),
             ]

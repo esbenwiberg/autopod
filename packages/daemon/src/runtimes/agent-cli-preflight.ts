@@ -12,12 +12,13 @@ const minimumCodexVersion = [0, 144, 4] as const;
 const minimumCodexVersionForGpt6 = [0, 160, 1] as const;
 /** Supported image pin containing the GPT-6.2 Sol and Astra catalogs. */
 const minimumCodexVersionForGpt62 = [0, 171, 0] as const;
-const codexMinimum = (model: string | null | undefined) =>
-  model?.startsWith('gpt-6.2-') || model === 'gpt-6.2'
-    ? minimumCodexVersionForGpt62
-    : model?.startsWith('gpt-6')
-      ? minimumCodexVersionForGpt6
-      : minimumCodexVersion;
+/** Supported image pin containing the GPT-6.3 Astra catalog. */
+const minimumCodexVersionForGpt63 = [0, 177, 3] as const;
+function codexMinimum(model: string | null | undefined) {
+  if (model === 'gpt-6.3' || model?.startsWith('gpt-6.3-')) return minimumCodexVersionForGpt63;
+  if (model === 'gpt-6.2' || model?.startsWith('gpt-6.2-')) return minimumCodexVersionForGpt62;
+  return model?.startsWith('gpt-6') ? minimumCodexVersionForGpt6 : minimumCodexVersion;
+}
 export function supportsCodexModelVersion(cliVersion: string, model: string | null | undefined) {
   return versionAtLeast(cliVersion, codexMinimum(model));
 }

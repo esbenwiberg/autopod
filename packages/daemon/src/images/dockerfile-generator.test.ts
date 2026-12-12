@@ -88,13 +88,13 @@ describe('getBaseImage', () => {
 });
 
 describe('base image templates', () => {
-  it('pins managed and system-decision images to the supported GPT-6.2 runtimes', () => {
+  it('pins managed and system-decision images to the supported runtimes', () => {
     expect(PROVIDER_CATALOG.piCompatibility.packageVersion).toBe('1.6.0');
     const templatesDir = path.resolve(import.meta.dirname, '../../../../templates');
     const read = (name: string) => fs.readFileSync(path.join(templatesDir, name), 'utf-8');
-    expect(read('managed/Dockerfile.codex-local')).toContain('@openai/codex@0.171.0');
+    expect(read('managed/Dockerfile.codex-local')).toContain('@openai/codex@0.177.3');
     for (const name of ['managed/Dockerfile.codex-portfolio', 'system/Dockerfile.decision']) {
-      expect(read(name), name).toContain('ARG CODEX_VERSION=0.171.0');
+      expect(read(name), name).toContain('ARG CODEX_VERSION=0.177.3');
       expect(read(name), name).toMatch(/"@openai\/codex@\$\{CODEX_VERSION\}"/);
     }
     const decision = read('system/Dockerfile.decision');
@@ -115,7 +115,7 @@ describe('base image templates', () => {
     for (const dockerfile of dockerfiles) {
       const content = fs.readFileSync(path.join(templatesDir, dockerfile), 'utf-8');
       expect(content, dockerfile).toContain('@anthropic-ai/claude-code');
-      expect(content, dockerfile).toContain('@openai/codex@0.171.0');
+      expect(content, dockerfile).toContain('@openai/codex@0.177.3');
       expect(content, dockerfile).toContain('@github/copilot');
       expect(content, dockerfile).toContain('@earendil-works/pi-coding-agent@1.6.0');
       expect(content, dockerfile).toContain(
