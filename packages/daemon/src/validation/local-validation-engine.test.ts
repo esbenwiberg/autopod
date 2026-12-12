@@ -3063,6 +3063,114 @@ describe('validate() — hasWebUi gating', () => {
     expect(pagesEvent?.status).toBe('skip');
   });
 
+  describe.each(['container', 'host'] as const)('page runner on %s', (webProbeMode) => {
+    it.each([
+      'empty',
+      'partial',
+      'duplicate',
+      'malformed',
+      'nonzero',
+      'passed',
+      'failed',
+    ])('handoff review checks %s page results', async (mode) => {
+      const row = {
+        path: '/',
+        status: 'pass',
+        screenshotPath: '/root.png',
+        consoleErrors: [],
+        assertions: [],
+        loadTime: 10,
+      };
+      const rows =
+        mode === 'partial'
+          ? [row]
+          : [
+              row,
+              {
+                ...row,
+                path: mode === 'duplicate' ? '/' : '/dashboard',
+                ...(mode === 'failed'
+                  ? { status: 'fail', consoleErrors: ['Navigation failed'] }
+                  : {}),
+              },
+            ];
+      const report = {
+        stdout:
+          mode === 'empty'
+            ? ''
+            : mode === 'malformed'
+              ? '[]'
+              : `__AUTOPOD_PAGE_RESULTS_START__\n${JSON.stringify(rows)}\n__AUTOPOD_PAGE_RESULTS_END__`,
+        stderr: '',
+        exitCode: mode === 'nonzero' ? 1 : 0,
+      };
+      const cm = stubContainerManager();
+      cm.writeFile = vi.fn(async () => {});
+      const containerRun = vi.fn(() => report);
+      cm.execInContainer = vi.fn(async (_id: string, command: string[]) => {
+        const shell = command.join(' ');
+        if (shell.includes('/tmp/autopod-page-validation.mjs')) return containerRun();
+        const stdout = shell.includes('__AUTOPOD_STATUS__')
+          ? '__AUTOPOD_STATUS__200\n__AUTOPOD_BODY__\nok\n__AUTOPOD_ERROR__\n'
+          : '';
+        return { stdout, stderr: '', exitCode: 0 };
+      });
+      const host: HostBrowserRunner = {
+        getAvailability: vi.fn(),
+        isAvailable: vi.fn(async () => true),
+        runScript: vi.fn(async () => report),
+        readScreenshot: vi.fn(),
+        cleanup: vi.fn(async () => {}),
+        screenshotDir: vi.fn(() => '/tmp/autopod/screenshots'),
+      };
+      const engine = createLocalValidationEngine(cm, undefined, host);
+      const health = vi
+        .spyOn(globalThis, 'fetch')
+        .mockImplementation(async () => new Response('ok'));
+      try {
+        const result = await engine.validate(
+          baseConfig({
+            previewUrl: 'http://127.0.0.1:32541',
+            containerBaseUrl: 'http://127.0.0.1:3000',
+            webProbeMode,
+            startCommand: 'pnpm dev',
+            healthPath: '/health',
+            smokePages: [{ path: '/' }, { path: '/dashboard' }],
+            skipPhases: ['facts', 'review'],
+          }),
+        );
+        expect(result.smoke.health.status).toBe('pass');
+        expect(containerRun).toHaveBeenCalledTimes(webProbeMode === 'host' ? 0 : 1);
+        expect(host.runScript).toHaveBeenCalledTimes(webProbeMode === 'host' ? 1 : 0);
+        const timeout = 15_000 + 2 * (2 * (60_000 + 2_000) + 3_000);
+        if (webProbeMode === 'host')
+          expect(host.runScript).toHaveBeenCalledWith(
+            expect.any(String),
+            expect.objectContaining({ timeout }),
+          );
+        else
+          expect(cm.execInContainer).toHaveBeenCalledWith(
+            expect.anything(),
+            expect.arrayContaining([expect.stringContaining('autopod-page-validation.mjs')]),
+            expect.objectContaining({ timeout }),
+          );
+        expect(result.overall).toBe(mode === 'passed' ? 'pass' : 'fail');
+        expect(result.smoke.status).toBe(result.overall);
+        if (mode === 'passed' || mode === 'failed') {
+          expect(result.smoke.pages).toHaveLength(2);
+          expect(result.infrastructureFailure).toBeUndefined();
+        } else {
+          expect(result.infrastructureFailure).toMatchObject({
+            phase: 'pages',
+            code: 'PAGE_RESULTS_INCOMPLETE',
+          });
+        }
+      } finally {
+        health.mockRestore();
+      }
+    });
+  });
+
   it('uses container-local health and page probes when webProbeMode is container', async () => {
     const commands: string[] = [];
     const writtenScripts: string[] = [];

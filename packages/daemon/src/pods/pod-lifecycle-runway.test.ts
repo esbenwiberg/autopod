@@ -1,7 +1,8 @@
 import { readFile } from 'node:fs/promises';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createSecretlintDetector } from '../security/detectors/secretlint-detector.js';
 import { createAgentExecutionFixture } from '../test-utils/agent-execution-helpers.js';
+import { createCompletionFixture } from '../test-utils/completion-helpers.js';
 import { operatorErrorMessage } from './completion-diagnostics.js';
 
 describe('lifecycle regression runway', () => {
@@ -27,6 +28,38 @@ describe('lifecycle regression runway', () => {
     expect(findings.length).toBeGreaterThan(0);
     expect(JSON.stringify(findings)).not.toContain(credential);
     expect(findings[0]?.snippet).toContain('[REDACTED]');
+  });
+
+  it.each([
+    'commit',
+    'diff',
+  ])('retains the workspace and holds dependents on a Git %s failure', async (step) => {
+    const f = createCompletionFixture();
+    try {
+      f.running();
+      f.podRepo.update('prepare', { filesChanged: 0 });
+      if (step === 'commit') {
+        vi.mocked(f.worktreeManager.commitPendingChangesWithGeneratedMessage).mockRejectedValueOnce(
+          new Error('index locked'),
+        );
+      } else {
+        vi.mocked(f.worktreeManager.getDiffStats).mockRejectedValueOnce(
+          new Error('unknown revision'),
+        );
+      }
+      await f.workflow().handleCompletion.call(f.calls, 'prepare');
+      expect(f.pod()).toMatchObject({
+        status: 'failed',
+        containerId: 'container-123',
+        worktreePath: f.directory,
+        filesChanged: 0,
+      });
+      expect(f.captured.cleanupContainer).not.toHaveBeenCalled();
+      expect(f.captured.maybeTriggerDependents).not.toHaveBeenCalled();
+      expect(f.calls.triggerValidation).not.toHaveBeenCalled();
+    } finally {
+      f.close();
+    }
   });
 
   it('persists a validation diagnostic when checks-only completion throws', async () => {

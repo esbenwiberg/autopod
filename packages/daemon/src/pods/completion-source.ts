@@ -9,6 +9,7 @@ import { AutoCommitIgnoreError } from '../worktrees/source-adoption-git.js';
 import type { PodRepository } from './pod-repository.js';
 
 export interface CompletionSourcePreparation {
+  localChangeOutcome?: 'changed' | 'unchanged';
   sandboxCheckpoint?: WorkspaceCheckpointResult;
   sandboxCanonicalOutcome?: 'changed' | 'unchanged' | 'unavailable';
   sandboxHostProof?: { head: string; tree: string };
@@ -70,21 +71,40 @@ export function createCompletionSource(deps: CompletionSourceDependencies): {
     logger,
   } = deps;
 
-  function parkOnInconsistentExcludes(expected: Pod, error: unknown): boolean {
-    if (!(error instanceof AutoCommitIgnoreError)) return false;
+  function currentOwner(expected: Pod): Pod | undefined {
     const current = podRepo.getOrThrow(expected.id);
-    if (
-      current.status === 'running' &&
+    return current.status === 'running' &&
       current.lifecycleGeneration === expected.lifecycleGeneration &&
       current.containerId === expected.containerId &&
       current.worktreePath === expected.worktreePath
-    ) {
-      logger.warn({ podId: current.id, code: error.code }, error.message);
-      transition(current, 'failed', { failureReason: error.message });
-      emitActivityStatus(current.id, error.message);
+      ? current
+      : undefined;
+  }
+
+  function parkOnSourceFailure(expected: Pod, error: unknown, step: 'commit' | 'diff'): undefined {
+    const current = currentOwner(expected);
+    if (!current) return;
+    if (error instanceof DeletionGuardError && handleDeletionGuardError(current.id, error)) {
+      transition(current, 'failed');
+      return;
     }
-    // Never fall through to “no changes” or delivery on a refused staging scan.
-    return true;
+    const reason =
+      error instanceof AutoCommitIgnoreError
+        ? error.message
+        : step === 'commit'
+          ? 'Auto-commit failed. Workspace retained for recovery before validation.'
+          : 'Git could not verify the completed changes. Workspace retained for recovery before validation.';
+    const code =
+      error instanceof AutoCommitIgnoreError
+        ? error.code
+        : step === 'commit'
+          ? 'AUTO_COMMIT_FAILED'
+          : 'COMPLETION_DIFF_UNVERIFIED';
+    logger.warn({ podId: current.id, step, code }, reason);
+    transition(current, 'failed', {
+      failureReason: error instanceof AutoCommitIgnoreError ? reason : `[${code}] ${reason}`,
+    });
+    emitActivityStatus(current.id, reason);
   }
 
   async function prepareSourceForCompletion(
@@ -219,88 +239,57 @@ export function createCompletionSource(deps: CompletionSourceDependencies): {
       sandboxHostProof = { head: classification.hostHead, tree: classification.hostTree };
     } else if (pod.worktreePath) {
       const profileForCommit = executionForPod(pod);
-      try {
-        const committed = await worktreeManager.commitPendingChangesWithGeneratedMessage(
-          pod.worktreePath,
+      const worktreePath = pod.worktreePath;
+      const commit = (maxDeletions: number) =>
+        worktreeManager.commitPendingChangesWithGeneratedMessage(
+          worktreePath,
           pod.task,
           profileForCommit,
           pod.model,
-          { maxDeletions: safeAutoCommit ? 100 : 0 },
+          { maxDeletions },
         );
-        if (committed) {
+      try {
+        if (await commit(safeAutoCommit ? 100 : 0)) {
           logger.info({ podId }, 'Auto-committed uncommitted agent changes');
         }
       } catch (err) {
-        if (parkOnInconsistentExcludes(pod, err)) return;
-        if (err instanceof DeletionGuardError && pod.containerId && pod.worktreePath) {
-          logger.warn({ podId }, 'Deletion guard fired — attempting live container recovery');
-          const cm = getContainerManager(pod.executionTarget);
-          const recovered = await recoverWorktreeFromContainer(
-            pod.containerId,
-            pod.worktreePath,
-            cm,
-            pod.id,
-          );
-          if (recovered) {
-            try {
-              await worktreeManager.commitPendingChangesWithGeneratedMessage(
-                pod.worktreePath,
-                pod.task,
-                profileForCommit,
-                pod.model,
-                { maxDeletions: 100 },
-              );
-              logger.info({ podId }, 'Auto-committed after live container recovery');
-            } catch (retryErr) {
-              if (parkOnInconsistentExcludes(pod, retryErr)) return;
-              logger.error({ err: retryErr, podId }, 'Commit after worktree recovery also failed');
-              if (handleDeletionGuardError(podId, retryErr)) {
-                const compromised = podRepo.getOrThrow(podId);
-                if (compromised.status === 'running') {
-                  transition(compromised, 'failed');
-                }
-                return;
-              }
-            }
-          } else {
-            logger.error({ err, podId }, 'Auto-commit blocked by deletion safety guard');
-            if (handleDeletionGuardError(podId, err)) {
-              const compromised = podRepo.getOrThrow(podId);
-              if (compromised.status === 'running') {
-                transition(compromised, 'failed');
-              }
-              return;
-            }
-          }
-        } else {
-          logger.error({ err, podId }, 'Auto-commit blocked by deletion safety guard');
-          if (handleDeletionGuardError(podId, err)) {
-            const compromised = podRepo.getOrThrow(podId);
-            if (compromised.status === 'running') {
-              transition(compromised, 'failed');
-            }
-            return;
-          }
+        if (!(err instanceof DeletionGuardError) || !pod.containerId || !currentOwner(pod))
+          return parkOnSourceFailure(pod, err, 'commit');
+        logger.warn({ podId }, 'Deletion guard fired — attempting live container recovery');
+        const recovered = await recoverWorktreeFromContainer(
+          pod.containerId,
+          worktreePath,
+          getContainerManager(pod.executionTarget),
+          pod.id,
+        );
+        if (!recovered) return parkOnSourceFailure(pod, err, 'commit');
+        if (!currentOwner(pod)) return;
+        try {
+          await commit(100);
+        } catch (retryErr) {
+          return parkOnSourceFailure(pod, retryErr, 'commit');
         }
       }
 
       try {
-        const profile = executionForPod(pod);
-        const defaultBranch = profile.defaultBranch ?? 'main';
+        const defaultBranch = profileForCommit.defaultBranch ?? 'main';
         const sinceCommit = pod.startCommitSha ?? undefined;
         const baseBranchForStats = pod.baseBranch ?? defaultBranch;
         const stats = await worktreeManager.getDiffStats(
           pod.worktreePath,
           baseBranchForStats,
           sinceCommit,
+          { forCompletion: true },
         );
+        if (!currentOwner(pod)) return;
         podRepo.update(podId, {
           filesChanged: stats.filesChanged,
           linesAdded: stats.linesAdded,
           linesRemoved: stats.linesRemoved,
         });
+        return { localChangeOutcome: stats.filesChanged === 0 ? 'unchanged' : 'changed' };
       } catch (err) {
-        logger.warn({ err, podId }, 'Failed to get diff stats');
+        return parkOnSourceFailure(pod, err, 'diff');
       }
     }
 

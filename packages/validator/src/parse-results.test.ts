@@ -100,3 +100,43 @@ describe('parsePageResults', () => {
     expect(results[2].assertions[1].passed).toBe(false);
   });
 });
+
+describe('page evidence against a configured plan', () => {
+  const assertion = { selector: 'h1', type: 'text_contains' as const, value: 'Home' };
+  const plan = [{ path: '/', assertions: [assertion] }, { path: '/next' }];
+  const check = { selector: 'h1', type: assertion.type, expected: 'Home', passed: true };
+  const first = { ...PASS_RESULT, assertions: [check] };
+  const next = { ...PASS_RESULT, path: '/next' };
+  const report = wrap(JSON.stringify([first, next]));
+
+  it('accepts a complete report with noisy stdout and real navigation failures', () => {
+    expect(parsePageResults(`log\n${report}\ndone`, plan)).toHaveLength(2);
+    const failed = { ...PASS_RESULT, status: 'fail', consoleErrors: ['Navigation failed'] };
+    expect(parsePageResults(wrap(JSON.stringify([failed, next])), plan)[0]?.status).toBe('fail');
+  });
+
+  it.each([
+    JSON.stringify([first, next]),
+    report + report,
+    wrap('{') + JSON.stringify([first, next]),
+    ...[
+      [first],
+      [first, next, next],
+      [first, first],
+      [next, first],
+      [null, next],
+      [PASS_RESULT, next],
+      [{ ...first, consoleErrors: ['error'] }, next],
+      [{ ...first, loadTime: 'unknown' }, next],
+      ...[
+        { passed: 'false' },
+        { passed: false },
+        { selector: 'p' },
+        { type: 'exists' },
+        { expected: 'Other' },
+      ].map((change) => [{ ...first, assertions: [{ ...check, ...change }] }, next]),
+    ].map((rows) => wrap(JSON.stringify(rows))),
+  ])('refuses incomplete or inconsistent evidence %#', (stdout) => {
+    expect(parsePageResults(stdout, plan)).toEqual([]);
+  });
+});

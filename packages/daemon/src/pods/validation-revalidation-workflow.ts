@@ -6,6 +6,7 @@ import {
   type AdoptedSourceValidationRequest,
   openAdoptedSourceValidation,
 } from './adopted-source-validation.js';
+import { assertSourceReadyForChecks } from './agent-stage-interruption.js';
 import { rewriteError } from './approval-source-rewrite-repository.js';
 import { assertBudgetCodingNotInterrupted } from './budget-stop.js';
 import { assertNoInfrastructureBlocker } from './escalation-coordinator.js';
@@ -102,6 +103,7 @@ export function createValidationRevalidationWorkflow(
     if (!options?.adoptedSource) {
       assertBudgetCodingNotInterrupted(pod);
       assertAgentTurnNotInterrupted(podRepo, pod);
+      assertSourceReadyForChecks(pod, podRepo);
     }
     if (podRepo.approvalRewrites?.latest(pod))
       rewriteError(

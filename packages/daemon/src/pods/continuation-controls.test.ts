@@ -20,6 +20,20 @@ import { createPodGoalService } from './pod-goal-service.js';
 import { createPodRepository } from './pod-repository.js';
 
 const cleanups: Array<() => void> = [];
+it.each([
+  'AUTO_COMMIT_FAILED',
+  'COMPLETION_DIFF_UNVERIFIED',
+])('refuses checks after %s before source recovery', async (code) => {
+  const f = fixture();
+  f.pods.update('control', { failureReason: `[${code}] Git inspection failed.` });
+  await expect(f.c.resumePod.call(f.calls, 'control')).rejects.toMatchObject({
+    code: 'COMPLETION_SOURCE_UNVERIFIED',
+  });
+  expect(() => f.c.assertCanRetryValidation('control')).toThrow(/resolve the git error/i);
+  expect(f.calls.revalidateSession).not.toHaveBeenCalled();
+  expect(f.captured.enqueueSession).not.toHaveBeenCalled();
+});
+
 it('keeps a held ready artifact out of ordinary Resume and checks retry', async () => {
   const f = fixture();
   f.pods.update('control', {

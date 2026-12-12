@@ -824,13 +824,13 @@ export function createLocalValidationEngine(
           // Health. Treat any non-pass health as 'skip' to keep Pages honest;
           // the upstream Health failure already trips the tier-1 gate.
           pagesStatus =
-            infrastructureFailure?.phase === 'pages' ||
-            healthResult.status !== 'pass' ||
-            config.smokePages.length === 0
-              ? 'skip'
-              : pages.every((p) => p.status === 'pass')
-                ? 'pass'
-                : 'fail';
+            infrastructureFailure?.phase === 'pages'
+              ? 'fail'
+              : healthResult.status !== 'pass' || config.smokePages.length === 0
+                ? 'skip'
+                : pages.every((p) => p.status === 'pass')
+                  ? 'pass'
+                  : 'fail';
         }
         callbacks?.onPhaseCompleted?.('pages', pagesStatus, pages);
 
@@ -1521,7 +1521,7 @@ export function createLocalValidationEngine(
         // Advisory Browser QA runs after the daemon has created/carry-forwarded
         // the PR. Keeping it out of `validate()` makes advisory evidence
         // nonblocking in both result semantics and scheduling.
-        const pagesPass = pages.length === 0 || pages.every((p) => p.status === 'pass');
+        const pagesPass = pagesStatus !== 'fail';
         const healthOk = healthResult.status === 'pass' || healthResult.status === 'skip';
         const smokeStatus =
           !buildBlocked &&
@@ -3747,6 +3747,32 @@ export async function runHealthCheck(
 
 // ── Page validation phase ───────────────────────────────────────────────────
 
+function pageRunnerTimeout(config: ValidationEngineConfig): number {
+  // The script can retry each navigation once, with a 2s render wait per
+  // attempt and a 3s delay before retry. Allow browser startup and teardown.
+  const navigation = config.navigationTimeout ?? 60_000;
+  return 15_000 + config.smokePages.length * (2 * (navigation + 2_000) + 3_000);
+}
+
+function requirePageResults(
+  result: { stdout: string; exitCode: number },
+  plan: ValidationEngineConfig['smokePages'],
+): PageResult[] {
+  const pages = parsePageResults(result.stdout, plan);
+  if (result.exitCode !== 0 || pages.length !== plan.length) {
+    throw new ValidationCommandInfrastructureError({
+      phase: 'pages',
+      code: 'PAGE_RESULTS_INCOMPLETE',
+      message:
+        result.exitCode !== 0
+          ? `Page runner exited with code ${result.exitCode}. Page checks could not be verified.`
+          : `Page runner did not return a complete report for all ${plan.length} configured pages.`,
+      retryable: true,
+    });
+  }
+  return pages;
+}
+
 async function runPageValidation(
   containerManager: ContainerManager,
   config: ValidationEngineConfig,
@@ -3787,24 +3813,11 @@ async function runPageValidationOnHost(
 
   try {
     const result = await hostBrowserRunner.runScript(script, {
-      timeout: config.smokePages.length * 45_000,
+      timeout: pageRunnerTimeout(config),
       podId: config.podId,
     });
 
-    const pages = parsePageResults(result.stdout);
-
-    if (pages.length === 0 && result.exitCode !== 0) {
-      log?.warn(
-        { exitCode: result.exitCode, stderr: result.stderr.slice(0, 1000) },
-        'host page validation script crashed',
-      );
-      return [
-        makeSyntheticFailure(
-          '/',
-          `Host script crashed (exit ${result.exitCode}): ${result.stderr.slice(0, 500)}`,
-        ),
-      ];
-    }
+    const pages = requirePageResults(result, config.smokePages);
 
     log?.info(
       {
@@ -3816,6 +3829,7 @@ async function runPageValidationOnHost(
     );
     return pages;
   } catch (err) {
+    if (err instanceof ValidationCommandInfrastructureError) throw err;
     log?.warn({ err }, 'host-side page validation failed, will fall back to container');
     return null;
   }
@@ -3849,23 +3863,10 @@ async function runPageValidationInContainer(
     const result = await containerManager.execInContainer(
       config.containerId,
       ['sh', '-c', `NODE_PATH=\${NODE_PATH:-$(npm root -g)} node ${scriptPath}`],
-      { cwd: '/workspace', timeout: config.smokePages.length * 45_000 },
+      { cwd: '/workspace', timeout: pageRunnerTimeout(config) },
     );
 
-    const pages = parsePageResults(result.stdout);
-
-    if (pages.length === 0 && result.exitCode !== 0) {
-      log?.warn(
-        { exitCode: result.exitCode, stderr: result.stderr.slice(0, 1000) },
-        'page validation script crashed',
-      );
-      return [
-        makeSyntheticFailure(
-          '/',
-          `Script crashed (exit ${result.exitCode}): ${result.stderr.slice(0, 500)}`,
-        ),
-      ];
-    }
+    const pages = requirePageResults(result, config.smokePages);
 
     log?.info(
       { pageCount: pages.length, passCount: pages.filter((p) => p.status === 'pass').length },
