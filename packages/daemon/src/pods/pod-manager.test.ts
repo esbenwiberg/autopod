@@ -27324,17 +27324,27 @@ describe('completion source compatibility', () => {
       if (mode === 'retry-ordinary')
         commit.mockRejectedValueOnce(new Error('ordinary retry fault'));
       await manager.handleCompletion(pod.id);
-      const continued = ['retry-success', 'retry-ordinary', 'ordinary-first'].includes(mode);
-      if (continued) {
+      if (mode === 'retry-success') {
         expect(stats).toHaveBeenCalledOnce();
         expect(validate).toHaveBeenCalledOnce();
       } else {
         expect(stats).not.toHaveBeenCalled();
         retained();
-        expect(ctx.podRepo.getOrThrow(pod.id)).toMatchObject({
-          status: mode === 'changed-status' ? 'paused' : 'failed',
-          worktreeCompromised: true,
-        });
+        const current = ctx.podRepo.getOrThrow(pod.id);
+        if (mode === 'changed-status') {
+          // A superseded completion cannot flag or fail the paused owner.
+          expect(current).toMatchObject({ status: 'paused', worktreeCompromised: false });
+        } else if (mode === 'retry-ordinary' || mode === 'ordinary-first') {
+          expect(current).toMatchObject({
+            status: 'failed',
+            containerId: 'source-worker',
+            worktreePath: '/tmp/completion-source',
+            worktreeCompromised: false,
+            failureReason: expect.stringContaining('[AUTO_COMMIT_FAILED]'),
+          });
+        } else {
+          expect(current).toMatchObject({ status: 'failed', worktreeCompromised: true });
+        }
       }
       if (mode.startsWith('retry-')) {
         expect(commit.mock.calls.map((call) => call[4]?.maxDeletions)).toEqual([0, 100]);
@@ -27361,7 +27371,9 @@ describe('completion source compatibility', () => {
       const settings = { ...ctx.profileStore.get('test-profile'), defaultBranch };
       vi.spyOn(ctx.profileStore, 'get').mockReturnValue(settings);
       await manager.handleCompletion(pod.id);
-      expect(stats).toHaveBeenCalledWith('/tmp/completion-source', expected, start ?? undefined);
+      expect(stats).toHaveBeenCalledWith('/tmp/completion-source', expected, start ?? undefined, {
+        forCompletion: true,
+      });
     } finally {
       ctx.db.close();
     }
@@ -27372,8 +27384,8 @@ describe('completion source compatibility', () => {
     'second-settings',
     'stats-write',
     'first-settings',
-  ] as const)('retains local %s failure interpretation', async (mode) => {
-    const { ctx, manager, pod, commit, stats, admissions, retained } = fixture();
+  ] as const)('blocks validation on local %s failure', async (mode) => {
+    const { ctx, manager, pod, commit, stats, retained } = fixture();
     try {
       if (mode === 'stats') stats.mockRejectedValueOnce(new Error('stats fault'));
       if (mode.includes('settings')) {
@@ -27391,20 +27403,35 @@ describe('completion source compatibility', () => {
           update(id, changes);
         });
       }
-      if (mode === 'first-settings') {
+      if (mode === 'first-settings' || mode === 'second-settings') {
         await expect(manager.handleCompletion(pod.id)).rejects.toThrow('settings fault');
-        expect(commit).not.toHaveBeenCalled();
-        retained();
+        if (mode === 'first-settings') {
+          expect(commit).not.toHaveBeenCalled();
+          expect(stats).not.toHaveBeenCalled();
+        } else {
+          // The commit and diff use one settings snapshot. The decision reads again.
+          expect(commit).toHaveBeenCalledOnce();
+          expect(stats).toHaveBeenCalledOnce();
+          expect(ctx.podRepo.getOrThrow(pod.id)).toMatchObject({
+            filesChanged: 3,
+            linesAdded: 50,
+            linesRemoved: 10,
+          });
+        }
       } else {
         await manager.handleCompletion(pod.id);
-        expect(admissions).toEqual([{ filesChanged: 7, status: 'running' }]);
+        expect(stats).toHaveBeenCalledOnce();
         expect(ctx.podRepo.getOrThrow(pod.id)).toMatchObject({
+          status: 'failed',
+          failureReason: expect.stringContaining('[COMPLETION_DIFF_UNVERIFIED]'),
+          containerId: 'source-worker',
+          worktreePath: '/tmp/completion-source',
           filesChanged: 7,
           linesAdded: 17,
           linesRemoved: 3,
         });
-        if (mode === 'second-settings') expect(stats).not.toHaveBeenCalled();
       }
+      retained();
     } finally {
       ctx.db.close();
     }
