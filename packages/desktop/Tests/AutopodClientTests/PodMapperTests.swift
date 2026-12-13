@@ -1537,6 +1537,10 @@ private let minimalSessionJson = """
   let attempts = try #require(PodMapper.map(response).attempts)
   let workers = try #require(attempts.workerExecution)
 
+  let initial = (minimalSessionJson + providerAttempts.replacingOccurrences(
+    of: #""reworkCount": 6"#, with: #""reworkCount": 0"#) + " }").data(using: .utf8)!
+  let initialResponse = try JSONDecoder().decode(SessionResponse.self, from: initial)
+  #expect(PodMapper.map(initialResponse).attempts?.workerExecution == workers)
   #expect(attempts.reworkCount == 6)
   #expect(workers.totalRuns == 3)
   #expect(workers.completed == 1)
@@ -1597,6 +1601,9 @@ func mapsPersistedFailureReasonAfterRefreshWithoutValidation(reason: String) thr
   #expect(checks.tests == nil)
   #expect(checks.infrastructureFailure?.phase == "test")
   #expect(checks.infrastructureFailure?.statusCode == 403)
+  let attempts = try #require(pod.attempts)
+  #expect(attempts.current == 0)
+  #expect(attempts.lastRecordedAttempt == 1)
   #expect(checks.allPassed == false)
 }
 

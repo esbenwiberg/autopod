@@ -808,16 +808,19 @@ public struct AttemptInfo: Sendable {
     public let current: Int
     public let max: Int
     public let reworkCount: Int
+    public let lastRecordedAttempt: Int?
     public let workerExecution: WorkerExecutionSummary?
     public init(
         current: Int,
         max: Int,
         reworkCount: Int = 0,
+        lastRecordedAttempt: Int? = nil,
         workerExecution: WorkerExecutionSummary? = nil
     ) {
         self.current = current
         self.max = max
         self.reworkCount = reworkCount
+        self.lastRecordedAttempt = lastRecordedAttempt
         self.workerExecution = workerExecution
     }
 }
@@ -845,10 +848,11 @@ public struct WorkerExecutionSummary: Sendable, Equatable {
 }
 
 func validationAttemptLabel(_ attempts: AttemptInfo) -> String {
-    if attempts.reworkCount > 0 {
-        return "Rework cycle \(attempts.reworkCount) — Validation \(attempts.current) of \(attempts.max)"
+    let cycle = attempts.reworkCount > 0 ? "Rework cycle \(attempts.reworkCount) — " : ""
+    if let recorded = attempts.lastRecordedAttempt, recorded != attempts.current {
+        return "\(cycle)Last check #\(recorded) · Budget used \(attempts.current)/\(attempts.max)"
     }
-    return "Validation \(attempts.current) of \(attempts.max)"
+    return "\(cycle)Validation budget used \(attempts.current) of \(attempts.max)"
 }
 
 func workerExecutionLabel(_ summary: WorkerExecutionSummary?) -> String? {

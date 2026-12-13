@@ -1,8 +1,10 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { WORKSPACE_PRESERVATION_FAILED } from '@autopod/shared';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Runtime, RuntimeEvent } from '../interfaces/index.js';
 import { CodexRuntime } from '../runtimes/codex-runtime.js';
@@ -12,8 +14,10 @@ import {
   createTestContext,
   statusEvent,
 } from '../test-utils/mock-helpers.js';
+import { isAgentStageInterrupted } from './agent-stage-interruption.js';
 import { createEventRepository } from './event-repository.js';
 import { createPodManager } from './pod-manager.js';
+import { createPodRepository } from './pod-repository.js';
 
 /**
  * #670: a worker that ends abnormally must not lose uncommitted/untracked
@@ -102,7 +106,17 @@ function setup(events: Runtime['spawn'], syncFails = false, codex = false) {
     },
     'operator',
   );
-  return { ctx, manager, pod, worktree, workerTree, syncCalls };
+  return {
+    ctx,
+    manager,
+    pod,
+    worktree,
+    workerTree,
+    syncCalls,
+    restoreSync: () => {
+      syncFails = false;
+    },
+  };
 }
 
 function expectPreservedTree(worktree: string): void {
@@ -332,7 +346,17 @@ describe('workspace preservation on abnormal worker exit (#670)', () => {
     expect(f.ctx.podRepo.getOrThrow(f.pod.id).status).toBe('queued');
   });
 
-  it('records a failed preservation, retains the container and refuses destructive Rework', async () => {
+  it.each([
+    'rework',
+    'resume',
+    'revalidate',
+    'trigger',
+    'retry',
+    'restored sync',
+    'legacy rework',
+    'legacy resume',
+    'replacement',
+  ] as const)('handoff review retains failed worker on subsequent %s', async (action) => {
     const f = setup(async function* () {
       yield statusEvent('Writing phase 2');
       yield fatal('unknown');
@@ -358,7 +382,61 @@ describe('workspace preservation on abnormal worker exit (#670)', () => {
     });
     expect(f.ctx.containerManager.kill).not.toHaveBeenCalled();
     expect(f.ctx.podRepo.getOrThrow(f.pod.id).containerId).toBe('container-123');
+    expect(f.ctx.podRepo.getOrThrow(f.pod.id).lifecycleGeneration).toBe(failed.lifecycleGeneration);
+    if (action.startsWith('legacy')) f.ctx.podRepo.incrementLifecycleGeneration(f.pod.id);
+    const db = new Database(f.ctx.db.serialize());
+    try {
+      const podRepo = createPodRepository(db);
+      const manager = createPodManager({ ...f.ctx.deps, podRepo });
+      if (action === 'replacement') {
+        const calls = f.syncCalls.length;
+        vi.mocked(f.ctx.containerManager.getStatus).mockImplementationOnce(async () => {
+          podRepo.update(f.pod.id, { containerId: 'replacement' });
+          return 'running';
+        });
+        await expect(manager.triggerValidation(f.pod.id, { force: true })).rejects.toMatchObject({
+          code: 'STALE_VALIDATION_EXECUTION',
+        });
+        expect(f.syncCalls).toHaveLength(calls);
+        expect(f.ctx.containerManager.kill).not.toHaveBeenCalled();
+        expect(podRepo.getOrThrow(f.pod.id).containerId).toBe('replacement');
+        return;
+      }
+      if (action === 'restored sync') {
+        f.restoreSync();
+        await manager.triggerValidation(f.pod.id, { force: true });
+        expect(fs.readFileSync(path.join(f.worktree, 'phase2-snapshot.ts'), 'utf8')).toBe(
+          'untracked phase 2\n',
+        );
+        expect(podRepo.getOrThrow(f.pod.id)).toMatchObject({
+          status: 'queued',
+          lifecycleGeneration: failed.lifecycleGeneration + 1,
+        });
+        return;
+      }
+      const actions = {
+        resume: () => manager.resumePod(f.pod.id),
+        'legacy resume': () => manager.resumePod(f.pod.id),
+        'legacy rework': () => manager.triggerValidation(f.pod.id, { force: true }),
+        revalidate: () => manager.revalidateSession(f.pod.id, { force: true }),
+        trigger: () => manager.triggerValidation(f.pod.id, { force: true, validationOnly: true }),
+        retry: () => manager.assertCanRetryValidation(f.pod.id),
+        rework: () => manager.triggerValidation(f.pod.id, { force: true }),
+      };
+      await expect((async () => actions[action]())()).rejects.toMatchObject({
+        code: action.endsWith('rework') ? 'WORKSPACE_SYNC_FAILED' : 'AGENT_RUN_UNFINISHED',
+      });
+      expect(f.ctx.containerManager.kill).not.toHaveBeenCalled();
+      expect(podRepo.getOrThrow(f.pod.id)).toMatchObject({
+        status: 'failed',
+        containerId: 'container-123',
+      });
+      if (action.startsWith('legacy')) {
+        podRepo.update(f.pod.id, { containerId: 'different-worker' });
+        expect(isAgentStageInterrupted(podRepo, podRepo.getOrThrow(f.pod.id))).toBe(false);
+      }
+    } finally {
+      db.close();
+    }
   });
 });
-
-import { execFileSync } from 'node:child_process';

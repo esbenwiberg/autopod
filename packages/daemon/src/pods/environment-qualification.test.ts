@@ -12,11 +12,12 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type {
-  EffectiveLaunchConfig,
-  EnvironmentQualificationBindingV1,
-  ExecutionRequirements,
-  Pod,
+import {
+  aiPresetSchema,
+  type EffectiveLaunchConfig,
+  type EnvironmentQualificationBindingV1,
+  type ExecutionRequirements,
+  type Pod,
 } from '@autopod/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { configurationDigest } from '../configuration/configuration-digest.js';
@@ -82,6 +83,9 @@ function fixture() {
   } as PodExecutionSettings;
   const launchBody = {
     schemaVersion: 1,
+    ai: aiPresetSchema.parse({
+      main: { providerAccountId: 'account', runtime: 'claude', model: 'test' },
+    }),
     work: { contract: { executionRequirements: requirements } },
     repository: { config: { remote: 'https://github.com/org/repo' } },
     references: [],

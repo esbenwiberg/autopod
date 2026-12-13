@@ -98,6 +98,21 @@ describe('validation workflow policy and state', () => {
     expect(b.pendingUpdateFromBaseIntents.size).toBe(0);
     expect(b.attemptExtensionRuns.size).toBe(0);
   });
+  it('attributes missing page evidence to infrastructure instead of skipping pages', () => {
+    expect(
+      summarizeValidationPhases({
+        ...result(),
+        overall: 'fail',
+        infrastructureFailure: {
+          phase: 'pages',
+          code: 'PAGE_RESULTS_INCOMPLETE',
+          message: 'Incomplete report',
+          retryable: true,
+        },
+      }),
+    ).toContain('pages: infrastructure_error');
+  });
+
   it('summarizes blocking phases in order and marks infrastructure failures without changing the result', () => {
     const r = result();
     r.infrastructureFailure = {

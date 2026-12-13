@@ -74,7 +74,9 @@ export function createCompletionDecision(deps: CompletionDecisionDependencies): 
     const noChanges =
       pod.executionTarget === 'sandbox'
         ? sandboxCanonicalOutcome === 'unchanged'
-        : Boolean(pod.worktreePath) && refreshed.filesChanged === 0;
+        : Boolean(pod.worktreePath) &&
+          preparedSource.localChangeOutcome === 'unchanged' &&
+          refreshed.filesChanged === 0;
     const isForkSession =
       Boolean(refreshed.linkedPodId) ||
       (refreshed.baseBranch != null && refreshed.baseBranch !== profile2.defaultBranch);
@@ -186,7 +188,9 @@ export function createCompletionDecision(deps: CompletionDecisionDependencies): 
       return;
     }
 
-    // Trigger validation
+    if (preparedSource.localChangeOutcome || sandboxHostProof) {
+      emitActivityStatus(podId, 'Committed source verified. Checking validation prerequisites…');
+    }
     await triggerValidation(podId);
   }
 

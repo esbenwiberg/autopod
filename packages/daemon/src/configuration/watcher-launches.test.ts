@@ -107,6 +107,41 @@ function generatedContract(executionRequirements: ExecutionRequirements): SpecCo
 }
 
 describe('watcher launch snapshots', () => {
+  it('skips an archived repository without interrupting other watchers or admitting stale work', async () => {
+    const f = fixture();
+    f.bindings.write(
+      {
+        id: 'watch-b',
+        payload: {
+          ...f.binding.payload,
+          name: 'Other repository',
+          launch: { repositoryId: 'repo-b' },
+          targets: {},
+        },
+      },
+      'operator',
+    );
+    f.store.archive('repository', 'repo-a', f.store.get('repository', 'repo-a').revision);
+    expect(f.launches.list()).toEqual([
+      expect.objectContaining({
+        name: 'watch-b',
+        repoUrl: 'https://github.com/org/repo-b',
+      }),
+    ]);
+    await expect(f.launches.create(f.request, f.source, f.candidate)).rejects.toMatchObject({
+      code: 'CONFIG_ARCHIVED',
+    });
+    expect(f.create).not.toHaveBeenCalled();
+  });
+
+  it('does not mistake storage failure for an archived repository', () => {
+    const f = fixture();
+    vi.spyOn(f.store, 'get').mockImplementation(() => {
+      throw new Error('storage offline');
+    });
+    expect(() => f.launches.list()).toThrow('storage offline');
+  });
+
   it.each([
     [
       {

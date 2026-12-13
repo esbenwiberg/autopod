@@ -32,11 +32,13 @@ export function summarizeValidationPhases(result: ValidationResult): string {
   const healthStatus =
     infrastructurePhase === 'health' ? 'infrastructure_error' : result.smoke.health.status;
   const pagesStatus =
-    result.smoke.pages.length === 0
-      ? 'skip'
-      : result.smoke.pages.every((p) => p.status === 'pass')
-        ? 'pass'
-        : 'fail';
+    infrastructurePhase === 'pages'
+      ? 'infrastructure_error'
+      : result.smoke.pages.length === 0
+        ? 'skip'
+        : result.smoke.pages.every((p) => p.status === 'pass')
+          ? 'pass'
+          : 'fail';
   const factsStatus =
     infrastructurePhase === 'facts'
       ? 'infrastructure_error'

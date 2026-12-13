@@ -16,8 +16,28 @@ describe('boundedDockerCall', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
     // biome-ignore lint/performance/noDelete: must actually unset, '= undefined' stringifies to "undefined"
     delete process.env.AUTOPOD_DOCKER_CALL_TIMEOUT_MS;
+  });
+
+  it('reports a delayed Docker timer separately from its configured timeout', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const time = vi.spyOn(performance, 'now').mockReturnValue(100);
+    const warn = vi.spyOn(logger, 'warn');
+    const outcome = boundedDockerCall(new Promise(() => {}), {
+      label: 'network.remove',
+      timeoutMs: 15000,
+      logger,
+    }).catch((error: unknown) => error);
+    time.mockReturnValue(27100);
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(await outcome).toBeInstanceOf(DockerCallTimeoutError);
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ timeoutMs: 15000, elapsedMs: 27000, timerLateMs: 12000 }),
+      expect.any(String),
+    );
   });
 
   it('resolves with the underlying value when the promise settles before the timeout', async () => {

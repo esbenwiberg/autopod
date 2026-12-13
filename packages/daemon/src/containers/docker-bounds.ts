@@ -80,6 +80,7 @@ export async function boundedDockerCall<T>(
   options: BoundedDockerCallOptions,
 ): Promise<T> {
   const timeoutMs = resolveTimeoutMs(options.timeoutMs);
+  const startedAt = performance.now();
 
   // Defensive: ensure the inner promise never becomes an unhandled rejection
   // if our race observer drops it (we may resolve/reject from the timeout
@@ -95,14 +96,17 @@ export async function boundedDockerCall<T>(
       if (settled) return;
       settled = true;
       const err = new DockerCallTimeoutError(options.label, timeoutMs, options.containerId);
+      const elapsedMs = Math.round(performance.now() - startedAt);
       options.logger?.warn(
         {
           component: 'docker-bounds',
           label: options.label,
           containerId: options.containerId,
           timeoutMs,
+          elapsedMs,
+          timerLateMs: Math.max(0, elapsedMs - timeoutMs),
         },
-        'Docker call timed out — daemon or container may be wedged',
+        'Docker call timed out',
       );
       reject(err);
     }, timeoutMs);

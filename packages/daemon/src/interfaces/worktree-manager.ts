@@ -313,7 +313,13 @@ export interface WorktreeManager {
   /** Install daemon-managed commit exclusions. Throws when protection cannot be proven. */
   ensureExcludes?(worktreePath: string, entries: string[]): Promise<void>;
   cleanup(worktreePath: string): Promise<void>;
-  getDiffStats(worktreePath: string, baseBranch?: string, sinceCommit?: string): Promise<DiffStats>;
+  /** Completion requires clean committed source and must throw on inspection failure. */
+  getDiffStats(
+    worktreePath: string,
+    baseBranch?: string,
+    sinceCommit?: string,
+    options?: { forCompletion: boolean },
+  ): Promise<DiffStats>;
   /**
    * Strict canonical delta and host proof for a verified sandbox checkpoint.
    * Unlike getDiffStats(), this must never return fail-soft zeroes.

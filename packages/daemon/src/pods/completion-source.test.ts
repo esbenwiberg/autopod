@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -187,6 +187,85 @@ async function fixture(executionTarget: Pod['executionTarget'] = 'local') {
 }
 
 describe('completion source material boundary', () => {
+  it.each([
+    'locked index',
+    'missing base',
+  ])('handoff review refuses unknown local change state with %s', async (fault) => {
+    const f = await fixture();
+    try {
+      await writeFile(path.join(f.source, 'new-work.txt'), 'new work');
+      if (fault === 'locked index') {
+        await writeFile(path.join(f.source, '.git/index.lock'), '');
+      } else {
+        await git(f.source, ['add', 'new-work.txt']);
+        await git(f.source, ['commit', '-m', 'new work']);
+        f.repo.update('worker', { startCommitSha: 'a'.repeat(40) });
+      }
+      expect(await f.prepare()).toBeUndefined();
+      expect(f.repo.getOrThrow('worker')).toMatchObject({
+        status: 'failed',
+        containerId: 'source-container',
+        failureReason: expect.stringContaining(
+          fault === 'locked index' ? '[AUTO_COMMIT_FAILED]' : '[COMPLETION_DIFF_UNVERIFIED]',
+        ),
+      });
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each([
+    'mode',
+    'lockfile',
+    'binary',
+    'empty file',
+    'cache',
+    'rename',
+  ])('verifies local %s source', async (mode) => {
+    const f = await fixture();
+    try {
+      if (mode === 'mode') await chmod(path.join(f.source, 'base.txt'), 0o755);
+      if (mode === 'lockfile') await writeFile(path.join(f.source, 'pnpm-lock.yaml'), 'new lock\n');
+      if (mode === 'binary')
+        await writeFile(path.join(f.source, 'feature.bin'), Buffer.from([0, 5, 6]));
+      if (mode === 'empty file') await writeFile(path.join(f.source, 'new file.txt'), '');
+      if (mode === 'rename') await git(f.source, ['mv', 'base.txt', 'renamed.txt']);
+      if (mode === 'cache') {
+        await mkdir(path.join(f.source, '.serena'));
+        await writeFile(path.join(f.source, '.serena', 'index'), 'cache');
+      }
+      const changed = mode !== 'mode' && mode !== 'cache';
+      expect(await f.prepare()).toEqual({ localChangeOutcome: changed ? 'changed' : 'unchanged' });
+      expect(f.reopen().getOrThrow('worker')).toMatchObject({
+        status: 'running',
+        filesChanged: changed ? 1 : 0,
+      });
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('does not park a replacement worker when a stale commit fails', async () => {
+    const f = await fixture();
+    try {
+      f.worktreeManager.commitPendingChangesWithGeneratedMessage.mockImplementationOnce(
+        async () => {
+          f.repo.update('worker', { containerId: 'replacement' });
+          throw new Error('stale commit');
+        },
+      );
+      expect(await f.prepare()).toBeUndefined();
+      expect(f.dependencies.transition).not.toHaveBeenCalled();
+      expect(f.reopen().getOrThrow('worker')).toMatchObject({
+        status: 'running',
+        containerId: 'replacement',
+        filesChanged: 9,
+      });
+    } finally {
+      await f.close();
+    }
+  });
+
   it('retains unstaged files and refuses the no-changes path on an ignore mismatch', async () => {
     const f = await fixture();
     try {
@@ -215,18 +294,16 @@ describe('completion source material boundary', () => {
     try {
       await writeFile(path.join(f.source, 'feature.txt'), 'feature one\nfeature two\n');
       const prepared = await f.prepare();
-      expect(prepared).toEqual({
-        sandboxCheckpoint: undefined,
-        sandboxCanonicalOutcome: undefined,
-        sandboxHostProof: undefined,
-      });
+      expect(prepared).toEqual({ localChangeOutcome: 'changed' });
       const final = await f.snapshot();
       expect(final.head).not.toBe(f.base);
       expect(final.status).toBe('');
       expect(await git(f.source, ['rev-parse', 'HEAD^'])).toBe(f.base);
       expect(await git(f.source, ['show', 'HEAD:feature.txt'])).toBe('feature one\nfeature two');
       expect(await git(f.source, ['log', '-1', '--format=%s'])).not.toBe('');
-      expect(f.worktreeManager.getDiffStats).toHaveBeenCalledWith(f.source, 'main', f.base);
+      expect(f.worktreeManager.getDiffStats).toHaveBeenCalledWith(f.source, 'main', f.base, {
+        forCompletion: true,
+      });
       expect(f.reopen().getOrThrow('worker')).toMatchObject({
         status: 'running',
         filesChanged: 1,
@@ -446,6 +523,10 @@ describe('completion source material boundary', () => {
 
   it.each([
     'commit-error',
+    'retry-error',
+    'untracked-after-commit',
+    'tracked-after-commit',
+    'clean',
     'commit-non-error',
     'stats-error',
     'empty-local',
@@ -457,6 +538,19 @@ describe('completion source material boundary', () => {
         f.worktreeManager.commitPendingChangesWithGeneratedMessage.mockRejectedValueOnce(
           mode === 'commit-error' ? new Error('commit fault') : 'commit fault',
         );
+      if (mode === 'retry-error') {
+        f.worktreeManager.commitPendingChangesWithGeneratedMessage
+          .mockRejectedValueOnce(new DeletionGuardError(1, 0))
+          .mockRejectedValueOnce(new Error('retry fault'));
+        f.dependencies.recoverWorktreeFromContainer.mockResolvedValueOnce(true);
+      }
+      if (mode === 'untracked-after-commit' || mode === 'tracked-after-commit') {
+        f.worktreeManager.commitPendingChangesWithGeneratedMessage.mockResolvedValueOnce(false);
+        await writeFile(
+          path.join(f.source, mode === 'tracked-after-commit' ? 'base.txt' : 'leftover.txt'),
+          'pending',
+        );
+      }
       if (mode === 'stats-error')
         f.worktreeManager.getDiffStats.mockRejectedValueOnce(new Error('stats fault'));
       if (mode === 'empty-local') f.repo.update('worker', { worktreePath: null });
@@ -467,19 +561,28 @@ describe('completion source material boundary', () => {
         expect(result).toBeUndefined();
         expect(f.worktreeManager.commitPendingChangesWithGeneratedMessage).not.toHaveBeenCalled();
         expect(f.dependencies.parkOnWorktreeSyncFailure).toHaveBeenCalledOnce();
-      } else {
-        expect(result).toEqual({
-          sandboxCheckpoint: undefined,
-          sandboxCanonicalOutcome: undefined,
-          sandboxHostProof: undefined,
-        });
-        if (mode === 'empty-local') {
-          expect(f.worktreeManager.commitPendingChangesWithGeneratedMessage).not.toHaveBeenCalled();
-          expect(f.worktreeManager.getDiffStats).not.toHaveBeenCalled();
-        }
+      } else if (mode === 'empty-local') {
+        expect(result).toBeDefined();
+        expect(f.worktreeManager.commitPendingChangesWithGeneratedMessage).not.toHaveBeenCalled();
+        expect(f.worktreeManager.getDiffStats).not.toHaveBeenCalled();
         expect(f.reopen().getOrThrow('worker')).toMatchObject({
           status: 'running',
-          filesChanged: mode === 'stats-error' || mode === 'empty-local' ? 9 : 0,
+          filesChanged: 9,
+        });
+      } else if (mode === 'clean') {
+        expect(result).toEqual({ localChangeOutcome: 'unchanged' });
+        expect(f.reopen().getOrThrow('worker')).toMatchObject({
+          status: 'running',
+          filesChanged: 0,
+        });
+      } else {
+        expect(result).toBeUndefined();
+        if (mode.startsWith('commit-') || mode === 'retry-error')
+          expect(f.worktreeManager.getDiffStats).not.toHaveBeenCalled();
+        expect(f.reopen().getOrThrow('worker')).toMatchObject({
+          status: 'failed',
+          filesChanged: 9,
+          failureReason: expect.stringContaining('retained'),
         });
       }
     } finally {

@@ -151,7 +151,7 @@ function fixture(target: Pod['executionTarget'] = 'local', scheduled = false, li
           },
           sandboxHostProof: { head: 'c'.repeat(40), tree: 'd'.repeat(40) },
         }
-      : {};
+      : { localChangeOutcome: 'unchanged' };
   return {
     repo,
     profile,
@@ -182,6 +182,18 @@ function fixture(target: Pod['executionTarget'] = 'local', scheduled = false, li
 }
 
 describe('completion decision persisted effects', () => {
+  it('does not complete from stale zero stats when the Git observation shows changes', async () => {
+    const f = fixture();
+    try {
+      f.source.localChangeOutcome = 'changed';
+      await f.run();
+      expect(f.validate).toHaveBeenCalledOnce();
+      expect(f.dependencies.cleanupContainer).not.toHaveBeenCalled();
+    } finally {
+      f.close();
+    }
+  });
+
   it('settles a new human skip on saved source without starting validation or delivery', async () => {
     const f = fixture();
     const worktreeManager = createMockWorktreeManager();

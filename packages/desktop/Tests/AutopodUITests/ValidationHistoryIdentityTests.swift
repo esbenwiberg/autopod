@@ -30,6 +30,11 @@ struct ValidationHistoryIdentityTests {
     #expect(selectedValidationHistory(key: "current", in: history) == nil)
   }
 
+  @Test func distinguishesTheRecordedCheckFromBudgetUsage() {
+    let attempts = AttemptInfo(current: 0, max: 3, lastRecordedAttempt: 1)
+    #expect(validationAttemptLabel(attempts) == "Last check #1 · Budget used 0/3")
+  }
+
   @Test func reworkAndWorkerExecutionHaveDistinctLabels() throws {
     let attempts = AttemptInfo(
       current: 0,
@@ -44,7 +49,7 @@ struct ValidationHistoryIdentityTests {
       )
     )
 
-    #expect(validationAttemptLabel(attempts) == "Rework cycle 6 — Validation 0 of 7")
+    #expect(validationAttemptLabel(attempts) == "Rework cycle 6 — Validation budget used 0 of 7")
     #expect(
       workerExecutionLabel(attempts.workerExecution)
         == "Workers: 3 completed · 3 did not start · 1 interrupted"

@@ -723,6 +723,10 @@ code {
   margin: 0 0 0.5rem;
 }
 
+.validation-summary > .validation-meta {
+  margin-bottom: 0.6rem;
+}
+
 .validation-attempts {
   display: flex;
   flex-direction: column;
@@ -779,7 +783,7 @@ code {
 
 .validation-row {
   display: grid;
-  grid-template-columns: 6rem auto 1fr;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 0.5rem;
   font-size: 0.85rem;

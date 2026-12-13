@@ -16,6 +16,8 @@ import {
   describeExecutionCapacityWait,
   describeTaskBudgetUsage,
   podStatusSchema,
+  validationExitUnverified,
+  validationFactOperationLabel,
   WORKSPACE_PRESERVATION_FAILED,
 } from '@autopod/shared';
 import chalk from 'chalk';
@@ -944,7 +946,7 @@ export function registerPodCommands(program: Command, getClient: () => AutopodCl
         `${chalk.bold('Duration:')}     ${formatDurationFromDates(s.startedAt, s.completedAt)}`,
       );
       console.log(
-        `${chalk.bold('Validations:')}  ${s.validationAttempts}/${s.maxValidationAttempts}`,
+        `${chalk.bold('Validation budget used:')} ${s.validationAttempts}/${s.maxValidationAttempts}`,
       );
       console.log(`${chalk.bold('Suite:')}        ${s.options?.validationSuite ?? 'full'}`);
       console.log(`${chalk.bold('Escalations:')}  ${s.escalationCount}`);
@@ -1030,6 +1032,17 @@ export function registerPodCommands(program: Command, getClient: () => AutopodCl
       }
       if (s.lastValidationResult) {
         const vr = s.lastValidationResult;
+        if (vr.executionDispatchId) console.log(`Validation dispatch: ${vr.executionDispatchId}`);
+        const failure = vr.infrastructureFailure;
+        if (failure) {
+          const label = validationFactOperationLabel(failure) ?? failure.phase;
+          const detail = validationExitUnverified(failure) ? ' · exit unverified' : '';
+          console.log(`Last interruption: ${label}${detail} (${failure.code})`);
+          if (validationExitUnverified(failure) && !vr.operationDiagnostic)
+            console.log(
+              `Inspect recovery with ap reconcile-validation ${s.id} --json before retrying.`,
+            );
+        }
         const color = vr.overall === 'pass' ? chalk.green : chalk.red;
         const diagnostic =
           vr.operationDiagnostic && describeValidationOperation(vr.operationDiagnostic);
@@ -1838,7 +1851,7 @@ function formatLogEvent(
           break;
         }
         case 'complete':
-          console.log(`${ts} ${chalk.green.bold('Agent completed:')} ${inner.result}`);
+          console.log(`${ts} ${chalk.bold('Worker reported a result:')} ${inner.result}`);
           break;
         case 'error':
           console.log(`${ts} ${chalk.red(inner.fatal ? '[FATAL] ' : '[error] ')}${inner.message}`);

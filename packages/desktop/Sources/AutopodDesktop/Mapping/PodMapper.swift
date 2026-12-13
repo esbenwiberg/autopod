@@ -518,7 +518,11 @@ public enum PodMapper {
     // Map attempt info
     let attempts: AttemptInfo? = {
       let rework = response.reworkCount ?? 0
-      guard response.validationAttempts > 0 || rework > 0 else { return nil }
+      // Infrastructure interruptions restore the retry slot. Keep the recorded
+      // run and worker history visible even when the charged count is zero.
+      guard response.validationAttempts > 0 || rework > 0
+        || response.lastValidationResult?.podId == response.id
+        || response.providerAttempts?.isEmpty == false else { return nil }
       let workerExecution = response.providerAttempts.flatMap { providerAttempts in
         guard !providerAttempts.isEmpty else { return nil as WorkerExecutionSummary? }
         var completed = 0
@@ -554,6 +558,7 @@ public enum PodMapper {
         current: response.validationAttempts,
         max: response.maxValidationAttempts,
         reworkCount: rework,
+        lastRecordedAttempt: response.lastValidationResult.flatMap { $0.podId == response.id ? $0.attempt : nil },
         workerExecution: workerExecution
       )
     }()

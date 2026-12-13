@@ -640,7 +640,7 @@ public final class EventStream {
       case "firewall_denied":
         return response.message ?? response.sni.map { "Denied egress: \($0)" } ?? "Denied egress"
       case "error": return response.message ?? "Error"
-      case "complete": return "Agent finished"
+      case "complete": return "Worker reported a result"
       default: return response.message ?? response.type
       }
     }()

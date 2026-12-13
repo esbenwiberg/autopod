@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveLaunchAgentRoute } from '../configuration/agent-route-resolution.js';
 import { resolveLaunch } from '../configuration/launch-resolver.js';
 import { AzureSandboxApiClient } from '../containers/azure-sandbox-api-client.js';
+import { DockerCallTimeoutError } from '../containers/docker-bounds.js';
 import { DockerNetworkManager } from '../containers/docker-network-manager.js';
 import { SandboxContainerManager } from '../containers/sandbox-container-manager.js';
 import { InputBundleStore } from '../inputs/input-bundle-store.js';
@@ -1008,6 +1009,34 @@ describe('isolated reviewer execution', () => {
       },
     });
     expect(JSON.stringify(run)).not.toContain('private provider response');
+  });
+
+  it('retains a safe Docker reviewer bridge removal timeout diagnostic', async () => {
+    const f = await fixture();
+    f.config.execution.target = 'local';
+    f.network.removeNetworkForPod.mockRejectedValueOnce(
+      new DockerCallTimeoutError('network.remove', 15_000),
+    );
+    await expect(f.execute({ prompt: 'Review', timeout: 5000 })).rejects.toMatchObject({
+      code: 'REVIEWER_CLEANUP_UNCONFIRMED',
+    });
+    const [run] = f.runs.list('pod');
+    expect(run).toMatchObject({
+      state: 'completed',
+      cleanup: 'uncertain',
+      inputTokens: 7,
+      outputTokens: 3,
+      operationDiagnostic: {
+        reviewerRunId: run?.id,
+        stage: 'cleanup',
+        cause: { code: 'DOCKER_NETWORK_REMOVE_TIMEOUT' },
+      },
+    });
+    const next = f.service.executor(f.pod(), f.config, f.config.ai.main, 'review');
+    await expect(next({ prompt: 'Do not replay', timeout: 5000 })).rejects.toMatchObject({
+      code: 'REVIEWER_RECONCILIATION_REQUIRED',
+    });
+    expect(f.manager.execStreaming).toHaveBeenCalledOnce();
   });
 
   it('keeps the first operation cause alongside cleanup failure for measured reviewer cleanup diagnostics', async () => {

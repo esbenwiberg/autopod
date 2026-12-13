@@ -7,6 +7,12 @@ function ev<T extends AgentEvent>(e: T): T {
 }
 
 describe('formatActivity', () => {
+  it('keeps worker output distinct from a settled run or passing checks', () => {
+    const row = formatActivity({ type: 'complete', timestamp: 't', result: 'Changes ready' }, 0);
+    expect(row.text).toBe('Worker reported a result · Changes ready');
+    expect(row.tone).toBe('info');
+  });
+
   it('renders status', () => {
     const out = formatActivity(ev({ type: 'status', timestamp: 't', message: 'starting up' }), 0);
     expect(out.text).toBe('starting up');

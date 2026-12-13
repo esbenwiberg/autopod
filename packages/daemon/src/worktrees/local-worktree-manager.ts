@@ -1195,7 +1195,35 @@ export class LocalWorktreeManager implements WorktreeManager {
     worktreePath: string,
     baseBranch?: string,
     sinceCommit?: string,
+    options?: { forCompletion: boolean },
   ): Promise<DiffStats> {
+    if (options?.forCompletion) {
+      const base =
+        sinceCommit ?? (baseBranch && (await this.resolveMergeBase(worktreePath, baseBranch)));
+      if (!base) throw new Error('Cannot verify completion without a Git base');
+      // After auto-commit, neither tracked edits nor untracked source may be
+      // left behind. Ignore mode-only worktree noise just as staging does.
+      const { stdout } = await git(
+        [
+          '-c',
+          PORTABLE_GIT_EXCLUDES,
+          '-c',
+          'core.fileMode=false',
+          '-c',
+          'core.fsmonitor=false',
+          'status',
+          '--porcelain=v1',
+          '-z',
+          '--untracked-files=all',
+          '--',
+          '.',
+          ...REVIEW_DIFF_EXCLUDE_PATHSPECS,
+        ],
+        { cwd: worktreePath, env: SOURCE_GIT_ENV },
+      );
+      if (stdout) throw new Error('Uncommitted source remains after auto-commit');
+      return this.getNormalizedDiffStats(worktreePath, [base, 'HEAD'], true);
+    }
     try {
       if (baseBranch || sinceCommit) {
         // biome-ignore lint/style/noNonNullAssertion: guarded by `if (baseBranch || sinceCommit)` — baseBranch is non-null when sinceCommit is absent
@@ -2916,28 +2944,58 @@ export class LocalWorktreeManager implements WorktreeManager {
     };
   }
 
+  private parseNumstat(output: string): DiffStats {
+    const stats = { filesChanged: 0, linesAdded: 0, linesRemoved: 0 };
+    for (const row of output.split('\n')) {
+      if (!row) continue;
+      const fields = /^(\d+|-)\t(\d+|-)\t./.exec(row);
+      if (!fields) throw new Error('Unrecognized Git diff record');
+      stats.filesChanged++;
+      stats.linesAdded += fields[1] === '-' ? 0 : Number(fields[1]);
+      stats.linesRemoved += fields[2] === '-' ? 0 : Number(fields[2]);
+    }
+    return stats;
+  }
+
   private async getNormalizedDiffStats(
     worktreePath: string,
     diffArgs: string[],
+    strict = false,
   ): Promise<DiffStats> {
+    const options = { cwd: worktreePath, ...(strict ? { env: SOURCE_GIT_ENV } : {}) };
+    // --numstat always quotes newlines in paths without -z. Read only the
+    // first two tab-separated fields, including Git's binary marker "-".
     const { stdout: stat } = await git(
-      ['diff', '--stat', ...diffArgs, ...REVIEW_DIFF_EXCLUDE_PATHSPECS],
-      {
-        cwd: worktreePath,
-      },
+      [
+        'diff',
+        ...(strict ? ['--numstat', '--no-ext-diff', '--no-textconv'] : ['--stat']),
+        ...diffArgs,
+        '--',
+        ...REVIEW_DIFF_EXCLUDE_PATHSPECS,
+      ],
+      options,
     );
-    const parsed = this.parseDiffStats(stat);
+    const parsed = strict ? this.parseNumstat(stat) : this.parseDiffStats(stat);
     if (parsed.filesChanged === 0 || parsed.linesAdded > 0 || parsed.linesRemoved > 0) {
       return parsed;
     }
 
     const { stdout: rawDiff } = await git(
-      ['diff', '--no-color', ...diffArgs, ...REVIEW_DIFF_EXCLUDE_PATHSPECS],
+      [
+        'diff',
+        '--no-color',
+        '--no-ext-diff',
+        '--no-textconv',
+        ...diffArgs,
+        '--',
+        ...REVIEW_DIFF_EXCLUDE_PATHSPECS,
+      ],
       {
-        cwd: worktreePath,
+        ...options,
         maxBuffer: 10 * 1024 * 1024,
       },
     );
+    if (strict && !rawDiff.startsWith('diff --git ')) throw new Error('Incomplete Git diff');
     return this.summarizeDiffStats(stripModeOnlyChanges(rawDiff));
   }
 

@@ -6,7 +6,7 @@ import { detectRecurringFindings, extractFindings } from '../validation/finding-
 import { reviewerBudgetDiagnostic } from '../validation/operation-diagnostic.js';
 import { applyOverrides } from '../validation/override-applicator.js';
 import { addTokenUsage } from '../validation/review-synthesizer.js';
-import { isAgentStageInterrupted } from './agent-stage-interruption.js';
+import { assertSourceReadyForChecks, isAgentStageInterrupted } from './agent-stage-interruption.js';
 import {
   assertBudgetCodingNotInterrupted,
   BUDGET_CONTINUATION_CHECKS_ONLY,
@@ -225,6 +225,8 @@ export function createValidationTriggerWorkflow(
     if (!force || options?.validationOnly) {
       assertBudgetCodingNotInterrupted(pod);
       assertAgentTurnNotInterrupted(podRepo, pod);
+      if (pod.reworkReason !== BUDGET_CONTINUATION_CHECKS_ONLY)
+        assertSourceReadyForChecks(pod, podRepo);
     }
     const validationOnly =
       (checkedArtifact && !checkedArtifactRework) ||
@@ -248,12 +250,15 @@ export function createValidationTriggerWorkflow(
       return true;
     };
 
+    // Set only for a budget refusal while admitting a correction for this attempt.
+    let correctionBlockedByBudget: string | undefined;
     // Resume the live agent with correction feedback, then re-enter completion.
     const resumeAgentWithCorrection = async (
       current: Pod,
       correctionMessage: string,
       goalRework: boolean,
       attempt: number,
+      failedCheck?: 'Tests' | 'Validation',
     ): Promise<boolean> => {
       assertCodingNotHeld(podRepo, podId);
       podRepo.update(podId, { lastCorrectionMessage: correctionMessage });
@@ -266,11 +271,13 @@ export function createValidationTriggerWorkflow(
       // first event: the provider may have accepted execution already.
       if (!current.containerId) throw new Error(`Pod ${podId} has no container`);
       let outcome: AgentRunOutcome;
-      emitActivityStatus(podId, 'Agent working on fixes…');
+      emitActivityStatus(podId, 'Preparing the correction run…');
       try {
         const events = await taskFeedbackEvents(podId, correctionMessage, goalRework);
         outcome = await this.consumeAgentEvents(podId, events, attempt);
       } catch (error) {
+        if (failedCheck && error instanceof AutopodError && error.code === 'TASK_BUDGET_EXHAUSTED')
+          correctionBlockedByBudget = `${failedCheck} failed. Task token budget blocked automatic correction`;
         if (error instanceof AutopodError && error.code === 'AZURE_SANDBOX_TIMEOUT')
           throw new AutopodError(
             'Agent continuation timed out with an unverified execution outcome. No automatic replay was started; retained workspace and provider history require reconciliation before another turn.',
@@ -291,7 +298,7 @@ export function createValidationTriggerWorkflow(
         );
         return false;
       }
-      emitActivityStatus(podId, 'Agent finished applying fixes');
+      emitActivityStatus(podId, 'Correction run complete. Preparing to save the workspace…');
       await this.handleCompletion(podId);
       return true;
     };
@@ -384,10 +391,6 @@ export function createValidationTriggerWorkflow(
         !pod.finalization?.sourcePreservedAt &&
         isInterruptedAgentTurn(podRepo, pod);
 
-      // Fence stale validation and agent cleanup before awaiting any teardown.
-      const reworkGeneration = podRepo.incrementLifecycleGeneration(podId);
-      validationAbortControllers.get(podId)?.abort();
-
       // An interrupted local worker's uncommitted/untracked source may exist only
       // in its container's /workspace overlay. (Validation-stage failures were
       // already synced and committed at completion; re-syncing them could import
@@ -401,11 +404,22 @@ export function createValidationTriggerWorkflow(
         (isAgentStageInterrupted(podRepo, pod) || unpreservedInterruptedTurn) &&
         !!pod.containerId &&
         !!pod.worktreePath;
+      // The worker ledger and finalization journal are keyed by generation. Keep
+      // that identity until a local copy succeeds so retries see the same run.
+      // Other Reworks still fence stale cleanup before their first await.
+      const assertCurrent = preserveLocalFailedWorker
+        ? captureValidationDispatchGuard(podRepo, pod)
+        : undefined;
+      let reworkGeneration = assertCurrent
+        ? pod.lifecycleGeneration
+        : podRepo.incrementLifecycleGeneration(podId);
+      validationAbortControllers.get(podId)?.abort();
       if (preserveLocalFailedWorker && pod.containerId) {
         const status = await containerManagerFactory
           .get(pod.executionTarget)
           .getStatus(pod.containerId)
           .catch(() => 'unknown' as const);
+        assertCurrent?.();
         if (status === 'deleted') {
           preserveLocalFailedWorker = false;
           emitActivityStatus(
@@ -437,6 +451,11 @@ export function createValidationTriggerWorkflow(
             409,
           );
         }
+      }
+
+      if (assertCurrent) {
+        assertCurrent();
+        reworkGeneration = podRepo.incrementLifecycleGeneration(podId);
       }
 
       // Kill the old container with the same hard ceiling used by terminal cleanup.
@@ -1290,7 +1309,17 @@ export function createValidationTriggerWorkflow(
           correctionMessage += `\n\n### Overridden Findings (a human reviewed these — do NOT address them)\n${overrideLines.join('\n')}`;
         }
 
-        if (!(await resumeAgentWithCorrection(s2, correctionMessage, goalRework, attempt))) return;
+        const failedCheck = effectiveResult.test?.status === 'fail' ? 'Tests' : 'Validation';
+        if (
+          !(await resumeAgentWithCorrection(
+            s2,
+            correctionMessage,
+            goalRework,
+            attempt,
+            failedCheck,
+          ))
+        )
+          return;
 
         logger.info(
           {
@@ -1361,7 +1390,7 @@ export function createValidationTriggerWorkflow(
 
       const failureReason = sanitizeFailureReason(
         err,
-        'Validation failed before checks could complete',
+        correctionBlockedByBudget ?? 'Validation failed before checks could complete',
       );
       emitActivityError(podId, failureReason);
       transition(s2, 'failed', { failureReason });

@@ -1451,6 +1451,53 @@ it('shows the unavailable-review reason through real status HTTP and preserves f
   }
 });
 
+it('handoff evidence distinguishes recorded checks from the charged attempt budget', async () => {
+  const client = createMockClient();
+  const pod = await client.getSession('abcd1234');
+  vi.mocked(client.getSession).mockResolvedValue({
+    ...pod,
+    status: 'review_required',
+    validationAttempts: 0,
+    maxValidationAttempts: 3,
+    lastValidationResult: {
+      podId: pod.id,
+      attempt: 1,
+      timestamp: '2026-12-07T12:00:00Z',
+      executionDispatchId: 'dispatch-1',
+      duration: 100,
+      overall: 'fail',
+      smoke: {
+        status: 'pass',
+        build: { status: 'pass', duration: 10, output: '' },
+        health: { status: 'skip', duration: 0, url: '', responseCode: null },
+        pages: [],
+      },
+      taskReview: null,
+      infrastructureFailure: {
+        phase: 'facts',
+        factOperation: 'artifact-hash',
+        code: 'EXEC_EXIT_UNVERIFIED',
+        retryable: false,
+        message: 'Unknown exit',
+      },
+    },
+  });
+  const output = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const program = new Command();
+    registerPodCommands(program, () => client);
+    await program.parseAsync(['node', 'ap', 'status', 'abcd1234']);
+    const text = output.mock.calls.flat().join('\n');
+    expect(text).toContain('Validation budget used: 0/3');
+    expect(text).toContain('attempt 1');
+    expect(text).toContain('dispatch-1');
+    expect(text).toContain('Facts artifact hashing');
+    expect(text).toContain('exit unverified');
+  } finally {
+    output.mockRestore();
+  }
+});
+
 it('prioritizes the current source park over the prior reviewer operation in status', async () => {
   const client = createMockClient();
   const pod = await client.getSession('abcd1234');

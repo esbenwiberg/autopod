@@ -145,6 +145,13 @@ environment, URLs, credentials and response bodies are not attached to these
 unknown-exit diagnostics. Dispatch attempts and response headers are diagnostic
 context, not execution-settlement receipts.
 
+For a replay-fenced buffered validation command with a configured timeout,
+the same deadline runs from dispatch through the response body. An HTTP
+status can arrive before the body stalls. In that case the diagnostic keeps
+both the status and the timeout. A completed empty 403 remains an HTTP
+failure. In either case, check the operation ID and recovery state before
+taking action. The transport does not resend the command.
+
 These changes improve future setup tolerance and diagnosis; they neither settle
 historical lost executions nor authorize retries or worker recovery. Regression
 tests simulate delayed transport and failure/redaction behavior; they do not
