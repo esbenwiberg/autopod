@@ -75,6 +75,25 @@ refusal does not instruct the operator to reconcile a previous reviewer. Reviewe
 reconciliation only applies to an actual reviewer record, and never proves an
 unsettled coding/runtime invocation exited.
 
+## Diagnosing late Docker timeouts
+
+Compare the daemon's structured warnings for the same time window.
+
+- `docker-bounds` reports the configured `timeoutMs`, elapsed time from
+  starting the wait (`elapsedMs`) and how late its timer ran (`timerLateMs`).
+- `daemon-event-loop` reports a one-second timer that ran at least two seconds
+  late. It records elapsed time, event loop active and idle time, process CPU
+  time and, where available, main-thread CPU time. All values are milliseconds
+  over the same sample interval. Multiple threads can use more process CPU
+  time than elapsed time.
+
+A late timer can include time spent waiting for the daemon to run. High
+main-thread CPU during that interval warrants profiling the daemon. Low
+thread CPU can also reflect a synchronous wait or host scheduling delay.
+Check host scheduling and independent Docker response times. These readings
+alone cannot identify a blocking callback or establish cleanup. They do
+not change the timeout, sleep detection or recovery decisions.
+
 ## Validation operation evidence
 
 `ReviewerRunRepository.reserve()` raises `ReviewerBudgetAdmissionError` only at the

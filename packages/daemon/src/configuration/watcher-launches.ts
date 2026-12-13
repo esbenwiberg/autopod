@@ -1,4 +1,5 @@
 import {
+  AutopodError,
   type CreatePodRequest,
   type EffectiveLaunchConfig,
   type IssueWatcherBinding,
@@ -77,10 +78,18 @@ export function createWatcherLaunches(options: {
   return {
     list() {
       if (!options.ready()) return [];
-      return options.bindings
-        .list()
-        .filter((item) => item.payload.enabled)
-        .map(source);
+      const sources: IssueWatcherSource[] = [];
+      for (const binding of options.bindings.list()) {
+        if (!binding.payload.enabled) continue;
+        try {
+          sources.push(source(binding));
+        } catch (err) {
+          // A binding can outlive its repository. Skip it only during discovery.
+          // Admission below still checks the current repository on every launch.
+          if (!(err instanceof AutopodError && err.code === 'CONFIG_ARCHIVED')) throw err;
+        }
+      }
+      return sources;
     },
     target(current, label) {
       const binding = options.bindings.get(current.name);

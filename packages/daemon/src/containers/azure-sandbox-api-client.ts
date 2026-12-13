@@ -695,6 +695,13 @@ export class AzureSandboxApiClient implements SandboxApiClient {
     let responseStatus: number | undefined;
     let responseHeaders: Record<string, string> = {};
     let response: ExecResponse;
+    // A fenced POST has a single attempt. Its deadline must remain armed while
+    // consuming the body, even if the gateway already sent response headers.
+    const deadline =
+      !bounded && options?.fenceBufferedReplay && options.timeoutMs
+        ? new AbortController()
+        : undefined;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       response = await this.requestData<ExecResponse>(
         'POST',
@@ -706,7 +713,8 @@ export class AzureSandboxApiClient implements SandboxApiClient {
           ...(options?.fenceBufferedReplay && {
             headers: { 'x-ms-client-request-id': operationId },
           }),
-          timeoutMs: bounded ? undefined : options?.timeoutMs,
+          timeoutMs: bounded || deadline ? undefined : options?.timeoutMs,
+          signal: deadline?.signal,
           singleAttempt: bounded || options?.singleAttempt || options?.fenceBufferedReplay,
           rejectRedirect: options?.rejectRedirect || options?.fenceBufferedReplay,
           ...(bounded
@@ -719,6 +727,7 @@ export class AzureSandboxApiClient implements SandboxApiClient {
           beforeSend: () => {
             this.assertExecutionAllowed?.(sandboxId);
             options?.beforeSend?.();
+            if (deadline) deadlineTimer = setTimeout(() => deadline.abort(), options?.timeoutMs);
             dispatchAttempted = true;
           },
           onResponse: (observed) => {
@@ -727,7 +736,10 @@ export class AzureSandboxApiClient implements SandboxApiClient {
           },
         },
       );
-    } catch (err) {
+    } catch (cause) {
+      const err = deadline?.signal.aborted
+        ? new AutopodError('Sandbox execution response timed out', 'AZURE_SANDBOX_TIMEOUT', 504)
+        : cause;
       // A lost response cannot establish whether this command ran remotely.
       // Preserve explicit pre-execution refusals; never replay an unknown exit.
       if (options?.fenceBufferedReplay && !dispatchAttempted) {
@@ -777,10 +789,10 @@ export class AzureSandboxApiClient implements SandboxApiClient {
                 code:
                   err instanceof SandboxInfrastructureError
                     ? err.code
-                    : responseStatus !== undefined && responseStatus >= 400
-                      ? 'AZURE_SANDBOX_HTTP_ERROR'
-                      : err instanceof AutopodError && err.code === 'AZURE_SANDBOX_TIMEOUT'
-                        ? err.code
+                    : err instanceof AutopodError && err.code === 'AZURE_SANDBOX_TIMEOUT'
+                      ? err.code
+                      : responseStatus !== undefined && responseStatus >= 400
+                        ? 'AZURE_SANDBOX_HTTP_ERROR'
                         : 'EXEC_EXIT_UNVERIFIED',
                 statusCode: responseStatus,
                 adapterOperationId: operationId,
@@ -789,6 +801,8 @@ export class AzureSandboxApiClient implements SandboxApiClient {
           }),
         },
       );
+    } finally {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
     }
     if (bounded) return boundedExecResult(response, outputLimit);
     const rawExitCode = response?.exitCode ?? response?.exit_code;

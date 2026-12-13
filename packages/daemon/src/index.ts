@@ -153,6 +153,7 @@ import {
   SystemDecisionRunner,
 } from './system-sandbox/index.js';
 import { startDaemonRunRecord } from './util/daemon-run-record.js';
+import { startEventLoopDelayMonitor } from './util/event-loop-delay.js';
 import { capLargeStrings } from './util/log-sanitizer.js';
 import { createHostBrowserRunner } from './validation/host-browser-runner.js';
 import { createLocalValidationEngine } from './validation/local-validation-engine.js';
@@ -1724,6 +1725,7 @@ try {
   process.exit(1);
 }
 
+const stopDelayMonitor = candidate ? undefined : startEventLoopDelayMonitor(logger);
 const hostedSandboxManager = sandboxContainerManager;
 const hostedAzureManager = observerReadiness.enabled.azure ? hostedSandboxManager : undefined;
 const observeHostedInventory =
@@ -1981,6 +1983,7 @@ async function shutdown(signal: string) {
   // Stop the stuck-pod watchdog and sleep detector
   podManager.stopStuckPodWatchdog();
   stopSleepDetector?.();
+  stopDelayMonitor?.();
 
   // Drain pod queue
   await podQueue.drain();

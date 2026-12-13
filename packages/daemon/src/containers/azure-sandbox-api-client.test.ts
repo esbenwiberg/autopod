@@ -1777,6 +1777,59 @@ describe('AzureSandboxApiClient', () => {
     });
   });
 
+  it.each([
+    200, 403,
+  ])('keeps the fenced response body deadline after HTTP %i headers', async (status) => {
+    vi.useFakeTimers();
+    try {
+      const requestId = 'c1'.repeat(16);
+      const fetch = vi.fn(async (_url, init?: RequestInit) => {
+        const signal = init?.signal;
+        // Consume part of the one budget before delivering headers.
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        return new Response(
+          new ReadableStream({
+            start(body) {
+              body.enqueue(new TextEncoder().encode('private partial body'));
+              signal?.addEventListener('abort', () => body.error(signal.reason), { once: true });
+            },
+          }),
+          { status, headers: { 'x-ms-request-id': requestId } },
+        );
+      });
+      const { client } = makeClient([], { fetch });
+      const result = client
+        .exec('sbx-1', ['private-command'], {
+          fenceBufferedReplay: true,
+          timeoutMs: 5000,
+        })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+      const error = await result;
+      expect(error).toMatchObject({
+        code: 'EXEC_EXIT_UNVERIFIED',
+        command: {
+          dispatch: 'attempted',
+          cause: { code: 'AZURE_SANDBOX_TIMEOUT', statusCode: status },
+        },
+        transport: {
+          failure: 'timeout',
+          elapsedMs: 5000,
+          responseStatus: status,
+          responseHeaders: { 'x-ms-request-id': requestId },
+        },
+      });
+      expect(JSON.stringify(error)).not.toContain('private');
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('uses one bounded Azure execution for the private collector, with the exact worker user and no redirect', async () => {
     const commit = 'a'.repeat(40);
     const tree = 'b'.repeat(40);
