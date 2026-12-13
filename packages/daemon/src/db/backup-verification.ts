@@ -55,7 +55,8 @@ export function assertBackupIntegrity(db: Database.Database): void {
   const integrity = db.pragma('integrity_check') as { integrity_check: string }[];
   if (integrity.length !== 1 || integrity[0]?.integrity_check !== 'ok')
     throw new Error('Backup integrity check failed');
-  if (db.prepare('PRAGMA foreign_key_check').iterate().next().done !== true)
+  // Read only the first violation and release the statement before closing the snapshot.
+  if (db.prepare('PRAGMA foreign_key_check').get() !== undefined)
     throw new Error('Backup foreign key check failed');
 }
 export function parseBackupReceipt(text: string): BackupReceipt {

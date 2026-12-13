@@ -1989,7 +1989,7 @@ async function shutdown(signal: string) {
   await podQueue.drain();
 
   // Stop backup manager (must precede db.close)
-  backupManager.stop();
+  await backupManager.stop();
 
   // Close request-time provider gateways before their durable database closes.
   separateRuntime?.close();

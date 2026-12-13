@@ -2,6 +2,7 @@ export const productionEntries = [
   'src/index.ts',
   'src/managed.ts',
   'src/db/verify-backup-cli.ts',
+  'src/db/backup-worker.ts',
   'src/orchestration/enrollment-packet-cli.ts',
   'src/orchestration/parent-candidate-keys-cli.ts',
   'src/orchestration/parent-candidate-account-setup-cli.ts',

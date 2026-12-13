@@ -92,6 +92,62 @@ async function tick() {
 }
 
 describe('workspace file observation', () => {
+  it('keeps ownership checks bounded for unchanged files, including the terminal scan', async () => {
+    vi.useFakeTimers();
+    const cm = createMockContainerManager();
+    const entries = Array.from({ length: 1024 }, (_, i): [string, string] => [
+      `file-${i}.ts`,
+      fingerprint('a'),
+    ]);
+    vi.mocked(cm.execInContainer).mockResolvedValue(manifest(entries));
+    const isCurrent = vi.fn(() => true);
+    const emit = vi.fn();
+    const checkpoint = vi.fn();
+    const unavailable = vi.fn();
+    const observer = createWorkspaceFileObserver({
+      containerManager: cm,
+      containerId: 'worker',
+      isCurrent,
+      emit,
+      checkpoint,
+      unavailable,
+    });
+    await observer.start();
+    isCurrent.mockClear();
+    await tick();
+    await observer.finish();
+    expect(checkpoint.mock.calls).toEqual([[false], [true]]);
+    expect(unavailable).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
+    expect(isCurrent.mock.calls.length).toBeLessThan(32);
+  });
+
+  it('rechecks ownership after each emitted change before emitting another or checkpointing', async () => {
+    const cm = createMockContainerManager();
+    vi.mocked(cm.execInContainer)
+      .mockResolvedValueOnce(manifest([['old.ts', fingerprint('a')]]))
+      .mockResolvedValueOnce(manifest([['new.ts', fingerprint('b')]]));
+    let current = true;
+    const emit = vi.fn(() => {
+      current = false;
+    });
+    const checkpoint = vi.fn();
+    const observer = createWorkspaceFileObserver({
+      containerManager: cm,
+      containerId: 'worker',
+      isCurrent: () => current,
+      emit,
+      checkpoint,
+      unavailable: vi.fn(),
+    });
+    await observer.start();
+    await observer.finish();
+    expect(emit).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ action: 'create', path: 'new.ts' }),
+    );
+    expect(checkpoint).not.toHaveBeenCalled();
+  });
+
   it('detects shell/Python edits, staged/committed changes and repeat edits without status-list inference', async () => {
     vi.useFakeTimers();
     const f = repository();

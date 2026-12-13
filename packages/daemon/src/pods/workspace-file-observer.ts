@@ -220,8 +220,9 @@ export function createWorkspaceFileObserver(options: WorkspaceFileObserverOption
         return;
       }
       const timestamp = new Date().toISOString();
+      // current() reads durable ownership. Compare unchanged entries in memory,
+      // but recheck before every emission because listeners can supersede this run.
       for (const [path, file] of next) {
-        if (!current()) return;
         const prior = previous.get(path);
         // A commit can change Git's canonical representation without changing
         // the worktree bytes. Stable inode/ctime/mtime/size/mode prove that case.
@@ -230,6 +231,7 @@ export function createWorkspaceFileObserver(options: WorkspaceFileObserverOption
           (file.identity !== undefined && prior?.identity === file.identity)
         )
           continue;
+        if (!current()) return;
         options.emit({
           type: 'file_change',
           timestamp,
@@ -239,8 +241,8 @@ export function createWorkspaceFileObserver(options: WorkspaceFileObserverOption
         });
       }
       for (const path of previous.keys()) {
-        if (!current()) return;
-        if (!next.has(path))
+        if (!next.has(path)) {
+          if (!current()) return;
           options.emit({
             type: 'file_change',
             timestamp,
@@ -248,6 +250,7 @@ export function createWorkspaceFileObserver(options: WorkspaceFileObserverOption
             action: 'delete',
             source: 'workspace',
           });
+        }
       }
       baseline = next;
       if (current()) {

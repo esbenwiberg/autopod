@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import pino from 'pino';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPodRepository } from '../pods/pod-repository.js';
 import { createTestDb, insertTestProfile } from '../test-utils/mock-helpers.js';
 import { createDbBackupManager } from './backup.js';
@@ -29,6 +29,67 @@ function fixture() {
   return { dir, dbPath, db };
 }
 describe('active database backup provenance', () => {
+  it('keeps snapshot checks off the daemon thread and drains a single backup on stop', async () => {
+    const { dbPath, db } = fixture();
+    const manager = createDbBackupManager(db, dbPath, logger);
+    const backup = vi.spyOn(db, 'backup');
+    const pragma = vi.spyOn(Database.prototype, 'pragma');
+    const prepare = vi.spyOn(Database.prototype, 'prepare');
+    try {
+      manager.start();
+      const overlap = manager.runOnce();
+      expect(manager.getStatus()).toMatchObject({ inFlight: true, latest: null });
+      await manager.stop();
+      const stopped = manager.getStatus();
+      await overlap;
+      expect(backup).toHaveBeenCalledTimes(1);
+      expect(pragma.mock.calls.map(([sql]) => sql)).not.toContain('integrity_check');
+      expect(prepare.mock.calls.map(([sql]) => sql)).not.toContain('PRAGMA foreign_key_check');
+      expect(prepare.mock.calls.map(([sql]) => sql)).not.toContain(
+        "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+      );
+      expect(stopped).toMatchObject({
+        inFlight: false,
+        state: 'fresh',
+        latest: { watermark: { pods: { rows: 1 } } },
+      });
+    } finally {
+      await manager.stop();
+      prepare.mockRestore();
+      pragma.mockRestore();
+      backup.mockRestore();
+    }
+  });
+
+  it('rejects a broken foreign key without publishing or pruning, then permits a clean retry', async () => {
+    const { dir, dbPath, db } = fixture();
+    const manager = createDbBackupManager(db, dbPath, logger, { retain: 1 });
+    await manager.runOnce();
+    const first = manager.getStatus().latest;
+    expect(first).not.toBeNull();
+    db.exec(`
+      PRAGMA foreign_keys = OFF;
+      CREATE TABLE children (pod_id TEXT REFERENCES pods(id));
+      INSERT INTO children VALUES ('missing');
+      PRAGMA foreign_keys = ON;
+    `);
+    await manager.runOnce();
+    expect(manager.getStatus()).toMatchObject({
+      state: 'failed',
+      inFlight: false,
+      failure: 'Backup foreign key check failed',
+      latest: first,
+    });
+    expect(readdirSync(join(dir, 'backups')).sort()).toEqual([first?.file, `${first?.file}.json`]);
+    db.exec('DELETE FROM children');
+    await manager.runOnce();
+    expect(manager.getStatus()).toMatchObject({
+      state: 'fresh',
+      failure: null,
+      latest: { watermark: { children: { rows: 0 } } },
+    });
+  });
+
   it('includes actual validation, escalation and task execution tables in backup scope receipts', () => {
     const db = createTestDb();
     try {

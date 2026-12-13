@@ -11,16 +11,40 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
-import Database from 'better-sqlite3';
+import { Worker } from 'node:worker_threads';
+import type Database from 'better-sqlite3';
 import type { Logger } from 'pino';
-import {
-  assertBackupIntegrity,
-  type BackupReceipt,
-  databaseIdentity,
-  databaseWatermark,
-  fileChecksum,
-  parseBackupReceipt,
-} from './backup-verification.js';
+import { type BackupReceipt, databaseIdentity, parseBackupReceipt } from './backup-verification.js';
+
+type SnapshotEvidence = Pick<BackupReceipt, 'watermark' | 'sha256'>;
+
+function verifySnapshot(pendingPath: string): Promise<SnapshotEvidence> {
+  // tsup bundles this module at the dist root. Source tests use the same built worker.
+  const entry = import.meta.url.endsWith('.ts')
+    ? '../../dist/db/backup-worker.js'
+    : './db/backup-worker.js';
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL(entry, import.meta.url), {
+      workerData: pendingPath,
+      execArgv: [],
+    });
+    let evidence: SnapshotEvidence | undefined;
+    let failure: Error | undefined;
+    worker.once('message', (message: SnapshotEvidence) => {
+      evidence = message;
+    });
+    worker.once('error', (err) => {
+      failure = err;
+    });
+    // Wait for the worker to release the file before either publishing or deleting it.
+    worker.once('exit', (code) => {
+      if (failure) return reject(failure);
+      if (code !== 0 || !evidence?.watermark || !/^[a-f0-9]{64}$/.test(evidence.sha256))
+        return reject(new Error(`Backup worker exited without verified evidence (code ${code})`));
+      resolve(evidence);
+    });
+  });
+}
 
 interface BackupManagerOptions {
   intervalMs?: number;
@@ -64,7 +88,7 @@ export function createDbBackupManager(
       return disk.bavail * disk.bsize;
     });
   let timer: ReturnType<typeof setInterval> | undefined;
-  let inFlight = false;
+  let inFlight: Promise<void> | undefined;
   let failure: string | null = null;
   function receipts(): BackupReceipt[] {
     return readdirSync(backupDir)
@@ -120,12 +144,16 @@ export function createDbBackupManager(
       ageMs,
       ...disk,
       failure,
-      inFlight,
+      inFlight: !!inFlight,
     };
   }
-  async function runOnce() {
-    if (inFlight) return;
-    inFlight = true;
+  function runOnce() {
+    inFlight ??= backup().finally(() => {
+      inFlight = undefined;
+    });
+    return inFlight;
+  }
+  async function backup() {
     const started = now();
     const file = `${prefix}${started}-${randomUUID()}.db`;
     const finalPath = path.join(backupDir, file);
@@ -136,21 +164,14 @@ export function createDbBackupManager(
         throw new Error('Insufficient backup disk headroom');
       await db.backup(pendingPath);
       chmodSync(pendingPath, 0o600);
-      const snapshot = new Database(pendingPath, { readonly: true, fileMustExist: true });
-      let watermark: BackupReceipt['watermark'];
-      try {
-        assertBackupIntegrity(snapshot);
-        watermark = databaseWatermark(snapshot);
-      } finally {
-        snapshot.close();
-      }
+      const { watermark, sha256 } = await verifySnapshot(pendingPath);
       const receipt: BackupReceipt = {
         version: 2,
         sourceIdentity,
         file,
         startedAt: new Date(started).toISOString(),
         completedAt: new Date(now()).toISOString(),
-        sha256: await fileChecksum(pendingPath),
+        sha256,
         bytes: statSync(pendingPath).size,
         watermark,
       };
@@ -168,8 +189,20 @@ export function createDbBackupManager(
       failure = err instanceof Error ? err.message : 'Backup failed';
       logger.error({ err, sourceIdentity }, 'DB backup failed');
     } finally {
-      rmSync(pendingPath, { force: true });
-      inFlight = false;
+      // Even a read-only connection can create WAL sidecars. Clean only this
+      // attempt's files, after the verifier has exited and closed the snapshot.
+      for (const temporary of [
+        pendingPath,
+        `${pendingPath}-shm`,
+        `${pendingPath}-wal`,
+        `${finalPath}.json.pending`,
+      ]) {
+        try {
+          rmSync(temporary, { force: true });
+        } catch (err) {
+          logger.warn({ err, sourceIdentity }, 'Could not remove temporary backup file');
+        }
+      }
     }
   }
   return {
@@ -183,9 +216,10 @@ export function createDbBackupManager(
       }, intervalMs);
       timer.unref();
     },
-    stop() {
+    async stop() {
       if (timer) clearInterval(timer);
       timer = undefined;
+      await inFlight;
     },
   };
 }
