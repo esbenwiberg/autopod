@@ -207,7 +207,11 @@ export function PodDetail(): JSX.Element {
           ) : null}
         </section>
       ) : (
-        <ValidationSummary result={data.lastValidationResult} history={validationHistory} />
+        <ValidationSummary
+          budget={{ used: data.validationAttempts, max: data.maxValidationAttempts }}
+          result={data.lastValidationResult}
+          history={validationHistory}
+        />
       )}
 
       {deferredChecks.length > 0 ? (

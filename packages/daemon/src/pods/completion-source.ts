@@ -139,6 +139,7 @@ export function createCompletionSource(deps: CompletionSourceDependencies): {
     if (pod.executionTarget !== 'sandbox' && pod.containerId && pod.worktreePath) {
       try {
         const cm = getContainerManager(pod.executionTarget);
+        emitActivityStatus(podId, 'Copying worker files to the host worktree…');
         const result = await syncWorkspaceBack(
           pod.containerId,
           pod.worktreePath,
@@ -238,6 +239,7 @@ export function createCompletionSource(deps: CompletionSourceDependencies): {
       podRepo.update(podId, classification.stats);
       sandboxHostProof = { head: classification.hostHead, tree: classification.hostTree };
     } else if (pod.worktreePath) {
+      emitActivityStatus(podId, 'Saving changes and verifying the Git diff…');
       const profileForCommit = executionForPod(pod);
       const worktreePath = pod.worktreePath;
       const commit = (maxDeletions: number) =>

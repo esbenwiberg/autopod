@@ -24984,7 +24984,7 @@ describe('PodManager', () => {
             ? [stored.payload.event.message]
             : [],
         );
-      expect(messages).not.toContain('Agent finished applying fixes');
+      expect(messages).not.toContain('Correction run complete. Preparing to save the workspace…');
       expect(manager.getSession(pod.id).status).toBe('failed');
     });
 

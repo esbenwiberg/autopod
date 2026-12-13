@@ -109,6 +109,64 @@ function statusTransitions(events: SystemEvent[]): Array<{ from: string; to: str
 // ─── Tests ───────────────────────────────────────────────────────
 
 describe('Pod Lifecycle E2E', () => {
+  it('handoff evidence separates worker completion, source transfer and validation start', async () => {
+    const ctx = createTestContext();
+    const manager = createPodManager(ctx.deps);
+    const events = collectEvents(ctx);
+    const pod = manager.createSession(
+      { profileName: 'test-profile', task: 'Verify handoff' },
+      'user-1',
+    );
+    await manager.processPod(pod.id);
+    const steps = events.flatMap((event) => {
+      if (event.type === 'pod.validation_started') return ['started'];
+      if (event.type === 'pod.agent_activity' && event.event.type === 'status')
+        return [event.event.message];
+      return [];
+    });
+    const worker = steps.indexOf('Worker run complete. Preparing to save the workspace…');
+    const sync = steps.indexOf('Copying worker files to the host worktree…');
+    const ready = steps.indexOf('Committed source verified. Checking validation prerequisites…');
+    expect(worker).toBeGreaterThanOrEqual(0);
+    expect(sync).toBeGreaterThan(worker);
+    expect(ready).toBeGreaterThan(sync);
+    expect(steps.indexOf('started')).toBeGreaterThan(ready);
+  });
+
+  it('handoff evidence keeps failed tests visible when task budget blocks correction', async () => {
+    const correctionStarted = vi.fn();
+    const ctx = createTestContext({
+      simulatedReworkChangesSource: true,
+      runtime: createMockRuntime({
+        resume: vi.fn(async function* () {
+          correctionStarted();
+          yield completeEvent('Correction');
+        }),
+      }),
+    });
+    vi.mocked(ctx.validationEngine.validate).mockImplementationOnce(async (config) => {
+      ctx.podRepo.update(config.podId, { tokenBudget: 1, inputTokens: 10 });
+      return {
+        ...createPassingValidationResult(config.podId, config.attempt),
+        overall: 'fail',
+        test: { status: 'fail', duration: 10, stderr: 'one failing test' },
+      };
+    });
+    const manager = createPodManager(ctx.deps);
+    const pod = manager.createSession({ profileName: 'test-profile', task: 'Fix test' }, 'user-1');
+    await manager.processPod(pod.id);
+    const result = manager.getSession(pod.id);
+    expect(result.lastValidationResult?.test?.status, result.failureReason ?? result.status).toBe(
+      'fail',
+    );
+    expect(result.failureReason).toContain(
+      'Tests failed. Task token budget blocked automatic correction',
+    );
+    expect(result.status).toBe('failed');
+    expect(result.validationAttempts).toBe(1);
+    expect(correctionStarted).not.toHaveBeenCalled();
+  });
+
   describe('Happy path: create → process → validate → PR → approve → complete', () => {
     it('walks through the entire lifecycle', async () => {
       const ctx = createTestContext();

@@ -38,6 +38,34 @@ function stored(attempt: number, item: ValidationResult): StoredValidation {
 }
 
 describe('validation display helpers', () => {
+  it('handoff evidence identifies interrupted artifact checks and incomplete page runs', () => {
+    const failure = {
+      phase: 'facts' as const,
+      factOperation: 'artifact-stat' as const,
+      code: 'EXEC_EXIT_UNVERIFIED',
+      retryable: false,
+      message: 'Unknown exit',
+    };
+    const rows = rowsFor(result({ overall: 'fail', infrastructureFailure: failure }));
+    expect(rows[0]?.label).toBe('Facts artifact existence check');
+    expect(rows[0]?.note).toContain('exit unverified');
+    expect(rows[0]?.status).toBe('uncertain');
+    const pageRows = rowsFor(
+      result({
+        overall: 'fail',
+        infrastructureFailure: {
+          ...failure,
+          phase: 'pages',
+          factOperation: undefined,
+          code: 'PAGE_RESULTS_INCOMPLETE',
+        },
+      }),
+    );
+    expect(
+      pageRows.filter((row) => row.label.startsWith('pages')).map((row) => row.status),
+    ).toEqual(['fail']);
+  });
+
   it('uses the live latest result as fallback when history is empty', () => {
     const latest = result({ attempt: 2, overall: 'fail' });
     expect(validationItemsForDisplay([], latest).map((item) => item.result.attempt)).toEqual([2]);

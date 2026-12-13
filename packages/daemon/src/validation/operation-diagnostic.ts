@@ -4,6 +4,7 @@ import {
   type ValidationOperationDiagnostic,
   type ValidationSafeCause,
 } from '@autopod/shared';
+import { DockerCallTimeoutError } from '../containers/docker-bounds.js';
 import { SandboxInfrastructureError } from '../containers/sandbox-api-client.js';
 import type { ReviewerBudgetAdmissionError } from './reviewer-budget-admission.js';
 
@@ -42,6 +43,8 @@ const codes = new Set([
 ]);
 
 export function safeValidationCause(error: unknown): ValidationSafeCause | undefined {
+  if (error instanceof DockerCallTimeoutError && error.label === 'network.remove')
+    return { code: 'DOCKER_NETWORK_REMOVE_TIMEOUT' };
   if (error instanceof SandboxInfrastructureError)
     return { code: error.code, statusCode: error.statusCode };
   if (!(error instanceof AutopodError)) return undefined;

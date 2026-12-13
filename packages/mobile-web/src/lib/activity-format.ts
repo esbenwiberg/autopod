@@ -88,9 +88,11 @@ export function formatActivity(event: AgentEvent, index: number): FormattedActiv
       return {
         key,
         timestamp: event.timestamp,
-        glyph: '✓',
-        tone: 'ok',
-        text: shorten(event.result || 'complete'),
+        glyph: '•',
+        tone: 'info',
+        text: shorten(
+          event.result ? `Worker reported a result · ${event.result}` : 'Worker reported a result',
+        ),
       };
     case 'error':
       return {

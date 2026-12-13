@@ -773,3 +773,5 @@ export type {
   ValidationRecoveryAvailability,
   ValidationRecoveryState,
 } from './types/validation-recovery.js';
+
+export { validationExitUnverified, validationFactOperationLabel } from './validation-display.js';

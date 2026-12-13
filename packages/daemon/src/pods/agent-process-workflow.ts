@@ -789,6 +789,7 @@ export function createAgentProcessWorkflow(
         await this.reconcileInfrastructureBlocker(podId);
       } else if (outcome === 'completed') {
         visibleFailurePhase = 'completion';
+        emitActivityStatus(podId, 'Worker run complete. Preparing to save the workspace…');
         await this.handleCompletion(podId);
       } else if (outcome === 'failed') {
         if (isBudgetStopped(podRepo.getOrThrow(podId))) return;

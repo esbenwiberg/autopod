@@ -250,12 +250,15 @@ export function createValidationTriggerWorkflow(
       return true;
     };
 
+    // Set only for a budget refusal while admitting a correction for this attempt.
+    let correctionBlockedByBudget: string | undefined;
     // Resume the live agent with correction feedback, then re-enter completion.
     const resumeAgentWithCorrection = async (
       current: Pod,
       correctionMessage: string,
       goalRework: boolean,
       attempt: number,
+      failedCheck?: 'Tests' | 'Validation',
     ): Promise<boolean> => {
       assertCodingNotHeld(podRepo, podId);
       podRepo.update(podId, { lastCorrectionMessage: correctionMessage });
@@ -268,11 +271,13 @@ export function createValidationTriggerWorkflow(
       // first event: the provider may have accepted execution already.
       if (!current.containerId) throw new Error(`Pod ${podId} has no container`);
       let outcome: AgentRunOutcome;
-      emitActivityStatus(podId, 'Agent working on fixes…');
+      emitActivityStatus(podId, 'Preparing the correction run…');
       try {
         const events = await taskFeedbackEvents(podId, correctionMessage, goalRework);
         outcome = await this.consumeAgentEvents(podId, events, attempt);
       } catch (error) {
+        if (failedCheck && error instanceof AutopodError && error.code === 'TASK_BUDGET_EXHAUSTED')
+          correctionBlockedByBudget = `${failedCheck} failed. Task token budget blocked automatic correction`;
         if (error instanceof AutopodError && error.code === 'AZURE_SANDBOX_TIMEOUT')
           throw new AutopodError(
             'Agent continuation timed out with an unverified execution outcome. No automatic replay was started; retained workspace and provider history require reconciliation before another turn.',
@@ -293,7 +298,7 @@ export function createValidationTriggerWorkflow(
         );
         return false;
       }
-      emitActivityStatus(podId, 'Agent finished applying fixes');
+      emitActivityStatus(podId, 'Correction run complete. Preparing to save the workspace…');
       await this.handleCompletion(podId);
       return true;
     };
@@ -1304,7 +1309,17 @@ export function createValidationTriggerWorkflow(
           correctionMessage += `\n\n### Overridden Findings (a human reviewed these — do NOT address them)\n${overrideLines.join('\n')}`;
         }
 
-        if (!(await resumeAgentWithCorrection(s2, correctionMessage, goalRework, attempt))) return;
+        const failedCheck = effectiveResult.test?.status === 'fail' ? 'Tests' : 'Validation';
+        if (
+          !(await resumeAgentWithCorrection(
+            s2,
+            correctionMessage,
+            goalRework,
+            attempt,
+            failedCheck,
+          ))
+        )
+          return;
 
         logger.info(
           {
@@ -1375,7 +1390,7 @@ export function createValidationTriggerWorkflow(
 
       const failureReason = sanitizeFailureReason(
         err,
-        'Validation failed before checks could complete',
+        correctionBlockedByBudget ?? 'Validation failed before checks could complete',
       );
       emitActivityError(podId, failureReason);
       transition(s2, 'failed', { failureReason });

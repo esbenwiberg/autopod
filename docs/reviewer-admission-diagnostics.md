@@ -49,7 +49,15 @@ memory requests and already parked tasks do not invoke this check. A typed
 cleanup exception is retained on the exact run with safe cause fields. If an
 earlier operation failed, its cause stays in place alongside the cleanup cause.
 
-For local Docker reviews, bridge creation precedes container allocation. A missing network while its create is outstanding (or its settlement is unknown) is not proof of cleanup. Inspect the run again; do not reconcile on the strength of a 404. A definitive subnet refusal with verified absence is a capacity failure, not a cleanup or review verdict.
+For local Docker reviews, bridge creation precedes container allocation. A missing network while its create is outstanding (or its settlement is unknown) is not proof of cleanup. Inspect the run again; do not reconcile on the strength of a generic 404. A definitive subnet refusal with verified absence is a capacity failure, not a cleanup or review verdict.
+
+If a managed Docker bridge DELETE times out, Autopod makes one bounded read of
+the full network ID captured before the DELETE. Only the same Docker engine's
+exact network-not-found response confirms removal; there is no second DELETE.
+The reviewer still requires settled bridge creation and confirmed container
+cleanup. If bridge removal remains unconfirmed, the run's safe cause is
+`DOCKER_NETWORK_REMOVE_TIMEOUT`; measured usage is retained and later review
+stays blocked. This does not change already parked review runs.
 
 For an uncertain run with supported cleanup reconciliation, use its exact run ID and give both token counts
 if independently known; supplying only a reason explicitly accepts unknown

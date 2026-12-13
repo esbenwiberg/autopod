@@ -188,7 +188,9 @@ export function createCompletionDecision(deps: CompletionDecisionDependencies): 
       return;
     }
 
-    // Trigger validation
+    if (preparedSource.localChangeOutcome || sandboxHostProof) {
+      emitActivityStatus(podId, 'Committed source verified. Checking validation prerequisites…');
+    }
     await triggerValidation(podId);
   }
 

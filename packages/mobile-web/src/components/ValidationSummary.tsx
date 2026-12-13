@@ -1,4 +1,8 @@
-import type { ValidationResult } from '@autopod/shared';
+import {
+  type ValidationResult,
+  validationExitUnverified,
+  validationFactOperationLabel,
+} from '@autopod/shared';
 import type { JSX } from 'react';
 import { useState } from 'react';
 
@@ -22,11 +26,14 @@ interface Row {
 
 export function rowsFor(result: ValidationResult): Row[] {
   const rows: Row[] = [];
-  if (result.infrastructureFailure) {
+  const failure = result.infrastructureFailure;
+  if (failure) {
     rows.push({
-      label: `${result.infrastructureFailure.phase} infrastructure`,
-      status: 'fail',
-      note: firstLine(result.infrastructureFailure.message),
+      label: validationFactOperationLabel(failure) ?? `${failure.phase} infrastructure`,
+      status: validationExitUnverified(failure) ? 'uncertain' : 'fail',
+      note: validationExitUnverified(failure)
+        ? 'Command exit unverified. Inspect recovery before retrying.'
+        : firstLine(failure.message),
     });
   }
   rows.push({
@@ -74,19 +81,23 @@ export function rowsFor(result: ValidationResult): Row[] {
     });
   }
 
-  const failedPages = result.smoke.pages.filter((p) => p.status === 'fail').length;
-  rows.push({
-    label: `pages (${result.smoke.pages.length})`,
-    status: result.smoke.pages.length === 0 ? 'skip' : failedPages > 0 ? 'fail' : 'pass',
-    note:
-      result.smoke.pages.length === 0
-        ? 'No page checks executed'
-        : failedPages > 0
-          ? `${failedPages} failed`
-          : undefined,
-  });
-
-  if (result.factValidation) {
+  if (failure?.phase !== 'pages') {
+    const failedPages = result.smoke.pages.filter((p) => p.status === 'fail').length;
+    rows.push({
+      label: `pages (${result.smoke.pages.length})`,
+      status: result.smoke.pages.length === 0 ? 'skip' : failedPages > 0 ? 'fail' : 'pass',
+      note:
+        result.smoke.pages.length === 0
+          ? 'No page checks executed'
+          : failedPages > 0
+            ? `${failedPages} failed`
+            : undefined,
+    });
+  }
+  if (
+    result.factValidation &&
+    !(failure?.phase === 'facts' && result.factValidation.status === 'skip')
+  ) {
     const failedFacts = result.factValidation.results.filter((fact) => !fact.passed).length;
     rows.push({
       label: 'facts',
@@ -119,6 +130,7 @@ export function rowsFor(result: ValidationResult): Row[] {
 interface Props {
   result?: ValidationResult | null;
   history?: StoredValidation[];
+  budget?: { used: number; max: number };
 }
 
 interface ValidationDisplayItem {
@@ -130,7 +142,11 @@ interface ValidationDisplayItem {
   result: ValidationResult;
 }
 
-export function ValidationSummary({ result = null, history = [] }: Props): JSX.Element | null {
+export function ValidationSummary({
+  result = null,
+  history = [],
+  budget,
+}: Props): JSX.Element | null {
   const items = validationItemsForDisplay(history, result);
   const [showPrevious, setShowPrevious] = useState(false);
   if (items.length === 0) return null;
@@ -142,6 +158,11 @@ export function ValidationSummary({ result = null, history = [] }: Props): JSX.E
   return (
     <section className="validation-summary">
       <h2>Validation results</h2>
+      {budget && (
+        <div className="validation-meta">
+          Validation budget used {budget.used} of {budget.max}
+        </div>
+      )}
       <div className="validation-attempts">
         {visibleItems.map((item) => (
           <ValidationAttempt key={item.id} item={item} />
@@ -222,9 +243,13 @@ function ValidationAttempt({ item }: { item: ValidationDisplayItem }): JSX.Eleme
                 : ` · Attempt ${result.attempt}, cycle ${(item.cycle ?? 0) + 1}`}
           </div>
         </div>
-        <span className={`chip chip-${result.overall === 'pass' ? 'ok' : 'danger'}`}>
-          {result.overall}
-        </span>
+        {result.infrastructureFailure ? (
+          <span className="chip chip-warn">interrupted</span>
+        ) : (
+          <span className={`chip chip-${result.overall === 'pass' ? 'ok' : 'danger'}`}>
+            {result.overall}
+          </span>
+        )}
       </header>
       <ul className="validation-rows">
         {rows.map((row) => (

@@ -2,6 +2,7 @@ import type { InjectedMcpServer, NetworkPolicy, PrivateRegistry } from '@autopod
 import pino from 'pino';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestDb } from '../test-utils/mock-helpers.js';
+import { DockerCallTimeoutError } from './docker-bounds.js';
 import { DEFAULT_ALLOWED_HOSTS, DockerNetworkManager } from './docker-network-manager.js';
 
 const logger = pino({ level: 'silent' });
@@ -11,14 +12,17 @@ function createMockDocker() {
   const getNetworkFn = vi.fn().mockReturnValue({ inspect: inspectFn });
   const createNetworkFn = vi.fn().mockResolvedValue({});
   const listNetworksFn = vi.fn().mockResolvedValue([]);
+  const infoFn = vi.fn().mockResolvedValue({ ID: 'engine-1' });
   return {
     mock: {
+      info: infoFn,
       getNetwork: getNetworkFn,
       createNetwork: createNetworkFn,
       listNetworks: listNetworksFn,
       _inspect: inspectFn,
     },
     instance: {
+      info: infoFn,
       getNetwork: getNetworkFn,
       createNetwork: createNetworkFn,
       listNetworks: listNetworksFn,
@@ -58,6 +62,55 @@ describe('DockerNetworkManager', () => {
   beforeEach(() => {
     docker = createMockDocker();
     manager = new DockerNetworkManager({ docker: docker.instance, logger });
+  });
+
+  it.each([
+    'absent',
+    'present',
+    'generic-404',
+    'different-id',
+    'transport',
+    'changed-engine',
+    'unknown-engine',
+  ])('checks Docker bridge remove timeout with %s evidence', async (outcome) => {
+    useDurableOwnership();
+    const name = 'autopod-review-test';
+    const id = 'a'.repeat(64);
+    const bridge = { Name: name, Id: id, Containers: {} };
+    const timeout = new DockerCallTimeoutError('network.remove', 15_000);
+    const remove = vi.fn().mockRejectedValue(timeout);
+    const inspect = vi.fn().mockResolvedValue(bridge);
+    const notFound = (message: string) => ({ statusCode: 404, json: { message } });
+    if (outcome !== 'present') {
+      inspect.mockRejectedValue(
+        outcome === 'transport'
+          ? new Error('socket unavailable')
+          : notFound(
+              outcome === 'generic-404'
+                ? 'not found'
+                : `network ${outcome === 'different-id' ? 'b'.repeat(64) : id} not found`,
+            ),
+      );
+    }
+    if (outcome === 'changed-engine') {
+      docker.mock.info.mockResolvedValueOnce({ ID: 'engine-1' }).mockResolvedValue({ ID: 'other' });
+    } else if (outcome === 'unknown-engine') {
+      docker.mock.info.mockRejectedValue(new Error('engine identity unavailable'));
+    }
+    const removeByName = vi.fn().mockRejectedValue(timeout);
+    docker.mock.getNetwork.mockImplementation((key: string) =>
+      key === name
+        ? { inspect: vi.fn().mockResolvedValue(bridge), remove: removeByName }
+        : { inspect, remove },
+    );
+
+    const result = manager.removeNetworkForPod('review-test');
+    if (outcome === 'absent') await expect(result).resolves.toBeUndefined();
+    else await expect(result).rejects.toBe(timeout);
+    expect(docker.mock.getNetwork.mock.calls.map(([key]) => key)).toEqual([name, id]);
+    expect(removeByName).not.toHaveBeenCalled();
+    expect(remove).toHaveBeenCalledOnce();
+    expect(inspect).toHaveBeenCalledTimes(outcome === 'unknown-engine' ? 0 : 1);
   });
 
   describe('DEFAULT_ALLOWED_HOSTS', () => {

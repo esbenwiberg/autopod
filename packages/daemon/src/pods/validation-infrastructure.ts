@@ -1,4 +1,4 @@
-import type { Pod, ValidationResult } from '@autopod/shared';
+import { type Pod, type ValidationResult, validationFactOperationLabel } from '@autopod/shared';
 import type { Logger } from 'pino';
 import type { ContainerManager } from '../interfaces/container-manager.js';
 import type { PodRepository, PodUpdates } from './pod-repository.js';
@@ -19,13 +19,6 @@ export function isValidationInfrastructureOnlyFailure(result: ValidationResult):
   return result.overall === 'fail' && result.infrastructureFailure !== undefined;
 }
 
-const factOperationLabels = {
-  'artifact-stat': 'Facts artifact existence check',
-  'artifact-hash': 'Facts artifact hashing',
-  command: 'Facts command',
-  attachments: 'Facts attachment listing',
-} as const;
-
 export function validationInfrastructureFailureLabel(result: ValidationResult): string {
   const failure = result.infrastructureFailure;
   if (!failure) return 'Validation infrastructure failure';
@@ -34,10 +27,7 @@ export function validationInfrastructureFailureLabel(result: ValidationResult): 
   if (diagnostic?.operation === 'reviewer_budget') return 'Reviewer reservation refused';
   if (diagnostic?.operation === 'reviewer_allocate') return 'Reviewer allocation failed';
   if (diagnostic?.operation === 'reviewer_execution') return 'Reviewer verdict unavailable';
-  const factOperation =
-    failure.phase === 'facts' && failure.factOperation
-      ? factOperationLabels[failure.factOperation]
-      : undefined;
+  const factOperation = validationFactOperationLabel(failure);
   const operation = factOperation ?? failure.phase;
   if (failure.execution?.cause === 'timeout') {
     const budget = failure.execution.timeoutMs;

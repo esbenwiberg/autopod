@@ -25,7 +25,11 @@ import {
 } from '../pods/retained-checkpoint-repository.js';
 import { assertRetainedCleanupBridgeAvailable } from '../pods/retained-cleanup-repository.js';
 import { ALLOCATION_LABEL, observeDockerEngine } from './docker-allocation-evidence.js';
-import { boundedDockerCall, DOCKER_CALL_TIMEOUTS } from './docker-bounds.js';
+import {
+  boundedDockerCall,
+  DOCKER_CALL_TIMEOUTS,
+  DockerCallTimeoutError,
+} from './docker-bounds.js';
 import { isExpectedDockerError } from './docker-helpers.js';
 import {
   DOCKER_SUBNET_EXHAUSTED,
@@ -512,18 +516,58 @@ export class DockerNetworkManager {
   async removeNetworkForPod(podId: string): Promise<void> {
     const name = networkNameForPod(podId);
     this.assertNetworkMutable(name);
-    const network = this.docker.getNetwork(name);
+    const engine = this.managedDatabase
+      ? await observeDockerEngine(this.docker, this.logger)
+      : null;
+    const namedNetwork = this.docker.getNetwork(name);
     try {
-      const live = await this.inspectNetworkCustody(network, name);
+      const live = await this.inspectNetworkCustody(namedNetwork, name);
+      const id = isDockerNativeId(live?.Id) ? live.Id : null;
+      const network = id ? this.docker.getNetwork(id) : namedNetwork;
       this.assertNetworkMutable(name, Object.keys(live?.Containers ?? {}));
-      await boundedDockerCall(network.remove(), {
-        label: 'network.remove',
-        timeoutMs: DOCKER_CALL_TIMEOUTS.removeNetwork,
+      try {
+        await boundedDockerCall(network.remove(), {
+          label: 'network.remove',
+          timeoutMs: DOCKER_CALL_TIMEOUTS.removeNetwork,
+          logger: this.logger,
+        });
+      } catch (error) {
+        if (
+          error instanceof DockerCallTimeoutError &&
+          engine &&
+          id &&
+          (await this.confirmNetworkRemoved(network, id, engine))
+        ) {
+          this.logger.info({ network: name, id }, 'Confirmed Docker network removal after timeout');
+          return;
+        }
+        throw error;
+      }
+    } catch (error) {
+      if (!isExpectedDockerError(error, [404])) throw error;
+    }
+  }
+
+  private async confirmNetworkRemoved(
+    network: ReturnType<Dockerode['getNetwork']>,
+    id: string,
+    engine: string,
+  ): Promise<boolean> {
+    // The original DELETE may still settle. Do not retry it or inspect by
+    // mutable name: only the same engine's exact absence is cleanup proof.
+    try {
+      await boundedDockerCall(network.inspect(), {
+        label: 'network.inspect (remove-timeout recheck)',
+        timeoutMs: DOCKER_CALL_TIMEOUTS.inspectNetwork,
         logger: this.logger,
       });
+      return false;
     } catch (error) {
-      const statusCode = (error as { statusCode?: number }).statusCode;
-      if (statusCode !== 404) throw error;
+      return (
+        isExpectedDockerError(error, [404]) &&
+        (error as { json?: { message?: unknown } }).json?.message === `network ${id} not found` &&
+        (await observeDockerEngine(this.docker, this.logger)) === engine
+      );
     }
   }
 
